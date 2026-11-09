@@ -1,0 +1,83 @@
+# Windows Docker 部署（本机使用）
+
+本部署运行 Lumo Trade 的 Robyn Web 后端，浏览器访问 `http://localhost:7070`。Tauri 桌面壳不在容器中运行。
+
+## 前置条件
+
+- Windows 上已安装并启动 Docker Desktop，容器模式为 Linux containers。
+- Docker Desktop 至少分配 8 GB 内存；首次构建会安装 PyTorch 等依赖，镜像和下载量较大。
+- 可访问 Python 包源及项目所配置的数据服务。
+
+镜像基于 Debian 13（Python 3.13，满足项目 Python 3.11+ 要求）。如果某个第三方依赖尚未提供 Python 3.13 兼容包，构建会在 pip 安装阶段明确报错；此时应切换到 Python 3.11 基础镜像再构建。
+
+默认使用仓库的 lite 依赖集：行情、选股、资讯、分析和 Web 界面可用；容器内 Kronos/PyTorch 预测模型推理被关闭，避免安装庞大的 CUDA 运行库。模型依赖可在需要时另行扩展。
+
+## 启动
+
+在 PowerShell 执行：
+
+```powershell
+Set-Location E:\lumo-trade
+docker compose up -d --build
+docker compose ps
+docker compose logs -f lumo-trade
+```
+
+浏览器打开 `http://localhost:7070`。端口仅绑定本机回环地址，不会直接暴露给局域网。
+
+## 同时启动 Natapp 免费隧道
+
+项目已提供 Natapp Docker 服务。先在 Natapp 控制台创建免费隧道，将隧道的本机地址设为 `lumo-trade`、本机端口设为 `7070`（协议选择 HTTP）。两个容器在同一个 Compose 网络中，Natapp 可直接通过服务名访问 Web 容器，无需配置 Windows 的 `hosts` 文件或 `host.docker.internal`。然后从隧道列表复制 authtoken，在项目目录创建本地 `.env` 文件（已被 `.gitignore` 忽略），内容为：
+
+```dotenv
+NATAPP_AUTHTOKEN=替换成你的隧道authtoken
+```
+
+按 Natapp 官方方式拉取镜像，并通过项目 Compose 同时启动 Web 服务和隧道：
+
+```powershell
+Set-Location E:\lumo-trade
+docker pull natapp/natapp
+docker compose --profile natapp up -d --build lumo-trade natapp
+```
+
+Natapp 官方文档中的 `docker run` 是独立启动容器的方式；项目已将相同的官方镜像和 `authtoken` 环境变量放进 `compose.yaml`，所以用 Compose 命令可以和 Web 服务一起管理。密钥只保存在本地 `.env` 并注入 Natapp 容器环境；Docker 容器运行期间仍能通过容器环境读取它。公网隧道会将本机服务暴露到 Natapp 分配的公网地址，请只分享给需要访问的人。
+
+检查状态和 Natapp 日志：
+
+```powershell
+docker compose ps
+docker compose logs -f natapp
+```
+
+仅停止 Natapp：
+
+```powershell
+docker compose stop natapp
+```
+
+常规 `docker compose up -d --build` 不启用 Natapp；需要公网隧道时使用带 `--profile natapp` 的命令。不要把 authtoken 粘贴到聊天、提交到 Git，或写进 `compose.yaml`。
+
+## 数据和配置
+
+所有可变数据挂载到 `E:\lumo-trade\runtime`，包括 SQLite 数据库、报告、模型缓存、TuShare Token 和 LLM 配置。不要把 Token 放进 Dockerfile、Compose 文件或 Git。
+
+首次启动后，可在界面配置数据源；TuShare 等服务是否可用取决于账号权限和接口额度。即使 Web 服务启动成功，也不表示已获得实时行情权限。
+
+## 常用命令
+
+```powershell
+docker compose ps
+docker compose logs -f lumo-trade
+docker compose restart lumo-trade
+docker compose down
+```
+
+`docker compose down` 不会删除 `runtime` 数据。不要使用 `docker compose down -v`；本项目使用宿主机目录挂载，备份前请先停止容器或从应用中执行数据库备份。
+
+## 故障排查
+
+- 容器 `unhealthy`：查看 `docker compose logs --tail 200 lumo-trade`。
+- 首次构建时间较长或占用磁盘较多：镜像包含完整 Python 依赖；模型权重在首次使用模型时再下载到 `runtime\models`。
+- TuShare / LLM 不可用：检查应用配置中的 Token、权限和网络；这些凭据保存在 `runtime\config`。
+- 浏览器无法打开：确认 `docker compose ps` 状态为 `healthy`，并检查本机 7070 端口是否被占用。

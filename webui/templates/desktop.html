@@ -1,0 +1,1745 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{ page_title }} - Lumo Trade</title>
+    <script async src="https://cdn.plot.ly/plotly-2.32.0.min.js" charset="utf-8"></script>
+    <link rel="stylesheet" href="/static/lumo_desktop.css?v={{ asset_v('lumo_desktop.css') }}" />
+    <link rel="stylesheet" href="/static/lumo_operations.css?v={{ asset_v('lumo_operations.css') }}" />
+  </head>
+	  <body data-page="{{ active_page }}" data-desktop-mode="{{ '1' if desktop_mode else '0' }}">
+	    <div class="app-shell" id="appShell">
+      <aside class="sidebar">
+        <div class="brand">
+          <h1 class="brand-title">Lumo Trade</h1>
+          <p class="brand-note">智能投研控制台</p>
+        </div>
+        <nav class="nav" aria-label="桌面导航">
+          <a class="market-cloud-menu {% if active_page == 'market_cloud' %}active{% endif %}" href="/desktop/market_cloud" data-short="云" title="大盘云图">
+            <span class="market-cloud-visual" aria-hidden="true">
+              <span class="market-cloud-orb"></span>
+              <span class="market-cloud-points">
+                <i></i><i></i><i></i><i></i><i></i>
+                <i></i><i></i><i></i><i></i><i></i>
+                <i></i><i></i><i></i><i></i><i></i>
+              </span>
+            </span>
+            <span class="market-cloud-copy">
+              <strong>大盘云图</strong>
+              <small>资金 / 热点 / 风险</small>
+            </span>
+          </a>
+          {% for key, meta in pages.items() %}
+          {% if key != 'market_cloud' %}
+          <a class="{% if key == active_page %}active{% endif %}" href="/desktop/{{ key }}" data-short="{{ meta.title[:1] }}" title="{{ meta.title }}">
+            <span>{{ meta.title }}</span>
+          </a>
+          {% endif %}
+          {% endfor %}
+        </nav>
+        <div class="sidebar-foot">市场分析 · 报告 · 配置</div>
+      </aside>
+
+      <main class="content">
+        <header class="topbar">
+          <div>
+            <h1>{{ page_title }}</h1>
+            <p>{{ '本地报告与模块运行状态' if active_page == 'reports' else page_subtitle }}</p>
+          </div>
+	          <div class="toolbar">
+	            <button id="sidebarToggleBtn" class="button secondary shell-button" type="button" title="收起/展开菜单">菜单</button>
+	            <button id="workspaceFullscreenBtn" class="button secondary shell-button" type="button" title="全屏显示右侧功能">全屏</button>
+	            {% if active_page != 'features' %}
+	            <a class="button secondary" href="/desktop/features">返回菜单页</a>
+	            {% endif %}
+	            <span id="activeTaskMeta" class="task-meta">任务读取中</span>
+	            <span id="refreshMeta" class="panel-meta">--</span>
+	            <button id="openReportDrawerBtn" class="button secondary" type="button" title="报告库（点击弹出）">📊 报告库</button>
+	            <button id="openTaskDrawerBtn" class="button secondary" type="button" title="任务队列（点击弹出）">📋 任务</button>
+	            <button id="refreshBtn" class="button secondary" type="button">刷新</button>
+	          </div>
+        </header>
+
+        {# 「总览」页已并入 features 单页（见 DESKTOP_PAGE_ALIASES: overview→features） #}
+
+        {% if active_page == 'market_cloud' %}
+        <section id="marketCloudRoot" class="market-cloud-screen"></section>
+        {% endif %}
+
+        {% if active_page == 'quick_review' %}
+        <section class="quick-review-embed" aria-label="快速研判">
+          <iframe src="/?desktop_embed=1" title="快速研判" loading="eager"></iframe>
+        </section>
+        {% endif %}
+
+
+        {% if active_page == 'command_center' %}
+        <section id="commandCenterRoot" class="cc-screen"></section>
+        {% endif %}
+
+        {% if active_page == 'capital_rankings' %}
+        <section class="capital-rankings-layout">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">资金榜单</h2>
+              <span class="panel-meta" id="capitalRankingsMeta">--</span>
+              <span class="panel-meta" id="capitalNoQuantInfo"></span>
+            </div>
+            <div class="panel-body">
+              <div class="actions capital-tabs" id="capitalTabs">
+                <button class="button compact" type="button" data-cap-tab="moneyflow">主力净流入榜</button>
+                <button class="button secondary compact" type="button" data-cap-tab="dragon_tiger">龙虎榜</button>
+                <button class="button secondary compact" type="button" data-cap-tab="quant">量化交易分析</button>
+              </div>
+              <div class="capital-filter-grid capital-controls capital-classic">
+                <label>统计模式
+                  <select id="capitalMode">
+                    <option value="single">单日</option>
+                    <option value="aggregate">多日聚合</option>
+                  </select>
+                </label>
+                <label>单日 / 截止日期（留空=最新交易日）
+                  <input id="capitalDate" type="date" />
+                </label>
+                <label>区间开始
+                  <input id="capitalStartDate" type="date" />
+                </label>
+                <label>区间结束
+                  <input id="capitalEndDate" type="date" />
+                </label>
+                <label>聚合天数（多日模式）
+                  <input id="capitalDays" type="number" value="5" min="1" max="120" />
+                </label>
+                <label>Top N
+                  <input id="capitalTopN" type="number" value="50" min="1" max="500" />
+                </label>
+                <label class="capital-noquant-field"><input type="checkbox" id="capitalNoQuant" /> 无量化(剔除量化参与股)</label>
+              </div>
+              <div class="actions capital-actions capital-classic">
+                <button class="button" type="button" id="capitalQueryBtn">查询</button>
+                <label class="capital-backfill-field">补偿天数
+                  <input id="capitalBackfillDays" type="number" value="30" min="1" max="120" />
+                </label>
+                <button class="button secondary" type="button" id="capitalBackfillBtn">刷新 / 补偿数据</button>
+                <span class="panel-meta control-help">补偿会后台回填当前榜单最近 N 个交易日,完成后点「查询」</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel capital-classic">
+            <div class="panel-header">
+              <label class="capital-selectall"><input type="checkbox" id="capitalSelectAll" /> 全选</label>
+              <input id="capitalSearchInput" class="table-search" type="search" placeholder="搜索代码 / 名称…" autocomplete="off" />
+              <div class="actions">
+                <button class="button" type="button" id="capitalAnalyzeBtn">分析选中 (0)</button>
+              </div>
+            </div>
+            <div class="capital-table-wrap" id="capitalTable"></div>
+          </div>
+
+          <div class="panel capital-classic" id="capitalAnalyzePanel" hidden>
+            <div class="panel-header">
+              <h2 class="panel-title">分析结果</h2>
+              <span class="panel-meta" id="capitalAnalyzeMeta">机会挖掘评分</span>
+            </div>
+            <div class="panel-body" id="capitalAnalyzeResult"></div>
+          </div>
+
+          <div class="capital-window-grid capital-classic">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">5日净流入榜</h2>
+                <input id="capitalWindow5Search" class="table-search" type="search" placeholder="搜索代码 / 名称…" autocomplete="off" />
+                <span class="panel-meta" id="capitalWindow5Meta">--</span>
+              </div>
+              <div class="capital-table-wrap compact" id="capitalWindow5Table"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">30日净流入榜</h2>
+                <input id="capitalWindow30Search" class="table-search" type="search" placeholder="搜索代码 / 名称…" autocomplete="off" />
+                <span class="panel-meta" id="capitalWindow30Meta">--</span>
+              </div>
+              <div class="capital-table-wrap compact" id="capitalWindow30Table"></div>
+            </div>
+          </div>
+
+          <div id="quantRadarSection" class="quant-radar-layout" hidden>
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">量化温度计</h2>
+                <div class="actions quant-date-actions">
+                  <input id="quantDateInput" type="date" title="选择日期回看历史榜单(自上线之日起按天积累)" />
+                  <button class="button secondary compact" type="button" id="quantDateBtn">查看该日</button>
+                  <button class="button secondary compact" type="button" id="quantTodayBtn" hidden>回实时</button>
+                </div>
+                <span class="panel-meta" id="quantGaugeMeta">--</span>
+              </div>
+              <div class="panel-body">
+                <div class="quant-gauge-grid" id="quantGaugeGrid"></div>
+                <div class="quant-predict-line" id="quantMarketPrediction"></div>
+              </div>
+            </div>
+
+            <div class="quant-two-col">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">收割预警</h2>
+                  <div class="actions quant-alert-controls">
+                    <input id="quantAlertSearch" class="table-search" type="search" placeholder="搜代码/名称/行业…" autocomplete="off" />
+                    <select id="quantAlertSortSelect" class="table-sort" title="卡片排序">
+                      <option value="activity">按活跃度</option>
+                      <option value="change_pct">按涨跌%</option>
+                      <option value="name">按名称</option>
+                    </select>
+                  </div>
+                  <span class="panel-meta" id="quantAlertsMeta">五机制高危名单</span>
+                </div>
+                <div class="panel-body" id="quantAlerts"></div>
+              </div>
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">量化活跃板块</h2>
+                  <input id="quantSectorsSearch" class="table-search" type="search" placeholder="搜板块 / 状态…" autocomplete="off" />
+                  <span class="panel-meta" id="quantSectorsMeta">--</span>
+                </div>
+                <div class="capital-table-wrap compact" id="quantSectorsTable"></div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">量化活跃股票榜</h2>
+                <div class="actions quant-stock-actions">
+                  <input id="quantSearchInput" placeholder="搜当日榜单:代码/名称/行业" />
+                  <button class="button secondary compact" type="button" id="quantSearchBtn">搜索</button>
+                  <button class="button secondary compact" type="button" id="quantSmashBtn">只看砸盘</button>
+                  <input id="quantStockInput" placeholder="输入6位代码深评,如 600519" maxlength="6" inputmode="numeric" />
+                  <button class="button compact" type="button" id="quantStockBtn">个股量化行为分析</button>
+                  <button class="button secondary compact" type="button" id="quantRefreshBtn">刷新</button>
+                </div>
+                <span class="panel-meta" id="quantStocksMeta">--</span>
+              </div>
+              <div class="capital-table-wrap" id="quantStocksTable"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">吸筹埋伏榜 · 主力持续吸筹</h2>
+                <input id="quantAccumSearch" class="table-search" type="search" placeholder="搜代码/名称/行业…" autocomplete="off" />
+                <div class="actions" id="quantAccumWindows">
+                  <button class="button secondary compact" type="button" data-accum-win="20">20日</button>
+                  <button class="button compact" type="button" data-accum-win="40">40日</button>
+                  <button class="button secondary compact" type="button" data-accum-win="60">60日</button>
+                </div>
+                <label class="panel-meta"><input type="checkbox" id="quantAccumNoQuant" /> 无量化</label>
+                <span class="panel-meta" id="quantAccumNoQuantInfo"></span>
+                <span class="panel-meta" id="quantAccumMeta">--</span>
+              </div>
+              <div class="capital-table-wrap" id="quantAccumTable"></div>
+              <p class="panel-meta control-help">吸筹=窗口内主力资金持续净流入且股价横盘(±15%),公开数据代理指标、「疑似」口径,不构成投资建议;点击行查看个股量化行为深评。</p>
+            </div>
+
+            <div class="panel" id="quantStockPanel" hidden>
+              <div class="panel-header">
+                <h2 class="panel-title">个股量化行为深评</h2>
+                <span class="panel-meta" id="quantStockMeta">--</span>
+              </div>
+              <div class="panel-body" id="quantStockDetail"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">量化知识卡 · 五大机制与防御</h2>
+                <span class="panel-meta">监管时间线 · 散户防御指南</span>
+              </div>
+              <div class="panel-body" id="quantKnowledge"></div>
+            </div>
+          </div>
+        </section>
+        {% endif %}
+
+
+        {% if active_page == 'futures' %}
+        <section class="futures-layout">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">股指期货行情</h2>
+              <div class="panel-header-actions">
+                <span class="panel-meta">较昨结算价 · 基差=期价−现货指数 · 盘中约30秒自动刷新</span>
+                <span class="panel-meta" id="futuresQuotesMeta">读取中…</span>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="futures-quote-grid" id="futuresQuoteGrid">
+                <p class="muted">正在读取四大股指期货行情…</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">多空持仓 · 中金所前20席位</h2>
+              <span class="panel-meta" id="futuresPosMeta">--</span>
+            </div>
+            <div class="panel-body">
+              <div class="actions capital-tabs" id="futuresVarietyTabs">
+                <button class="button compact" type="button" data-fut-var="IF">IF 沪深300</button>
+                <button class="button secondary compact" type="button" data-fut-var="IH">IH 上证50</button>
+                <button class="button secondary compact" type="button" data-fut-var="IC">IC 中证500</button>
+                <button class="button secondary compact" type="button" data-fut-var="IM">IM 中证1000</button>
+              </div>
+              <div class="capital-filter-grid futures-controls">
+                <label>日期（留空=最新已发布交易日）
+                  <input id="futuresDate" type="date" />
+                </label>
+                <label>合约
+                  <select id="futuresContract">
+                    <option value="ALL">全部合约（聚合）</option>
+                  </select>
+                </label>
+                <label class="futures-query-field">&nbsp;
+                  <button class="button" type="button" id="futuresQueryBtn">查询</button>
+                </label>
+              </div>
+              <div class="futures-summary" id="futuresSummary"></div>
+              <p class="panel-meta control-help">持仓排名为中金所盘后数据（约16:00发布）；多单=持买单量、空单=持卖单量，单位为手；增减为较上一交易日变化。</p>
+            </div>
+          </div>
+
+          <div class="futures-rank-grid">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">🔴 多单榜（持买单量）</h2>
+                <span class="panel-meta" id="futuresLongMeta">--</span>
+              </div>
+              <div class="capital-table-wrap compact" id="futuresLongTable"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">🟢 空单榜（持卖单量）</h2>
+                <span class="panel-meta" id="futuresShortMeta">--</span>
+              </div>
+              <div class="capital-table-wrap compact" id="futuresShortTable"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">⚖️ 会员净持仓榜（多−空）</h2>
+                <span class="panel-meta" id="futuresNetMeta">--</span>
+              </div>
+              <div class="capital-table-wrap compact" id="futuresNetTable"></div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">📊 成交量榜</h2>
+                <span class="panel-meta" id="futuresVolMeta">--</span>
+              </div>
+              <div class="capital-table-wrap compact" id="futuresVolTable"></div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">前20席位持仓趋势</h2>
+              <div class="panel-header-actions">
+                <select id="futuresTrendDays" class="canvas-date-select" title="趋势窗口">
+                  <option value="5">近5日</option>
+                  <option value="10" selected>近10日</option>
+                  <option value="20">近20日</option>
+                </select>
+                <span class="panel-meta" id="futuresTrendMeta">--</span>
+              </div>
+            </div>
+            <div id="futuresTrendChart" class="panel-body chart futures-trend-chart">
+              <p class="muted" style="padding:16px;">正在读取持仓趋势…（首次拉取需逐日下载中金所数据，稍慢；之后走本地缓存）</p>
+            </div>
+          </div>
+        </section>
+        {% endif %}
+
+
+        {% if active_page == 'screener' %}
+        <section class="screener-layout">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">筛选条件（留空的条件不参与，各维度之间取交集）</h2>
+              <div class="panel-header-actions">
+                <span class="panel-meta" id="scrMetaLine">数据面读取中…</span>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="screener-groups">
+                <fieldset class="screener-group">
+                  <legend>行情快照</legend>
+                  <div class="capital-filter-grid">
+                    <label>涨跌幅 ≥ %<input id="scrPctMin" type="number" step="0.1" placeholder="如 0" /></label>
+                    <label>涨跌幅 ≤ %<input id="scrPctMax" type="number" step="0.1" placeholder="如 7" /></label>
+                    <label>现价 ≥ 元<input id="scrPriceMin" type="number" step="0.01" placeholder="如 3" /></label>
+                    <label>现价 ≤ 元<input id="scrPriceMax" type="number" step="0.01" placeholder="如 100" /></label>
+                    <label>换手率 ≥ %<input id="scrTurnoverMin" type="number" step="0.1" placeholder="如 3" /></label>
+                  </div>
+                  <div class="screener-checks">
+                    <label><input id="scrExcludeST" type="checkbox" checked /> 排除ST</label>
+                    <label><input id="scrExcludeLimitUp" type="checkbox" /> 排除已涨停</label>
+                    <span class="screener-sep">板块:</span>
+                    <label><input class="scr-board" value="main" type="checkbox" /> 主板</label>
+                    <label><input class="scr-board" value="chinext" type="checkbox" /> 创业板</label>
+                    <label><input class="scr-board" value="star" type="checkbox" /> 科创板</label>
+                    <label><input class="scr-board" value="bse" type="checkbox" /> 北交所</label>
+                  </div>
+                </fieldset>
+                <fieldset class="screener-group">
+                  <legend>主力资金（本地资金流库）</legend>
+                  <div class="capital-filter-grid">
+                    <label>当日主力净流入 ≥ 万<input id="scrMainNetMin" type="number" step="100" placeholder="如 2000" /></label>
+                    <label>净流入率 ≥ %<input id="scrNetRateMin" type="number" step="0.5" placeholder="如 3" /></label>
+                    <label>连续净流入 ≥ 天<input id="scrStreakDays" type="number" min="1" max="10" placeholder="如 3" /></label>
+                  </div>
+                </fieldset>
+                <fieldset class="screener-group">
+                  <legend>盘口异动 · 量化雷达</legend>
+                  <div class="capital-filter-grid">
+                    <label>量化活跃度 ≥<input id="scrActivityMin" type="number" min="0" max="100" placeholder="如 40" /></label>
+                    <label>当日异动 ≥ 笔<input id="scrChangesMin" type="number" min="1" placeholder="如 5" /></label>
+                    <label>盘口方向
+                      <select id="scrDirection">
+                        <option value="">不限</option>
+                        <option value="拉抬">拉抬</option>
+                        <option value="排除砸盘">排除砸盘</option>
+                        <option value="砸盘">砸盘（收割预警）</option>
+                      </select>
+                    </label>
+                  </div>
+                </fieldset>
+                <fieldset class="screener-group">
+                  <legend>主力吸筹（吸筹埋伏榜）</legend>
+                  <div class="capital-filter-grid">
+                    <label>启用
+                      <select id="scrAccumEnable">
+                        <option value="">不启用</option>
+                        <option value="1">仅吸筹判定达标股</option>
+                      </select>
+                    </label>
+                    <label>窗口
+                      <select id="scrAccumWindow">
+                        <option value="20">20 日</option>
+                        <option value="40" selected>40 日</option>
+                        <option value="60">60 日</option>
+                      </select>
+                    </label>
+                    <label>埋伏评分 ≥<input id="scrAccumScoreMin" type="number" min="0" max="100" placeholder="如 60" /></label>
+                  </div>
+                </fieldset>
+                <fieldset class="screener-group">
+                  <legend>龙虎榜</legend>
+                  <div class="capital-filter-grid">
+                    <label>上榜窗口
+                      <select id="scrDragonDays">
+                        <option value="">不启用</option>
+                        <option value="1">最近1个交易日</option>
+                        <option value="3">近3个交易日</option>
+                        <option value="5">近5个交易日</option>
+                        <option value="10">近10个交易日</option>
+                      </select>
+                    </label>
+                    <label>累计净买入 ≥ 万<input id="scrDragonNetMin" type="number" step="500" placeholder="如 3000" /></label>
+                  </div>
+                  <div class="screener-checks">
+                    <label><input id="scrDragonQuantSeat" type="checkbox" /> 出现量化席位</label>
+                  </div>
+                </fieldset>
+                <fieldset class="screener-group">
+                  <legend>机会挖掘评分（最新一次）</legend>
+                  <div class="capital-filter-grid">
+                    <label>综合评分 ≥<input id="scrOppScoreMin" type="number" min="0" max="100" placeholder="如 75" /></label>
+                  </div>
+                </fieldset>
+                <fieldset class="screener-group">
+                  <legend>技术形态（日K，候选多时仅评估前300只）</legend>
+                  <div class="screener-checks">
+                    <label><input id="scrTechMa20" type="checkbox" /> 站上MA20</label>
+                    <label><input id="scrTechMaBull" type="checkbox" /> 均线多头 MA5&gt;MA10&gt;MA20</label>
+                    <label><input id="scrTechNewHigh" type="checkbox" /> 收盘创20日新高</label>
+                    <label><input id="scrTechMacdGolden" type="checkbox" /> MACD金叉（近3日）</label>
+                    <label><input id="scrTechKdjGolden" type="checkbox" /> KDJ金叉（近3日）</label>
+                  </div>
+                  <div class="capital-filter-grid">
+                    <label>RSI ≥<input id="scrTechRsiMin" type="number" min="0" max="100" placeholder="如 40" /></label>
+                    <label>RSI ≤<input id="scrTechRsiMax" type="number" min="0" max="100" placeholder="如 65" /></label>
+                    <label>当日量 / 5日均量 ≥<input id="scrTechVolRatio" type="number" step="0.1" placeholder="如 1.5" /></label>
+                  </div>
+                </fieldset>
+                <fieldset class="screener-group">
+                  <legend>量化模型信号（机会挖掘同源 30 模型）</legend>
+                  <div class="capital-filter-grid">
+                    <label>买入信号 ≥ 票<input id="scrQuantBuyMin" type="number" min="0" max="30" placeholder="如 6" /></label>
+                    <label>卖出信号 ≤ 票<input id="scrQuantSellMax" type="number" min="0" max="30" placeholder="0=无卖出信号" /></label>
+                  </div>
+                  <p class="panel-meta control-help">逐股跑机会挖掘同一套 30 个量化交易模型统计末根K多空票数；与技术形态共用日K，候选多时仅评估前300只。</p>
+                </fieldset>
+              </div>
+              <div class="actions screener-actions">
+                <label>排序
+                  <select id="scrSort">
+                    <option value="main_net_wan" selected>主力净流入</option>
+                    <option value="change_pct">涨跌幅</option>
+                    <option value="activity">量化活跃度</option>
+                    <option value="accum_score">吸筹评分</option>
+                    <option value="opp_score">机会评分</option>
+                    <option value="dragon_net_wan">龙虎榜净买</option>
+                    <option value="turnover">换手率</option>
+                    <option value="quant_buy">量化买入票数</option>
+                  </select>
+                </label>
+                <button class="button" type="button" id="scrRunBtn">开始选股</button>
+                <button class="button secondary" type="button" id="scrResetBtn">重置条件</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">选股结果</h2>
+              <div class="panel-header-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <span class="panel-meta" id="scrResultMeta">--</span>
+                <span id="scrSaveC6SnapshotStatus" class="panel-meta" role="status" aria-live="polite">查询成功后自动归档完整命中池</span>
+                <label class="panel-meta" for="c6AuthUsername">C6 账户</label>
+                <input id="c6AuthUsername" autocomplete="username" maxlength="32" placeholder="用户名" style="width:120px;">
+                <input id="c6AuthPassword" type="password" autocomplete="current-password" maxlength="128" placeholder="密码" style="width:140px;">
+                <button class="button secondary" type="button" id="c6AuthLogin">登录归档</button>
+                <button class="button secondary" type="button" id="c6AuthLogout" hidden>退出</button>
+                <button class="button secondary" type="button" id="c6SnapshotArchives" hidden>查看历史归档</button>
+                <span id="c6AuthStatus" class="panel-meta" role="status" aria-live="polite">未登录；可选股，归档需登录</span>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div id="c6SnapshotArchiveList" aria-live="polite"></div>
+              <div id="scrNotes"></div>
+              <div class="capital-table-wrap compact" id="scrResultTable">
+                <p class="muted">设置条件后点击「开始选股」。</p>
+              </div>
+            </div>
+          </div>
+        </section>
+        {% endif %}
+
+
+        {% if active_page == 'paper_trading' %}
+        <section class="paper-layout">
+          <div class="panel paper-account-panel">
+            <div class="panel-header">
+              <h2 class="panel-title">模拟盘账户</h2>
+              <span class="panel-meta" id="paperAccountMeta">起始 100W · 含简化费用(佣金万2.5最低5 / 印花0.05% / 过户万0.1)</span>
+            </div>
+            <div class="panel-body">
+              <div class="paper-stats" id="paperAccountStats"></div>
+              <div class="actions paper-actions">
+                <button class="button" type="button" id="paperBuyMarketBtn">现价买入</button>
+                <button class="button secondary" type="button" id="paperBuyOpenBtn">开盘价买入</button>
+                <button class="button secondary" type="button" id="paperBuyLimitBtn">输入价格买入</button>
+                <button class="button secondary" type="button" id="paperHistoryBtn">导入历史买入</button>
+                <button class="button secondary" type="button" id="paperSettleBtn">立即结算/复盘</button>
+                <label class="paper-reset-field">重置资金
+                  <input id="paperResetCash" type="number" value="1000000" min="10000" step="10000" />
+                </label>
+                <button class="button secondary" type="button" id="paperResetBtn">重置账户</button>
+                <span class="panel-meta control-help">模拟撮合(日K近似,非分时);重置会清空持仓/委托/成交流水</span>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2 class="panel-title">持仓</h2><span class="panel-meta" id="paperPositionsMeta">--</span></div>
+            <div class="list" id="paperPositions"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2 class="panel-title">委托(待撮合)</h2></div>
+            <div class="list" id="paperOrders"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2 class="panel-title">回测 / 胜率</h2></div>
+            <div class="panel-body"><div class="paper-stats" id="paperStats"></div></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header"><h2 class="panel-title">成交 / 操作日志</h2></div>
+            <div class="list" id="paperTrades"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">当日复盘</h2>
+              <span class="panel-meta">收盘后自动生成(15:30),含市场环境 + 个人操作结算</span>
+            </div>
+            <div class="list" id="paperReviews"></div>
+          </div>
+        </section>
+        {% endif %}
+
+
+        {% if active_page == 'workbench' %}
+        <section class="workbench-layout">
+          <div class="workbench-main">
+            <section class="grid two">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">机会挖掘</h2>
+                  <span class="panel-meta">后台任务</span>
+                </div>
+                <form id="opportunityForm" class="panel-body">
+                  <div class="form-grid">
+                    <label>候选数量
+                      <input name="limit" type="number" value="100" min="5" max="500" />
+                    </label>
+                    <label>并发数
+                      <input name="workers" type="number" value="10" min="1" max="32" />
+                    </label>
+                    <label>来源
+                      <select name="source">
+                        <option value="multi">多源候选</option>
+                        <option value="sector_hot">热门板块成分股</option>
+                        <option value="heat">热度候选</option>
+                        <option value="moneyflow_dc">东方财富资金</option>
+                      </select>
+                    </label>
+                    <label>指定股票池
+                      <input name="stock_codes" placeholder="可选，如 600519,300750" />
+                    </label>
+                  </div>
+                  <div class="actions">
+                    <button class="button" type="submit">启动机会挖掘</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">批量分析</h2>
+                  <span class="panel-meta">股票池评分</span>
+                </div>
+                <form id="batchForm" class="panel-body">
+                  <label>股票代码
+                    <textarea name="stock_codes">600519, 300750, 000001, 002230, 601138</textarea>
+                  </label>
+                  <div class="form-grid" style="margin-top: 12px;">
+                    <label>策略
+                      <select name="filter_strategy">
+                        <option value="balanced">balanced</option>
+                        <option value="strict">strict</option>
+                        <option value="loose">loose</option>
+                      </select>
+                    </label>
+                    <label>并发数
+                      <input name="max_concurrent" type="number" value="5" min="1" max="20" />
+                    </label>
+                  </div>
+                  <div class="actions">
+                    <button class="button" type="submit">启动批量分析</button>
+                  </div>
+                </form>
+              </div>
+            </section>
+
+            <section class="grid two">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">投资机会</h2>
+                  <div class="panel-header-actions">
+                    <span id="opportunityMeta" class="panel-meta">--</span>
+                    <button class="button secondary compact opportunity-data-menu-btn" type="button">数据</button>
+                  </div>
+                </div>
+                <div id="opportunityList" class="panel-body list"></div>
+              </div>
+              <div class="grid">
+                <div class="panel">
+                  <div class="panel-header">
+                    <h2 id="klineTitle" class="panel-title">K线</h2>
+                    <div class="panel-header-actions">
+                      <span id="klineMeta" class="panel-meta">选择股票查看</span>
+                      <button id="openKlineModalBtn" class="button secondary compact" type="button" disabled>大图</button>
+                    </div>
+                  </div>
+                  <div id="klineChart" class="panel-body chart trading-kline-preview" role="button" tabindex="0" title="大图K线"></div>
+                </div>
+                <div class="panel">
+                  <div class="panel-header">
+                    <h2 class="panel-title">量化模型</h2>
+                    <span class="panel-meta">机会挖掘摘要</span>
+                  </div>
+                  <div id="quantModels" class="panel-body list"></div>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel opportunity-canvas-panel">
+              <div class="panel-header">
+                <h2 class="panel-title">投资机会画布</h2>
+                <div class="panel-header-actions">
+                  <div id="opportunityCanvasViewSwitch" class="canvas-view-switch" role="tablist" aria-label="画布关系维度"></div>
+                  <span id="opportunityCanvasMeta" class="panel-meta">--</span>
+                  <select id="opportunityCanvasDateSelect" class="canvas-date-select" title="切换到某日/某次挖掘快照"><option value="">最新(默认)</option></select>
+                  <button id="opportunityCanvasExport" class="button secondary compact" type="button" title="导出热门板块快照 Excel">导出Excel</button>
+                  <button id="opportunityCanvasZoomOut" class="button secondary compact" type="button" title="缩小">-</button>
+                  <button id="opportunityCanvasReset" class="button secondary compact" type="button" title="重置视图">重置</button>
+                  <button id="opportunityCanvasZoomIn" class="button secondary compact" type="button" title="放大">+</button>
+                  <button id="opportunityCanvasFullscreen" class="button secondary compact" type="button" title="全屏查看画布">全屏</button>
+                </div>
+              </div>
+              <div class="opportunity-canvas-shell">
+                <div id="opportunityCanvasViewport" class="opportunity-canvas-viewport" tabindex="0">
+                  <canvas id="opportunityCanvasSurface" class="opportunity-canvas-surface" aria-label="投资机会关系画布"></canvas>
+                </div>
+                <aside id="opportunityCanvasDetail" class="opportunity-canvas-detail"></aside>
+              </div>
+            </section>
+
+            <section class="grid two">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">批量结果</h2>
+                  <span id="batchMeta" class="panel-meta">--</span>
+                </div>
+                <div id="batchRuns" class="panel-body list"></div>
+              </div>
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">🔥 板块热点</h2>
+                  <span id="hotConceptMeta" class="panel-meta">东财概念</span>
+                </div>
+                <div id="hotConceptList" class="panel-body list"></div>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <div>
+                  <h2 id="jobDetailTitle" class="panel-title">任务日志</h2>
+                  <span id="jobDetailMeta" class="panel-meta">选择或启动任务</span>
+                </div>
+                <div id="jobDetailActions" class="job-result-row"></div>
+              </div>
+              <div class="panel-body">
+                <div id="jobDetailSummary" class="notice status info">启动任务后这里会实时展示进度、日志和结果。</div>
+                <div id="jobLogStream" class="job-log-stream"></div>
+              </div>
+            </section>
+          </div>
+
+          <aside class="workbench-side">
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">最近任务</h2>
+                <span class="panel-meta">挖掘进度</span>
+              </div>
+              <div id="jobList" class="panel-body list compact-list"></div>
+            </section>
+
+            <section class="panel opportunity-history-entry">
+              <div class="panel-header">
+                <h2 class="panel-title">历史与板块</h2>
+                <span class="panel-meta">弹出查看</span>
+              </div>
+              <div class="panel-body">
+                <p class="muted">历史挖掘、历史股票分析、历史热门板块已收进弹出窗口，支持按名称/代码/板块搜索。</p>
+                <button class="button secondary opportunity-data-menu-btn" type="button" data-opportunity-data-tab-target="history">打开历史与板块</button>
+              </div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">🚀 涨幅 · 涨停榜</h2>
+                <span id="hotGainersMeta" class="panel-meta">实时</span>
+              </div>
+              <div id="hotGainersList" class="panel-body list"></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">💰 个股热度榜</h2>
+                <span id="hotStocksMeta" class="panel-meta">主力净流入</span>
+              </div>
+              <div id="hotStocksList" class="panel-body list"></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">⚡ 金十快讯</h2>
+                <span id="hotFlashMeta" class="panel-meta">实时</span>
+              </div>
+              <div id="hotFlashList" class="panel-body list"></div>
+            </section>
+          </aside>
+        </section>
+        {% endif %}
+
+        {% if active_page == 'watchlist' %}
+        <section class="grid">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">我的自选</h2>
+              <div class="panel-header-actions">
+                <span id="watchlistMeta" class="panel-meta">--</span>
+                <span id="wlAlertsMeta" class="panel-meta" style="margin-left:8px">· 智能提醒扫描中…</span>
+                <button id="watchlistRefreshBtn" class="button secondary" type="button">刷新行情</button>
+                <button id="wlAlertsRefreshBtn" class="button secondary compact" type="button">扫描提醒</button>
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="actions watchlist-add-row">
+                <input id="watchlistAddInput" placeholder="输入代码 / 名称 / 行业，回车添加（如 600519 或 贵州茅台）" autocomplete="off" />
+                <button id="watchlistAddBtn" class="button" type="button">添加自选</button>
+              </div>
+              <div id="watchlistAddSuggest" class="list watchlist-suggest"></div>
+              <p id="watchlistStorageNotice" class="muted" role="status" hidden></p>
+              <div id="watchlistSummary" class="watchlist-summary"></div>
+              <div id="watchlistTable" class="list"></div>
+              <p class="watchlist-tip muted">提示：底部「实时热点条」与个股分析弹窗中的 ★ 也可一键加自选；行情每 60 秒自动刷新。</p>
+            </div>
+          </div>
+        </section>
+        {% endif %}
+
+        {% if active_page == 'patterns' %}
+        <section class="pattern-layout">
+          <div class="grid">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">查询形态</h2>
+                <div class="tabs">
+                  <button class="tab active" data-pattern-tab="draw" type="button">手绘</button>
+                  <button class="tab" data-pattern-tab="stock" type="button">个股</button>
+                </div>
+              </div>
+              <div class="panel-body">
+                <div id="patternStatus" class="notice">正在读取指纹库状态...</div>
+                <div style="height: 12px;"></div>
+                <div id="drawPane">
+                  <div class="canvas-wrap">
+                    <canvas id="patternCanvas" width="900" height="300"></canvas>
+                  </div>
+                  <div class="form-grid pattern-save-grid">
+                    <label>形态名称
+                      <input id="patternSaveName" placeholder="如 圆弧底突破（留空自动按时间命名）" autocomplete="off" />
+                    </label>
+                    <label>标签（逗号分隔，可选）
+                      <input id="patternSaveTags" placeholder="如 反转,放量,低位启动" autocomplete="off" />
+                    </label>
+                  </div>
+                  <div class="actions">
+                    <button id="clearPatternBtn" class="button secondary" type="button">清空</button>
+                    <button id="savePatternBtn" class="button secondary" type="button" disabled>保存图形</button>
+                    <button id="exportPatternBtn" class="button secondary" type="button" disabled title="导出本地 PNG / JSON 文件（按需，不再每次自动下载）">导出 PNG/JSON</button>
+                    <button id="matchDrawBtn" class="button" type="button" disabled>检索相似股票</button>
+                  </div>
+                  <p class="pattern-save-hint muted">先「检索相似股票」再保存，可一并存下查询条件与命中快照，之后在「历史图形」里一键重跑。</p>
+                </div>
+                <div id="stockPane" class="hidden">
+                  <div class="form-grid">
+                    <label>股票代码/名称/行业
+                      <input id="patternStockInput" placeholder="如 600519 或 证券" />
+                    </label>
+                    <label>结果数量
+                      <input id="patternTopN" type="number" value="30" min="1" max="200" />
+                    </label>
+                  </div>
+                  <div class="actions">
+                    <button id="stockSearchBtn" class="button secondary" type="button">搜索股票</button>
+                    <button id="matchStockBtn" class="button" type="button" disabled>用该形态检索</button>
+                  </div>
+                  <div id="stockSuggestions" class="list" style="margin-top: 12px;"></div>
+                </div>
+                <div class="actions">
+                  <label style="min-width: 150px;">窗口天数
+                    <select id="patternWindowDays">
+                      <option value="30">30日</option>
+                      <option value="20">20日</option>
+                      <option value="10">10日</option>
+                    </select>
+                  </label>
+                  <label style="min-width: 150px;">回推天数
+                    <select id="patternOffsetDays">
+                      <option value="0">同日</option>
+                      <option value="1">回推1日</option>
+                      <option value="2">回推2日</option>
+                      <option value="3">回推3日</option>
+                      <option value="5">回推5日</option>
+                    </select>
+                  </label>
+                  <button id="refreshPatternDbBtn" class="button secondary" type="button">刷新指纹库</button>
+                </div>
+              </div>
+            </div>
+            <div class="panel">
+              <div class="panel-header">
+                <h2 id="patternCompareTitle" class="panel-title">形态对比</h2>
+                <span id="patternCompareMeta" class="panel-meta">--</span>
+              </div>
+              <div id="patternCompareChart" class="panel-body chart"></div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">匹配结果</h2>
+              <div class="panel-header-actions">
+                <span id="patternResultMeta" class="panel-meta">--</span>
+                <button id="patternBacktestBtn" class="button secondary" type="button" disabled
+                        title="对匹配出的同类股票，联网回测该形态出现后的历史后市表现">📊 回测该形态</button>
+              </div>
+            </div>
+            <div id="patternResults" class="panel-body list"></div>
+          </div>
+          <div class="panel" id="patternBacktestPanel">
+            <div class="panel-header">
+              <h2 class="panel-title">形态回测（同类Top20 · 近1年）</h2>
+              <span id="patternBacktestMeta" class="panel-meta">--</span>
+            </div>
+            <div id="patternBacktestBody" class="panel-body">
+              <p class="muted">先检索出相似股票，再点击「📊 回测该形态」。系统将联网拉取同类 Top20 股票近一年日线，统计历史上出现相似形态后 5/10/20 日的胜率与平均涨幅。</p>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">历史图形</h2>
+              <span id="savedPatternMeta" class="panel-meta">--</span>
+            </div>
+            <div id="savedPatternList" class="panel-body list"></div>
+          </div>
+        </section>
+        {% endif %}
+
+        {% if active_page == 'discovery_live' %}
+        <style>
+          .dlv-wrap{display:flex;flex-direction:column;gap:16px}
+          .dlv-card{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:16px 18px;box-shadow:var(--shadow-sm)}
+          .dlv-sec-title{font-size:12px;font-weight:700;color:var(--muted);letter-spacing:.04em;margin-bottom:10px;display:flex;align-items:center;gap:6px}
+          .dlv-sec-title::before{content:'';width:6px;height:6px;border-radius:50%;background:linear-gradient(135deg,#6f55d8,#2f6fdd)}
+          /* ── 阶段轨道 ── */
+          .dlv-rail{display:flex;align-items:flex-start;gap:0;overflow-x:auto;padding:8px 2px 2px}
+          .dlv-node{min-width:92px;text-align:center;position:relative}
+          .dlv-dot{width:40px;height:40px;border-radius:50%;margin:0 auto 7px;display:flex;align-items:center;justify-content:center;font-size:17px;background:var(--surface-soft);border:2px solid var(--line-strong);transition:all .3s}
+          .dlv-node.running .dlv-dot{border-color:#6f55d8;background:linear-gradient(180deg,#f4f1ff,#eef4ff);box-shadow:0 0 0 5px rgba(111,85,216,.14);animation:dlvPulse 1.6s ease-in-out infinite}
+          .dlv-node.done .dlv-dot{border-color:rgba(47,111,221,.6);background:#eef4ff}
+          .dlv-node.skipped .dlv-dot{border-style:dashed;opacity:.5;filter:grayscale(1)}
+          .dlv-node.failed .dlv-dot{border-color:var(--red);background:#fdf0ef}
+          .dlv-node small{display:block;color:var(--ink-2);font-size:12px;font-weight:600;white-space:nowrap}
+          .dlv-node.running small{color:#5b46c9}
+          .dlv-node.done small{color:var(--blue-dark)}
+          .dlv-node .dlv-detail{color:var(--faint);font-size:10.5px;max-width:118px;margin:2px auto 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+          .dlv-link{flex:1 0 36px;height:3px;min-width:26px;margin:19px 3px 0;background:var(--line);border-radius:2px;position:relative;overflow:hidden}
+          .dlv-link.flow::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent,#6f55d8,#2f6fdd,transparent);animation:dlvFlow 1.2s linear infinite}
+          .dlv-link.done{background:rgba(47,111,221,.4)}
+          @keyframes dlvFlow{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+          @keyframes dlvPulse{0%,100%{box-shadow:0 0 0 4px rgba(111,85,216,.10)}50%{box-shadow:0 0 0 8px rgba(111,85,216,.20)}}
+          /* ── 中区:进度环 + 智能体 ── */
+          .dlv-mid{display:grid;grid-template-columns:minmax(230px,310px) 1fr;gap:16px}
+          @media (max-width:900px){.dlv-mid{grid-template-columns:1fr}}
+          .dlv-ring-box{display:flex;flex-direction:column;align-items:center;gap:10px}
+          .dlv-chips{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+          .dlv-chip{font-size:12px;color:var(--ink-2);background:var(--surface-tint);border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-weight:600}
+          .dlv-chip.warn{color:var(--red);background:#fdf0ef;border-color:#f2cfcc}
+          .dlv-agents{display:grid;grid-template-columns:repeat(auto-fill,minmax(158px,1fr));gap:10px}
+          .dlv-agent{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:var(--surface-soft);min-height:58px;position:relative;overflow:hidden;transition:all .25s}
+          .dlv-agent.idle{border-style:dashed;animation:dlvBreath 3s ease-in-out infinite}
+          .dlv-agent.idle b{color:var(--faint);font-weight:600}
+          .dlv-agent.idle small{color:var(--faint)}
+          .dlv-agent.busy{border-color:rgba(111,85,216,.5);background:linear-gradient(180deg,#f6f4ff,#ffffff);box-shadow:0 2px 10px rgba(111,85,216,.12)}
+          .dlv-agent.busy::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:linear-gradient(180deg,#6f55d8,#2f6fdd);border-radius:3px 0 0 3px}
+          .dlv-agent.busy::after{content:'';position:absolute;left:0;right:0;height:2px;background:linear-gradient(90deg,transparent,rgba(111,85,216,.75),transparent);animation:dlvScan 1.6s linear infinite}
+          @keyframes dlvScan{from{top:0}to{top:100%}}
+          @keyframes dlvBreath{0%,100%{opacity:.45}50%{opacity:.8}}
+          .dlv-agent b{color:var(--ink);font-size:14px;letter-spacing:.02em}
+          .dlv-agent small{display:block;color:var(--muted);font-size:11.5px;margin-top:3px}
+          /* ── 日志流 ── */
+          .dlv-logs{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--ink-2);background:var(--surface-soft);border:1px solid var(--line);border-radius:10px;padding:10px 12px;max-height:190px;overflow-y:auto;white-space:pre-wrap;line-height:1.65}
+          .dlv-logs .new{color:#5b46c9;font-weight:600;animation:dlvIn .5s ease}
+          @keyframes dlvIn{from{opacity:0;transform:translateY(4px)}to{opacity:1}}
+          /* ── 状态头 + 启动表单 ── */
+          .dlv-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+          .dlv-status-line{display:flex;align-items:center;gap:10px}
+          .dlv-status-ico{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:17px;background:var(--surface-tint);border:1px solid var(--line)}
+          .dlv-title{color:var(--ink);font-size:16px;font-weight:800}
+          .dlv-sub{color:var(--muted);font-size:12px;margin-top:1px}
+          .dlv-card.running-glow{border-color:rgba(111,85,216,.4);box-shadow:0 0 0 4px rgba(111,85,216,.08),var(--shadow-sm)}
+          .dlv-card.failed-tone{border-color:rgba(196,61,54,.5)}
+          .dlv-form{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+          .dlv-form select,.dlv-form input{background:var(--surface);border:1px solid var(--line-strong);border-radius:9px;color:var(--ink);padding:8px 10px;font-size:13px;min-height:36px}
+          .dlv-form select:focus,.dlv-form input:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px rgba(47,111,221,.14)}
+          .dlv-field{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;font-weight:600;white-space:nowrap}
+          .dlv-hint{color:var(--muted);font-size:12px}
+          .dlv-result{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;align-items:center}
+          .dlv-result .err{color:var(--red);font-weight:600;font-size:12.5px}
+          .dlv-done-burst{animation:dlvDoneGlow 1.1s ease 3}
+          @keyframes dlvDoneGlow{0%,100%{box-shadow:var(--shadow-sm)}50%{box-shadow:0 0 0 6px rgba(111,85,216,.22)}}
+          .dlv-empty{color:var(--faint);font-size:12.5px}
+        </style>
+        <div class="dlv-wrap" id="dlvRoot">
+          <div class="dlv-card" id="dlvStatusCard">
+            <div class="dlv-head">
+              <div class="dlv-status-line">
+                <div class="dlv-status-ico" id="dlvStatusIco">⛏️</div>
+                <div>
+                  <div class="dlv-title" id="dlvTitle">挖掘引擎待命</div>
+                  <div class="dlv-sub" id="dlvSub">配置参数后启动,或自动接管进行中的挖掘任务</div>
+                </div>
+              </div>
+              <div class="dlv-form" id="dlvStartForm">
+                <select id="dlvSource"><option value="multi">多源综合</option><option value="heat">仅热度榜</option><option value="moneyflow_dc">资金流向榜</option><option value="sector_hot">热门板块</option></select>
+                <label class="dlv-field">候选数<input id="dlvLimit" type="number" min="5" max="500" value="100" style="width:70px" title="本轮最多纳入评分的候选股票数量"></label>
+                <label class="dlv-field">智能体<input id="dlvWorkers" type="number" min="1" max="32" value="10" style="width:56px" title="并发分析的智能体(线程)数量"></label>
+                <input id="dlvCodes" placeholder="指定代码,逗号分隔(可空)" style="width:200px">
+                <button class="btn" id="dlvStartBtn">🚀 启动挖掘</button>
+              </div>
+            </div>
+          </div>
+          <div class="dlv-card">
+            <div class="dlv-sec-title">执行流水线</div>
+            <div class="dlv-rail" id="dlvRail"><span class="dlv-empty">等待任务数据…</span></div>
+          </div>
+          <div class="dlv-mid">
+            <div class="dlv-card dlv-ring-box">
+              <div class="dlv-sec-title" style="align-self:flex-start">总体进度</div>
+              <svg width="150" height="150" viewBox="0 0 150 150">
+                <defs><linearGradient id="dlvGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#6f55d8"/><stop offset="100%" stop-color="#2f6fdd"/></linearGradient></defs>
+                <circle cx="75" cy="75" r="62" fill="none" stroke="#e9edf6" stroke-width="11"/>
+                <circle id="dlvRing" cx="75" cy="75" r="62" fill="none" stroke="url(#dlvGrad)" stroke-width="11"
+                        stroke-linecap="round" stroke-dasharray="389.56" stroke-dashoffset="389.56"
+                        transform="rotate(-90 75 75)" style="transition:stroke-dashoffset .6s"/>
+                <text id="dlvPct" x="75" y="72" text-anchor="middle" fill="#172033" font-size="26" font-weight="800">--</text>
+                <text id="dlvEta" x="75" y="94" text-anchor="middle" fill="#6b778a" font-size="11"></text>
+              </svg>
+              <div class="dlv-chips" id="dlvChips"></div>
+              <div class="dlv-result" id="dlvResultBox"></div>
+            </div>
+            <div class="dlv-card">
+              <div class="dlv-sec-title">并行智能体现场 <span class="dlv-hint" id="dlvAgentStat" style="font-weight:500"></span></div>
+              <div class="dlv-agents" id="dlvAgents"><span class="dlv-empty">尚未进入并发打分阶段</span></div>
+            </div>
+          </div>
+          <div class="dlv-card">
+            <div class="dlv-sec-title">现场日志</div>
+            <div class="dlv-logs" id="dlvLogs">等待任务…</div>
+          </div>
+        </div>
+        {% endif %}
+
+        {% if active_page == 'star_orbit' %}
+        <section class="orbit-layout">
+          <div class="orbit-toolbar">
+            <div><span id="orbitMeta" class="panel-meta">星轨读取中…</span></div>
+            <div class="actions">
+              <button id="orbitViewToggle" class="button secondary" type="button" title="星轨/列表切换">列表视图</button>
+              <button id="orbitAddRingBtn" class="button secondary" type="button">+ 轨道环</button>
+              <button id="orbitAddBoardBtn" class="button" type="button">+ 板块/概念</button>
+              <button id="orbitResetBtn" class="button secondary" type="button" title="清空并重灌默认 物理AI/AI产业链 映射">恢复默认</button>
+              <button id="orbitRefreshBtn" class="button secondary" type="button">刷新</button>
+            </div>
+          </div>
+          <div class="orbit-main">
+            <div class="orbit-stage panel">
+              <div id="orbitSvgWrap" class="orbit-svg-wrap">
+                <p class="muted" style="padding:24px;">正在构建星轨…</p>
+              </div>
+              <div id="orbitLegend" class="orbit-legend"></div>
+            </div>
+            <aside class="orbit-side panel">
+              <div class="panel-header">
+                <h2 class="panel-title" id="orbitSideTitle">板块详情</h2>
+                <span id="orbitSideMeta" class="panel-meta"></span>
+              </div>
+              <div id="orbitSideBody" class="panel-body">
+                <p class="muted">点击星轨上的板块节点：查看实时成分股、钉选/删除个股。<br/>外环越往外＝越接近应用/终端层。节点颜色随板块当日涨跌。</p>
+              </div>
+            </aside>
+          </div>
+        </section>
+
+        <div id="orbitBoardDialog" class="orbit-dialog hidden" role="dialog" aria-modal="true">
+          <div class="orbit-dialog-card panel">
+            <div class="panel-header">
+              <h2 class="panel-title">添加板块 / 概念</h2>
+              <button id="orbitBoardDialogClose" class="button secondary" type="button">关闭</button>
+            </div>
+            <div class="panel-body">
+              <div class="form-grid">
+                <label>归属轨道环
+                  <select id="orbitBoardRingSelect"></select>
+                </label>
+                <label>搜索东财板块（关键词或 BK 码）
+                  <input id="orbitBoardSearchInput" placeholder="如 机器人 / 算力 / BK1127" autocomplete="off" />
+                </label>
+              </div>
+              <div class="actions">
+                <button id="orbitBoardSearchBtn" class="button secondary" type="button">搜索</button>
+                <span class="muted" style="align-self:center;">从真实东财概念+行业板块中选，保证 BK 码可取数。</span>
+              </div>
+              <div id="orbitBoardSearchResults" class="list" style="margin-top:12px; max-height:320px; overflow:auto;"></div>
+            </div>
+          </div>
+        </div>
+        {% endif %}
+
+        {% if active_page == 'reports' %}
+        <section class="panel" style="margin-bottom: 14px;">
+          <div class="panel-header">
+            <h2 class="panel-title">评分健康度</h2>
+            <span id="scoringHealthMeta" class="panel-meta">读取中</span>
+          </div>
+          <div id="scoringHealthBody" class="panel-body">
+            <p class="muted">正在读取回测健康度…</p>
+          </div>
+        </section>
+        <section class="grid two">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">报告库</h2>
+              <span class="panel-meta">本地生成</span>
+            </div>
+            <div id="reportList" class="panel-body list"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">模块健康</h2>
+              <span class="panel-meta">导入检查</span>
+            </div>
+            <div id="moduleList" class="panel-body list"></div>
+          </div>
+        </section>
+        {% endif %}
+
+        {% if active_page == 'features' %}
+        <section class="feature-hero">
+          <div>
+            <h2>总览</h2>
+            <div class="feature-status-strip">
+              <span id="featureOverviewStatus" class="pill">市场读取中</span>
+              <span id="featureJobStatus" class="pill">任务读取中</span>
+              <span id="featureConfigPill" class="pill">配置读取中</span>
+            </div>
+          </div>
+          <div class="actions">
+            <a class="button secondary" href="/">系统首页</a>
+            <a class="button secondary" href="/desktop/settings">后台配置</a>
+          </div>
+        </section>
+
+        <section class="panel" style="margin-bottom: 14px;">
+          <div class="panel-header">
+            <h2 class="panel-title">个股快搜</h2>
+            <span class="panel-meta">输入代码或名称，回车 / 点击直达个股分析</span>
+          </div>
+          <div class="panel-body">
+            <div class="actions" style="gap:8px;align-items:center;flex-wrap:wrap;">
+              <input id="overviewStockInput" type="text" placeholder="如 600519 或 贵州茅台" autocomplete="off" style="flex:1;min-width:240px;" />
+              <button id="overviewStockSearchBtn" class="button" type="button">搜索个股</button>
+            </div>
+            <div id="overviewStockSuggest" class="list" style="margin-top: 12px;"></div>
+          </div>
+        </section>
+
+        <section class="grid three">
+          <div class="panel">
+            <div class="panel-body metric">
+              <span>上证指数</span>
+              <strong id="marketIndex">--</strong>
+              <small id="marketIndexMeta" class="muted">--</small>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-body metric">
+              <span>监控股票</span>
+              <strong id="monitoredCount">--</strong>
+              <small id="particleCount" class="muted">--</small>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-body metric">
+              <span>最新机会</span>
+              <strong id="opportunityCount">--</strong>
+              <small id="opportunityStats" class="muted">--</small>
+            </div>
+          </div>
+        </section>
+
+        <section class="feature-main-grid">
+          <div class="feature-main-stack">
+            <section class="grid">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">实时异动</h2>
+                  <span class="panel-meta">Top movers</span>
+                </div>
+                <div id="topMovers" class="panel-body list"></div>
+              </div>
+            </section>
+
+            <section class="grid two">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">📰 新浪快讯</h2>
+                  <span class="panel-meta">新浪 7×24</span>
+                </div>
+                <div id="marketNews" class="panel-body list"></div>
+              </div>
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">📰 东财资讯</h2>
+                  <span class="panel-meta">东方财富 7×24</span>
+                </div>
+                <div id="ovEastmoneyNews" class="panel-body list"></div>
+              </div>
+            </section>
+
+            <section class="grid two">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">🔥 东方财富热榜</h2>
+                  <span id="ovHotEastmoneyMeta" class="panel-meta">主力净流入</span>
+                </div>
+                <div id="ovHotEastmoney" class="panel-body list"></div>
+              </div>
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">📰 同花顺电报</h2>
+                  <span id="ovFutuNewsMeta" class="panel-meta">同花顺 7×24</span>
+                </div>
+                <div id="ovFutuNews" class="panel-body list"></div>
+              </div>
+            </section>
+
+            <section class="grid">
+              <div class="panel">
+                <div class="panel-header">
+                  <h2 class="panel-title">板块动量</h2>
+                  <span class="panel-meta">东财行业·按热度</span>
+                </div>
+                <div id="sectorList" class="panel-body list"></div>
+              </div>
+            </section>
+          </div>
+        </section>
+        {% endif %}
+
+        {% if active_page == 'settings' %}
+        <section class="grid two">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">AI 分析模型</h2>
+              <span id="llmConfigMeta" class="panel-meta">读取中</span>
+            </div>
+            <form id="llmSettingsForm" class="panel-body">
+              <div id="llmProviderList" class="list"></div>
+              <div class="actions">
+                <button class="button" type="submit">保存 AI 配置</button>
+              </div>
+              <p id="llmConfigPath" class="item-meta" style="margin-top: 10px;"></p>
+            </form>
+          </div>
+
+          <div class="grid">
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">TuShare 数据源</h2>
+                <span id="tushareConfigMeta" class="panel-meta">读取中</span>
+              </div>
+              <form id="tushareSettingsForm" class="panel-body">
+                <div class="form-grid">
+                  <label>Token
+                    <input name="token" type="password" placeholder="留空表示不覆盖现有 Token" autocomplete="off" />
+                  </label>
+                  <label>请求超时（秒）
+                    <input name="timeout" type="number" min="1" max="300" value="30" />
+                  </label>
+                  <label>重试次数
+                    <input name="retry_count" type="number" min="1" max="10" value="3" />
+                  </label>
+                  <label>清空 Token
+                    <select name="clear_token">
+                      <option value="0">否</option>
+                      <option value="1">是</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="actions">
+                  <button class="button" type="submit">保存 TuShare 配置</button>
+                </div>
+                <p id="tushareTokenCheck" class="item-meta" style="margin-top: 10px; display: none;"></p>
+                <p id="tushareConfigPath" class="item-meta" style="margin-top: 10px;"></p>
+              </form>
+            </div>
+
+            {% include 'jvquant_settings_panel.html' %}
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">Kronos 模型状态</h2>
+                <span id="kronosModelMeta" class="panel-meta">读取中</span>
+              </div>
+              <div class="panel-body">
+                <div id="kronosModelStatus" class="notice">正在读取模型状态...</div>
+                <div class="form-grid" style="margin-top: 12px;">
+                  <label>模型
+                    <select id="kronosModelSelect"></select>
+                  </label>
+                  <label>设备
+                    <select id="kronosDeviceSelect">
+                      <option value="auto">auto</option>
+                      <option value="cpu">cpu</option>
+                      <option value="mps">mps</option>
+                      <option value="cuda">cuda</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="actions">
+                  <button id="loadKronosModelBtn" class="button" type="button">载入 Kronos 模型</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">模拟盘自动跟单</h2>
+              <span id="autoFollowMeta" class="panel-meta">读取中</span>
+            </div>
+            <form id="autoFollowForm" class="panel-body">
+              <p class="item-meta">机会挖掘报告生成后，对达档股票自动以<strong>次日开盘价</strong>在模拟盘建仓，持有 N 个交易日后自动挂次日开盘价卖单平仓（同一报告同一股票不重复下单）。仅模拟盘记账，不涉及真实资金。</p>
+              <div class="form-grid" style="margin-top: 10px;">
+                <label>自动跟单
+                  <select name="enabled">
+                    <option value="0">关闭（默认）</option>
+                    <option value="1">开启</option>
+                  </select>
+                </label>
+                <label>最低档位（评分）
+                  <input name="min_score" type="number" min="50" max="100" step="1" value="78" title="默认 78 = A 级" />
+                </label>
+                <label>单票金额（元）
+                  <input name="per_stock_amount" type="number" min="2000" step="1000" value="20000" />
+                </label>
+                <label>持有天数（交易日）
+                  <input name="hold_days" type="number" min="1" max="60" value="5" />
+                </label>
+              </div>
+              <div class="actions">
+                <button class="button" type="submit">保存自动跟单配置</button>
+              </div>
+              <p id="autoFollowStatus" class="item-meta" style="margin-top: 10px;"></p>
+            </form>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">数据备份与恢复</h2>
+              <span id="dataBackupMeta" class="panel-meta">整库 .db 全量导出 / 导入</span>
+            </div>
+            <div class="panel-body">
+              <p class="item-meta">导出当前整库为一致性 <code>.db</code> 快照;导入将用上传库<strong>整库替换</strong>当前数据(导入前会自动备份当前库到数据目录 <code>backups/</code>,并把旧版本升级到当前 schema)。</p>
+              <div class="actions" style="margin-top:12px;flex-wrap:wrap;gap:8px;">
+                <button class="button" type="button" id="dataExportBtn">导出整库 (.db)</button>
+                <label class="button secondary" for="dataImportFile" style="cursor:pointer;">选择 .db 文件…</label>
+                <input id="dataImportFile" type="file" accept=".db,.sqlite,application/octet-stream" hidden />
+                <button class="button secondary" type="button" id="dataImportBtn" disabled>导入并替换</button>
+              </div>
+              <p id="dataBackupFile" class="item-meta" style="margin-top:8px;">未选择文件</p>
+              <div id="dataBackupResult" class="notice" hidden style="margin-top:10px;"></div>
+            </div>
+          </div>
+        </section>
+        {% endif %}
+
+        {% if active_page == 'about' %}
+        <section class="about-layout">
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">⚠️ 免责声明</h2>
+            </div>
+            <div class="panel-body about-prose">
+              <p class="about-lead">本软件仅为数据工具，不构成投资建议，股市有风险，投资需谨慎。</p>
+              <p>本软件（Lumo Trade，下称"本软件"）提供的所有行情数据、技术指标、量化评分、形态检索、AI 解读及预测结果，均基于公开历史数据与算法模型自动生成，<strong>仅供研究与学习参考，不构成任何证券买卖建议、投资咨询或投资依据</strong>。</p>
+              <p>市场有风险，投资需谨慎。任何依据本软件信息做出的投资决策及由此产生的盈亏与后果，均由使用者自行承担，本软件及其开发者不承担任何责任。</p>
+              <p>本软件并非持牌金融机构，不提供证券投资咨询服务，亦不代客理财或承诺任何收益。历史回测与模型表现不代表未来收益。</p>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">📜 使用条款</h2>
+            </div>
+            <div class="panel-body about-prose">
+              <ul class="about-list">
+                <li><strong>本软件仅供个人学习、研究与技术交流使用</strong>，请勿用于商业牟利，或对外提供荐股、投资咨询等服务。</li>
+                <li>本软件部分数据来自第三方公开渠道，使用者应遵守相应数据源的服务条款；数据的准确性、完整性与时效性不作任何保证。</li>
+                <li>使用者应遵守所在国家/地区的法律法规，因违规使用造成的一切后果由使用者自行承担。</li>
+                <li>请理性投资，远离任何形式的荐股、代客理财与非法证券活动。</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2 class="panel-title">🗂️ 数据来源</h2>
+            </div>
+            <div class="panel-body about-prose">
+              <p>本软件行情与基本面数据来自以下公开渠道，版权归原数据提供方所有：</p>
+              <ul class="about-source-list">
+                <li><strong>Tushare</strong> — 沪深行情、交易日历、基本面数据（需用户自备 token）</li>
+                <li><strong>AKShare</strong> — 开源财经数据接口</li>
+                <li><strong>东方财富 Eastmoney</strong> — 行情、龙虎榜、资金流向、筹码分布</li>
+                <li><strong>中国金融期货交易所 CFFEX</strong> — 股指期货成交持仓排名（多空单席位数据）</li>
+                <li><strong>同花顺 Tonghuashun</strong> — 行情与板块数据</li>
+                <li><strong>雪球 Xueqiu</strong> — 行情与投资者讨论</li>
+                <li><strong>新浪财经 Sina</strong> — 行情与资讯</li>
+                <li><strong>DeepSeek</strong> — AI 解读（大语言模型，需用户自备 API Key）</li>
+              </ul>
+              <p class="about-fine">以上数据仅用于本地分析与学习研究，不向第三方分发或转售。如数据提供方对使用方式有异议，请联系开发者以便调整或移除。</p>
+            </div>
+          </div>
+        </section>
+        {% endif %}
+        <footer class="compliance-footer">
+          本软件仅为数据工具，不构成投资建议，股市有风险，投资需谨慎。
+        </footer>
+      </main>
+    </div>
+
+    <!-- 实时热点条：底部常驻滚动条。实时热点 / 实时异动 / 自选行情 / 热门板块 / 金十快讯，
+         悬停暂停并看详情、点击看个股、★一键自选。所有交互均在本条上完成。 -->
+    <aside id="marketCornerTicker" class="market-corner-ticker" aria-label="指数与板块播报" hidden>
+      <div class="market-corner-head">
+        <strong>指数与板块</strong>
+        <span id="marketCornerTime">--</span>
+      </div>
+      <div class="market-corner-viewport">
+        <div id="marketCornerTrack" class="market-corner-track"></div>
+      </div>
+    </aside>
+
+    <div class="notify-bar" id="notifyBar" aria-label="实时热点条">
+      <div class="notify-bar-head">
+        <button class="notify-cat" data-notify-cat="hot" type="button" title="实时热点·人气热股">热点</button>
+        <button class="notify-cat" data-notify-cat="changes" type="button" title="实时异动·盘口异动">异动</button>
+        <button class="notify-cat" data-notify-cat="watchlist" type="button" title="自选股实时行情">自选</button>
+        <button class="notify-cat" data-notify-cat="boards" type="button" title="热门概念/板块">板块</button>
+        <button class="notify-cat" data-notify-cat="flash" type="button" title="金十快讯">快讯</button>
+        <button class="notify-cat" data-notify-cat="system" type="button" title="系统事件·复盘/挖掘/自动跟单完成">系统</button>
+      </div>
+      <div class="notify-bar-viewport" id="notifyViewport">
+        <div class="notify-track" id="notifyTrack"></div>
+      </div>
+      <div class="notify-bar-tools">
+        <span class="notify-updated" id="notifyUpdated"></span>
+        <button class="notify-tool" id="notifyPauseBtn" type="button" title="暂停/继续滚动">⏸</button>
+        <button class="notify-tool" id="notifyHideBtn" type="button" title="隐藏热点条">✕</button>
+      </div>
+    </div>
+    <button class="notify-reopen" id="notifyReopenBtn" type="button" title="显示实时热点条" hidden>📈 热点</button>
+
+    <!-- 合规：首次启动风险提示与免责声明（须点击「我已知晓风险」，localStorage 记住） -->
+    <div id="riskDisclaimerModal" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell risk-disclaimer-shell" role="dialog" aria-modal="true" aria-labelledby="riskDisclaimerTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="riskDisclaimerTitle">⚠️ 风险提示与免责声明</h2>
+          </div>
+        </div>
+        <div class="modal-body risk-disclaimer-body">
+          <p class="risk-disclaimer-text">本软件仅为数据工具，不构成投资建议，股市有风险，投资需谨慎。</p>
+          <p class="risk-disclaimer-sub">本软件提供的所有数据、指标、评分与预测结果均基于历史数据与算法模型，仅供研究与学习参考，不构成任何买卖建议或投资依据。据此操作，风险自担。</p>
+        </div>
+        <div class="risk-disclaimer-actions">
+          <button id="riskDisclaimerAckBtn" class="button" type="button">我已知晓风险</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="klineModal" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell modal-large" role="dialog" aria-modal="true" aria-labelledby="klineModalTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="klineModalTitle">大图K线</h2>
+            <p id="klineModalMeta">--</p>
+          </div>
+          <div class="modal-header-actions">
+            <button id="klineOpportunityBtn" class="button compact" type="button">机会挖掘</button>
+            <button id="klineAnalysisBtn" class="button secondary compact" type="button">个股分析</button>
+            <button id="klineTradingBtn" class="button secondary compact" type="button">打开交易软件</button>
+            <button id="closeKlineModalBtn" class="button secondary compact" type="button">关闭</button>
+          </div>
+        </div>
+        <div class="modal-body modal-kline-body">
+          <div class="modal-kline-toolbar">
+            <div class="modal-kline-stats">
+              <span id="klineModalSource" class="pill">--</span>
+              <span id="klineModalRange" class="pill">--</span>
+              <span id="klineModalVolume" class="pill">--</span>
+              <span id="klineInsightStatus" class="pill warn">股票分析读取中</span>
+            </div>
+            <div class="modal-kline-actions">
+              <button class="button secondary compact" type="button" data-kline-range="60">60日</button>
+              <button class="button secondary compact" type="button" data-kline-range="120">120日</button>
+              <button class="button secondary compact" type="button" data-kline-range="240">240日</button>
+              <button class="button secondary compact" type="button" data-kline-range="500">全部</button>
+            </div>
+          </div>
+          <div class="modal-kline-workbench">
+            <div id="klineModalChart" class="modal-kline-chart"></div>
+            <aside id="klineStockInsight" class="modal-kline-insight">
+              <div class="kline-insight-title">
+                <h3>股票分析工作台</h3>
+                <span>机会 · 分析 · 资讯</span>
+              </div>
+              <div class="stock-context-loading">正在读取股票分析...</div>
+            </aside>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="stockContextModal" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell stock-context-shell" role="dialog" aria-modal="true" aria-labelledby="stockContextTitle">
+        <div class="modal-header">
+          <div>
+            <div class="stock-context-title-row">
+              <h2 id="stockContextTitle">股票工作台</h2>
+            </div>
+            <p id="stockContextMeta">--</p>
+          </div>
+          <button id="closeStockContextBtn" class="button secondary compact" type="button">关闭</button>
+        </div>
+        <div class="modal-body stock-context-body">
+          <nav class="stock-suite-tabs" role="tablist" id="stockSuiteTabs">
+            <button data-suite-tab="quick"               class="suite-tab active" type="button">快速信息</button>
+            <button data-suite-tab="overview"            class="suite-tab" type="button">综合总览</button>
+            <button data-suite-tab="market_cycle"        class="suite-tab" type="button">市场周期</button>
+            <button data-suite-tab="main_force_phase"    class="suite-tab" type="button">主力阶段</button>
+            <button data-suite-tab="volume_price_game"   class="suite-tab" type="button">量价博弈</button>
+            <button data-suite-tab="chip_structure"      class="suite-tab" type="button">筹码结构</button>
+            <button data-suite-tab="performance"         class="suite-tab" type="button">业绩预期</button>
+            <button data-suite-tab="probability"         class="suite-tab" type="button">模型票数结构</button>
+            <button data-suite-tab="risk_control"        class="suite-tab" type="button">操盘风控</button>
+            <button data-suite-tab="limit_up_screening"  class="suite-tab" type="button">涨停筛选</button>
+            <button data-suite-tab="main_force_deep"     class="suite-tab" type="button">主力深度</button>
+            <button data-suite-tab="capital_rankings"    class="suite-tab" type="button">资金榜单</button>
+            <button data-suite-tab="quant_matrix"        class="suite-tab" type="button">量化矩阵</button>
+            <button data-suite-tab="chip_radar"          class="suite-tab" type="button">筹码·控盘雷达</button>
+            <button data-suite-tab="institutional_holdings" class="suite-tab" type="button">机构持仓</button>
+            <button data-suite-tab="panel"               class="suite-tab" type="button">多空评审团</button>
+            <button data-suite-tab="ai_interpretation"   class="suite-tab" type="button">AI 解读</button>
+            <button data-suite-tab="financials"          class="suite-tab" type="button">财务三大表</button>
+            <button data-suite-tab="pattern_backtest"    class="suite-tab" type="button">形态回测</button>
+            <button data-suite-tab="related_news"        class="suite-tab" type="button">关联热点</button>
+            <button data-suite-tab="quant_behavior"      class="suite-tab" type="button">量化行为</button>
+          </nav>
+          <div class="stock-suite-panels" id="stockSuitePanels">
+            <div class="suite-pane" data-suite-pane="quick">
+              <div id="stockContextBody" class="stock-context-loading">正在读取股票上下文...</div>
+            </div>
+            <div class="suite-pane hidden" data-suite-pane="overview" id="suitePaneOverview"></div>
+            <div class="suite-pane hidden" data-suite-pane="market_cycle" id="suitePaneMarketCycle"></div>
+            <div class="suite-pane hidden" data-suite-pane="main_force_phase" id="suitePaneMainForce"></div>
+            <div class="suite-pane hidden" data-suite-pane="volume_price_game" id="suitePaneVolumePrice"></div>
+            <div class="suite-pane hidden" data-suite-pane="chip_structure" id="suitePaneChip"></div>
+            <div class="suite-pane hidden" data-suite-pane="performance" id="suitePanePerformance"></div>
+            <div class="suite-pane hidden" data-suite-pane="probability" id="suitePaneProbability"></div>
+            <div class="suite-pane hidden" data-suite-pane="risk_control" id="suitePaneRiskControl"></div>
+            <div class="suite-pane hidden" data-suite-pane="limit_up_screening" id="suitePaneLimitUp"></div>
+            <div class="suite-pane hidden" data-suite-pane="main_force_deep" id="suitePaneMainForceDeep"></div>
+            <div class="suite-pane hidden" data-suite-pane="capital_rankings" id="suitePaneCapitalRankings"></div>
+            <div class="suite-pane hidden" data-suite-pane="quant_matrix" id="suitePaneQuantMatrix"></div>
+            <div class="suite-pane hidden" data-suite-pane="chip_radar" id="suitePaneChipRadar"></div>
+            <div class="suite-pane hidden" data-suite-pane="institutional_holdings" id="suitePaneHoldings"></div>
+            <div class="suite-pane hidden" data-suite-pane="panel" id="suitePanePanel"></div>
+            <div class="suite-pane hidden" data-suite-pane="ai_interpretation" id="suitePaneAi"></div>
+            <div class="suite-pane hidden" data-suite-pane="financials" id="suitePaneFinancials"></div>
+            <div class="suite-pane hidden" data-suite-pane="pattern_backtest" id="suitePanePatternBacktest"></div>
+            <div class="suite-pane hidden" data-suite-pane="related_news" id="suitePaneRelatedNews"></div>
+            <div class="suite-pane hidden" data-suite-pane="quant_behavior" id="suitePaneQuantBehavior"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="boardDrillModal" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell modal-large" role="dialog" aria-modal="true" aria-labelledby="boardDrillTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="boardDrillTitle">板块成分股</h2>
+            <p id="boardDrillMeta">--</p>
+          </div>
+          <button id="closeBoardDrillBtn" class="button secondary compact" type="button">关闭</button>
+        </div>
+        <div class="modal-body" id="boardDrillBody" style="overflow:auto;padding:1rem;">
+          <div class="stock-context-loading">正在读取板块成分股...</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="quantModelDrillModal" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell modal-large" role="dialog" aria-modal="true" aria-labelledby="quantModelDrillTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="quantModelDrillTitle">量化模型</h2>
+            <p id="quantModelDrillMeta">--</p>
+          </div>
+          <button id="closeQuantModelDrillBtn" class="button secondary compact" type="button">关闭</button>
+        </div>
+        <div class="modal-body" id="quantModelDrillBody" style="overflow:auto;padding:1rem;">
+          <div class="stock-context-loading">正在读取相关个股...</div>
+        </div>
+      </div>
+    </div>
+
+    <div id="filePreviewModal" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell modal-large" role="dialog" aria-modal="true" aria-labelledby="filePreviewTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="filePreviewTitle">预览</h2>
+            <p id="filePreviewMeta">--</p>
+          </div>
+          <div class="modal-header-actions">
+            <a id="filePreviewOpenBtn" class="button secondary compact" href="#" target="_blank" rel="noreferrer">在浏览器打开</a>
+            <button id="closeFilePreviewBtn" class="button secondary compact" type="button">关闭</button>
+          </div>
+        </div>
+        <div class="modal-body" id="filePreviewBody" style="overflow:auto;padding:1rem;"></div>
+      </div>
+    </div>
+
+    <div id="paperOrderDialog" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell" role="dialog" aria-modal="true" aria-labelledby="paperOrderTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="paperOrderTitle">现价买入 · 模拟下单</h2>
+            <p id="paperOrderMeta">起始 100W · 含简化费用</p>
+          </div>
+          <div class="modal-header-actions">
+            <button id="paperOrderCloseBtn" class="button secondary compact" type="button">关闭</button>
+          </div>
+        </div>
+        <div class="modal-body" style="padding:1rem;">
+          <div class="form-grid">
+            <label>代码<input id="dlgCode" type="text" placeholder="如 600027" /></label>
+            <label>名称<input id="dlgName" type="text" placeholder="可选" /></label>
+            <label>方向
+              <select id="dlgSide"><option value="buy">买入</option><option value="sell">卖出</option></select>
+            </label>
+            <label>价格类型
+              <select id="dlgPriceType">
+                <option value="market">现价</option>
+                <option value="open">开盘价</option>
+                <option value="limit">输入价格</option>
+              </select>
+            </label>
+            <label id="dlgLimitField" hidden>输入价格<input id="dlgLimitPrice" type="number" step="0.01" min="0" /></label>
+            <label>下单方式
+              <select id="dlgQtyMode"><option value="qty">按股数</option><option value="amount">按金额</option></select>
+            </label>
+            <label id="dlgQtyField">股数(100整数倍)<input id="dlgQty" type="number" step="100" min="100" /></label>
+            <label id="dlgAmountField" hidden>金额(元)<input id="dlgAmount" type="number" step="1000" min="100" /></label>
+            <div id="dlgStockSuggest" class="paper-stock-suggest" hidden></div>
+          </div>
+          <p class="panel-meta" id="dlgHint" style="margin:8px 0;">现价买入会立即按实时价成交;开盘价和输入价格会进入委托区等待撮合。</p>
+          <div class="actions"><button class="button" type="button" id="dlgSubmitBtn">提交下单</button></div>
+          <div id="dlgResult" class="notice" hidden style="margin-top:10px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="paperHistoryDialog" class="modal-backdrop" aria-hidden="true" hidden>
+      <div class="modal-shell" role="dialog" aria-modal="true" aria-labelledby="paperHistoryTitle">
+        <div class="modal-header">
+          <div>
+            <h2 id="paperHistoryTitle">历史买入 · 导入持仓</h2>
+            <p>按已成交买入写入模拟盘,直接生成持仓和成交流水</p>
+          </div>
+          <div class="modal-header-actions">
+            <button id="paperHistoryCloseBtn" class="button secondary compact" type="button">关闭</button>
+          </div>
+        </div>
+        <div class="modal-body" style="padding:1rem;">
+          <div class="form-grid">
+            <label>代码<input id="histCode" type="text" placeholder="如 600027" /></label>
+            <label>名称<input id="histName" type="text" placeholder="输入名称可自动带出代码" /></label>
+            <label>买入日期<input id="histTradeDate" type="date" /></label>
+            <label>成交价<input id="histPrice" type="number" step="0.01" min="0" /></label>
+            <label>股数(100整数倍)<input id="histQty" type="number" step="100" min="100" /></label>
+            <div id="histStockSuggest" class="paper-stock-suggest" hidden></div>
+          </div>
+          <p class="panel-meta" style="margin:8px 0;">保存后按买入费用摊入成本,并从可用资金中扣除成本与费用。</p>
+          <div class="actions"><button class="button" type="button" id="histSubmitBtn">导入历史买入</button></div>
+          <div id="histResult" class="notice" hidden style="margin-top:10px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="reportDrawer" class="drawer-backdrop" aria-hidden="true" hidden>
+      <div class="drawer-shell" role="dialog" aria-modal="true" aria-label="报告库">
+        <div class="drawer-header">
+          <h2>📊 报告库</h2>
+          <button class="button secondary compact" type="button" data-drawer-close="reportDrawer">关闭</button>
+        </div>
+        <div class="drawer-body">
+          <div id="reportDrawerList" class="list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="taskDrawer" class="drawer-backdrop" aria-hidden="true" hidden>
+      <div class="drawer-shell" role="dialog" aria-modal="true" aria-label="任务队列">
+        <div class="drawer-header">
+          <h2>📋 任务队列</h2>
+          <button class="button secondary compact" type="button" data-drawer-close="taskDrawer">关闭</button>
+        </div>
+        <div class="drawer-body">
+          <div id="taskDrawerList" class="list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="opportunityDataDrawer" class="drawer-backdrop" aria-hidden="true" hidden>
+      <div class="drawer-shell opportunity-data-drawer" role="dialog" aria-modal="true" aria-label="机会数据">
+        <div class="drawer-header">
+          <h2>机会数据</h2>
+          <button class="button secondary compact" type="button" data-drawer-close="opportunityDataDrawer">关闭</button>
+        </div>
+        <div class="drawer-body">
+          <div class="opportunity-data-toolbar" role="tablist" aria-label="机会数据视图">
+            <button class="canvas-view-tab active" type="button" data-opportunity-data-tab="all">最新全部</button>
+            <button class="canvas-view-tab" type="button" data-opportunity-data-tab="stockpool">股票池</button>
+            <button class="canvas-view-tab" type="button" data-opportunity-data-tab="sectorpool">板块池</button>
+            <button class="canvas-view-tab" type="button" data-opportunity-data-tab="history">历史股票分析</button>
+            <button class="canvas-view-tab" type="button" data-opportunity-data-tab="sectors">历史热门板块</button>
+            <button class="canvas-view-tab" type="button" data-opportunity-data-tab="pattern">形态回测</button>
+          </div>
+          <div id="opportunityDataRange" class="opportunity-data-range" hidden>
+            <span class="opportunity-data-range-label">统计区间</span>
+            <input id="opportunityPoolSince" type="date" aria-label="开始日期" />
+            <span class="opportunity-data-range-sep">至</span>
+            <input id="opportunityPoolUntil" type="date" aria-label="结束日期" />
+            <button id="opportunityPoolRangeApply" class="button secondary compact" type="button">统计</button>
+            <button class="button secondary compact" type="button" data-pool-range-preset="1m">近1月</button>
+            <button class="button secondary compact" type="button" data-pool-range-preset="3m">近3月</button>
+            <button class="button secondary compact" type="button" data-pool-range-preset="all">全部</button>
+          </div>
+          <div class="opportunity-data-search">
+            <input id="opportunityDataSearch" type="search" placeholder="搜索名称 / 代码 / 板块…" autocomplete="off" />
+            <span id="opportunityDataSearchHint" class="opportunity-data-search-hint"></span>
+          </div>
+          <div id="opportunityDataSummary" class="opportunity-data-summary"></div>
+          <div id="opportunityDataBody" class="list opportunity-data-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <script src="/static/lumo_desktop_shell.js"></script>
+    <script src="/static/provider_context_menu.js"></script>
+    <script src="/static/lumo_open_external.js?v={{ asset_v('lumo_open_external.js') }}"></script>
+    <script src="/static/lumo_jvquant_settings.js?v={{ asset_v('lumo_jvquant_settings.js') }}"></script>
+    <script src="/static/lumo_desktop_app.js?v={{ asset_v('lumo_desktop_app.js') }}"></script>
+    <script src="/static/lumo_c6_candidate_pool.js?v={{ asset_v('lumo_c6_candidate_pool.js') }}"></script>
+    <script src="/static/lumo_operations.js?v={{ asset_v('lumo_operations.js') }}"></script>
+    <script src="/static/lumo_chip_supply.js?v={{ asset_v('lumo_chip_supply.js') }}"></script>
+    <script src="/static/lumo_research_semantics.js?v={{ asset_v('lumo_research_semantics.js') }}"></script>
+    <script src="/static/lumo_quant_sector_clicks.js?v={{ asset_v('lumo_quant_sector_clicks.js') }}"></script>
+    <script src="/static/lumo_market_cloud.js?v={{ asset_v('lumo_market_cloud.js') }}"></script>
+  </body>
+</html>

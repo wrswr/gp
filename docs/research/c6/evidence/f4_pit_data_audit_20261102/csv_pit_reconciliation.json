@@ -1,0 +1,376 @@
+{
+  "schema": "c6-f4-pit-data-reconciliation-v1",
+  "status": "exploratory_dataset_reconciliation_not_formal_acceptance",
+  "source": {
+    "repository": "https://github.com/AndyLongest/HistoricalIndexPrices",
+    "commit": "bdb5c01084b314a94edfad155547d9373d0d8191",
+    "manifest_sha256": "2f9434c263e14a522c83dee094ba8d4708052fb528502efc5bca6ec4b75dfd0f",
+    "calendar_file": "data/csi300/index_prices_daily.csv",
+    "price_file_count": 667,
+    "source_rows": 773160,
+    "unique_symbols": 667,
+    "duplicate_symbol_date_keys": 0,
+    "bad_quality_rows_in_source": 0,
+    "calendar_dates": 2631,
+    "calendar_first": "2014-10-31",
+    "calendar_last": "2025-08-22",
+    "price_min_date": "2014-10-31",
+    "price_max_date": "2025-08-22"
+  },
+  "input": {
+    "forecast_file_sha256": "876cb5b38fba90c203b924881f5295208385c366acd472c27aa7e6501cae8904",
+    "requested_rows": 2200,
+    "unique_instruments": 300,
+    "dates": [
+      "2024-01-02",
+      "2024-01-03",
+      "2024-01-04",
+      "2024-01-05",
+      "2024-01-08",
+      "2024-01-09",
+      "2024-01-10",
+      "2024-01-11",
+      "2024-01-12",
+      "2024-01-15",
+      "2024-01-16",
+      "2024-01-17",
+      "2024-01-18",
+      "2024-01-19",
+      "2024-01-22",
+      "2024-01-23",
+      "2024-01-24",
+      "2024-01-25",
+      "2024-01-26",
+      "2024-01-29",
+      "2024-01-30",
+      "2024-01-31"
+    ]
+  },
+  "pit": {
+    "asof_present": 2200,
+    "missing_asof": 0,
+    "by_horizon": {
+      "1": {
+        "requested": 2200,
+        "matured_raw": 2200,
+        "matured_adjusted": 2200,
+        "missing_security_price": 0,
+        "missing_calendar": 0
+      },
+      "2": {
+        "requested": 2200,
+        "matured_raw": 2200,
+        "matured_adjusted": 2200,
+        "missing_security_price": 0,
+        "missing_calendar": 0
+      },
+      "3": {
+        "requested": 2200,
+        "matured_raw": 2200,
+        "matured_adjusted": 2200,
+        "missing_security_price": 0,
+        "missing_calendar": 0
+      }
+    }
+  },
+  "label_reproduction": {
+    "rows_with_q1_reconstructed_label": 2200,
+    "population_zscore_vs_stored_actual_z": {
+      "n": 2200,
+      "mae": 0.9928852344256877,
+      "max_abs": 6.993396251763805
+    },
+    "sample_zscore_vs_stored_actual_z": {
+      "n": 2200,
+      "mae": 0.9920534445750968,
+      "max_abs": 6.987972899458585
+    }
+  },
+  "q1_forecast_rank_metrics_vs_reconstructed_adjusted_return": {
+    "qlib": {
+      "date_count": 22,
+      "mean_daily_spearman": -0.005396054356251514,
+      "mean_daily_directional_accuracy": 0.5422727272727272,
+      "per_date": [
+        {
+          "date": "2024-01-02",
+          "n": 100,
+          "spearman": 0.058128767900712155,
+          "directional_accuracy": 0.64
+        },
+        {
+          "date": "2024-01-03",
+          "n": 100,
+          "spearman": 0.11519419050067038,
+          "directional_accuracy": 0.59
+        },
+        {
+          "date": "2024-01-04",
+          "n": 100,
+          "spearman": -0.14102859706845897,
+          "directional_accuracy": 0.58
+        },
+        {
+          "date": "2024-01-05",
+          "n": 100,
+          "spearman": -0.121188630136257,
+          "directional_accuracy": 0.48
+        },
+        {
+          "date": "2024-01-08",
+          "n": 100,
+          "spearman": 0.1962177881287879,
+          "directional_accuracy": 0.61
+        },
+        {
+          "date": "2024-01-09",
+          "n": 100,
+          "spearman": -0.10486589628648307,
+          "directional_accuracy": 0.5
+        },
+        {
+          "date": "2024-01-10",
+          "n": 100,
+          "spearman": 0.19287769579709207,
+          "directional_accuracy": 0.48
+        },
+        {
+          "date": "2024-01-11",
+          "n": 100,
+          "spearman": -0.0059995927183738185,
+          "directional_accuracy": 0.65
+        },
+        {
+          "date": "2024-01-12",
+          "n": 100,
+          "spearman": 0.1382179416550613,
+          "directional_accuracy": 0.6
+        },
+        {
+          "date": "2024-01-15",
+          "n": 100,
+          "spearman": -0.14546062006782962,
+          "directional_accuracy": 0.38
+        },
+        {
+          "date": "2024-01-16",
+          "n": 100,
+          "spearman": -0.13206842774294655,
+          "directional_accuracy": 0.56
+        },
+        {
+          "date": "2024-01-17",
+          "n": 100,
+          "spearman": 0.32521505523980376,
+          "directional_accuracy": 0.53
+        },
+        {
+          "date": "2024-01-18",
+          "n": 100,
+          "spearman": -0.004262015152666276,
+          "directional_accuracy": 0.51
+        },
+        {
+          "date": "2024-01-19",
+          "n": 100,
+          "spearman": -0.34561802634116146,
+          "directional_accuracy": 0.48
+        },
+        {
+          "date": "2024-01-22",
+          "n": 100,
+          "spearman": 0.1271041376075714,
+          "directional_accuracy": 0.56
+        },
+        {
+          "date": "2024-01-23",
+          "n": 100,
+          "spearman": 0.022953672077804355,
+          "directional_accuracy": 0.5
+        },
+        {
+          "date": "2024-01-24",
+          "n": 100,
+          "spearman": -0.08374865006179406,
+          "directional_accuracy": 0.47
+        },
+        {
+          "date": "2024-01-25",
+          "n": 100,
+          "spearman": -0.1649943222047878,
+          "directional_accuracy": 0.61
+        },
+        {
+          "date": "2024-01-26",
+          "n": 100,
+          "spearman": -0.024330490166556428,
+          "directional_accuracy": 0.65
+        },
+        {
+          "date": "2024-01-29",
+          "n": 100,
+          "spearman": -0.18716375364518814,
+          "directional_accuracy": 0.58
+        },
+        {
+          "date": "2024-01-30",
+          "n": 100,
+          "spearman": -0.21857454329588188,
+          "directional_accuracy": 0.54
+        },
+        {
+          "date": "2024-01-31",
+          "n": 100,
+          "spearman": 0.3846811201433485,
+          "directional_accuracy": 0.43
+        }
+      ]
+    },
+    "lumo_p3_b1": {
+      "date_count": 22,
+      "mean_daily_spearman": 0.14783503963767364,
+      "mean_daily_directional_accuracy": 0.5745454545454547,
+      "per_date": [
+        {
+          "date": "2024-01-02",
+          "n": 100,
+          "spearman": 0.2530949024512262,
+          "directional_accuracy": 0.53
+        },
+        {
+          "date": "2024-01-03",
+          "n": 100,
+          "spearman": 0.15465946594659466,
+          "directional_accuracy": 0.64
+        },
+        {
+          "date": "2024-01-04",
+          "n": 100,
+          "spearman": 0.05077640944389835,
+          "directional_accuracy": 0.53
+        },
+        {
+          "date": "2024-01-05",
+          "n": 100,
+          "spearman": 0.4766396639663966,
+          "directional_accuracy": 0.67
+        },
+        {
+          "date": "2024-01-08",
+          "n": 100,
+          "spearman": 0.08595517421133234,
+          "directional_accuracy": 0.51
+        },
+        {
+          "date": "2024-01-09",
+          "n": 100,
+          "spearman": 0.14883332983364264,
+          "directional_accuracy": 0.5
+        },
+        {
+          "date": "2024-01-10",
+          "n": 100,
+          "spearman": -0.4581891934889914,
+          "directional_accuracy": 0.38
+        },
+        {
+          "date": "2024-01-11",
+          "n": 100,
+          "spearman": 0.23303045545146833,
+          "directional_accuracy": 0.71
+        },
+        {
+          "date": "2024-01-12",
+          "n": 100,
+          "spearman": 0.08987442475260864,
+          "directional_accuracy": 0.56
+        },
+        {
+          "date": "2024-01-15",
+          "n": 100,
+          "spearman": 0.2909358217877705,
+          "directional_accuracy": 0.58
+        },
+        {
+          "date": "2024-01-16",
+          "n": 100,
+          "spearman": 0.20006000600060003,
+          "directional_accuracy": 0.63
+        },
+        {
+          "date": "2024-01-17",
+          "n": 100,
+          "spearman": -0.12869041333556033,
+          "directional_accuracy": 0.43
+        },
+        {
+          "date": "2024-01-18",
+          "n": 100,
+          "spearman": -0.024542748789631714,
+          "directional_accuracy": 0.5
+        },
+        {
+          "date": "2024-01-19",
+          "n": 100,
+          "spearman": 0.5907848508422955,
+          "directional_accuracy": 0.74
+        },
+        {
+          "date": "2024-01-22",
+          "n": 100,
+          "spearman": -0.04278556214233451,
+          "directional_accuracy": 0.52
+        },
+        {
+          "date": "2024-01-23",
+          "n": 100,
+          "spearman": 0.04948094809480948,
+          "directional_accuracy": 0.55
+        },
+        {
+          "date": "2024-01-24",
+          "n": 100,
+          "spearman": -0.03356735673567356,
+          "directional_accuracy": 0.48
+        },
+        {
+          "date": "2024-01-25",
+          "n": 100,
+          "spearman": 0.49395887776663294,
+          "directional_accuracy": 0.72
+        },
+        {
+          "date": "2024-01-26",
+          "n": 100,
+          "spearman": 0.41818181818181815,
+          "directional_accuracy": 0.73
+        },
+        {
+          "date": "2024-01-29",
+          "n": 100,
+          "spearman": 0.448550237658917,
+          "directional_accuracy": 0.74
+        },
+        {
+          "date": "2024-01-30",
+          "n": 100,
+          "spearman": 0.460463427735129,
+          "directional_accuracy": 0.69
+        },
+        {
+          "date": "2024-01-31",
+          "n": 100,
+          "spearman": -0.5051336676041283,
+          "directional_accuracy": 0.3
+        }
+      ]
+    }
+  },
+  "limits": [
+    "Source README says CSI300 prices were reconstructed by reversing Qlib normalized fields; this is not independent corporate-action lineage.",
+    "Historical membership intervals are reconstructed by the repository, not an official CSI index history feed; use only as internal exploratory evidence.",
+    "Forecasts are retrospective model/service replays, not contemporaneously archived Lumo daily forecasts.",
+    "Only January 2024 and a one-session Qlib model are in the prediction input; horizons 2/3 report label availability only, not forecast accuracy.",
+    "The repository has no declared license in GitHub repository metadata; do not productize or redistribute without rights review."
+  ]
+}

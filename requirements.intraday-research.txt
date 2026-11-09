@@ -1,0 +1,3 @@
+# Optional offline research dependency for scripts/train_intraday_classifier.py.
+# It is intentionally not installed in the web runtime image.
+scikit-learn>=1.5

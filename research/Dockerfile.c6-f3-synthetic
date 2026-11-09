@@ -1,0 +1,10 @@
+# Final synthetic runner image. The local base tag is guarded by an exact
+# image-ID check in the build procedure before this Dockerfile is invoked.
+FROM localhost/lumo-c6-f3-synthetic:libgomp-layered-20261101
+
+USER root
+COPY --chown=0:0 research/c6_f3_container_entrypoint.py /opt/c6/container_entrypoint.py
+RUN chmod 0444 /opt/c6/container_entrypoint.py \
+    && python -m py_compile /opt/c6/container_entrypoint.py
+
+USER 65532:65532

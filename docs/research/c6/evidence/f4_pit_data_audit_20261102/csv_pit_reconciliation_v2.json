@@ -1,0 +1,170 @@
+{
+  "schema": "c6-f4-pit-data-reconciliation-v2",
+  "status": "exploratory_dataset_reconciliation_not_formal_acceptance",
+  "source": {
+    "repository": "https://github.com/AndyLongest/HistoricalIndexPrices",
+    "commit": "bdb5c01084b314a94edfad155547d9373d0d8191",
+    "full_csv_manifest_sha256": "2f9434c263e14a522c83dee094ba8d4708052fb528502efc5bca6ec4b75dfd0f",
+    "constituent_price_files": 667,
+    "calendar_dates": 2631,
+    "historical_price_rows": 773160,
+    "dates": [
+      "2024-01-02",
+      "2024-01-03",
+      "2024-01-04",
+      "2024-01-05",
+      "2024-01-08",
+      "2024-01-09",
+      "2024-01-10",
+      "2024-01-11",
+      "2024-01-12",
+      "2024-01-15",
+      "2024-01-16",
+      "2024-01-17",
+      "2024-01-18",
+      "2024-01-19",
+      "2024-01-22",
+      "2024-01-23",
+      "2024-01-24",
+      "2024-01-25",
+      "2024-01-26",
+      "2024-01-29",
+      "2024-01-30",
+      "2024-01-31"
+    ],
+    "universe_count_by_target_date": {
+      "2024-01-02": 300,
+      "2024-01-03": 300,
+      "2024-01-04": 300,
+      "2024-01-05": 300,
+      "2024-01-08": 300,
+      "2024-01-09": 300,
+      "2024-01-10": 300,
+      "2024-01-11": 300,
+      "2024-01-12": 300,
+      "2024-01-15": 300,
+      "2024-01-16": 300,
+      "2024-01-17": 300,
+      "2024-01-18": 300,
+      "2024-01-19": 300,
+      "2024-01-22": 300,
+      "2024-01-23": 300,
+      "2024-01-24": 300,
+      "2024-01-25": 300,
+      "2024-01-26": 300,
+      "2024-01-29": 300,
+      "2024-01-30": 300,
+      "2024-01-31": 300
+    }
+  },
+  "input": {
+    "forecast_artifact_sha256": "876cb5b38fba90c203b924881f5295208385c366acd472c27aa7e6501cae8904",
+    "requested_rows": 2200,
+    "unique_sample_instruments": 300,
+    "missing_asof_price_or_membership": 0
+  },
+  "label_contract": {
+    "formula": "Ref($close, -2)/Ref($close, -1)-1",
+    "meaning": "one-session return from first future session close (t+1) to second future session close (t+2), not from forecast-date close to next close",
+    "mature_label_coverage": {
+      "requested": 2200,
+      "reconstructed": 2200,
+      "missing": 0
+    },
+    "maturity_presence_by_close_horizon_from_forecast_date": {
+      "1": 2200,
+      "2": 2200,
+      "3": 2200
+    },
+    "population_zscore_vs_frozen_label": {
+      "n": 2200,
+      "mae": 0.007003522279043936,
+      "max_abs": 0.3277440807576846
+    },
+    "sample_zscore_vs_frozen_label": {
+      "n": 2200,
+      "mae": 0.006644913666555656,
+      "max_abs": 0.3281351818295737
+    }
+  },
+  "same_row_metrics_recomputed_from_frozen_label": {
+    "qlib": {
+      "n": 2200,
+      "mae": 0.7431681768822497,
+      "rmse": 1.0153006577919232,
+      "directional_accuracy": 0.5213636363636364,
+      "directional_rows": 2200
+    },
+    "lumo_p3_b1": {
+      "n": 2200,
+      "mae": 0.9888082041401522,
+      "rmse": 1.331871877966003,
+      "directional_accuracy": 0.5545454545454546,
+      "directional_rows": 2200
+    },
+    "zero_return_mae": 0.7430853058255161,
+    "qlib_mean_daily_rank_ic": {
+      "dates": 22,
+      "mean_daily_spearman": -0.09305673691330711,
+      "per_date": [
+        0.10278255000584988,
+        0.07404102259476106,
+        -0.36294398677276335,
+        0.08719862841890229,
+        -0.06562118060887068,
+        0.2014765588082605,
+        -0.12109057999707383,
+        -0.023270699293192525,
+        -0.22173930528934033,
+        -0.09418802775618705,
+        0.024809567201215594,
+        -0.17028163904788607,
+        -0.4162902137045454,
+        0.1495575826227027,
+        -0.1691995667544592,
+        0.08262700739022345,
+        -0.3866085918211063,
+        -0.2522953685783968,
+        -0.05328756256131339,
+        -0.23746080977497258,
+        0.21598477818793912,
+        -0.4114483753625033
+      ]
+    },
+    "lumo_p3_mean_daily_rank_ic": {
+      "dates": 22,
+      "mean_daily_spearman": 0.13325971651554236,
+      "per_date": [
+        0.12358984207121144,
+        0.03403540354035403,
+        0.576117611761176,
+        -0.0458999670163698,
+        0.06286304066508114,
+        -0.48006744694919623,
+        0.4174455786452629,
+        0.04861977925220996,
+        0.23308178305065216,
+        0.3147434743474347,
+        -0.11478292183149712,
+        0.037413853627091966,
+        0.3655445544554455,
+        -0.17295967385919472,
+        0.013933393339333931,
+        -0.21856585658565855,
+        0.29239211638930396,
+        0.44676867686768673,
+        0.3587681820622251,
+        0.38330748067223425,
+        -0.49564330382091204,
+        0.7510081626580563
+      ]
+    }
+  },
+  "limits": [
+    "The source README says CSI300 prices are reconstructed by reversing Qlib normalized fields; adjustment and event lineage are not independently certified.",
+    "Point-in-time membership intervals are reconstructed by the repository and are not an official CSI index archive.",
+    "Forecasts are retrospective replays, not contemporaneously archived Lumo daily predictions.",
+    "Only January 2024 and a one-session Qlib label are present; 2/3-session forecast performance is not evaluated.",
+    "Repository API reports no declared repository license; do not redistribute or productize without rights review."
+  ]
+}

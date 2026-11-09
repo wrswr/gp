@@ -1,0 +1,10 @@
+# Separate BaoStock exploratory profile. Pin the local Qlib base by image ID;
+# the build must run offline and must not follow a mutable tag.
+FROM localhost/lumo-c6-f3-real-market:base-7aaac23b0bb896a1@sha256:7aaac23b0bb896a1bde554f20409636d6a89ea0baf2a2b4cbe567476185596ad
+
+USER root
+COPY --chown=0:0 c6_f3_baostock_container_entrypoint.py /opt/c6/baostock_entrypoint.py
+RUN chmod 0444 /opt/c6/baostock_entrypoint.py \
+    && python -I -m py_compile /opt/c6/baostock_entrypoint.py
+
+USER 65532:65532

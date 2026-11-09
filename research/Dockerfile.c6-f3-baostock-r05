@@ -1,0 +1,10 @@
+# The base image already contains Qlib 0.9.7 and its hash-locked runtime.
+# Build offline from the locally verified immutable image; no package install.
+FROM lumo-c6-f3-base:20261107
+
+USER root
+COPY --chown=0:0 c6_f3_baostock_r05_container_entrypoint.py /opt/c6/baostock_r05_entrypoint.py
+RUN chmod 0444 /opt/c6/baostock_r05_entrypoint.py \
+    && python -I -m py_compile /opt/c6/baostock_r05_entrypoint.py
+
+USER 65532:65532

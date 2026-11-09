@@ -1,0 +1,10 @@
+# A distinct exploratory market-sample entrypoint, based on the already built
+# Qlib image by immutable local digest. This build does not pull or install.
+FROM localhost/lumo-c6-f3-synthetic@sha256:1f8808cf926e7d386539a4728f0711f9d8b9c42a533bd6bf5b378e7640945b79
+
+USER root
+COPY --chown=0:0 c6_f3_real_market_container_entrypoint.py /opt/c6/real_market_entrypoint.py
+RUN chmod 0444 /opt/c6/real_market_entrypoint.py \
+    && python -m py_compile /opt/c6/real_market_entrypoint.py
+
+USER 65532:65532

@@ -1,0 +1,33 @@
+{
+  "schema": "c6-public-data-intake-v1",
+  "dataset": "snp500_historical_daily_prices_snapshot",
+  "source_page": "https://stockatlass.com/datasets",
+  "source_csv_url": "https://stockatlass.com/datasets/2026-10-09/prices.csv",
+  "upstream_dataset": "Larxel, Kaggle S&P 500 historical daily prices, pinned snapshot/version 1023",
+  "license_label": "CC0 1.0 (as labeled by the dataset publisher)",
+  "file_count": 1,
+  "uncompressed_bytes": 4820733,
+  "files": [
+    {
+      "path": "prices.csv",
+      "size": 4820733,
+      "sha256": "9c2c6d7ebe39b6971a761880e1b5efe5dca1e887d51d9f5afdd059d4c2ac9971"
+    }
+  ],
+  "observed_shape": {
+    "rows": 43277,
+    "unique_symbols": 172,
+    "unique_dates": 252,
+    "date_start": "2023-12-21",
+    "date_end": "2024-12-20"
+  },
+  "scope": "test_fixture_only",
+  "limitations": [
+    "not a point-in-time constituent universe",
+    "coverage is a saved subset, not the complete S&P 500",
+    "not an authoritative exchange calendar",
+    "corporate-action event/knowledge-time history is not provided",
+    "adjusted close is not a raw execution close",
+    "not accepted as forecast-quality evidence"
+  ]
+}

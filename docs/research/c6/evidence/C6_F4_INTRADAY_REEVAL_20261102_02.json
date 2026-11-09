@@ -1,0 +1,80 @@
+{
+  "schema_version": "lumo-c6-forecast-quality-eval-v1",
+  "model_version": "five-minute-drift-v4",
+  "date": "2026-10-19",
+  "sample_security_count": 20,
+  "requested_snapshot_denominator": 700,
+  "horizons": {
+    "15": {
+      "requested_denominator": 700,
+      "scored_denominator": 298,
+      "coverage": 0.4257142857142857,
+      "state_counts": {
+        "no_direction": 362,
+        "outside_same_day_session": 40,
+        "scored": 298
+      },
+      "excluded_reason_counts": {
+        "no_direction": 362,
+        "outside_same_day_session": 40
+      },
+      "mae_pp": 0.44274250579070323,
+      "rmse_pp": 0.5657114412942119,
+      "zero_return_baseline_mae_pp": 0.3100329287744124,
+      "zero_return_baseline_rmse_pp": 0.4245000200421253,
+      "directional_accuracy_nonzero_only": 0.3950617283950617,
+      "directional_denominator": 243,
+      "uncertainty_estimate": null,
+      "uncertainty_note": "not estimated; requires multiple independent forecast dates"
+    },
+    "30": {
+      "requested_denominator": 700,
+      "scored_denominator": 282,
+      "coverage": 0.40285714285714286,
+      "state_counts": {
+        "no_direction": 318,
+        "outside_same_day_session": 100,
+        "scored": 282
+      },
+      "excluded_reason_counts": {
+        "no_direction": 318,
+        "outside_same_day_session": 100
+      },
+      "mae_pp": 0.8277581448189842,
+      "rmse_pp": 1.0345691451284058,
+      "zero_return_baseline_mae_pp": 0.4579959493410036,
+      "zero_return_baseline_rmse_pp": 0.6214644342253643,
+      "directional_accuracy_nonzero_only": 0.3568627450980392,
+      "directional_denominator": 255,
+      "uncertainty_estimate": null,
+      "uncertainty_note": "not estimated; requires multiple independent forecast dates"
+    },
+    "60": {
+      "requested_denominator": 700,
+      "scored_denominator": 223,
+      "coverage": 0.31857142857142856,
+      "state_counts": {
+        "no_direction": 257,
+        "outside_same_day_session": 220,
+        "scored": 223
+      },
+      "excluded_reason_counts": {
+        "no_direction": 257,
+        "outside_same_day_session": 220
+      },
+      "mae_pp": 1.5788976655177624,
+      "rmse_pp": 1.8964804115369032,
+      "zero_return_baseline_mae_pp": 0.6568676725929885,
+      "zero_return_baseline_rmse_pp": 0.8793240005510187,
+      "directional_accuracy_nonzero_only": 0.24766355140186916,
+      "directional_denominator": 214,
+      "uncertainty_estimate": null,
+      "uncertainty_note": "not estimated; requires multiple independent forecast dates"
+    }
+  },
+  "accuracy_scope": "frozen_forecast_snapshot_quality_only",
+  "source_sha256": "775d705f3dc61e92aae7d526952940d5f8360693424d2f3fabf33d8d2adb50f3",
+  "evaluator_sha256": "85f17f7dd700626bca4214525f1456406ffbbcdc19df644e4eb0c4248060433c",
+  "runner_sha256": "76edd7beb61b4155f388d449b9e818e294f90db34e82e4014eb83141771b687a",
+  "source_baseline_crosscheck": "matched requested/scored denominators and rounded legacy MAE for every horizon"
+}

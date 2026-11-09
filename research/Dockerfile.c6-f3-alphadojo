@@ -1,0 +1,9 @@
+# Uses the existing local Qlib image by immutable digest; this build does not pull or install.
+FROM localhost/lumo-c6-f3-real-market-local:20261104
+
+USER root
+COPY --chown=0:0 c6_f3_alphadojo_container_entrypoint.py /opt/c6/alphadojo_entrypoint.py
+RUN chmod 0444 /opt/c6/alphadojo_entrypoint.py \
+    && python -m py_compile /opt/c6/alphadojo_entrypoint.py
+
+USER 65532:65532

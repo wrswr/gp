@@ -1,0 +1,17 @@
+services:
+  android-builder:
+    image: lumo-trade-android-builder:local
+    build:
+      context: ./mobile-android
+      dockerfile: Dockerfile
+    working_dir: /workspace
+    volumes:
+      - ./mobile-android:/workspace
+      - lumo_android_gradle_cache:/home/gradle/.gradle
+      - lumo_android_sdk_licenses:/home/gradle/.android/licenses
+    stdin_open: true
+    tty: true
+
+volumes:
+  lumo_android_gradle_cache:
+  lumo_android_sdk_licenses:

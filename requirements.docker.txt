@@ -1,0 +1,24 @@
+# Lumo Trade lite runtime dependencies, aligned with _LITE_BUILD_REQUIREMENTS in
+# packaging/scripts/build_backend.py. PyTorch/Kronos model inference is intentionally
+# excluded here; enable it later with a separate CPU/GPU image profile if needed.
+numpy>=2.1.0
+pandas>=2.2.3
+pytz>=2022.1
+matplotlib>=3.9.0
+tqdm
+requests>=2.31.0
+httpx>=0.27.0
+aiohttp>=3.11.0
+beautifulsoup4
+fake-useragent
+tushare>=1.4.0
+efinance==0.5.9
+akshare>=1.16.0
+baostock
+robyn>=0.84.0,<1.0
+jinja2>=3.1.0
+plotly>=5.20.0
+flask>=3.0.0
+flask-cors>=4.0.0
+playwright>=1.49.0
+pyyaml>=6.0

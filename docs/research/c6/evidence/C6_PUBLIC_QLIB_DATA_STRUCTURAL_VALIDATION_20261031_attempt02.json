@@ -1,0 +1,81 @@
+{
+  "schema": "c6-qlib-static-structure-check-v1",
+  "attempt": 2,
+  "provider_root": "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\lab_tmp\\portfolio_c6_20261031\\public_data_intake\\investment_data_2026-10-31\\qlib_bin\\qlib_bin",
+  "scope": "read-only standard-library checks; no Qlib import, no container, no provider/database/service, no model/accuracy run",
+  "denominator": 7,
+  "passed": 7,
+  "failed": 0,
+  "checks": [
+    {
+      "check": "calendar_iso_unique_strictly_increasing",
+      "passed": true,
+      "detail": {
+        "rows": 6499,
+        "start": "2000-01-04",
+        "end": "2026-10-30"
+      }
+    },
+    {
+      "check": "future_calendar_extends_observed_calendar",
+      "passed": true,
+      "detail": {
+        "rows": 6543,
+        "last": "2026-12-31"
+      }
+    },
+    {
+      "check": "all_instruments_schema_and_intervals",
+      "passed": true,
+      "detail": {
+        "rows": 6173,
+        "unique_codes": 6173,
+        "invalid_rows": []
+      }
+    },
+    {
+      "check": "feature_inventory_fields",
+      "passed": true,
+      "detail": {
+        "fields": {
+          "adjclose": 6173,
+          "amount": 6173,
+          "change": 6173,
+          "close": 6173,
+          "factor": 6173,
+          "high": 6173,
+          "low": 6173,
+          "open": 6173,
+          "volume": 6173,
+          "vwap": 6173
+        },
+        "file_count": 61730
+      }
+    },
+    {
+      "check": "one_complete_field_set_per_instrument",
+      "passed": true,
+      "detail": {
+        "feature_codes": 6173,
+        "instrument_codes": 6173,
+        "codes_with_wrong_count": 0
+      }
+    },
+    {
+      "check": "binary_file_size_alignment",
+      "passed": true,
+      "detail": {
+        "misaligned_files": 0,
+        "examples": []
+      }
+    },
+    {
+      "check": "no_symlinks",
+      "passed": true,
+      "detail": {
+        "count": 0,
+        "examples": []
+      }
+    }
+  ]
+}

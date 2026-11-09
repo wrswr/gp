@@ -1,0 +1,1 @@
+{"attempt":"parquet_surface_audit_01","status":"failed","reason":"Pinned Qlib Docker image lacks optional pyarrow/fastparquet; pandas.read_parquet could not open parquet files.","effect":"No data rows were scored and no acceptance status changed. Replaced by CSV-based audit using same pinned GitHub commit.","timestamp_local":"2026-11-02"}

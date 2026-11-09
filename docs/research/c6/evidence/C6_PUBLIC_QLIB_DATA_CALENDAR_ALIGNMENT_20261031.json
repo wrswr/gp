@@ -1,0 +1,11 @@
+{
+  "schema": "c6-qlib-calendar-feature-alignment-v1",
+  "provider_root": "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\lab_tmp\\portfolio_c6_20261031\\public_data_intake\\investment_data_2026-10-31\\qlib_bin\\qlib_bin",
+  "scope": "read-only binary header/length inspection; no Qlib import, container, provider, database, service, model, or accuracy run",
+  "denominator": 61730,
+  "checked": 61730,
+  "passed": 61730,
+  "failed": 0,
+  "problems": [],
+  "all_problems_retained": 0
+}

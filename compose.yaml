@@ -1,0 +1,86 @@
+services:
+  lumo-trade:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: lumo-trade:local
+    container_name: lumo-trade
+    restart: unless-stopped
+    ports:
+      - "${LUMO_BIND_ADDRESS:-127.0.0.1}:7070:7070"
+    environment:
+      KRONOS_HOST: 0.0.0.0
+      KRONOS_PORT: 7070
+      KRONOS_DISABLE_TORCH: "1"
+      # Keep the Tushare integration and saved token, but don't call its data
+      # APIs until the account has the required permissions.
+      TUSHARE_ENABLED: "0"
+      KRONOS_SQLITE_PATH: /data/user/data/lumo_data.sqlite
+      KRONOS_USER_DIR: /data/user
+      KRONOS_RESULTS_DIR: /data/user/results
+      KRONOS_CONFIG_DIR: /data/user/config
+      HF_HOME: /data/user/models/huggingface
+      MODELSCOPE_CACHE: /data/user/models/modelscope
+      TZ: Asia/Shanghai
+    volumes:
+      - ./runtime:/data/user
+    init: true
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7070/', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
+
+  natapp:
+    image: natapp/natapp
+    container_name: lumo-trade-natapp
+    profiles: ["natapp"]
+    restart: unless-stopped
+    depends_on:
+      lumo-trade:
+        condition: service_healthy
+    environment:
+      # Keep the tunnel credential out of Compose files and source control.
+      authtoken: ${NATAPP_AUTHTOKEN:-}
+    # Both services use the Compose network. Configure the Natapp tunnel target as
+    # lumo-trade:7070 so the tunnel reaches the app without exposing its host port.
+    # The Natapp client makes an outbound connection, so it needs no published port.
+    init: true
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "2"
+
+  intraday-monitor:
+    image: lumo-trade:local
+    container_name: lumo-trade-intraday-monitor
+    profiles: ["intraday-monitor"]
+    restart: "on-failure:3"
+    depends_on:
+      lumo-trade:
+        condition: service_healthy
+    environment:
+      KRONOS_SQLITE_PATH: /data/user/data/lumo_data.sqlite
+      KRONOS_USER_DIR: /data/user
+      KRONOS_RESULTS_DIR: /data/user/results
+      KRONOS_CONFIG_DIR: /data/user/config
+      TUSHARE_ENABLED: "0"
+      TZ: Asia/Shanghai
+    volumes:
+      - ./runtime:/data/user
+    command: ["python", "scripts/intraday_forecast_monitor.py", "--count", "20", "--close-time", "15:03"]
+    init: true
+    # The worker does not run an HTTP server; don't inherit the image's Web probe.
+    healthcheck:
+      disable: true
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"

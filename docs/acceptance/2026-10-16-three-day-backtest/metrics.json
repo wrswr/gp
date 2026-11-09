@@ -1,0 +1,396 @@
+{
+  "summary": {
+    "samples": 200,
+    "direction_hits": 99,
+    "direction_accuracy_pct": 49.5,
+    "average_actual_3d_return_pct": 0.41025032694473823,
+    "average_predicted_3d_return_pct": 0.40385876394742726,
+    "median_absolute_error_pct": 3.1412206702719714,
+    "scenario_band_coverage_pct": 61.0,
+    "bullish_signal_count": 115,
+    "bullish_hit_rate_pct": 50.43478260869565,
+    "actual_up_count": 102
+  },
+  "stocks": {
+    "600105": {
+      "name": "永鼎股份",
+      "bars": 2608,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 8,
+        "direction_accuracy_pct": 80.0,
+        "average_actual_3d_return_pct": 0.2944138447547264,
+        "average_predicted_3d_return_pct": -0.2958612024633467,
+        "median_absolute_error_pct": 3.5873211637240994,
+        "scenario_band_coverage_pct": 80.0,
+        "bullish_signal_count": 4,
+        "bullish_hit_rate_pct": 75.0,
+        "actual_up_count": 4
+      }
+    },
+    "600519": {
+      "name": "贵州茅台",
+      "bars": 2490,
+      "excluded_invalid_bars": 128,
+      "from": "2016-07-05",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 3,
+        "direction_accuracy_pct": 30.0,
+        "average_actual_3d_return_pct": -0.331465861163528,
+        "average_predicted_3d_return_pct": 0.27393037835947487,
+        "median_absolute_error_pct": 2.9447876821166674,
+        "scenario_band_coverage_pct": 60.0,
+        "bullish_signal_count": 6,
+        "bullish_hit_rate_pct": 33.33333333333333,
+        "actual_up_count": 5
+      }
+    },
+    "600036": {
+      "name": "招商银行",
+      "bars": 2595,
+      "excluded_invalid_bars": 23,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 3,
+        "direction_accuracy_pct": 30.0,
+        "average_actual_3d_return_pct": 0.4428617681161008,
+        "average_predicted_3d_return_pct": -0.09408468274376802,
+        "median_absolute_error_pct": 4.683555865316363,
+        "scenario_band_coverage_pct": 40.0,
+        "bullish_signal_count": 3,
+        "bullish_hit_rate_pct": 33.33333333333333,
+        "actual_up_count": 6
+      }
+    },
+    "600030": {
+      "name": "中信证券",
+      "bars": 2601,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 3,
+        "direction_accuracy_pct": 30.0,
+        "average_actual_3d_return_pct": -0.7154903639133736,
+        "average_predicted_3d_return_pct": 0.35118515257412386,
+        "median_absolute_error_pct": 2.040243049761864,
+        "scenario_band_coverage_pct": 70.0,
+        "bullish_signal_count": 4,
+        "bullish_hit_rate_pct": 25.0,
+        "actual_up_count": 5
+      }
+    },
+    "600276": {
+      "name": "恒瑞医药",
+      "bars": 2617,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 6,
+        "direction_accuracy_pct": 60.0,
+        "average_actual_3d_return_pct": -0.486085562197428,
+        "average_predicted_3d_return_pct": 0.8481036460321277,
+        "median_absolute_error_pct": 1.3570387227412772,
+        "scenario_band_coverage_pct": 70.0,
+        "bullish_signal_count": 8,
+        "bullish_hit_rate_pct": 50.0,
+        "actual_up_count": 4
+      }
+    },
+    "600900": {
+      "name": "长江电力",
+      "bars": 2601,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 5,
+        "direction_accuracy_pct": 50.0,
+        "average_actual_3d_return_pct": -0.8663474362724877,
+        "average_predicted_3d_return_pct": 0.528554542063302,
+        "median_absolute_error_pct": 1.1818299037077262,
+        "scenario_band_coverage_pct": 80.0,
+        "bullish_signal_count": 7,
+        "bullish_hit_rate_pct": 28.57142857142857,
+        "actual_up_count": 2
+      }
+    },
+    "601318": {
+      "name": "中国平安",
+      "bars": 2618,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 3,
+        "direction_accuracy_pct": 30.0,
+        "average_actual_3d_return_pct": -1.118192968458962,
+        "average_predicted_3d_return_pct": -0.1222124481177012,
+        "median_absolute_error_pct": 3.07712079035366,
+        "scenario_band_coverage_pct": 50.0,
+        "bullish_signal_count": 5,
+        "bullish_hit_rate_pct": 20.0,
+        "actual_up_count": 4
+      }
+    },
+    "601888": {
+      "name": "中国中免",
+      "bars": 2618,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 7,
+        "direction_accuracy_pct": 70.0,
+        "average_actual_3d_return_pct": 1.4087126761204982,
+        "average_predicted_3d_return_pct": -0.37376011727450753,
+        "median_absolute_error_pct": 5.217695282951784,
+        "scenario_band_coverage_pct": 20.0,
+        "bullish_signal_count": 5,
+        "bullish_hit_rate_pct": 80.0,
+        "actual_up_count": 6
+      }
+    },
+    "601899": {
+      "name": "紫金矿业",
+      "bars": 2612,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 5,
+        "direction_accuracy_pct": 50.0,
+        "average_actual_3d_return_pct": -0.8288065820499945,
+        "average_predicted_3d_return_pct": 1.9353248591177785,
+        "median_absolute_error_pct": 3.921568035417838,
+        "scenario_band_coverage_pct": 60.0,
+        "bullish_signal_count": 8,
+        "bullish_hit_rate_pct": 62.5,
+        "actual_up_count": 7
+      }
+    },
+    "601012": {
+      "name": "隆基绿能",
+      "bars": 2611,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 4,
+        "direction_accuracy_pct": 40.0,
+        "average_actual_3d_return_pct": -0.24996575127654613,
+        "average_predicted_3d_return_pct": -0.17401659815664106,
+        "median_absolute_error_pct": 5.256513829913672,
+        "scenario_band_coverage_pct": 50.0,
+        "bullish_signal_count": 5,
+        "bullish_hit_rate_pct": 40.0,
+        "actual_up_count": 5
+      }
+    },
+    "601166": {
+      "name": "兴业银行",
+      "bars": 2613,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 5,
+        "direction_accuracy_pct": 50.0,
+        "average_actual_3d_return_pct": -1.4583600015381537,
+        "average_predicted_3d_return_pct": 0.08922768028905348,
+        "median_absolute_error_pct": 3.005206892295731,
+        "scenario_band_coverage_pct": 60.0,
+        "bullish_signal_count": 5,
+        "bullish_hit_rate_pct": 20.0,
+        "actual_up_count": 2
+      }
+    },
+    "000001": {
+      "name": "平安银行",
+      "bars": 2618,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 5,
+        "direction_accuracy_pct": 50.0,
+        "average_actual_3d_return_pct": 0.31689098269541804,
+        "average_predicted_3d_return_pct": 0.02351099052465111,
+        "median_absolute_error_pct": 1.984480798588073,
+        "scenario_band_coverage_pct": 70.0,
+        "bullish_signal_count": 8,
+        "bullish_hit_rate_pct": 50.0,
+        "actual_up_count": 5
+      }
+    },
+    "000333": {
+      "name": "美的集团",
+      "bars": 2479,
+      "excluded_invalid_bars": 89,
+      "from": "2016-05-16",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 6,
+        "direction_accuracy_pct": 60.0,
+        "average_actual_3d_return_pct": 2.499534707252611,
+        "average_predicted_3d_return_pct": 0.40014530254460895,
+        "median_absolute_error_pct": 3.9194151834876734,
+        "scenario_band_coverage_pct": 50.0,
+        "bullish_signal_count": 4,
+        "bullish_hit_rate_pct": 100.0,
+        "actual_up_count": 8
+      }
+    },
+    "000651": {
+      "name": "格力电器",
+      "bars": 2405,
+      "excluded_invalid_bars": 56,
+      "from": "2016-09-06",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 5,
+        "direction_accuracy_pct": 50.0,
+        "average_actual_3d_return_pct": 0.5524777774665679,
+        "average_predicted_3d_return_pct": 0.8189119877552553,
+        "median_absolute_error_pct": 2.6019782827774565,
+        "scenario_band_coverage_pct": 70.0,
+        "bullish_signal_count": 8,
+        "bullish_hit_rate_pct": 50.0,
+        "actual_up_count": 5
+      }
+    },
+    "000725": {
+      "name": "京东方A",
+      "bars": 2618,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 7,
+        "direction_accuracy_pct": 70.0,
+        "average_actual_3d_return_pct": 2.0331298673794915,
+        "average_predicted_3d_return_pct": 0.08864144493869186,
+        "median_absolute_error_pct": 1.378077124437338,
+        "scenario_band_coverage_pct": 80.0,
+        "bullish_signal_count": 6,
+        "bullish_hit_rate_pct": 83.33333333333334,
+        "actual_up_count": 7
+      }
+    },
+    "002415": {
+      "name": "海康威视",
+      "bars": 2616,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 6,
+        "direction_accuracy_pct": 60.0,
+        "average_actual_3d_return_pct": -0.44539899103139824,
+        "average_predicted_3d_return_pct": 1.1359147713937157,
+        "median_absolute_error_pct": 3.0033563267211125,
+        "scenario_band_coverage_pct": 70.0,
+        "bullish_signal_count": 7,
+        "bullish_hit_rate_pct": 57.14285714285714,
+        "actual_up_count": 5
+      }
+    },
+    "002594": {
+      "name": "比亚迪",
+      "bars": 2618,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 4,
+        "direction_accuracy_pct": 40.0,
+        "average_actual_3d_return_pct": 1.1600500219693632,
+        "average_predicted_3d_return_pct": -0.5062513059937789,
+        "median_absolute_error_pct": 3.336439111406203,
+        "scenario_band_coverage_pct": 50.0,
+        "bullish_signal_count": 3,
+        "bullish_hit_rate_pct": 33.33333333333333,
+        "actual_up_count": 5
+      }
+    },
+    "300059": {
+      "name": "东方财富",
+      "bars": 2613,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 4,
+        "direction_accuracy_pct": 40.0,
+        "average_actual_3d_return_pct": 2.8116957544217405,
+        "average_predicted_3d_return_pct": 0.045785327471402626,
+        "median_absolute_error_pct": 2.9845109783320667,
+        "scenario_band_coverage_pct": 70.0,
+        "bullish_signal_count": 4,
+        "bullish_hit_rate_pct": 75.0,
+        "actual_up_count": 8
+      }
+    },
+    "300124": {
+      "name": "汇川技术",
+      "bars": 2607,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 5,
+        "direction_accuracy_pct": 50.0,
+        "average_actual_3d_return_pct": 0.21335367984873227,
+        "average_predicted_3d_return_pct": 1.6743567270476745,
+        "median_absolute_error_pct": 2.563723326014977,
+        "scenario_band_coverage_pct": 60.0,
+        "bullish_signal_count": 8,
+        "bullish_hit_rate_pct": 37.5,
+        "actual_up_count": 3
+      }
+    },
+    "300014": {
+      "name": "亿纬锂能",
+      "bars": 2618,
+      "excluded_invalid_bars": 0,
+      "from": "2016-01-04",
+      "to": "2026-10-16",
+      "metrics": {
+        "samples": 10,
+        "direction_hits": 5,
+        "direction_accuracy_pct": 50.0,
+        "average_actual_3d_return_pct": 2.971998976771386,
+        "average_predicted_3d_return_pct": 1.429768823586428,
+        "median_absolute_error_pct": 6.35155394905259,
+        "scenario_band_coverage_pct": 60.0,
+        "bullish_signal_count": 7,
+        "bullish_hit_rate_pct": 57.14285714285714,
+        "actual_up_count": 6
+      }
+    }
+  }
+}

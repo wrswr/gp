@@ -1,0 +1,88 @@
+{
+  "schema_version": "lumo-c6-f1-readiness-v1",
+  "audit_id": "c6-f1-readiness-20261031",
+  "scope": "forecast_only",
+  "audit_mode": "read_only_source_and_artifact_inventory",
+  "production_database_read": false,
+  "provider_access": false,
+  "qlib_execution": false,
+  "forecast_target_found": {
+    "target_definition_version": "close-session-return-v1",
+    "formula": "C[t+h]/C[t]-1",
+    "horizons_sessions": [
+      1,
+      2,
+      3
+    ],
+    "contract_status": "found_in_analysis/daily_forecast_service.py",
+    "user_facing_target_confirmation": "pending"
+  },
+  "frozen_p6_adapter": {
+    "prediction_origin": "retrospective_reconstruction",
+    "prospective_forecast_compatible_as_is": false,
+    "edit_status": "frozen_do_not_modify_without_separate_reviewed_card"
+  },
+  "data_artifacts": {
+    "observed_database_path": "data/lumo_data.sqlite",
+    "file_size_bytes": 540672,
+    "schema_or_contents_inspected": false,
+    "reason": "production_or_user_database_read_excluded_from_F1"
+  },
+  "requirements": {
+    "historical_point_in_time_universe": "not_verified",
+    "adjusted_daily_bars_and_corporate_actions": "not_verified",
+    "exchange_calendar_and_security_status": "not_verified",
+    "feature_available_at_and_source_hashes": "contract_exists_real_batch_not_verified",
+    "mature_forward_labels_and_label_end": "contract_exists_real_batch_not_verified",
+    "frozen_train_validation_confirmation_splits": "contract_exists_real_windows_not_verified",
+    "real_qlib_model_execution": "blocked_unimplemented_resource_caps_not_enforced",
+    "real_forecast_quality_metrics": "not_available",
+    "effect_status": "not_confirmed"
+  },
+  "existing_synthetic_evidence": {
+    "qlib_docker_20261029_round_01": {
+      "requested": 10,
+      "passed": 10,
+      "failed": 0,
+      "synthetic_only": true
+    },
+    "c6_cli_smoke": {
+      "requested": 2,
+      "eligible": 2,
+      "dataset_kind": "synthetic",
+      "effect_status": "not_confirmed"
+    }
+  },
+  "next_gate": "F3_real_data_PIT_forecast_snapshot_market_calendar_mature_label_intake",
+  "f2_entry_conditions": [
+    "confirm intended user-facing target and horizons",
+    "define PIT universe/calendar/adjustment/availability schema",
+    "define mature label and label-end semantics",
+    "freeze chronological splits and overlap purge rules",
+    "prepare explicit non-production data export with source provenance"
+  ],
+  "deferred_scope": [
+    "portfolio_optimization",
+    "order_generation",
+    "execution_simulation",
+    "live_trading"
+  ],
+  "meta": {
+    "migration_kind": "isolated_source_to_development_document",
+    "source_path": "E:/lumo-trade-lab-20261022/lab_tmp/coordinator_isolated_patch_20261023/customer_api/working/lab_tmp/portfolio_c6_20261031/C6_F1_DATA_READINESS_MATRIX_20261031.json",
+    "source_sha256": "9f2e1d6978f2211b22bb636d5af45ff35502b3976549812720354d7bd3f00ddf",
+    "f1_audit_path": "E:/lumo-trade/docs/research/c6/isolated-reference-20261031/C6_F1_FORECAST_READINESS_AUDIT_20261031.md",
+    "f1_audit_sha256": "425f588a45b1f6e581969846b5e342749bf70121b203da29a851b236465df4e3",
+    "f2_freeze_record_path": "E:/lumo-trade/docs/research/c6/isolated_acceptance/C6_F2_SCHEMA_FREEZE_RECORD_20261031.md",
+    "f2_freeze_record_sha256": "b92a03454cbb480da5c3376afc9b4ac1e4ff4b17042c76a515d718e8d6a51ba2",
+    "previous_next_gate": "F2_freeze_forecast_dataset_contract_and_validator",
+    "updated_next_gate": "F3_real_data_PIT_forecast_snapshot_market_calendar_mature_label_intake",
+    "data_fields_changed": [
+      "next_gate"
+    ],
+    "metadata_added": "meta",
+    "diff_summary": "F2 schema/validator freeze is recorded; next gate now names the still-missing real-data PIT membership, prospective forecast snapshot, adjusted bars/actions, exchange calendar/security status, feature availability and mature-label evidence intake plus independent reconciliation. Other source fields are preserved without value changes.",
+    "readiness_preserved": "not_ready; production_database_read=false; provider_access=false; qlib_execution=false; effect_status=not_confirmed",
+    "target_sha256_note": "Full target-file SHA-256 is reported externally in the handoff; it is not embedded to avoid self-reference."
+  }
+}

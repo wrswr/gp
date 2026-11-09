@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>C6 历史研究摘要 · Lumo Trade</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui,"Microsoft YaHei",sans-serif; color:#172033; background:#f3f6fb; }
+    body { margin:0; } main { max-width:1000px; margin:28px auto; padding:0 18px 40px; }
+    header,.card { background:#fff; border:1px solid #dce4ef; border-radius:14px; padding:20px; margin-bottom:16px; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; }
+    h1,h2,p { margin-top:0; } h1 { font-size:24px; margin-bottom:8px; } h2 { font-size:17px; }
+    .status { display:inline-block; padding:6px 10px; border-radius:999px; background:#fff7ed; color:#9a3412; font-weight:700; }
+    .warning { border-left:4px solid #f59e0b; padding:12px 14px; background:#fffbeb; line-height:1.65; }
+    .meta { color:#526176; line-height:1.7; overflow-wrap:anywhere; }
+    .table-wrap { max-width:100%; overflow-x:auto; }
+    table { width:100%; border-collapse:collapse; font-size:14px; } th,td { padding:10px 8px; border-bottom:1px solid #e5eaf1; text-align:right; }
+    th:first-child,td:first-child { text-align:left; } a { color:#155eef; } .small { font-size:12px; color:#65748b; } .error { color:#9f1239; }
+    #summaryHash { overflow-wrap:anywhere; word-break:break-all; }
+    #c6F3EvidenceHash,#c6F3RunnerHash { overflow-wrap:anywhere; word-break:break-all; }
+    input,select,button { font:inherit; border:1px solid #cbd5e1; border-radius:8px; padding:9px 11px; }
+    button { background:#155eef; color:#fff; border:0; cursor:pointer; font-weight:700; }
+    button:disabled { opacity:.55; cursor:not-allowed; }
+    .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    .controls input { min-width:180px; }
+    .forecast-results { line-height:1.8; }
+    #c6QuoteSnapshot { border-left:3px solid #7594d8; margin-top:12px; }
+    ul { line-height:1.7; padding-left:22px; } [hidden] { display:none !important; }
+    @media(max-width:700px){
+      main { width:auto; max-width:100%; box-sizing:border-box; margin-top:12px; }
+      header,.card,.table-wrap,.controls { box-sizing:border-box; min-width:0; max-width:100%; }
+      header > * { min-width:0; max-width:100%; }
+      .small,.meta,.status { overflow-wrap:anywhere; }
+      table { min-width:620px; font-size:12px; }
+      th,td { padding:8px 6px; }
+      .controls { display:grid; grid-template-columns:minmax(0,1fr); }
+      .controls > * { box-sizing:border-box; min-width:0; max-width:100%; width:100%; }
+      .controls input,.controls select { min-width:0; width:100%; }
+      .controls button { white-space:normal; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><p class="small"><a href="/">返回分析首页</a></p><h1>C6 历史研究摘要</h1><p class="small">上方历史摘要只读；下方预测与归档操作按单独的登录和数据准入路径执行，预测效果未确认。</p></div>
+    <span id="effectStatus" class="status">预测效果：未确认</span>
+  </header>
+  <section class="card" aria-labelledby="dailyForecastHeading">
+    <h2 id="dailyForecastHeading">日线预测研究</h2>
+    <p class="small">浏览器日线只生成不归档的 B0/B1 预览。正式预测必须由服务端签名数据准入；无可信来源或固定模型时会明确拒绝。当前结果均不代表校准准确率。</p>
+    <div class="controls">
+      <label for="c6DailyForecastCode">股票代码</label>
+      <input id="c6DailyForecastCode" value="600460.SH" autocomplete="off" maxlength="32">
+      <button id="c6DailyForecastLoadBars" type="button">加载日线</button>
+      <label for="c6DailyForecastModel">基准</label>
+      <select id="c6DailyForecastModel"><option value="B0">B0 零收益基准</option><option value="B1" selected>B1 P3 漂移基准</option><option value="KRONOS">Kronos 服务端正式模型</option></select>
+      <button id="c6DailyForecastRun" type="button" disabled>生成未归档预览</button>
+    </div>
+    <p id="c6DailyForecastStatus" class="meta" role="status" aria-live="polite">先加载至少 21 根日线；仅生成研究基准预览。</p>
+    <section id="c6QuoteSnapshot" class="card" aria-label="最新报价快照" aria-live="polite" hidden></section>
+    <ul id="c6DailyForecastResults" class="forecast-results"></ul>
+    <div class="controls">
+      <label for="c6DailyAuthUsername">账户</label><input id="c6DailyAuthUsername" autocomplete="username">
+      <label for="c6DailyAuthPassword">密码</label><input id="c6DailyAuthPassword" type="password" autocomplete="current-password">
+      <button id="c6DailyAuthLogin" type="button">登录</button>
+      <button id="c6DailyAuthLogout" type="button" hidden>退出</button>
+      <button id="c6DailyForecastLoadModel" type="button" disabled>加载固定 Kronos</button>
+      <button id="c6DailyForecastFormalRun" type="button" disabled>正式预测并归档</button>
+      <button id="c6DailyForecastEvaluate" type="button" disabled>只读评估本账户归档</button>
+    </div>
+    <p id="c6DailyAuthStatus" class="meta" role="status" aria-live="polite">正式预测与账户归档需先登录；账户令牌只保存在当前页面内存。</p>
+    <p id="c6DailyForecastEvaluationStatus" class="meta" role="status" aria-live="polite"></p>
+  </section>
+  <section class="card warning" role="note">
+    历史回放，不是当时保存的 Lumo 预测；数据点时股票池及复权/公司行动口径未独立确认。指标是横截面相对排序诊断，不是上涨概率、原始收益误差或交易信号。预测效果保持 <strong>not_confirmed</strong>。
+  </section>
+  <section class="card" aria-labelledby="c6F3EvidenceHeading">
+    <h2 id="c6F3EvidenceHeading">F3 数据源证据状态</h2>
+    <p id="c6F3EvidenceStatus" class="status" role="status" aria-live="polite">正在读取只读审计摘要…</p>
+    <p id="c6F3EvidenceScope" class="meta">尚未展示未经核验的数据。</p>
+    <p id="c6F3RawIntakeScope" class="meta">R05 原始采集包审计尚未读取。</p>
+    <p class="small">原始包审计报告 SHA-256：<code id="c6F3RawIntakeHash">—</code></p>
+    <p id="c6F3RunnerStatus" class="meta" role="status" aria-live="polite">离线 Qlib runner 执行证据尚未读取。</p>
+    <p class="small">Qlib 输出 SHA-256：<code id="c6F3RunnerHash">—</code></p>
+    <ul id="c6F3EvidenceFacts" class="meta"></ul>
+    <p id="c6F3EvidenceGates" class="meta"></p>
+    <p class="small">F3 证据摘要 SHA-256：<code id="c6F3EvidenceHash">—</code></p>
+  </section>
+  <section class="card">
+    <h2>样本与口径</h2><div id="sampleMeta" class="meta">正在读取冻结摘要…</div>
+  </section>
+  <section class="card">
+    <h2>历史回放结果</h2>
+    <div class="table-wrap" role="region" aria-label="历史回放结果表，可横向滚动"><table><thead><tr><th>期限</th><th>请求 / 评分</th><th>相对方向率</th><th>日均 Rank IC</th><th>标准化 MAE<br>模型 / 零分基线</th></tr></thead><tbody id="metrics"><tr><td colspan="5">正在读取…</td></tr></tbody></table></div>
+  </section>
+  <section class="card"><h2>限制</h2><ul id="limitations"></ul><p class="small">证据摘要 SHA-256：<code id="summaryHash">—</code></p></section>
+</main>
+<script>
+(() => {
+  const setText = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
+  const pct = value => `${(Number(value) * 100).toFixed(2)}%`;
+  const limitationLabels = new Map([
+    ['Historical model replay, not a Lumo forecast archived at the historical decision cutoff.', '这是历史模型回放，并非在历史决策时点归档的 Lumo 预测。'],
+    ['Historical point-in-time universe and corporate-action/adjustment lineage are not independently certified.', '历史点时股票池及公司行动/复权沿革尚未经过独立认证。'],
+    ['Only 22 confirmation sessions; date-cluster uncertainty intervals include zero.', '确认期只有 22 个交易日；按日期聚类的不确定性区间包含零。'],
+    ['Metrics are relative cross-sectional diagnostics on normalized labels, not calibrated probabilities or raw-return errors.', '指标是标准化标签上的横截面相对诊断，不是校准概率或原始收益误差。'],
+    ['Upstream dataset license and redistribution rights are not confirmed; raw dataset is not bundled here.', '上游数据集许可证及再分发权尚未确认；此处未打包原始数据。'],
+  ]);
+  const summaryErrorLabels = new Map([
+    ['c6_research_summary_unavailable', '研究摘要暂不可用；尚未展示未经核验的数据。'],
+    ['c6_research_summary_invalid_json', '研究摘要格式无效；尚未展示未经核验的数据。'],
+    ['c6_research_summary_integrity_mismatch', '研究摘要完整性校验失败；尚未展示未经核验的数据。'],
+  ]);
+  fetch('/api/c6/research-summary', { headers: { Accept: 'application/json' } })
+    .then(async response => { const body = await response.json(); if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`); return body; })
+    .then(data => {
+      const s = data.source || {};
+      setText('sampleMeta', `数据集：${s.dataset}；Qlib ${s.qlib_version}。确认期 ${s.confirmation_start} 至 ${s.confirmation_end}，${s.confirmation_sessions} 个交易日。目标 C[t+h]/C[t]-1，期限单位为 Qlib session；分数是横截面 z-score。原始行证据 SHA-256：${s.raw_evidence_sha256}。`);
+      const body = document.getElementById('metrics'); body.replaceChildren();
+      (data.horizons || []).forEach(row => {
+        const tr = document.createElement('tr');
+        [ `${row.sessions} 交易日`, `${row.requested.toLocaleString()} / ${row.scored.toLocaleString()}`, pct(row.direction_vs_cross_section_mean), Number(row.mean_daily_rank_ic).toFixed(4), `${Number(row.mae_z).toFixed(6)} / ${Number(row.zero_score_mae_z).toFixed(6)}` ].forEach(text => { const td = document.createElement('td'); td.textContent = text; tr.appendChild(td); });
+        body.appendChild(tr);
+      });
+      const list = document.getElementById('limitations'); (data.limitations || []).forEach(text => { const li = document.createElement('li'); li.textContent = limitationLabels.get(text) || text; list.appendChild(li); });
+      setText('summaryHash', data.summary_sha256 || '由 API 返回');
+      setText('effectStatus', `预测效果：${data.effect_status}`);
+    })
+    .catch(error => {
+      setText('sampleMeta', summaryErrorLabels.get(error.message) || '研究摘要暂不可用；尚未展示未经核验的数据。');
+      const body = document.getElementById('metrics'); body.replaceChildren();
+      const row = document.createElement('tr'); const cell = document.createElement('td');
+      cell.colSpan = 5; cell.className = 'error'; cell.textContent = '摘要校验失败或暂不可读；未展示未经核验的数据。';
+      row.appendChild(cell); body.appendChild(row);
+    });
+})();
+</script>
+<script>
+(() => {
+  const setText = (id, value) => { const el = document.getElementById(id); if (el) el.textContent = value; };
+  fetch('/api/c6/f3-evidence-summary', { headers: { Accept: 'application/json' } })
+    .then(async response => {
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || 'c6_f3_evidence_summary_unavailable');
+      return body;
+    })
+    .then(data => {
+      if (data.formal_f3_acceptance !== 'not_accepted' || data.effect_status !== 'not_confirmed') {
+        throw new Error('c6_f3_evidence_summary_contract_invalid');
+      }
+      const runner = data.runner_execution || {};
+      if (runner.status !== 'execution_verified'
+          || runner.qlib_version !== '0.9.7'
+          || runner.forecast_expected !== 3866
+          || runner.forecast_verified !== 3866
+          || runner.acceptance_status !== 'not_accepted'
+          || runner.effect_status !== 'not_confirmed'
+          || runner.trading_artifacts_allowed !== false) {
+        throw new Error('c6_f3_evidence_summary_contract_invalid');
+      }
+      const raw = data.raw_intake_audit || {};
+      if (raw.audit_run !== 'run-72'
+          || raw.audit_status !== 'passed_for_selected_exploratory_scope'
+          || raw.checked_artifacts !== 5815
+          || raw.bar_rows !== 1355877
+          || raw.universe_snapshots !== 261
+          || raw.same_date_membership_gaps !== 0
+          || raw.formal_f3_acceptance !== 'not_accepted'
+          || raw.prospective_forecast_effect !== 'not_confirmed') {
+        throw new Error('c6_f3_evidence_summary_contract_invalid');
+      }
+      setText('c6F3RawIntakeScope', `R05 已采集范围审计（非全市场、非随机样本）：${raw.request_start} 至 ${raw.request_end}；核验 ${Number(raw.checked_artifacts).toLocaleString()} 个文件，其中 ${Number(raw.bar_instrument_files).toLocaleString()} 个日线文件 / ${Number(raw.bar_rows).toLocaleString()} 条日线、${raw.universe_snapshots} 个股票池快照；同期成员缺口 ${raw.same_date_membership_gaps}。复权因子 ${raw.factor_sample_files} 只抽样 / ${raw.factor_rows} 行，股息 ${raw.dividend_artifacts} 份 / ${raw.dividend_rows} 行。`);
+      setText('c6F3RawIntakeHash', raw.audit_report_sha256);
+      const scope = data.scope || {};
+      const bars = scope.bar_artifacts || {};
+      const snapshot = scope.latest_snapshot || {};
+      setText('c6F3RunnerStatus', '离线 Qlib ' + runner.qlib_version + ' runner 执行验证通过：' + Number(runner.forecast_verified).toLocaleString() + '/' + Number(runner.forecast_expected).toLocaleString() + ' 条预测输出；这不代表数据准入或预测效果通过。');
+      setText('c6F3RunnerHash', runner.result_sha256);
+      setText('c6F3EvidenceStatus', `数据完整性审计已读；正式来源准入：${data.formal_f3_acceptance}；预测效果：${data.effect_status}`);
+      setText('c6F3EvidenceScope', `R05 探索性样本：条形文件 ${bars.completed}/${bars.expected}；${scope.sampled_securities} 只 × ${scope.sessions} 期；覆盖 ${Number(scope.coverage_rows || 0).toLocaleString()} 个证券-日期格，观察到 ${Number(scope.observed_bar_rows || 0).toLocaleString()} 根条形；${Number(scope.missing_member_bars || 0)} 个股票池成员缺失。最近股票池快照 ${snapshot.date} 共 ${Number(snapshot.rows || 0).toLocaleString()} 条。`);
+      const gates = data.gates || {};
+      const facts = [
+        `复权因子 ${data.adjustments_and_events?.factor_artifacts} 份 / ${data.adjustments_and_events?.factor_rows} 行；抽样股息明细 ${data.adjustments_and_events?.dividend_artifacts} 份 / ${data.adjustments_and_events?.dividend_rows} 行。`,
+        `7 个因子日期差异已分类为现金分红 ${data.adjustments_and_events?.reconciled_factor_date_categories?.cash_dividend_ex_dates} 项、重组/转增复牌 ${data.adjustments_and_events?.reconciled_factor_date_categories?.restructuring_or_capital_conversion_resumptions} 项、首次上市 ${data.adjustments_and_events?.reconciled_factor_date_categories?.initial_listings} 项。`,
+        `权利：${gates.provider_data_use_rights}；历史点时完整性：${gates.historical_point_in_time_completeness}；供应商可用/知晓时间：${gates.provider_publication_or_knowledge_time}；完整公司行动与修订台账：${gates.complete_corporate_action_and_revision_ledger}。`,
+      ];
+      const list = document.getElementById('c6F3EvidenceFacts');
+      list.replaceChildren();
+      facts.forEach(text => { const li = document.createElement('li'); li.textContent = text; list.appendChild(li); });
+      setText('c6F3EvidenceGates', '以上仅证明 R05 所选范围内的文件与分母审计；不构成正式数据源准入，也不证明真实前瞻预测效果。');
+      setText('c6F3EvidenceHash', data.summary_sha256 || '由 API 返回');
+    })
+    .catch(() => {
+      setText('c6F3EvidenceStatus', 'F3 只读证据摘要暂不可用；正式来源准入仍未确认。');
+      setText('c6F3EvidenceScope', '摘要缺失或完整性校验失败，未展示未经核验的数据。');
+      setText('c6F3RawIntakeScope', 'R05 原始采集包审计不可用；未展示未经核验的数据。');
+      setText('c6F3RawIntakeHash', '—');
+      const list = document.getElementById('c6F3EvidenceFacts');
+      if (list) list.replaceChildren();
+      setText('c6F3EvidenceGates', 'F3 保持 not_accepted；预测效果保持 not_confirmed。');
+      setText('c6F3RunnerStatus', '离线 Qlib runner 执行证据不可用或格式无效。');
+      setText('c6F3RunnerHash', '—');
+      setText('c6F3EvidenceHash', '—');
+    });
+})();
+</script>
+<script src="/static/lumo_c6_quote_snapshot.js?v={{ asset_v('lumo_c6_quote_snapshot.js') }}" defer></script>
+<script src="/static/lumo_c6_daily_forecast.js?v={{ asset_v('lumo_c6_daily_forecast.js') }}" defer></script>
+</body>
+</html>

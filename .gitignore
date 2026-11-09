@@ -1,18 +1,141 @@
-# Build and Release Folders
-bin-debug/
-bin-release/
-[Oo]bj/
-[Bb]in/
+# CodeGraph local tool cache (db/config per machine)
+.codegraph/
 
-# Other files and folders
-.settings/
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+cache/
+downloads/
+results/
+integrated_results/
+webui/prediction_results/
+models/
+packaging/builds/
+packaging/backend/
+data/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+AGENTS.md
+# Jupyter Notebook
+.ipynb_checkpoints
 
-# Executables
-*.swf
-*.air
-*.ipa
+# PyCharm
+.idea/
+.omc/
+
+# Superpowers brainstorm / visual-companion artifacts
+.superpowers/
+
+# VS Code
+.vscode/
+
+.trae/
+.cache/
+runtime/
+results/
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Linux
+*~
+
+# Data files (large files)
+*.feather
+*.csv
+*.parquet
+*.h5
+*.hdf5
+
+# Model files (large files)
+*.pth
+*.pt
+*.ckpt
+*.bin
+
+# Logs
+*.log
+logs/
+
+# Environment
+.env
+.venv
+.venv-intraday/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Node / Tauri
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+
+# Temporary files
+*.tmp
+*.temp
+temp/
+tmp/
+
+# AI / 编辑器本地状态（每台机器不同，不入库）
+.codex/
+.cursor/
+.claude/
+.workbuddy/
+.workbuddy-ai/
+
+# 可重新获取的下载物与数据样例
+resources/get-pip.py
+examples/data/
+
+# Never publish machine-local runtime state, credentials, or datasets
+.env.*
+!.env.example
+runtime/
+license_admin/keys/private.pem
+*.key
+*.pfx
+*.p12
+*.db
+*.sqlite*
+*.duckdb
+*.parquet
+*.feather
+*.h5
+*.hdf5
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+*.safetensors
+*.pkl
+*.pickle
+*.joblib
 *.apk
-
-# Project files, i.e. `.project`, `.actionScriptProperties` and `.flexProperties`
-# should NOT be excluded as they contain compiler settings and other important
-# information for Eclipse / Flash Builder.
+_t/
+wechat_ai_services_qr.jpg
+wechat_appreciation_qr.jpg

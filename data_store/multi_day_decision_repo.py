@@ -1,0 +1,200 @@
+"""Immutable point-in-time multi-day decision snapshots and outcomes."""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert common dataframe/numpy values to deterministic JSON values."""
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if hasattr(value, "item"):
+        try:
+            return _json_safe(value.item())
+        except (ValueError, TypeError):
+            pass
+    if hasattr(value, "isoformat"):
+        try:
+            return value.isoformat()
+        except (ValueError, TypeError):
+            pass
+    return str(value)
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(_json_safe(value), ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False)
+
+
+def payload_hash(value: Any) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _parse_time(value: str) -> datetime:
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("timestamp must include timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def save_decision_snapshot(conn: sqlite3.Connection, *, trade_date: str,
+                           decision_cutoff_at: str, pool_type: str,
+                           source_run_id: str | None, universe_version: str | None,
+                           framework_version: str | None, ruleset_version: str | None,
+                           config_hash: str | None, source_metadata: dict,
+                           members: list[dict], lineage_status: str = "partial",
+                           snapshot_id: str | None = None) -> str:
+    """Insert one immutable decision pool. Existing snapshot IDs are rejected."""
+    if pool_type not in {"research_observation", "formal_recommendation"}:
+        raise ValueError("unsupported pool_type")
+    if lineage_status not in {"complete", "partial", "legacy_unknown"}:
+        raise ValueError("unsupported lineage_status")
+    if not trade_date:
+        raise ValueError("trade_date is required")
+    _parse_time(decision_cutoff_at)
+    snapshot_id = snapshot_id or uuid.uuid4().hex
+    clean_members = []
+    seen_codes = set()
+    for rank, item in enumerate(members, 1):
+        code = str(item.get("code") or "").strip()
+        if not code or code in seen_codes:
+            continue
+        seen_codes.add(code)
+        clean_members.append((rank, code, item))
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        """INSERT INTO multi_day_decision_snapshot
+           (snapshot_id, trade_date, decision_cutoff_at, created_at, pool_type,
+            source_run_id, universe_version, framework_version, ruleset_version,
+            config_hash, source_metadata_json, member_count, lineage_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (snapshot_id, trade_date, decision_cutoff_at, now, pool_type, source_run_id,
+         universe_version, framework_version, ruleset_version, config_hash,
+         canonical_json(source_metadata), len(clean_members), lineage_status),
+    )
+    conn.executemany(
+        """INSERT INTO multi_day_decision_member
+           (snapshot_id, code, item_rank, original_filter_passed,
+            candidate_sources_json, input_snapshot_json, assessment_json,
+            qualification_json, label_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+        [(snapshot_id, code, rank, int(bool(item.get("original_filter_passed"))),
+          canonical_json(item.get("candidate_sources") or []),
+          canonical_json(item.get("input_snapshot") or {}),
+          canonical_json(item.get("assessment") or {}),
+          canonical_json(item.get("qualification") or {}))
+         for rank, code, item in clean_members],
+    )
+    return snapshot_id
+
+
+def record_outcome(conn: sqlite3.Connection, *, snapshot_id: str, code: str,
+                   label_status: str, source_id: str, received_at: str,
+                   observed_at: str | None = None, forward_return_pct: float | None = None,
+                   max_drawdown_pct: float | None = None,
+                   benchmark_return_pct: float | None = None,
+                   outcome_horizon: str, outcome_definition: str,
+                   revision_payload: dict | None = None) -> str:
+    """Append an outcome revision; do not alter the frozen decision inputs."""
+    if label_status not in {"matured", "missing", "invalid"}:
+        raise ValueError("label_status must be matured, missing, or invalid")
+    if not source_id or not outcome_horizon or not outcome_definition:
+        raise ValueError("source, horizon, and definition are required")
+    received = _parse_time(received_at)
+    row = conn.execute(
+        """SELECT s.decision_cutoff_at, m.code FROM multi_day_decision_snapshot s
+           JOIN multi_day_decision_member m ON m.snapshot_id=s.snapshot_id
+           WHERE s.snapshot_id=? AND m.code=?""", (snapshot_id, str(code).strip())
+    ).fetchone()
+    if not row:
+        raise KeyError(f"unknown snapshot member: {snapshot_id}/{code}")
+    if observed_at:
+        observed = _parse_time(observed_at)
+        if observed <= _parse_time(row[0]):
+            raise ValueError("outcome must be observed after the frozen decision cutoff")
+        if received < observed:
+            raise ValueError("received_at cannot precede observed_at")
+    if label_status == "matured" and forward_return_pct is None:
+        raise ValueError("matured outcome requires forward_return_pct")
+    revision = dict(revision_payload or {})
+    revision.update({"horizon": outcome_horizon, "definition": outcome_definition,
+                     "forward_return_pct": forward_return_pct,
+                     "max_drawdown_pct": max_drawdown_pct,
+                     "benchmark_return_pct": benchmark_return_pct,
+                     "label_status": label_status})
+    digest = payload_hash(revision)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.execute(
+        """INSERT INTO multi_day_decision_outcome_revision
+           (snapshot_id, code, observed_at, received_at, source_id, payload_hash,
+            label_status, forward_return_pct, max_drawdown_pct, benchmark_return_pct,
+            outcome_horizon, outcome_definition, recorded_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (snapshot_id, str(code).strip(), observed_at, received_at, source_id, digest,
+         label_status, forward_return_pct, max_drawdown_pct, benchmark_return_pct,
+         outcome_horizon, outcome_definition, now),
+    )
+    conn.execute(
+        """UPDATE multi_day_decision_member SET label_status=?, forward_return_pct=?,
+           max_drawdown_pct=?, outcome_at=?, outcome_received_at=?, outcome_source_id=?,
+           outcome_payload_hash=? WHERE snapshot_id=? AND code=?""",
+        (label_status, forward_return_pct, max_drawdown_pct, observed_at, received_at,
+         source_id, digest, snapshot_id, str(code).strip()),
+    )
+    return digest
+
+
+def paired_pool_summary(conn: sqlite3.Connection, snapshot_id: str, *,
+                        outcome_horizon: str, outcome_definition: str) -> dict:
+    """Compare original filter-pass members with the same frozen pool baseline.
+
+    Horizon and target definition are mandatory so different labels cannot leak into
+    one denominator. The latest revision for each member within that exact contract
+    is used.
+    """
+    rows = conn.execute(
+        """SELECT m.original_filter_passed, o.label_status, o.forward_return_pct,
+                  o.max_drawdown_pct, o.payload_hash
+           FROM multi_day_decision_member m
+           LEFT JOIN multi_day_decision_outcome_revision o
+             ON o.snapshot_id=m.snapshot_id AND o.code=m.code
+            AND o.outcome_horizon=? AND o.outcome_definition=?
+            AND o.recorded_at=(SELECT MAX(o2.recorded_at)
+                FROM multi_day_decision_outcome_revision o2
+                WHERE o2.snapshot_id=m.snapshot_id AND o2.code=m.code
+                  AND o2.outcome_horizon=? AND o2.outcome_definition=?)
+           WHERE m.snapshot_id=? ORDER BY m.item_rank""",
+        (outcome_horizon, outcome_definition, outcome_horizon,
+         outcome_definition, snapshot_id),
+    ).fetchall()
+    mature = [row for row in rows if row[1] == "matured" and row[2] is not None]
+    selected = [row for row in mature if row[0] == 1]
+    def mean(rows_, index):
+        values = [float(row[index]) for row in rows_ if row[index] is not None]
+        return sum(values) / len(values) if values else None
+    return {
+        "snapshot_id": snapshot_id,
+        "outcome_horizon": outcome_horizon,
+        "outcome_definition": outcome_definition,
+        "pool_n": len(rows),
+        "mature_n": len(mature),
+        "pending_or_unusable_n": len(rows) - len(mature),
+        "filter_pass_mature_n": len(selected),
+        "filter_pass_mean_forward_return_pct": mean(selected, 2),
+        "same_pool_mean_forward_return_pct": mean(mature, 2),
+        "filter_pass_mean_max_drawdown_pct": mean(selected, 3),
+        "same_pool_mean_max_drawdown_pct": mean(mature, 3),
+        "comparison_status": "descriptive_only" if mature else "not_evaluable",
+    }
