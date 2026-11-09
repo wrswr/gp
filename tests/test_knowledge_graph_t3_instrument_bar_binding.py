@@ -89,7 +89,7 @@ def test_t3_instrument_date_validity_is_independent_of_knowledge_clock_precision
 
 
 def test_t3_instrument_master_permission_can_be_reviewed_and_resolved_asof(tmp_path):
-    store = KnowledgeGraphStore(tmp_path)
+    store = KnowledgeGraphStore(tmp_path, allowed_root=tmp_path.parent)
     service = KnowledgeGraphResearchService(store)
     now = datetime.now(timezone.utc)
     published_at = (now - timedelta(days=1)).isoformat()

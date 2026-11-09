@@ -1,0 +1,4 @@
+# Optional, isolated PDF text-layer parser. Do not add this to the production
+# dependency set; scanned PDFs remain unavailable because OCR is not included.
+# Artifact and hash were verified by the R0 CPU environment-preparation report.
+pypdf==7.0.0 --hash=sha256:112a2c7cbabefd8dfe498f7a13977e575e762d58cdb0d832acb8886922602c6f

@@ -38,7 +38,7 @@ class _EmptyStore:
 
 def _pit_mapping_fixture(root, *, membership_first_seen_at: str | None = None, extra_industry: bool = False):
     root.mkdir(parents=True, exist_ok=True)
-    store = KnowledgeGraphStore(root)
+    store = KnowledgeGraphStore(root, allowed_root=root.parent)
     service = KnowledgeGraphResearchService(store)
     observed_at = datetime.now(timezone.utc)
     anchor = observed_at + timedelta(days=2)

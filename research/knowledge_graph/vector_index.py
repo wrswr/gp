@@ -77,7 +77,7 @@ class FastEmbedLocalProvider:
     MODEL_LICENSE = "MIT (upstream model page)"
     MODEL_DIMENSION = 512
     MODEL_RELATIVE_DIRECTORY = Path(
-        "lab_tmp/knowledge_graph_r0_prep_20261108/model-cache/fastembed/"
+        "models/fastembed/"
         "BAAI-bge-small-zh-v1.5-46fbe35"
     )
     MODEL_FILES = {
@@ -171,7 +171,7 @@ class FastEmbedLocalProvider:
     def __init__(self, *, threads: int = 1):
         if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1 or threads > 8:
             raise VectorIndexError("embedding_thread_count_out_of_range")
-        self.working_root = Path(__file__).resolve().parents[2]
+        self.working_root = Path(os.environ.get("LUMO_RESEARCH_ASSET_ROOT", str(Path(__file__).resolve().parents[2] / "runtime")))
         self.model_path, self.model_sha256 = self._validate_prepared_model(self.working_root)
         self.model_version = f"fastembed:{self.MODEL_NAME}@{self.MODEL_REVISION}"
         self.dimension = self.MODEL_DIMENSION

@@ -29,3 +29,9 @@ examples/data
 packaging/builds
 packaging/backend
 src-tauri/target
+
+.env
+.env.*
+!.env.example
+finetune/license_system/keys/
+license_admin/keys/

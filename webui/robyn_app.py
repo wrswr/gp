@@ -627,6 +627,7 @@ def _desktop_response(page: str = "features") -> Response:
         return _text_response("Not Found", status_code=404)
     return _render_template(
         "desktop.html",
+        research_dashboard_url=os.environ.get("LUMO_RESEARCH_PUBLIC_URL", "http://127.0.0.1:7071/api/research/knowledge/"),
         pages=webui_core.DESKTOP_PAGES,
         active_page=page,
         page_title=webui_core.DESKTOP_PAGES[page]["title"],

@@ -1,7 +1,8 @@
-"""Explicitly mounted, research-only Flask app for the isolated lab copy.
+"""Research-only Flask app, separate from the formal prediction/trading app.
 
 This module is never imported by the formal application. The host must inject
-its own authentication predicate; the research app refuses anonymous mounting.
+its own authentication predicate. The configured research store remains under
+its own data root and is never the formal user's primary result database.
 """
 from __future__ import annotations
 
@@ -14,7 +15,10 @@ from .store import KnowledgeGraphStore
 from .vector_index import FastEmbedLocalProvider, PersistentVectorIndex
 
 
-def create_isolated_lab_app(*, authorize_request: Callable[[], bool], enable_local_semantic_index: bool = False):
+def create_isolated_lab_app(
+    *, authorize_request: Callable[[], bool], enable_local_semantic_index: bool = False,
+    research_root: str | Path | None = None, allowed_root: str | Path | None = None,
+):
     """Build an opt-in app; semantic indexing is explicit and always offline.
 
     Leaving ``enable_local_semantic_index`` false keeps the service usable when
@@ -29,7 +33,9 @@ def create_isolated_lab_app(*, authorize_request: Callable[[], bool], enable_loc
     except ImportError as exc:
         raise RuntimeError("Flask_required_to_mount_isolated_research_app") from exc
 
-    store = KnowledgeGraphStore(Path(__file__).resolve().parents[2] / "lab_tmp" / "knowledge_graph")
+    store_root = research_root or (Path(__file__).resolve().parents[2] / "lab_tmp" / "knowledge_graph")
+    store = (KnowledgeGraphStore(store_root) if allowed_root is None
+             else KnowledgeGraphStore(store_root, allowed_root=allowed_root))
     evidence_index = None
     if enable_local_semantic_index:
         provider = FastEmbedLocalProvider()

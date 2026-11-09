@@ -1,7 +1,8 @@
-"""Append-only storage for isolated knowledge-graph research records.
+"""Append-only storage for knowledge-graph research records.
 
 Structured facts live here; vector indexes are separate derived artifacts. A
-caller must explicitly point this store into an isolated lab_tmp namespace.
+caller must keep this store under its configured research-data root. Without an
+explicit root, the default remains the historical lab_tmp namespace used by tests.
 """
 from __future__ import annotations
 from collections import Counter
@@ -41,16 +42,26 @@ _IMMUTABLE_RECORD_TYPES = {"factor_weight_snapshot", "trial_spec", "universe_ros
 class KnowledgeGraphStore:
     """Research-only immutable record store; it never selects the app database."""
 
-    def __init__(self, research_root: str | Path):
+    def __init__(self, research_root: str | Path, *, allowed_root: str | Path | None = None):
         raw = Path(research_root).expanduser().absolute()
         self._reject_symlink_components(raw)
         root = raw.resolve(strict=False)
-        isolated_root = Path(__file__).resolve().parents[2]
-        expected_root = (isolated_root / "lab_tmp" / "knowledge_graph").resolve(strict=False)
+        if allowed_root is None:
+            project_root = Path(__file__).resolve().parents[2]
+            expected_root = (project_root / "lab_tmp" / "knowledge_graph").resolve(strict=False)
+        else:
+            allowed = Path(allowed_root).expanduser().absolute()
+            self._reject_symlink_components(allowed)
+            expected_root = allowed.resolve(strict=False)
+            if expected_root == Path(expected_root.anchor) or expected_root == Path(__file__).resolve().parents[2]:
+                raise StorageBoundaryError("research_allowed_root_is_too_broad")
         try:
             self._comparison_path(root).relative_to(self._comparison_path(expected_root))
         except ValueError as exc:
-            raise StorageBoundaryError("research_root_must_be_within_isolated_working_lab_tmp_knowledge_graph") from exc
+            raise StorageBoundaryError(
+                "research_root_must_be_within_isolated_working_lab_tmp_knowledge_graph"
+                if allowed_root is None else "research_root_must_be_within_configured_research_data_root"
+            ) from exc
         self.root = root
         self.database = self.root / "research.sqlite3"
 

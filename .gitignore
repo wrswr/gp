@@ -139,3 +139,7 @@ license_admin/keys/private.pem
 _t/
 wechat_ai_services_qr.jpg
 wechat_appreciation_qr.jpg
+# Local environments, evidence and private signing material
+.venv-*/
+lab_tmp/
+finetune/license_system/keys/

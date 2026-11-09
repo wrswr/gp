@@ -1,0 +1,11 @@
+# Optional dependency used only to verify independently reviewed Ed25519
+# inference attestations. Core schemas, extraction and mockable workflows use
+# the Python standard library.
+cryptography>=42.0
+
+# Optional CPU-only Chinese semantic retrieval. The runtime adapter loads only
+# the hash-pinned model in the isolated R0 preparation directory with
+# local_files_only=True; it never downloads a model. For repeatable setup, use
+# the separate R0 hash-locked environment artifact rather than resolving this
+# range in an uncontrolled/global Python environment.
+fastembed==0.9.1

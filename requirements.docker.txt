@@ -22,3 +22,9 @@ flask>=3.0.0
 flask-cors>=4.0.0
 playwright>=1.49.0
 pyyaml>=6.0
+
+# Knowledge graph service, PDF extraction and offline semantic retrieval
+cryptography>=42.0
+fastembed==0.9.1
+pypdf==7.0.0
+waitress>=3.0,<4
