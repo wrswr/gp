@@ -6,9 +6,9 @@
 
 在服务器一个 lumo 目录中保留完整仓库、私有 .env 和 runtime/。Dockerfile、compose.yaml、requirements.docker.txt、research/、analysis/、data_store/、webui/ 都属于构建上下文，不能只拷贝 research 子目录。runtime 包含用户数据库、行情档案、模型、研究快照和结果，Git 不上传这些数据，搬迁机器时需单独同步到同一主目录内。
 
-复制 .env.example 为 .env，设置至少32字符随机 LUMO_RESEARCH_TOKEN。执行 docker compose up --build -d。默认启动主站7070和知识网服务7071，两个端口默认只绑定服务器127.0.0.1。知识网使用 Waitress，数据库落在 runtime/research/knowledge_graph/，不依赖旧隔离目录。浏览器登录知识网的用户名为 research，密码为上述 token；API也支持 Bearer token。
+复制 .env.example 为 .env，设置至少32字符随机 LUMO_RESEARCH_TOKEN。执行 docker compose up --build -d。知识网与主站共同运行于主项目Robyn进程，共用7070端口；访问主站侧栏“知识网研判”，由 /api/research/knowledge 进入。整个API在进程内调用实际知识网服务，不需要另开隔离服务、额外端口或反向代理路径。数据库落在 runtime/research/knowledge_graph/。浏览器用户名为 research，密码为上述token；API也支持Bearer token。这是项目内部访问凭证，与数据供应商账号、授权状态无关。
 
-远程浏览器访问时，设置 LUMO_RESEARCH_PUBLIC_URL 为服务器实际HTTPS地址，并由现有HTTPS反向代理把 /api/research/knowledge/ 转发到127.0.0.1:7071，路径与Authorization请求头保持原样。主页面侧栏的“知识网研判”使用该地址。不能在远程客户端使用默认localhost链接。
+服务器仍按主站现有HTTPS部署方式接入。配置中的127.0.0.1绑定是服务端监听地址，浏览器链接使用主站相对路径。
 
 ## 离线模型
 

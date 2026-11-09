@@ -9,7 +9,9 @@ services:
     ports:
       - "${LUMO_BIND_ADDRESS:-127.0.0.1}:7070:7070"
     environment:
-      LUMO_RESEARCH_PUBLIC_URL: ${LUMO_RESEARCH_PUBLIC_URL:-http://127.0.0.1:7071/api/research/knowledge/}
+      LUMO_RESEARCH_TOKEN: ${LUMO_RESEARCH_TOKEN:?Set LUMO_RESEARCH_TOKEN in .env}
+      LUMO_RESEARCH_ASSET_ROOT: /data/user
+      LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX: ${LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX:-0}
       KRONOS_HOST: 0.0.0.0
       KRONOS_PORT: 7070
       KRONOS_DISABLE_TORCH: "1"
@@ -35,39 +37,6 @@ services:
       interval: 30s
       timeout: 5s
       start_period: 90s
-      retries: 3
-
-  knowledge-research:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: lumo-trade:local
-    container_name: lumo-trade-knowledge-research
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:${LUMO_RESEARCH_BIND_PORT:-7071}:7071"
-    environment:
-      LUMO_RESEARCH_TOKEN: ${LUMO_RESEARCH_TOKEN:?Set LUMO_RESEARCH_TOKEN in the untracked .env file}
-      LUMO_RESEARCH_HOST: 0.0.0.0
-      LUMO_RESEARCH_PORT: "7071"
-      LUMO_KG_RESEARCH_ROOT: /data/user/research/knowledge_graph
-      LUMO_KG_RESEARCH_ALLOWED_ROOT: /data/user/research
-      LUMO_RESEARCH_ASSET_ROOT: /data/user
-      LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX: ${LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX:-0}
-      TZ: Asia/Shanghai
-    volumes:
-      - ./runtime:/data/user
-    command: ["python", "-m", "research.knowledge_graph.run_lab_server"]
-    init: true
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - "import os,urllib.request; u='http://127.0.0.1:7071/api/research/knowledge/status'; h={'Authorization':'Bearer '+os.environ['LUMO_RESEARCH_TOKEN']}; urllib.request.urlopen(urllib.request.Request(u,headers=h),timeout=3)"
-      interval: 30s
-      timeout: 5s
-      start_period: 15s
       retries: 3
 
   natapp:

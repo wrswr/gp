@@ -621,13 +621,48 @@ def c6_candidate_snapshot_get(request: Request) -> Response:
     return _json_response({"success": True, "snapshot": result})
 
 
+def _knowledge_graph_dispatch(request: Request, method: str) -> Response:
+    from webui.services.knowledge_graph_application_service import dispatch
+    path, _ = _split_path_query(_raw_request_path(request))
+    if path == "/api/research/knowledge":
+        path += "/"
+    body = _request_body(request) or b""
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    headers = {}
+    for name in ("authorization", "content-type"):
+        value = request.headers.get(name)
+        if value:
+            headers[name] = value
+    try:
+        status, response_headers, payload = dispatch(
+            root=webui_core.USER_ROOT, token=os.environ.get("LUMO_RESEARCH_TOKEN", ""),
+            semantic=os.environ.get("LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX", "0") == "1",
+            method=method, path=path, query=_request_query_pairs(request), headers=headers, body=body,
+        )
+    except Exception:
+        return _json_response({"error": "knowledge_graph_service_unavailable"}, status_code=503)
+    return Response(status_code=status, headers=Headers(response_headers), description=payload)
+
+
+@_native_get("/api/research/knowledge")
+@_native_get("/api/research/knowledge/*path")
+def knowledge_graph_get(request: Request, path=None) -> Response:
+    return _knowledge_graph_dispatch(request, "GET")
+
+
+@_native_post("/api/research/knowledge/*path")
+def knowledge_graph_post(request: Request, path=None) -> Response:
+    return _knowledge_graph_dispatch(request, "POST")
+
+
 def _desktop_response(page: str = "features") -> Response:
     page = webui_core.resolve_desktop_page(page)
     if page not in webui_core.DESKTOP_PAGES:
         return _text_response("Not Found", status_code=404)
     return _render_template(
         "desktop.html",
-        research_dashboard_url=os.environ.get("LUMO_RESEARCH_PUBLIC_URL", "http://127.0.0.1:7071/api/research/knowledge/"),
+        research_dashboard_url="/api/research/knowledge",
         pages=webui_core.DESKTOP_PAGES,
         active_page=page,
         page_title=webui_core.DESKTOP_PAGES[page]["title"],
