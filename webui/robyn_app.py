@@ -879,6 +879,37 @@ def get_stock_kline(request: Request, stock_code=None) -> Response:
     return _json_response({"success": True, "data": payload})
 
 
+@_native_post("/api/daily-forecast")
+def daily_forecast_create(request: Request) -> Response:
+    from webui.services.review_orchestration_service import ReviewRequestError
+    if len(_request_body(request) or b"") > 65536:
+        return _json_response({"success": False, "error": "request_too_large"}, status_code=413)
+    try:
+        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+            result = webui_core.run_daily_forecast_review(_request_json(request))
+    except C6AuthenticationError as exc:
+        return _c6_auth_error(exc)
+    except ReviewRequestError as exc:
+        return _json_response({"success": False, "error": {"code": exc.code}}, status_code=400)
+    return _json_response({"success": result.get("success") is True, "data": result},
+                          status_code=200 if result.get("success") is True else 409)
+
+
+@_native_get("/api/daily-forecast/:forecast_id")
+def daily_forecast_get(request: Request, forecast_id=None) -> Response:
+    from webui.services.review_orchestration_service import ReviewRequestError
+    try:
+        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+            result = webui_core.get_daily_forecast(_path_param(request, "forecast_id", forecast_id))
+    except C6AuthenticationError as exc:
+        return _c6_auth_error(exc)
+    except ReviewRequestError as exc:
+        return _json_response({"success": False, "error": {"code": exc.code}}, status_code=400)
+    except FileNotFoundError:
+        return _json_response({"success": False, "error": "forecast_not_found"}, status_code=404)
+    return _json_response({"success": True, "data": result})
+
+
 @_native_post("/api/daily-forecast/preview")
 def daily_forecast_preview(request: Request) -> Response:
     """Build an unconfirmed P3 baseline preview from the already loaded chart bars.

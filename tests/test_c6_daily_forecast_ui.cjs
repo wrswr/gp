@@ -183,6 +183,15 @@ async function run() {
   await nodes.c6DailyAuthLogin.listeners.click();
   assert.equal(nodes.c6DailyAuthPassword.value, "", "password cleared after login");
   assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "formal run also requires server model readiness");
+  nodes.c6DailyForecastModel.value = "B1";
+  nodes.c6DailyForecastModel.listeners.change();
+  assert.equal(nodes.c6DailyForecastFormalRun.disabled, false, "B1 must not require Kronos weights");
+  nodes.c6DailyForecastModel.value = "B0";
+  nodes.c6DailyForecastModel.listeners.change();
+  assert.equal(nodes.c6DailyForecastFormalRun.disabled, false, "B0 must not require Kronos weights");
+  nodes.c6DailyForecastModel.value = "KRONOS";
+  nodes.c6DailyForecastModel.listeners.change();
+  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "Kronos still requires its loaded server model");
   assert.equal(nodes.c6DailyForecastEvaluate.disabled, false);
   await nodes.c6DailyForecastLoadModel.listeners.click();
   const modelLoad = sent.find((entry) => entry.url === "/api/c6/model/load");

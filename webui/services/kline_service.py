@@ -222,7 +222,7 @@ class StockKlineService:
         return records, ''
 
     def _fetch_sina_kline_cached(
-        self, stock_code: str, period: str, limit: int
+        self, stock_code: str, period: str, limit: int, *, force_refresh: bool = False
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Read a durable provider cache and incrementally refresh its tail.
 
@@ -253,7 +253,7 @@ class StockKlineService:
                 cached, fetched_at = None, None
             cached_records = [dict(row) for row in (cached or {}).get("records", [])]
             age = max(0.0, now - fetched_at) if fetched_at else None
-            if cached_records and age is not None and age < self.SINA_CACHE_TTL:
+            if not force_refresh and cached_records and age is not None and age < self.SINA_CACHE_TTL:
                 return cached_records[-limit:], {
                     "cache_status": "hit",
                     "cache_age_seconds": int(age),
@@ -377,7 +377,7 @@ class StockKlineService:
         return records
 
     def _fetch_efinance_kline_cached(
-        self, stock_code: str, period: str, limit: int,
+        self, stock_code: str, period: str, limit: int, *, force_refresh: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Persist efinance fallback separately so a later outage can reuse it.
 
@@ -394,7 +394,7 @@ class StockKlineService:
             cached, fetched_at = None, None
         cached_records = [dict(row) for row in (cached or {}).get("records", [])]
         age = max(0.0, time.time() - fetched_at) if fetched_at else None
-        if cached_records and age is not None and age < self.EFINANCE_CACHE_TTL:
+        if not force_refresh and cached_records and age is not None and age < self.EFINANCE_CACHE_TTL:
             return cached_records[-limit:], {
                 "cache_status": "hit", "cache_age_seconds": int(age),
                 "cache_source": "efinance", "data_received_at": self._received_at(fetched_at),
@@ -523,6 +523,7 @@ class StockKlineService:
         stock_code: str,
         period: str = 'daily',
         limit: int | str = 120,
+        *, force_refresh: bool = False, purpose: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         codes = normalize_stock_codes([stock_code])
         if not codes:
@@ -536,7 +537,8 @@ class StockKlineService:
         sina_error: str | None = None
         try:
             sina_records, sina_cache_meta = self._fetch_sina_kline_cached(
-                code, normalized_period, normalized_limit
+                code, normalized_period, normalized_limit,
+                **({"force_refresh": True} if force_refresh else {})
             )
         except Exception as exc:
             sina_error = str(exc)
@@ -566,7 +568,8 @@ class StockKlineService:
         efinance_cache_meta: dict[str, Any] = {}
         try:
             efinance_records, efinance_cache_meta = self._fetch_efinance_kline_cached(
-                code, normalized_period, normalized_limit
+                code, normalized_period, normalized_limit,
+                **({"force_refresh": True} if force_refresh else {})
             )
         except Exception as exc:  # noqa: BLE001 — a backup source must never break the route
             print(f"efinance K-line fallback failed for {code}: {exc}")

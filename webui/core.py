@@ -6291,3 +6291,81 @@ class _AccountPath:
 RESULTS_DIR = _AccountPath("results")
 REPORT_DIRS = {"results": _AccountPath("results"), "reports": _AccountPath("reports"),
                "integrated_results": _AccountPath("integrated_results")}
+
+
+def build_review_orchestration_service(
+    *, kline_fetcher=None, daily_forecast_service=None, repository=None,
+    clock=None, calendar_supplier=None, factor_calculator=None,
+):
+    """Build P4a dependencies in the active request/account context."""
+    from analysis.daily_forecast_service import DailyForecastService
+    from data_store.daily_forecast_repo import DailyForecastRepository
+    from webui.services.paths import results_dir as scoped_results_dir
+    from webui.services.review_orchestration_service import ReviewOrchestrationService
+    from zoneinfo import ZoneInfo
+
+    def application_kline_fetcher(code, *, period, limit, force_refresh=False, purpose=None):
+        from copy import deepcopy
+        payload, error = STOCK_KLINE_SERVICE.get_payload(
+            code, period=period, limit=limit, force_refresh=force_refresh, purpose=purpose)
+        if isinstance(payload, dict):
+            payload = deepcopy(payload)
+            payload["purpose"] = purpose
+            if (payload.get("quote") or {}).get("applied") is True:
+                original = payload.get("provider_last_bar")
+                if isinstance(original, dict) and payload.get("records"):
+                    payload["records"][-1] = original
+                else:
+                    payload["provisional"] = True
+        return payload, error
+
+    kwargs = {}
+    if factor_calculator is not None:
+        kwargs["factor_calculator"] = factor_calculator
+    return ReviewOrchestrationService(
+        kline_fetcher=kline_fetcher or application_kline_fetcher,
+        daily_forecast_service=daily_forecast_service or DailyForecastService(),
+        repository=repository or DailyForecastRepository(scoped_results_dir()),
+        clock=clock or (lambda: datetime.datetime.now(ZoneInfo("Asia/Shanghai"))),
+        calendar_supplier=calendar_supplier,
+        **kwargs,
+    )
+
+def run_daily_forecast(
+    request_payload, *, kline_fetcher=None, daily_forecast_service=None,
+    repository=None, clock=None, calendar_supplier=None, factor_calculator=None,
+):
+    """Run one explicitly scoped current or historical P4a review."""
+    service = build_review_orchestration_service(
+        kline_fetcher=kline_fetcher,
+        daily_forecast_service=daily_forecast_service,
+        repository=repository,
+        clock=clock,
+        calendar_supplier=calendar_supplier,
+        factor_calculator=factor_calculator,
+    )
+    return service.run_review(request_payload)
+
+def run_daily_forecast_review(request_payload, **dependencies):
+    """Named alias for the P4a review entry point."""
+    return run_daily_forecast(request_payload, **dependencies)
+
+def get_daily_forecast(
+    forecast_id, *, kline_fetcher=None, daily_forecast_service=None,
+    repository=None, clock=None, calendar_supplier=None, factor_calculator=None,
+):
+    """Read the committed P3 snapshot, labels, and events without recomputing."""
+    from analysis.daily_forecast_service import DailyForecastService
+    from data_store.daily_forecast_repo import DailyForecastRepository
+    from webui.services.paths import results_dir as scoped_results_dir
+    from webui.services.review_orchestration_service import ReviewOrchestrationService
+
+    # GET is a storage-only path; do not even resolve the account K-line service.
+    return ReviewOrchestrationService(
+        kline_fetcher=kline_fetcher or (lambda *_args, **_kwargs: (None, None)),
+        daily_forecast_service=daily_forecast_service or DailyForecastService(),
+        repository=repository or DailyForecastRepository(scoped_results_dir()),
+        clock=clock,
+        calendar_supplier=calendar_supplier,
+        factor_calculator=factor_calculator,
+    ).get_forecast(forecast_id)

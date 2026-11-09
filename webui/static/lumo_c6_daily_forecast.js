@@ -73,7 +73,7 @@
       window.lumoC6RenderQuoteSnapshot(window.__lumoC6KlineContext?.payload ?? null);
     }
     runButton.disabled = !usable;
-    if (formalButton) formalButton.disabled = !usable || !sessionToken || !serverModelReady;
+    if (formalButton) formalButton.disabled = !usable || !sessionToken || (modelSelect.value === "KRONOS" && !serverModelReady);
     if (loadModelButton) loadModelButton.disabled = !sessionToken;
     if (evaluationButton) evaluationButton.disabled = !sessionToken;
     results.replaceChildren();
@@ -298,6 +298,49 @@
     });
   }
 
+  const reviewButton = document.getElementById("c6DailyReviewRun");
+  if (reviewButton && authStatus) reviewButton.addEventListener("click", async () => {
+    const context = window.__lumoC6KlineContext;
+    const token = sessionToken;
+    if (!token || !context?.code) {
+      authStatus.textContent = "请先登录账户并加载股票行情。";
+      return;
+    }
+    const anchor = document.getElementById("c6DailyReviewAnchor")?.value || "";
+    const exchange = document.getElementById("c6DailyReviewExchange")?.value || "";
+    if (!exchange) { authStatus.textContent = "请明确选择证券交易所；证券身份仍由服务端证据校验。"; return; }
+    const sequence = ++requestSequence;
+    reviewButton.disabled = true;
+    authStatus.textContent = "正在从服务器读取行情、计算因子并保存研判证据…";
+    try {
+      const response = await fetch("/api/daily-forecast", {
+        method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ code: context.code, exchange, mode: anchor ? "historical" : "current",
+          ...(anchor ? { anchor_date: anchor } : {}),
+          request_id: `review-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+          model_id: "legacy-drift-b1-v1" }),
+      });
+      const payload = await response.json();
+      if (sequence !== requestSequence || token !== sessionToken) return;
+      const data = payload?.data;
+      if (!response.ok || !payload?.success) {
+        const reasons = data?.reason_codes || [payload?.error?.code || `HTTP ${response.status}`];
+        authStatus.textContent = `本次研判未形成可用归档：${reasons.join("；")}。`;
+        return;
+      }
+      authStatus.textContent = `${data.code} 研判已归档；${anchor ? "历史重建" : "当前研判"}，预测效果未确认。`;
+      results.replaceChildren();
+      for (const row of data.daily_forecast?.horizon_results || []) {
+        const item = document.createElement("li");
+        item.textContent = `第${row.horizon_sessions}个有效交易日：${row.availability === "available" && Number.isFinite(row.point_return) ? (row.point_return * 100).toFixed(2) + "%（B1基准情景）" : "证据不足"}`;
+        results.appendChild(item);
+      }
+    } catch (_) {
+      if (sequence === requestSequence) authStatus.textContent = "研判请求失败，请重试或查看任务记录。";
+    } finally { reviewButton.disabled = false; }
+  });
+
   const formalRunReasonLabels = {
     trusted_daily_evidence_resolver_not_configured: "服务器尚未安装管理员签名的数据源证据配置",
     trusted_daily_evidence_unavailable: "当前请求范围没有可用的可信日线证据",
@@ -313,7 +356,7 @@
     formalButton.addEventListener("click", async () => {
       const context = window.__lumoC6KlineContext;
       const token = sessionToken;
-      if (formalButton.disabled || !context?.payload || !token || !serverModelReady) return;
+      if (formalButton.disabled || !context?.payload || !token || (modelSelect.value === "KRONOS" && !serverModelReady)) return;
       const dates = context.payload.records.map((row) => String(row?.date || "").slice(0, 10))
         .filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day)).sort();
       if (dates.length < 21) {

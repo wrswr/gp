@@ -317,3 +317,15 @@ def test_get_payload_does_not_cache_failures():
     service.get_payload("600000")
 
     assert service.fetch_calls == 2
+
+
+def test_force_refresh_bypasses_warm_provider_cache(_isolate_provider_cache, monkeypatch):
+    service = StubKlineService()
+    rows = [{"date": "2026-10-23", "close": 10.5}]
+    calls = []
+    monkeypatch.setattr(service, "fetch_sina_kline", lambda *args: (calls.append(args) or (rows, "")))
+    service._fetch_sina_kline_cached("600000", "daily", 1)
+    service._fetch_sina_kline_cached("600000", "daily", 1)
+    assert len(calls) == 1
+    service._fetch_sina_kline_cached("600000", "daily", 1, force_refresh=True)
+    assert len(calls) == 2

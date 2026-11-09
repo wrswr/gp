@@ -2179,6 +2179,9 @@
                             <div class="c6-daily-forecast-actions">
                                 <button id="c6DailyForecastLoadModel" class="soft-button" type="button">加载 Kronos-mini</button>
                                 <button id="c6DailyForecastFormalRun" class="soft-button" type="button" disabled>正式预测并归档</button>
+                                <button id="c6DailyReviewRun" class="soft-button" type="button">B1 当前/历史研判归档</button>
+                                <label class="c6-daily-forecast-field">历史锚点（留空为当前）<input id="c6DailyReviewAnchor" type="date"></label>
+                                <label class="c6-daily-forecast-field">研判证券交易所<select id="c6DailyReviewExchange"><option value="">请选择</option><option value="SSE">上海</option><option value="SZSE">深圳</option><option value="BSE">北京</option></select></label>
                                 <button id="c6DailyForecastEvaluate" class="soft-button" type="button" disabled>只读评估本账户归档</button>
                             </div>
                             <p id="c6DailyAuthStatus" class="muted" role="status" aria-live="polite">正式预测需要登录和服务端核验的数据证据。</p>

@@ -117,3 +117,17 @@
 上一轮单独的knowledge-research Compose服务已撤销。知识网全部现有GET/POST API由主站Robyn原生路由转入同进程WSGI应用，使用主目录runtime持久化。侧栏链接为主站相对路径，无7071端口依赖。主应用集成测试实际通过主站路由验证401、状态API、HTML索引、POST输入拒绝及侧栏入口。此接入不代表原101项差异全部关闭，也不把未经验证的候选输出自动改为正式推荐。
 
 主进程接入回归：知识网套件及桌面入口回归合计438 passed / 0 failed / 0 skipped，36.52秒，执行进程退出码0；第三方AnyIO弃用告警1条。日志runtime/main-application-regression-20261109.log，SHA-256 235eaa7ea0282de49eaf5e56db2e15eceb7d98418f3675d73875b78654126371。Compose配置检查通过。容器镜像构建仍未完成：本机Docker Linux引擎管道不可用，不冒称镜像通过。
+
+## 当前/历史三日研判主站接入
+
+已把旧P4a的编排接到主站POST /api/daily-forecast及GET /api/daily-forecast/:forecast_id；请求先验证现有账户身份，再进入账户作用域的results/daily-forecast-v1存储。主页面提供B1当前/历史研判归档操作，历史重建与当前预测明确区分。缺行情、来源或身份时保持不可用，不回退旧结论。用户选择交易所仍属于调用者声明，不替代服务器身份与输入证据校验。
+
+当前研判请求通过主项目StockKlineService强制刷新两个提供商缓存；历史研判允许缓存并按锚点切片。实时价格叠加先恢复provider_last_bar，缺原始值时保留provisional阻断。
+
+修复主站B0/B1按钮错误依赖Kronos加载的条件；Kronos仍要求服务端模型就绪，三个模型继续经过原服务端可信数据准入。未改评分或预测算法。
+
+本轮后端整合回归118 passed / 0 failed / 0 skipped，12.39秒、退出码0；前端测试C6_DAILY_FORECAST_UI_OK scenarios=12，新增B0/B1无需Kronos权重断言。首次集成测试预期原始提供商错误而实际按设计脱敏为kline_fetch_failed，修正测试期待并验证原始异常不泄露。
+
+日志SHA-256：9751760c6d5bb3b3f3279016a277a52229d240bd63e57d188e5e0eef6ca2eca7。
+
+剩余差异仍须逐项审计；101是原始不同文件数量，不是101个未实现功能。旧版权利门的重新引入、旧接口对新接口的覆盖均不自动执行。独有运行档案未迁完前仍不删除旧目录。
