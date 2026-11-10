@@ -9,6 +9,10 @@
 调用链：`webui.robyn_app` → `knowledge_graph_application_service.dispatch()` →
 `create_research_http_app()` → `KnowledgeGraphStore(runtime/research/knowledge_graph)`。
 
+`GET /api/research/knowledge/status` 返回 `research_main_directory`、
+`source_code_scope=main_repository` 和 `data_persistence_scope=runtime_research_volume`；
+这只是部署/边界状态，不表示候选因子、方向效果或正式推荐已通过验收。
+
 ## 边界与迁移
 
 - 运行目录仍受 `allowed_root=runtime/research` 限制，拒绝越界路径和符号链接组件。

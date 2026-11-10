@@ -1,4 +1,4 @@
-"""Opt-in research-only Flask blueprint; it is not registered on the app."""
+"""Research-only Flask blueprint mounted by the main application when enabled."""
 from __future__ import annotations
 
 import base64
@@ -13,10 +13,11 @@ from .service import (
 
 
 def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_request: Callable[[], bool]):
-    """Return a separately mountable blueprint requiring host auth injection.
+    """Return the authenticated research surface for the main application.
 
-    Production route registration is intentionally absent. Callers must mount
-    this only on an isolated research app and provide that app's auth check.
+    The formal scoring/recommendation chain remains untouched. The host must
+    inject its own authorizer; runtime records are kept in the configured
+    research data volume rather than beside source files.
     """
     if not isinstance(service, KnowledgeGraphResearchService) or not callable(authorize_request):
         raise ValueError("isolated_service_and_host_authorizer_required")
@@ -53,7 +54,9 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
     @blueprint.get("/status")
     def status():
         return jsonify({
-            "status": "research_isolated",
+            "status": "research_main_directory",
+            "source_code_scope": "main_repository",
+            "data_persistence_scope": "runtime_research_volume",
             "formal_chain_touched": False,
             "records": {kind: service.store.count(kind) for kind in ("source_document", "instrument", "entity", "event", "relation", "conflict_group", "bar", "market_calendar", "factor_definition", "factor_observation", "factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "label_event", "evaluation_run")},
             "semantic_index": getattr(service.semantic_index, "version", "unavailable"),
