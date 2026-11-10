@@ -939,7 +939,10 @@ def ensure_data_range(request: Request) -> Response:
     from webui.services.data_ensure_jobs import DataEnsureRequestError, submit_data_ensure
 
     try:
-        result, status_code = submit_data_ensure(webui_core.JOB_SERVICE, _request_json(request))
+        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+            result, status_code = submit_data_ensure(webui_core.JOB_SERVICE, _request_json(request))
+    except C6AuthenticationError as exc:
+        return _c6_auth_error(exc)
     except DataEnsureRequestError as exc:
         return _json_response(
             {"success": False, "error": exc.message, "reason_code": exc.code},
@@ -960,7 +963,11 @@ def ensure_data_range(request: Request) -> Response:
 
 @_native_get("/api/data/jobs/:job_id")
 def get_data_ensure_job(request: Request, job_id=None) -> Response:
-    job = webui_core._get_job_snapshot(_path_param(request, "job_id", job_id))
+    try:
+        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+            job = webui_core._get_job_snapshot(_path_param(request, "job_id", job_id))
+    except C6AuthenticationError as exc:
+        return _c6_auth_error(exc)
     if not job or job.get("type") != "data_ensure":
         return _json_response(
             {"success": False, "error": "数据补齐任务不存在", "reason_code": "job_not_found"},

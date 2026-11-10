@@ -107,10 +107,10 @@ class BackgroundJobService:
         return self.store.append_log(job_id, entry)
 
     def get(self, job_id: str) -> dict[str, Any] | None:
-        return self.sanitize(self.store.get(job_id))
+        return self.sanitize(self.store.get(job_id, scope_id=self._scope_id()))
 
     def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
-        return self.sanitize(self.store.list_recent(limit=limit))
+        return self.sanitize(self.store.list_recent(limit=limit, scope_id=self._scope_id()))
 
     def snapshot(self, job_id: str | None = None, limit: int = 20) -> Any:
         if job_id:
@@ -120,7 +120,7 @@ class BackgroundJobService:
     def mark_interrupted_jobs(self, reason: str = '后台进程已重启，任务已中断') -> int:
         interrupted = 0
         finished_at = self._now()
-        for job in self.store.list_by_status(('queued', 'running'), limit=200):
+        for job in self.store.list_by_status(('queued', 'running'), limit=200, scope_id=None):
             logs = list(job.get('logs') or [])
             logs.append(f"{self._format_datetime()} {reason}")
             updated = self.update(

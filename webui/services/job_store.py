@@ -337,32 +337,61 @@ class JobStore:
                 logs = logs[-self.max_logs:]
             return self.update(job_id, logs=logs)
 
-    def get(self, job_id: str) -> dict[str, Any] | None:
+    def get(self, job_id: str, *, scope_id: str | None = None) -> dict[str, Any] | None:
+        where = "id = ?"
+        params: list[Any] = [job_id]
+        if scope_id is not None:
+            if scope_id == "anonymous":
+                where += " AND (scope_id = ? OR scope_id IS NULL)"
+                params.append(scope_id)
+            else:
+                where += " AND scope_id = ?"
+                params.append(scope_id)
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM webui_jobs WHERE id = ?",
-                (job_id,),
+                f"SELECT * FROM webui_jobs WHERE {where}",
+                params,
             ).fetchone()
         return self._row_to_job(row) if row else None
 
-    def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_recent(self, limit: int = 20, *, scope_id: str | None = None) -> list[dict[str, Any]]:
+        where = ""
+        params: list[Any] = []
+        if scope_id is not None:
+            if scope_id == "anonymous":
+                where = " WHERE (scope_id = ? OR scope_id IS NULL)"
+                params.append(scope_id)
+            else:
+                where = " WHERE scope_id = ?"
+                params.append(scope_id)
+        params.append(limit)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM webui_jobs ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                f"SELECT * FROM webui_jobs{where} ORDER BY created_at DESC LIMIT ?",
+                params,
             ).fetchall()
         return [self._row_to_job(row) for row in rows]
 
-    def list_by_status(self, statuses: list[str] | tuple[str, ...], limit: int = 100) -> list[dict[str, Any]]:
+    def list_by_status(self, statuses: list[str] | tuple[str, ...], limit: int = 100,
+                       *, scope_id: str | None = None) -> list[dict[str, Any]]:
         clean_statuses = [str(status) for status in statuses if status]
         if not clean_statuses:
             return []
         placeholders = ",".join("?" for _ in clean_statuses)
+        scope_sql = ""
+        scope_params: list[Any] = []
+        if scope_id is not None:
+            if scope_id == "anonymous":
+                scope_sql = " AND (scope_id = ? OR scope_id IS NULL)"
+                scope_params.append(scope_id)
+            else:
+                scope_sql = " AND scope_id = ?"
+                scope_params.append(scope_id)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 f"SELECT * FROM webui_jobs WHERE status IN ({placeholders}) "
-                "ORDER BY created_at DESC LIMIT ?",
-                [*clean_statuses, limit],
+                + scope_sql + " ORDER BY created_at DESC LIMIT ?",
+                [*clean_statuses, *scope_params, limit],
             ).fetchall()
         return [self._row_to_job(row) for row in rows]
 
