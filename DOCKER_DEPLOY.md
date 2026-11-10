@@ -12,12 +12,19 @@
 
 默认使用仓库的 lite 依赖集：行情、选股、资讯、分析和 Web 界面可用；容器内 Kronos/PyTorch 预测模型推理被关闭，避免安装庞大的 CUDA 运行库。模型依赖可在需要时另行扩展。
 
+主目录研究能力也随同 Robyn 服务部署：`/api/research/knowledge` 由主站进程挂载，源码来自
+`research/knowledge_graph/`，研究 SQLite/索引/快照只写 `runtime\research\knowledge_graph`，不写源码目录，
+也不替换正式评分、推荐、三日预测或量化交易链路。研究 API 必须配置至少 32 字符的
+`LUMO_RESEARCH_TOKEN`；Compose 会在缺失时拒绝启动。`LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX=0`
+时仍可使用结构化研究能力，只有明确设置为 `1` 才启用已经安装的本地语义索引，不会联网下载模型。
+
 ## 启动
 
 在 PowerShell 执行：
 
 ```powershell
 Set-Location E:\lumo-trade
+$env:LUMO_RESEARCH_TOKEN = Read-Host '输入至少32字符的研究API token'
 docker compose up -d --build
 docker compose ps
 docker compose logs -f lumo-trade
@@ -60,7 +67,14 @@ docker compose stop natapp
 
 ## 数据和配置
 
-所有可变数据挂载到 `E:\lumo-trade\runtime`，包括 SQLite 数据库、报告、模型缓存、TuShare Token 和 LLM 配置。不要把 Token 放进 Dockerfile、Compose 文件或 Git。
+所有可变数据挂载到 `E:\lumo-trade\runtime`，包括 SQLite 数据库、研究知识网快照/索引、报告、模型缓存、TuShare Token 和 LLM 配置。不要把 Token 放进 Dockerfile、Compose 文件或 Git。
+
+研究接口状态可用带同一 token 的 Basic Auth（用户名 `research`）或 Bearer Auth 访问，例如：
+
+```powershell
+$basic = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("research:$env:LUMO_RESEARCH_TOKEN"))
+Invoke-RestMethod -Uri http://localhost:7070/api/research/knowledge/status -Headers @{ Authorization = "Basic $basic" }
+```
 
 首次启动后，可在界面配置数据源；TuShare 等服务是否可用取决于账号权限和接口额度。即使 Web 服务启动成功，也不表示已获得实时行情权限。
 

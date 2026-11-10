@@ -405,3 +405,12 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 `integration_scope=main_directory`、`source_code_scope=main_repository`、
 `data_persistence_scope=runtime_research_volume` 三项状态合同检查；文件 SHA-256 为
 `45685F4D6BA9247B399CFBE8A4943600168FDA14EFAF044ABF89C24216F70EC3`，同组 `7 passed`。
+
+## 2026-11-10 Docker 部署边界补齐
+
+只读核对发现 Compose 可解析，但部署文档未说明主目录研究 API 的 token 和 runtime 研究卷。已在
+`DOCKER_DEPLOY.md` 补充 `/api/research/knowledge` 主站挂载、`LUMO_RESEARCH_TOKEN`（至少 32 字符）、
+`LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX` 默认关闭、研究数据卷位置及 Basic Auth 示例；没有改变编排或
+正式链路。验证：临时占位 token 下 `docker compose config --no-interpolate` 退出码 0，并确认研究变量与
+`E:\lumo-trade\runtime` 映射存在；`git diff --check` 通过。文件 SHA-256：
+`B7AECBAEB996F14F58EFC6FF0B3141C3BF707C60389624145F93C9D974A2FDDC`。
