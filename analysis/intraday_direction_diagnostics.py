@@ -64,6 +64,7 @@ def build_intraday_direction_diagnostics(
         actual_direction = "up" if actual > band else "down" if actual < -band else "neutral"
         if actual_direction == "neutral":
             neutral_actual += 1
+            continue
         directional += 1
         direction_hit = horizon_eval.get("direction_hit")
         if direction_hit is True:

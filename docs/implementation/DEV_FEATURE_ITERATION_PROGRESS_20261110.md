@@ -53,7 +53,7 @@
 - `webui/services/daily_forecast_evaluation_service.py`：
   `6DD91ABB015A40586124D7ED9DAAD5F94E3F83A7B90DB44DBE8561082FD634AA`
 - `analysis/intraday_direction_diagnostics.py`：
-  `748FF024BC98139C45EEE1FE47D7FD761D92CE9161E02692726B3A15D1272968`
+  `9CAD071EC1696C4AA4734EB37B3C1CCB70F8E8799FBBC433D4DACF3C65D70977`
 - `webui/services/intraday_forecast_journal.py`：
   `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
 
@@ -73,7 +73,7 @@
 新增 `analysis/intraday_direction_diagnostics.py`，并由 `review_day()` 输出
 `direction_diagnostics_by_horizon`。诊断按 5/15/30/60 分钟逐期限统计请求槽位、成熟槽位、方向覆盖、反向率、看涨转跌/看跌转涨及未知分母；缺失、未成熟、无方向和中性实际结果不补零。实现 SHA-256：
 
-- `analysis/intraday_direction_diagnostics.py`: `748FF024BC98139C45EEE1FE47D7FD761D92CE9161E02692726B3A15D1272968`
+- `analysis/intraday_direction_diagnostics.py`: `9CAD071EC1696C4AA4734EB37B3C1CCB70F8E8799FBBC433D4DACF3C65D70977`
 - `webui/services/intraday_forecast_journal.py`: `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
 
 仅完成 AST 与合成诊断分支核验，正式 5 分钟模型、阈值、评分和交易链路未改；统一回归及真实成熟标签仍待后续冻结验收。
