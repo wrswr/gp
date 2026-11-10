@@ -23,6 +23,7 @@
 | dev 状态可见性 | `/api/implementation-status` 增加 `dev_feature_iteration`，明确主目录已接入能力与未宣称门槛；不改量化 W7 原状态 | `1b9b201` | AST + 纯函数接口冒烟通过；真实页面渲染和 HTTP 回归待验 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
 | A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
+| D/H05 行业广度探针 | 冻结点时成员 + `next_3_valid_stock_bars_v1` → 目标股排除、有效/未知分母、可行范围和 `up_minus_down_breadth`；不进正式评分 | 工作区待提交 | AST + 合成 ready/unknown 分支通过；无历史点时成员或成熟样本时保持 `unknown` |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -43,7 +44,9 @@
 - `webui/robyn_app.py`：
   `9A7B803CC0B43A9829CADF045F5C8247632CD9A717DB06BAC9D831B935835938`
 - `webui/services/implementation_status.py`：
-  `95FE2225AC0032C277EA87CDA11741C756CE8865E188CADB70EBADBF052432A1`
+  `2FEEF92D51834111FE709466CF2CE0D69FA52EB15DE70EEA346A649509BFDF6A`
+- `analysis/industry_breadth_diagnostics.py`：
+  `1593BF311ED2846323E400221180101BA7DD33FE3BB08E608540E22250A24675`
 - `analysis/daily_direction_diagnostics.py`：
   `3711F872DFF95655E5392BF90387627241F1A65808CFCCD4EC2F54AB613A165E`
 - `webui/services/daily_forecast_evaluation_service.py`：
