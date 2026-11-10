@@ -133,3 +133,21 @@ def test_missing_common_manifest_hash_blocks_trial_pair():
     assert result["status"] == "blocked"
     assert "m0_common_manifest_hash_mismatch" in result["reason_codes"]
     assert "m1_common_manifest_hash_mismatch" in result["reason_codes"]
+
+
+def test_m0_extra_feature_is_rejected_instead_of_becoming_a_new_baseline():
+    manifest = _manifest([_row("2026-10-01T08:00:00Z", "000001", "m0")], [_row("2026-10-01T08:00:00Z", "000001", "m1")])
+    common = {
+        "paired_experiment_id": manifest["paired_experiment_id"],
+        "common_manifest_sha256": manifest["manifest_sha256"],
+        "fit_data_cutoff": "2026-10-01T00:00:00Z",
+        "train_rowset_sha256": "1" * 64,
+        "validation_roster_sha256": "2" * 64,
+        "confirmation_roster_sha256": "3" * 64,
+        "universe_roster_sha256": "4" * 64,
+    }
+    m0 = _spec(["return_3d", "return_5d"], {"return_3d": "daily-p0-v1", "return_5d": "daily-p0-v1"}, common)
+    m1 = _spec(["return_3d", "industry_breadth_3d"], {"return_3d": "daily-p0-v1", "industry_breadth_3d": "industry-breadth-pit-v1"}, common)
+    result = validate_paired_trial_specs(m0, m1, manifest=manifest)
+    assert result["status"] == "blocked"
+    assert "m0_baseline_must_be_single_return_3d" in result["reason_codes"]

@@ -492,14 +492,14 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 
 继续按依赖链落地 W3 的最小本地合同：`analysis/research/paired_trial_manifest.py` 现在能从两侧研究候选行构建共同 T/B 交集，记录输入/公共行集/manifest 哈希、完整请求和排除分母；`validate_paired_trial_specs` 要求共同 fit cutoff、训练/验证/确认/universe 元数据一致，仅允许 M1 增加 `industry_breadth_3d` 候选面。该模块不训练、不写正式预测、不接生产评分。
 
-验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_trial_manifest.py --basetemp D:\电子书\服务器\lab_tmp\paired_test_tmp2 --disable-warnings --maxfail=1` → `4 passed / 0 failed`，`0.53s`；另对 6 个本轮 Python 文件使用 `PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_w3` 做 `py_compile`，退出码 0。未联网、未调用真实供应商/模型或启动服务。
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_trial_manifest.py --basetemp D:\电子书\服务器\lab_tmp\paired_test_tmp2 --disable-warnings --maxfail=1` → `5 passed / 0 failed`，`0.40s`；新增断言拒绝 M0 携带 `return_5d` 等额外基线特征，强制 M0 单一 `return_3d`、M1 仅为 `return_3d + industry_breadth_3d`；另对本轮 Python 文件使用 `PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_w3` 做 `py_compile`，退出码 0。未联网、未调用真实供应商/模型或启动服务。
 
 当前 W3 仍未生成真实冻结 trial，也未进行统一回测；数据授权、点时覆盖、成熟标签与效果门禁保持 `pending/unknown`。下一顺序缺口是把该 manifest 作为 research assembler 输入，生成 M0/M1 研究快照前的可追溯 feature-observation 行集。
 
 本轮新增文件 SHA-256：
 
-- `analysis/research/paired_trial_manifest.py`: `B238C20A54BF345195EF7DCA9576C33ED414B7FDDF27EE45FA2E93EDD054576B`
-- `tests/test_paired_trial_manifest.py`: `42F7A46CFB3A4E3F55387C9DD40992E23E118B967F90C6D05092A888887FF6D8`
+- `analysis/research/paired_trial_manifest.py`: `447AC5C7F8679A5C0862314227C6F509938D68C2D9160CE69048377C9041FBDD`
+- `tests/test_paired_trial_manifest.py`: `A74188511F6503F9522E9405FE4FF3EE96A57BC242CA967D8086D5AF517349EC`
 - `docs/implementation/PAIRED_TRIAL_MANIFEST_TASK_20261111.md`: `4331E149148A41BE29D11747F5EC1CCDA7F5E12912D1FB28972FF3EA2A4B980E`
 
 ## 2026-11-11 W4 研究特征接线

@@ -226,6 +226,14 @@ def validate_paired_trial_specs(
         reasons.append("m1_industry_breadth_feature_missing")
     if M1_FACTOR_ID in left.get("feature_ids", []):
         reasons.append("m0_must_not_include_industry_breadth_feature")
+    if left.get("feature_ids") != ["return_3d"]:
+        reasons.append("m0_baseline_must_be_single_return_3d")
+    if set(right.get("feature_ids", [])) != {"return_3d", M1_FACTOR_ID} or len(right.get("feature_ids", [])) != 2:
+        reasons.append("m1_feature_set_must_be_return_3d_plus_industry_breadth")
+    if set(left.get("factor_versions", {})) != {"return_3d"}:
+        reasons.append("m0_factor_versions_must_match_single_return_3d")
+    if set(right.get("factor_versions", {})) != {"return_3d", M1_FACTOR_ID}:
+        reasons.append("m1_factor_versions_must_match_trial_features")
     return {
         "status": "ready" if not reasons else "blocked",
         "reason_codes": sorted(set(reasons)),
