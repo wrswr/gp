@@ -104,7 +104,7 @@ async function run() {
     }
     if (url === "/api/daily-forecast/run") {
       return { ok: false, status: 503, json: async () => ({ success: false,
-        status: "not_confirmed", persisted: false, reasons: ["trusted_daily_evidence_resolver_not_configured"] }) };
+        status: "unavailable", persisted: false, reasons: ["trusted_daily_evidence_resolver_not_configured"] }) };
     }
     if (url === "/api/daily-forecast/evaluation") {
       return { ok: true, status: 200, json: async () => evaluationPayload };
@@ -218,7 +218,7 @@ async function run() {
         model_info: { artifact_sha256: "a".repeat(64) } }) };
     if (url === "/api/daily-forecast/evaluation") return { ok: true, status: 200, json: async () => evaluationPayload };
     if (url === "/api/daily-forecast/run") return { ok: false, status: 503,
-      json: async () => ({ success: false, status: "not_confirmed", persisted: false,
+      json: async () => ({ success: false, status: "unavailable", persisted: false,
         reasons: ["trusted_daily_evidence_resolver_not_configured"] }) };
     return { ok: true, status: 200, json: async () => successPayload };
   };

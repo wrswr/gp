@@ -476,7 +476,7 @@ def test_formal_daily_forecast_requires_auth_and_ignores_client_evidence(robyn_m
 
     assert unauthenticated.status_code == 401
     assert blocked.status_code == 503
-    assert blocked.json()["status"] == "not_confirmed"
+    assert blocked.json()["status"] == "unavailable"
     assert blocked.json()["persisted"] is False
     assert blocked.json()["forecast"] is None
     assert blocked.json()["reasons"] == ["trusted_daily_evidence_resolver_not_configured"]
@@ -516,7 +516,7 @@ def test_formal_daily_forecast_uses_server_resolver_and_account_scope(robyn_modu
         "user_id": "user-a",
     }]
     assert response.status_code == 409
-    assert response.json()["status"] == "not_confirmed"
+    assert response.json()["status"] == "unavailable"
     assert response.json()["persisted"] is False
     assert response.json()["reasons"] == ["exact_persisted_range_missing"]
 

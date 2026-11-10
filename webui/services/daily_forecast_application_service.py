@@ -24,20 +24,8 @@ from research.c6_p3_adapter import assess_target_contract_compatibility
 from webui.services.user_context import current_user_id
 
 
-def _blocked(reason: str, *, admission: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    return {
-        "success": False,
-        "status": "not_confirmed",
-        "persisted": False,
-        "forecast": None,
-        "target_contract_compatibility": None,
-        "admission": dict(admission) if isinstance(admission, Mapping) else None,
-        "reasons": [reason],
-    }
-
-
 def _unavailable(reason: str, *, admission: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Report an infrastructure/runtime failure without downgrading it to research uncertainty."""
+    """Report a missing/invalid runtime prerequisite without claiming abstention."""
     return {
         "success": False,
         "status": "unavailable",
@@ -47,6 +35,11 @@ def _unavailable(reason: str, *, admission: Mapping[str, Any] | None = None) -> 
         "admission": dict(admission) if isinstance(admission, Mapping) else None,
         "reasons": [reason],
     }
+
+
+def _blocked(reason: str, *, admission: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Compatibility alias for the formal prerequisite gate."""
+    return _unavailable(reason, admission=admission)
 
 
 def _refresh_content_hash(snapshot: dict[str, Any]) -> None:
@@ -182,15 +175,12 @@ def run_formal_daily_forecast(
     admission = read_result.get("admission")
     if not isinstance(admission, Mapping) or admission.get("admitted") is not True:
         reasons = list(admission.get("reasons", [])) if isinstance(admission, Mapping) else []
-        return {
-            "success": False,
-            "status": "not_confirmed",
-            "persisted": False,
-            "forecast": None,
-            "target_contract_compatibility": None,
-            "admission": dict(admission) if isinstance(admission, Mapping) else None,
-            "reasons": reasons or ["daily_input_not_admitted"],
-        }
+        unavailable = _unavailable(
+            reasons[0] if reasons else "daily_input_not_admitted",
+            admission=admission,
+        )
+        unavailable["reasons"] = reasons or ["daily_input_not_admitted"]
+        return unavailable
 
     candidate = read_result.get("candidate")
     records = read_result.get("records")

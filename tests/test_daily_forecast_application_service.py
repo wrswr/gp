@@ -93,7 +93,7 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
             model="B1", evidence_resolver=None, connection_factory=unexpected_connection,
             user_data_root=Path("unused"),
         )
-        self.assertEqual(result["status"], "not_confirmed")
+        self.assertEqual(result["status"], "unavailable")
         self.assertFalse(result["persisted"])
         self.assertIsNone(result["forecast"])
         self.assertIn("trusted_daily_evidence_resolver_not_configured", result["reasons"])
@@ -111,7 +111,7 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
                 )
         finally:
             conn.close()
-        self.assertEqual(result["status"], "not_confirmed")
+        self.assertEqual(result["status"], "unavailable")
         self.assertFalse(result["persisted"])
         self.assertIsNone(result["forecast"])
         self.assertIn("local_source_aware_schema_missing", result["reasons"])
@@ -122,7 +122,7 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
             model="QLIB_LGBM", evidence_resolver=lambda **_kwargs: {},
             connection_factory=lambda: None, user_data_root=Path("unused"),
         )
-        self.assertEqual(result["status"], "not_confirmed")
+        self.assertEqual(result["status"], "unavailable")
         self.assertIn("daily_forecast_model_not_enabled_in_p3", result["reasons"])
 
     def test_kronos_archive_fails_before_resolver_without_server_model_identity(self):
@@ -133,7 +133,7 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
             connection_factory=lambda: (_ for _ in ()).throw(AssertionError("DB must stay closed")),
             user_data_root=Path("unused"), kronos_runner=lambda *_args: ([], {}),
         )
-        self.assertEqual(result["status"], "not_confirmed")
+        self.assertEqual(result["status"], "unavailable")
         self.assertIn("kronos_model_identity_unavailable", result["reasons"])
         self.assertEqual(calls, [])
 
@@ -202,7 +202,7 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
                 AssertionError("must not open database without user context")),
             user_data_root=Path("unused"),
         )
-        self.assertEqual(result["status"], "not_confirmed")
+        self.assertEqual(result["status"], "unavailable")
         self.assertIn("request_identity_context_unverified", result["reasons"])
         self.assertEqual(calls, [])
 

@@ -259,3 +259,24 @@ P1 准入、B1/Kronos、5 分钟模型、70/20/10、评分/推荐和量化交易
 `853CAA0939715627F0FC1911AD723905013731E2D3E6A2DCFF803B08397C7AC3`。
 静态证据：Python `py_compile`、`git diff --check` 通过；`tests/test_daily_forecast_api_contract.py` 的
 pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充通过。
+
+## 2026-11-10 正式准入状态语义校正
+
+依据 FR-07/8.3，正式 `/api/daily-forecast/run` 的身份、时间、行情、P1 合同、目标日历、模型身份和
+输入存储等必要条件失败统一返回 `status=unavailable`；只有输入满足后对效果/候选验证不足才保留
+`not_confirmed`。这次仅把旧 `_blocked` 别名改为同一 `unavailable` 实现，并同步正式服务、Robyn/C6
+夹具断言；预览接口仍是浏览器未认证研究结果，保持 `status=not_confirmed`，不与正式归档混用。
+
+当前哈希：
+
+- `webui/services/daily_forecast_application_service.py`：
+  `CAC8094120887A0AD01D215C3629267868E40490E0F44A3F014AE452AA3393AE`
+- `tests/test_daily_forecast_application_service.py`：
+  `CA208C8A06ED40505D4D2FF77597B5ECCC16BCCFBC16412950503ED06079EEB5`
+- `tests/test_robyn_app.py`：
+  `98C52269384159FD2205CEB805D246D8997D0D0FE73E031B46E85C60BB8C723E`
+- `tests/test_c6_daily_forecast_ui.cjs`：
+  `0A6285F8DD7C5C12FDE42ADF632DEC26E0E8AE3CD9AAA8F09607AE1CDA17A5EA`
+
+验证：定向 `unittest tests.test_daily_forecast_application_service -q` 通过 10 项，Node/py_compile/diff
+检查通过；Robyn pytest 与全量回测仍待统一测试环境和成熟标签，不宣称效果通过。
