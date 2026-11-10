@@ -400,3 +400,8 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
   `git diff --check` 通过。
 
 仍保留 research-only 边界：研究数据写配置的 runtime research volume，正式评分/推荐/预测/交易链路不被替换；真实来源授权、PIT 覆盖、成熟标签和效果门仍为 `pending/unknown`。
+
+补充主目录挂载断言：`tests/test_knowledge_graph_main_application.py` 新增
+`integration_scope=main_directory`、`source_code_scope=main_repository`、
+`data_persistence_scope=runtime_research_volume` 三项状态合同检查；文件 SHA-256 为
+`45685F4D6BA9247B399CFBE8A4943600168FDA14EFAF044ABF89C24216F70EC3`，同组 `7 passed`。
