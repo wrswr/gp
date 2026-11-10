@@ -235,7 +235,7 @@ HTTP 503，其余准入拒绝继续使用 409，未改变认证、点时、P1 �
 输入、模型和归档不可用的用户提示，`not_confirmed` 与“系统暂时不可用”不再混淆。预测公式、因子计算、
 P1 准入、B1/Kronos、5 分钟模型、70/20/10、评分/推荐和量化交易链路未改。
 
-实现提交待本轮提交后登记。当前源码哈希：
+实现提交：`b8a2f7e`（`fix(dev): normalize review runtime errors`）。当前源码哈希：
 
 - `webui/services/review_orchestration_service.py`：
   `55D2E9692430D7FA655AC7059ECA7EEA0114EBF963A90AE901AF49E20003C9E1`
