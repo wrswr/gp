@@ -27,7 +27,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `f2ede24`（V2 GET 刷新只读边界修正后）：
+截至 `6895b04`（D/H05 行业广度探针接入后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
