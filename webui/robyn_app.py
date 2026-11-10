@@ -993,6 +993,27 @@ def get_data_ensure_job(request: Request, job_id=None) -> Response:
     )
 
 
+def _daily_forecast_error_payload(
+    code: str,
+    *,
+    message: str | None = None,
+    reason_codes: list[str] | None = None,
+    data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return one stable error envelope for the legacy-compatible review API."""
+    safe_code = str(code or "daily_forecast_unavailable")
+    safe_reasons = [item for item in (reason_codes or []) if isinstance(item, str)]
+    return {
+        "success": False,
+        "data": data,
+        "error": {
+            "code": safe_code,
+            "message": str(message or safe_code),
+            "reason_codes": safe_reasons,
+        },
+    }
+
+
 @_native_post("/api/daily-forecast")
 def daily_forecast_create(request: Request) -> Response:
     from webui.services.review_orchestration_service import ReviewRequestError
@@ -1004,9 +1025,22 @@ def daily_forecast_create(request: Request) -> Response:
     except C6AuthenticationError as exc:
         return _c6_auth_error(exc)
     except ReviewRequestError as exc:
-        return _json_response({"success": False, "error": {"code": exc.code}}, status_code=400)
-    return _json_response({"success": result.get("success") is True, "data": result},
-                          status_code=200 if result.get("success") is True else 409)
+        return _json_response(
+            _daily_forecast_error_payload(exc.code, message=exc.message), status_code=400
+        )
+    if result.get("success") is True:
+        return _json_response({"success": True, "data": result}, status_code=200)
+    reason_codes = result.get("reason_codes")
+    error_code = result.get("gate_state") or result.get("validation_status") or "daily_forecast_unavailable"
+    return _json_response(
+        _daily_forecast_error_payload(
+            error_code,
+            message="日线研判未形成可用归档",
+            reason_codes=reason_codes if isinstance(reason_codes, list) else [],
+            data=result,
+        ),
+        status_code=503,
+    )
 
 
 @_native_get("/api/daily-forecast/evaluation")
@@ -1043,9 +1077,16 @@ def daily_forecast_get(request: Request, forecast_id=None) -> Response:
     except C6AuthenticationError as exc:
         return _c6_auth_error(exc)
     except ReviewRequestError as exc:
-        return _json_response({"success": False, "error": {"code": exc.code}}, status_code=400)
+        return _json_response(
+            _daily_forecast_error_payload(exc.code, message=exc.message), status_code=400
+        )
     except FileNotFoundError:
-        return _json_response({"success": False, "error": "forecast_not_found"}, status_code=404)
+        return _json_response(
+            _daily_forecast_error_payload(
+                "forecast_not_found", message="forecast_not_found"
+            ),
+            status_code=404,
+        )
     return _json_response({"success": True, "data": result})
 
 
