@@ -1299,6 +1299,26 @@ def get_diagnostics_data_sources(request: Request) -> Response:
     return _json_response(summary)
 
 
+@_native_get("/api/diagnostics/factor-inventory")
+def get_diagnostics_factor_inventory(request: Request) -> Response:
+    """Return the read-only factor/source inventory used by the dev review path.
+
+    This endpoint deliberately accepts no provider, database, or evidence path
+    from the browser.  It exposes code-declared inputs and their explicit
+    ``unknown``/``not_started`` states without changing any score or forecast.
+    """
+    from analysis.factor_inventory import build_factor_inventory
+
+    as_of = (_query_value(request, "as_of") or "").strip() or None
+    try:
+        return _json_response(build_factor_inventory(inventory_as_of=as_of))
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except Exception:  # noqa: BLE001 - diagnostics must not leak internals
+        webui_core.logger.exception("因子来源盘点读取失败")
+        return _json_response({"success": False, "error": "因子来源盘点暂时不可用。"}, status_code=500)
+
+
 @_native_post("/api/stock-analysis-suite/:stock_code/ai")
 def post_stock_analysis_suite_ai(request: Request, stock_code=None) -> Response:
     code = _path_param(request, "stock_code", stock_code)

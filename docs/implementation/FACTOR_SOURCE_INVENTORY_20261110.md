@@ -26,6 +26,9 @@
 python scripts/build_factor_inventory.py --output reports/factor_inventory_20261110.json
 ```
 
+开发版页面/接口也提供只读入口：`GET /api/diagnostics/factor-inventory`。
+可选 `as_of=2026-11-10T00:00:00+08:00` 只用于固定报告元数据；浏览器不能注入来源、数据库路径或权限证据。
+
 如果另有经过审计的证据，可用 `--evidence` 传入按 `factor_id` 分组的 JSON；未提供或字段不完整时，CLI 保留 `unknown`，不填默认值、不假设供应商授权。
 
 ## 本轮边界
