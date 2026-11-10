@@ -47,7 +47,11 @@ class BackgroundJobService:
         return dt.strftime('%Y-%m-%d %H:%M:%S')
 
     def create(self, job_type: str, params: dict[str, Any]) -> dict[str, Any]:
-        job = {
+        job = self._new_job(job_type, params)
+        return self.store.create(self.sanitize(job))
+
+    def _new_job(self, job_type: str, params: dict[str, Any]) -> dict[str, Any]:
+        return {
             'id': uuid.uuid4().hex[:12],
             'type': job_type,
             'status': 'queued',
@@ -59,7 +63,6 @@ class BackgroundJobService:
             'result': None,
             'error': None,
         }
-        return self.store.create(self.sanitize(job))
 
     def update(self, job_id: str, **updates: Any) -> dict[str, Any] | None:
         return self.store.update(job_id, **self.sanitize(updates))
@@ -99,6 +102,23 @@ class BackgroundJobService:
     def start(self, job_type: str, params: dict[str, Any], worker: JobWorker) -> dict[str, Any]:
         job = self.create(job_type, params)
 
+        self._launch_worker(job, params, worker)
+        return job
+
+    def start_idempotent(self, job_type: str, params: dict[str, Any], worker: JobWorker,
+                         *, key_name: str, key_value: str) -> tuple[dict[str, Any], bool]:
+        """Atomically reuse a persisted job or launch exactly one new worker."""
+        candidate = self.sanitize(self._new_job(job_type, params))
+        job, created = self.store.create_or_get_idempotent(
+            candidate, key_name=key_name, key_value=key_value,
+        )
+        if created:
+            self._launch_worker(job, params, worker)
+        return job, created
+
+    def _launch_worker(self, job: dict[str, Any], params: dict[str, Any],
+                       worker: JobWorker) -> None:
+
         # Python threads do not inherit ContextVars. Keep every async result and
         # DB write inside the account that launched the job.
         user_id = current_user_id()
@@ -112,4 +132,3 @@ class BackgroundJobService:
             daemon=True,
         )
         thread.start()
-        return job

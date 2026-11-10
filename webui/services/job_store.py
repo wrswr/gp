@@ -6,6 +6,7 @@ import datetime
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -24,13 +25,21 @@ class JobStore:
         self._lock = threading.RLock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
@@ -114,6 +123,60 @@ class JobStore:
                 ),
             )
         return row
+
+    def create_or_get_idempotent(self, job: dict[str, Any], *, key_name: str,
+                                 key_value: str) -> tuple[dict[str, Any], bool]:
+        """Atomically reuse or create a job by a business key.
+
+        The lookup deliberately scans the complete persisted job history for
+        the requested type while holding SQLite's write reservation.  A recent
+        UI window or a process-local lock is not sufficient for two workers
+        racing across processes.
+        """
+        if not str(key_name or "").strip():
+            raise ValueError("key_name is required")
+        if key_value is None:
+            raise ValueError("key_value is required")
+        row = dict(job)
+        row.setdefault("created_at", self._now())
+        row.setdefault("status", "queued")
+        row.setdefault("started_at", None)
+        row.setdefault("finished_at", None)
+        row.setdefault("params", {})
+        row.setdefault("logs", [])
+        row.setdefault("result", None)
+        row.setdefault("error", None)
+        row.setdefault("progress", None)
+
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_rows = conn.execute(
+                "SELECT * FROM webui_jobs WHERE type = ? ORDER BY created_at DESC",
+                (row["type"],),
+            ).fetchall()
+            for existing_row in existing_rows:
+                existing = self._row_to_job(existing_row)
+                params = existing.get("params") or {}
+                if params.get(key_name) == key_value:
+                    return existing, False
+            conn.execute(
+                """
+                INSERT INTO webui_jobs (
+                    id, type, status, created_at, started_at, finished_at,
+                    params_json, logs_json, result_json, error, progress_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    row["id"], row["type"], row["status"], row["created_at"],
+                    row["started_at"], row["finished_at"], self._json_dumps(row["params"]),
+                    self._json_dumps(row["logs"]),
+                    self._json_dumps(row["result"]) if row["result"] is not None else None,
+                    row["error"],
+                    self._json_dumps(row["progress"]) if row["progress"] is not None else None,
+                    self._now(),
+                ),
+            )
+        return row, True
 
     def update(self, job_id: str, **updates: Any) -> dict[str, Any] | None:
         allowed_fields = {"status", "started_at", "finished_at", "params", "logs", "result", "error", "progress"}
