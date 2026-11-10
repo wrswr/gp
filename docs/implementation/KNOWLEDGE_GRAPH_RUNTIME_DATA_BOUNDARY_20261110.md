@@ -12,7 +12,8 @@
 调用链：`webui.robyn_app` → `knowledge_graph_application_service.dispatch()` →
 `create_research_http_app()` → `KnowledgeGraphStore(runtime/research/knowledge_graph)`。
 
-`GET /api/research/knowledge/status` 返回 `research_main_directory`、
+`GET /api/research/knowledge/status` 保留兼容字段 `status=research_isolated`（含义是
+research-only 授权边界），并新增 `integration_scope=main_directory`、
 `source_code_scope=main_repository` 和 `data_persistence_scope=runtime_research_volume`；
 这只是部署/边界状态，不表示候选因子、方向效果或正式推荐已通过验收。
 

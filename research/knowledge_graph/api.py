@@ -54,7 +54,10 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
     @blueprint.get("/status")
     def status():
         return jsonify({
-            "status": "research_main_directory",
+            # Keep the historical status token for existing clients: it means
+            # research-only authorization, not a source-directory deployment.
+            "status": "research_isolated",
+            "integration_scope": "main_directory",
             "source_code_scope": "main_repository",
             "data_persistence_scope": "runtime_research_volume",
             "formal_chain_touched": False,
