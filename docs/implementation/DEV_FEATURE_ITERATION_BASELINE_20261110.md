@@ -28,3 +28,5 @@ P0.2 的本地任务登记幂等已补入主目录，详见
 - 来源权限/能力契约未验证时仍可作为带来源标识的历史价格观察返回，但状态为
   `not_confirmed` 且 `formal_usable_for_prediction=false`，不会进入正式预测输入；
   只有契约当前验证通过时才可作为正式历史输入。
+- 若本地存在 `trade_calendar`，响应附带观察行和 `calendar_sha256`；该表没有来源/覆盖
+  合同时仍标 `observed_unverified`，不把缺行猜成休市，也不据此生成正式目标日。

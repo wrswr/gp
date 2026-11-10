@@ -9,6 +9,8 @@ returned and formal direction remains not confirmed.
 from __future__ import annotations
 
 from datetime import date, timedelta
+import hashlib
+import json
 from typing import Any
 
 import pandas as pd
@@ -146,6 +148,50 @@ def _source_contract(conn, source_id: str, code: str, start: str, end: str,
     return results[0]
 
 
+def _calendar_observation(conn, start: str, end: str) -> dict[str, Any]:
+    """Return observed local calendar rows without promoting them to verified."""
+    try:
+        rows = conn.execute(
+            """SELECT cal_date, is_open
+                 FROM trade_calendar
+                WHERE cal_date >= ? AND cal_date <= ?
+                ORDER BY cal_date""",
+            (start.replace("-", ""), end.replace("-", "")),
+        ).fetchall()
+    except Exception:
+        return {
+            "status": "unknown",
+            "reason": "calendar_table_unavailable",
+            "calendar_sha256": None,
+            "session_dates": [],
+        }
+    observed = []
+    for row in rows:
+        raw_day = str(row[0] or "").strip()
+        try:
+            normalized_day = date.fromisoformat(raw_day).isoformat()
+        except ValueError:
+            try:
+                normalized_day = date.fromisoformat(
+                    f"{raw_day[:4]}-{raw_day[4:6]}-{raw_day[6:8]}"
+                ).isoformat()
+            except (ValueError, IndexError):
+                continue
+        observed.append({
+            "date": normalized_day,
+            "is_open": int(row[1]) if row[1] is not None else None,
+        })
+    canonical = json.dumps(observed, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return {
+        "status": "observed_unverified" if observed else "unknown",
+        "reason": "calendar_source_contract_missing" if observed else "calendar_rows_missing",
+        "calendar_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest() if observed else None,
+        "session_dates": [item["date"] for item in observed if item["is_open"] == 1],
+        "observed_rows": observed,
+        "formal_usable_for_prediction": False,
+    }
+
+
 def read_local_history(*, code: str, as_of: str | None = None,
                        requested_start: str | None = None,
                        requested_end: str | None = None,
@@ -181,6 +227,7 @@ def read_local_history(*, code: str, as_of: str | None = None,
             conn, str(persisted["source_id"]), normalized, start, end,
             str(persisted.get("adjustment_basis") or "unknown"),
         )
+        calendar = _calendar_observation(conn, start, end)
     rows = frame.to_dict(orient="records")
     for row in rows:
         timestamp = row.pop("timestamps", None)
@@ -200,6 +247,7 @@ def read_local_history(*, code: str, as_of: str | None = None,
         "recorded_at": persisted.get("recorded_at"),
         "data_as_of": data_as_of,
         "source_contract": contract,
+        "calendar": calendar,
         "formal_usable_for_prediction": eligible,
         "reason_codes": [] if eligible else [str(contract.get("reason") or "source_contract_unverified")],
         # Historical price observation remains visible for diagnosis, but the
