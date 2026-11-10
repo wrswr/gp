@@ -2713,7 +2713,7 @@
             drawKline(selectedKline.records || []);
             renderChartStats(selectedKline);
             if (period === 'daily') {
-                renderThreeDayScenario(selectedKline.records || [], selectedKline.source || '未知', $('#threeDayScenario'), null, requestStockContext);
+                await renderThreeDayScenario(selectedKline.records || [], selectedKline.source || '未知', $('#threeDayScenario'), null, requestStockContext);
                 $('#intradayReview').hidden = true;
             } else {
                 $('#threeDayScenario').hidden = true;
@@ -3220,7 +3220,7 @@
             return { rawMean, dailyVol, standardError, signalToNoise, shrinkage, drift };
         }
 
-        function renderThreeDayScenario(rawRecords, source, targetPanel = $('#threeDayScenario'), rangeOverride = null, stockContext = null) {
+        async function renderThreeDayScenario(rawRecords, source, targetPanel = $('#threeDayScenario'), rangeOverride = null, stockContext = null) {
             const panel = targetPanel;
             const scenarioStock = stockContext && typeof stockContext === 'object' ? stockContext : null;
             panel.hidden = false;
@@ -3265,6 +3265,45 @@
                 panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">20日收益历史不足</span></div><div class="three-day-probability-grid"><div class="three-day-probability-card up"><h4>历史上涨频率</h4><strong class="three-day-probability-value">暂无估算</strong><p>有效日线不足，无法统计三日历史区间。</p></div><div class="three-day-probability-card down"><h4>历史下跌频率</h4><strong class="three-day-probability-value">暂无估算</strong><p>有效日线不足，无法统计三日历史区间。</p></div></div><p>至少需要 21 个有效收盘价，才能计算 20 个完整日收益；当前只展示实际行情，不生成预测中线。</p><div class="three-day-scenario-basis"><b>形态研判：</b>${escapeHtml(pattern.label)}。${pattern.evidence.map(escapeHtml).join('；')}</div>`;
                 return;
             }
+            const forecastCode = String(scenarioStock?.code || chartStock?.code || selectedStock?.code || '').trim();
+            const previewAdjustment = String(
+                scenarioStock?.price_adjustment || selectedKline?.price_adjustment || 'raw'
+            ).trim().toLowerCase();
+            let preview;
+            try {
+                preview = await requestJson('/api/daily-forecast/preview', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                        code: forecastCode,
+                        model: 'B1',
+                        kline_payload: {
+                            period: 'daily',
+                            records: modelRecords,
+                            source,
+                            data_stale: false,
+                            provenance_status: 'caller_supplied_unverified',
+                            price_adjustment: ['raw', 'qfq', 'hfq'].includes(previewAdjustment)
+                                ? previewAdjustment : 'raw',
+                        },
+                    }),
+                });
+            } catch (error) {
+                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">统一预测服务不可用</span></div><p>${escapeHtml(error.message || '日线预测预览失败')}；不在浏览器回退计算另一套中线。</p>`;
+                return;
+            }
+            const serverForecast = preview?.forecast;
+            const serverRows = Array.isArray(serverForecast?.horizon_results)
+                ? serverForecast.horizon_results : [];
+            const serverReady = serverRows.length === 3
+                && serverRows.every((row) => Number.isFinite(Number(row?.point_price))
+                    && Number.isFinite(Number(row?.upper_scenario))
+                    && Number.isFinite(Number(row?.lower_scenario)));
+            if (!serverReady) {
+                const reasons = Array.isArray(serverForecast?.reason_codes)
+                    ? serverForecast.reason_codes.join('、') : '服务端结果不可用';
+                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">未生成</span></div><p>统一日线预览未返回完整三日结果（${escapeHtml(reasons)}）；不在浏览器回退计算另一套中线。</p>`;
+                return;
+            }
             const returns = closes.slice(1).map((close, index) => Math.log(close / closes[index])).filter(Number.isFinite);
             const forwardThreeDay = [];
             // Use disjoint three-bar intervals. Align the final interval to
@@ -3303,23 +3342,11 @@
                 ? recentVolReturns.reduce((sum, item) => sum + ((item - avg(recentVolReturns)) ** 2), 0) / (recentVolReturns.length - 1)
                 : 0;
             const closeDailyVol = Math.sqrt(Math.max(variance, 0));
-            const driftEstimate = estimateThreeSessionLogDrift(closes);
             const rangeDailyVol = estimateOhlcRangeVol(modelRecords.slice(-20));
-            // Close-to-close returns miss intraday excursions that fade by the close.
-            // Use the larger of close-return and OHLC range volatility to keep the
-            // scenario band responsive to high-open fades and wide, indecisive days.
-            const dailyVol = Math.max(closeDailyVol, rangeDailyVol || 0);
-            if (!driftEstimate || !Number.isFinite(dailyVol) || dailyVol <= 0) {
-                panel.innerHTML = '<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">有效波动样本不足</span></div><p>历史收益或波动暂不可计算，因此不生成估算图。</p>';
-                return;
-            }
             const latest = closes[closes.length - 1];
-            // B2 shrinks a noisy, short-history drift toward the zero-return baseline.
-            // Intraday range changes the scenario band only, never the center-line signal.
-            const drift = driftEstimate.drift;
-            const mid = [latest, 1, 2, 3].map((value, index) => index === 0 ? latest : latest * Math.exp(drift * index));
-            const upper = [latest, 1, 2, 3].map((value, index) => index === 0 ? latest : latest * Math.exp(drift * index + dailyVol * Math.sqrt(index)));
-            const lower = [latest, 1, 2, 3].map((value, index) => index === 0 ? latest : latest * Math.exp(drift * index - dailyVol * Math.sqrt(index)));
+            const mid = [latest, ...serverRows.map((row) => Number(row.point_price))];
+            const upper = [latest, ...serverRows.map((row) => Number(row.upper_scenario))];
+            const lower = [latest, ...serverRows.map((row) => Number(row.lower_scenario))];
             const upPct = (upper[3] / latest - 1) * 100;
             const downPct = (lower[3] / latest - 1) * 100;
             const recentChange = (closes[closes.length - 1] / closes[Math.max(0, closes.length - 6)] - 1) * 100;
@@ -3465,7 +3492,7 @@
                     <div class="mini-stat"><span>第 3 根上行情景（约 +1σ）</span><strong class="change-up">${formatPrice(upper[3])} · ${formatChange(upPct)}</strong></div>
                     <div class="mini-stat"><span>第 3 根下行情景（约 −1σ）</span><strong class="change-down">${formatPrice(lower[3])} · ${formatChange(downPct)}</strong></div>
                 </div>
-                <div class="three-day-scenario-basis"><b>估算依据：</b>近5/20日对数收益均值先按信噪强度向零收益基准收缩（当前收缩系数 ${(driftEstimate.shrinkage * 100).toFixed(1)}%；近似按独立日收益推导，未做A股样本校准），再限制漂移幅度；收盘对数收益波动 ${(closeDailyVol * 100).toFixed(2)}%${rangeDailyVol == null ? '' : `，OHLC高低价估算波动 ${(rangeDailyVol * 100).toFixed(2)}%`}；情景范围采用两类波动中较高值 ${(dailyVol * 100).toFixed(2)}%，纳入盘中波动。该收缩中线是研究候选，未通过独立样本验证；红/绿虚线是情景边界，<b>不是校准概率区间或目标价</b>。${quickEvidence ? `<br><b>本次研判线索：</b>${quickEvidence}（作为背景展示，尚未纳入价格模型权重）` : ''} 此区间只覆盖日K量价，不代表历史新闻情绪回放；资讯按可核验的原发布日期判断。</div>
+                <div class="three-day-scenario-basis"><b>估算依据：</b>三日中线与上下情景统一来自服务端 B1 日线预览；浏览器只展示服务端结果，不再回退计算另一套中心线。当前输入的收盘对数收益波动 ${(closeDailyVol * 100).toFixed(2)}%${rangeDailyVol == null ? '' : `，OHLC高低价诊断波动 ${(rangeDailyVol * 100).toFixed(2)}%`}仅作背景诊断，不改变服务端结果。红/绿虚线是未校准情景边界，<b>不是校准概率区间或目标价</b>。${quickEvidence ? `<br><b>本次研判线索：</b>${quickEvidence}（作为背景展示，尚未纳入价格模型权重）` : ''} 此区间只覆盖日K量价，不代表历史新闻情绪回放；资讯按可核验的原发布日期判断。</div>
             `;
         }
 
@@ -4416,7 +4443,7 @@
                 const scenarioStockContext = { ...stock, code: stock.code, name: stock.name || stock.code,
                     review_score: stock.decision_score, technical: stock.technical_summary || stock.technical };
                 const scenarioPanel = document.createElement('div');
-                renderThreeDayScenario(records, klineSource, scenarioPanel, savedRange, scenarioStockContext);
+                await renderThreeDayScenario(records, klineSource, scenarioPanel, savedRange, scenarioStockContext);
                 scenarioHtml = scenarioPanel.innerHTML || scenarioHtml;
             } catch (error) {
                 scenarioHtml = `<p>走势情景生成失败：${escapeHtml(error.message || '未知错误')}</p>`;
@@ -4751,7 +4778,7 @@
                         const savedRange = button.hasAttribute('data-history-start')
                             ? { start: button.dataset.historyStart, end: button.dataset.historyEnd, label: `${button.dataset.historyStart || ''} 至 ${button.dataset.historyEnd || button.dataset.historyStart || ''}` }
                             : null;
-                        renderThreeDayScenario(kline.records, kline.source || '未知', panel, savedRange, scenarioStockContext);
+                        await renderThreeDayScenario(kline.records, kline.source || '未知', panel, savedRange, scenarioStockContext);
                         panel.dataset.loaded = '1';
                     }
                 } catch (error) {

@@ -33,6 +33,7 @@ def implementation_status() -> dict:
                 "daily_direction_diagnostics",
                 "daily_direction_complete_slot_audit",
                 "daily_horizon_window_diagnostics",
+                "single_daily_forecast_preview_path",
                 "intraday_direction_diagnostics",
                 "factor_relationship_descriptive_diagnostics",
                 "evidence_section_status_adapter",

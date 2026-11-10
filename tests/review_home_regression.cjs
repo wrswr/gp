@@ -5,8 +5,14 @@ const vm = require('node:vm');
 const path = require('node:path');
 const source = fs.readFileSync(path.join(__dirname, '../webui/templates/stock_analysis_home.html'), 'utf8');
 function extract(name, nextName) {
-  const start = source.indexOf(`        function ${name}(`);
-  const end = source.indexOf(`        function ${nextName}(`, start + 1);
+  const start = Math.max(
+    source.indexOf(`        function ${name}(`),
+    source.indexOf(`        async function ${name}(`),
+  );
+  const end = Math.max(
+    source.indexOf(`        function ${nextName}(`, start + 1),
+    source.indexOf(`        async function ${nextName}(`, start + 1),
+  );
   assert.ok(start >= 0 && end > start, `function boundaries: ${name}`);
   return source.slice(start, end);
 }
@@ -18,6 +24,16 @@ const context = vm.createContext({
   normalizeKlineRecords: (records) => records,
   clamp: (value, min, max) => Math.max(min, Math.min(max, value)),
   classifyThreeDayPattern: () => ({label: 'test-only pattern', evidence: [], conflicts: []}),
+  requestJson: async () => ({success: true, forecast: {
+    horizon_results: [
+      {horizon_sessions: 1, point_price: 32.1, upper_scenario: 33.1, lower_scenario: 31.1},
+      {horizon_sessions: 2, point_price: 32.2, upper_scenario: 33.2, lower_scenario: 31.2},
+      {horizon_sessions: 3, point_price: 32.3, upper_scenario: 33.3, lower_scenario: 31.3},
+    ],
+    reason_codes: [],
+  }}),
+  chartStock: {code: '000001'},
+  selectedKline: null,
   selectedStock: {code: '600460', source_counts: [{platform: '旧全局来源', count: 99}], evidence: {items: []}},
   $: (selector) => selector === '#quickReviewResult' ? host : {value: selector === '#klinePeriod' ? 'daily' : ''},
   activeQuickJobId: 'fixture-job', quickReviewBoardUpdatedFor: 'fixture-job',
@@ -30,6 +46,7 @@ vm.runInContext(
   extract('renderSourceCounts', 'renderFundamentalsSources'),
   context,
 );
+async function main() {
 const records = [];
 const cursor = new Date('2026-04-20T12:00:00Z');
 while (records.length < 120) {
@@ -50,7 +67,7 @@ assert.equal(six[2].label, '2026-10-16');
 assert.equal(six[3].close, 33); // Forecast anchor must not become an extra seventh day.
 const panel = {hidden: true, innerHTML: ''};
 const stockContext = {code: '000001', source_counts: [{platform: '本次股票来源', count: 2}], evidence: {items: []}};
-context.renderThreeDayScenario(records, 'fixture-source', panel, null, stockContext);
+await context.renderThreeDayScenario(records, 'fixture-source', panel, null, stockContext);
 assert.equal((panel.innerHTML.match(/data-six-day-type="actual"/g) || []).length, 3);
 assert.equal((panel.innerHTML.match(/data-six-day-type="scenario"/g) || []).length, 3);
 assert.ok(panel.innerHTML.includes('预测只使用起点及之前日 K'));
@@ -90,3 +107,9 @@ job.result.stocks[0].admission = {eligible: true, label: '研判达标', reasons
 context.renderQuickReviewJob([job]);
 assert.ok(host.innerHTML.includes('本次验证逻辑达标 · 1 只'));
 console.log('PASS: six-day comparison, retained full history, explicit low-score rejection and revised admission rerender');
+}
+
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

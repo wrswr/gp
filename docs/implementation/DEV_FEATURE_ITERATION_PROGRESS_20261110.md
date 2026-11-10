@@ -77,13 +77,17 @@
 - `webui/services/knowledge_graph_application_service.py`：
   `25974BCACAE061A84FD13B5D1E3997076F0C0FFF81C667526E1B24A49129324B`
 - `webui/services/implementation_status.py`：
-  `72545A3F96BC1044D173DCF539301A2614D732846F0D1C9F8457553C5CFC3574`
+  `546B0610F4C7838B478A4CCC25D8919096B416B6927C4A92E5FF09375E37FE44`
 - `analysis/daily_horizon_windows.py`：
   `D52FEAA4EE121A638B8F020F82F79A1BFC9CAD19522722C1E35F0EDB60322A7B`
 - `analysis/daily_forecast_service.py`：
   `E6E1D5D250F04C957559D22848DE86C315039236E73FC866DE9D885D3E404324`
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
+- `webui/templates/stock_analysis_home.html`：
+  `C9CB27DC9F6A037D2B3D43AE257DB15945352E23E563684D821E8DBD041EE9F9`
+- `tests/review_home_regression.cjs`：
+  `BA75E4DF6F8D0FE2C360B937680AFF61935326872310A51E765D41FC4177A7E2`
 
 ## 尚未签收
 
@@ -159,3 +163,12 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 同日更新 C6 日线预测页面：服务端快照中的三层历史窗口现在直接显示在状态行，包含窗口状态、
 实际条数和实际日期范围；缺失时显示覆盖未返回。页面只消费 `horizon_window_diagnostics`，
 不在浏览器重新计算预测中心线，避免新增第三套预测逻辑。JS 仅完成语法检查，完整浏览器回归留到代码冻结后统一执行。
+
+## 2026-11-10 快速研判页预测路径收敛
+
+`stock_analysis_home.html` 原先在浏览器内独立计算 B2 中线；现在改为调用同一个
+`POST /api/daily-forecast/preview` 服务端 B1 预览，并仅用返回的三日中线/上下情景绘图。
+浏览器保留历史不重叠窗口、事后回放和形态说明，但预测失败时直接显示不可用，不回退到旧公式，
+从而避免快速研判页和 C6 页出现两套正式预测结果。输入仍标为浏览器提供、来源/复权未认证，
+不改变正式评分、推荐、量化交易、5 分钟模型或 70/20/10。已同步调整 `tests/review_home_regression.cjs`
+为异步服务契约的静态测试夹具；本轮只做 Node 语法检查，未执行回归测试。
