@@ -534,15 +534,28 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 
 新增 `analysis/research/paired_probability_evaluator.py`：从两侧 `forecast_snapshot` ledger 行、共同 roster hash 和成熟标签构建保分母的配对描述报告；raw score 只在报告内通过固定 sigmoid 计算 `p_eval`，不写回 snapshot 的 probability/direction。主指标为非平盘成熟标签上的 Brier 差，并附 LogLoss、方向命中/反向和按锚点 rowset 哈希；损坏 ledger、roster 不一致、未成熟/平盘行均显式计数。
 
-验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_probability_evaluator.py --basetemp D:\电子书\服务器\lab_tmp\evaluator_test_tmp3 --disable-warnings --maxfail=1` → `3 passed / 0 failed`，`0.57s`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_eval` 下 `py_compile` 通过。未联网、未启动服务、未调用真实模型；无成熟真实确认集时不作效果结论。
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_probability_evaluator.py --basetemp D:\电子书\服务器\lab_tmp\evaluator_test_tmp3 --disable-warnings --maxfail=1` → `3 passed / 0 failed`，`0.57s`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_eval` 下 `py_compile` 通过。新增 evaluator metadata 的 paired manifest/trial spec/universe/method/rowset hash 与完整 denominator 字段。未联网、未启动服务、未调用真实模型；无成熟真实确认集时不作效果结论。
 
-当前 evaluator 仍是研究纯函数，尚未接入 `/api/research/knowledge/evaluate/paired-probability` 或真实 KG Store；下一顺序缺口是把方法版本、完整分母和独立统计门禁封装为 date-block bootstrap 报告，禁止在确认集调参。
+evaluator 仍不接真实 KG Store 的自动批处理，但已通过独立研究 API 暴露只读计算入口；API 不持久化、不改正式 evaluate。方法版本、完整分母和独立统计门禁继续由 W6 date-block bootstrap 与 W8 决策合同约束，禁止在确认集调参。
 
 本轮新增文件 SHA-256：
 
-- `analysis/research/paired_probability_evaluator.py`: `C8F6AE7FF1C062FC8E07121D2088D05C85CC2A4D32FDEEABED6F10DAC39855C7`
+- `analysis/research/paired_probability_evaluator.py`: `598F93B952C9C3D60B4C3554DCC5D1ABB4C35D4ED260CD2C54D314B595FEB02D`
 - `tests/test_paired_probability_evaluator.py`: `B453327907301346B6C125EED22C72F4527E1628BDC27F7A7AF440621DB2814F`
-- `docs/implementation/PAIRED_PROBABILITY_EVALUATOR_TASK_20261111.md`: `F717AE83FFE3EA583920A13C416AA4A4053889D38B7F2025AC796F7FFAA492D4`
+- `docs/implementation/PAIRED_PROBABILITY_EVALUATOR_TASK_20261111.md`: `22BB0DC90A00FF9ED568E07FABBCCA2ED42B1E5F67952F7F7BDF901BC3D20F88`
+
+## 2026-11-11 W5 配对概率研究 API 接入
+
+新增 `POST /api/research/knowledge/evaluate/paired-probability`：沿用研究 API 的 Bearer/Basic 授权，仅调用研究 evaluator，返回 `evaluation_record` 和完整分母；请求不写 SQLite，响应固定 `formal_chain_touched=false`、`persisted=false`，正式 `/evaluate` 路由行为不变。可选 paired manifest/trial spec/universe hashes 必须为 64 位十六进制，metadata 透传并标 `research_only`。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_probability_evaluator.py tests/test_paired_probability_api.py --basetemp D:\电子书\服务器\lab_tmp\paired_api_test_tmp --disable-warnings --maxfail=1` → `4 passed / 0 failed`；未联网、未启动服务、未调用真实供应商/模型；空 rows 保持 `not_evaluable`，不伪造效果。
+
+本轮文件 SHA-256：
+
+- `research/knowledge_graph/api.py`: `DDAA6C0716DD1909A29465A25703AA4E05FE1F7619F650018115024C34D79528`
+- `analysis/research/paired_probability_evaluator.py`: `598F93B952C9C3D60B4C3554DCC5D1ABB4C35D4ED260CD2C54D314B595FEB02D`
+- `tests/test_paired_probability_api.py`: `6542F143054F3B544F27444ADEBCDDB5EAE5A260F8137968EC3EFE86FFADD5C7`
+- `docs/implementation/PAIRED_PROBABILITY_API_TASK_20261111.md`: `927D77F811B2857EA9A45A96768ADF4FF33B349D1836E40DD0F7456070CAABD6`
 
 ## 2026-11-11 W7 前瞻 shadow 槽位
 
@@ -550,7 +563,7 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 
 验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_forward_shadow.py --basetemp D:\电子书\服务器\lab_tmp\forward_shadow_test_tmp --disable-warnings --maxfail=1` → `2 passed / 0 failed`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_shadow` 下 `py_compile` 通过。未联网、未启动服务、未调用真实供应商/模型；来源授权、成熟标签、效果与发布资格仍为 `unknown/pending`。
 
-W8 仍未开始：需对 W1-W7 的调用边界、台账哈希、测试分母和“未接正式链路”静态证据做一次总复核；不得把 shadow 槽位误接入生产评分。
+W8 决策合同已在后续提交完成；本段 W7 仍只描述 shadow 边界。不得把 shadow 槽位误接入生产评分。
 
 本轮新增文件 SHA-256（提交前冻结）：
 

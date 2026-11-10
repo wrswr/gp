@@ -102,10 +102,29 @@ def evaluate_paired_probability(
     sampling_seed: int,
     created_at: str,
     method_versions: Mapping[str, str] | None = None,
+    paired_manifest_sha256: str | None = None,
+    trial_spec_sha256: str | None = None,
+    universe_roster_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate exact paired ledger rows descriptively and retain all denominators."""
     raw_rows = [dict(item) for item in rows]
     methods = dict(method_versions or {"evaluator": METHOD_VERSION})
+    identity_refs = {
+        "paired_manifest_sha256": paired_manifest_sha256,
+        "trial_spec_sha256": trial_spec_sha256,
+        "universe_roster_sha256": universe_roster_sha256,
+    }
+    invalid_refs = [name for name, value in identity_refs.items() if value is not None and not _hash_ok(value)]
+    if invalid_refs:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "status": "not_evaluable",
+            "reason": "paired_identity_hash_invalid",
+            "invalid_refs": sorted(invalid_refs),
+            "metrics": {"requested_slots": len(raw_rows)},
+            "missing_by_reason": {"paired_identity_hash_invalid": len(invalid_refs)},
+            "paired_rows": [],
+        }
     reasons: Counter[str] = Counter()
     paired_rows: list[dict[str, Any]] = []
     rowset_by_anchor: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -265,7 +284,18 @@ def evaluate_paired_probability(
         "status": status,
         "limitations": limitations,
         "report_sha256": report_sha,
-        "metadata": {"paired_experiment_id": _text(paired_experiment_id), "paired_rows": paired_rows, "production_status": "research_only", "probability_status": "uncalibrated_evaluation_only"},
+        "metadata": {
+            "paired_experiment_id": _text(paired_experiment_id),
+            "paired_rows": paired_rows,
+            "paired_manifest_sha256": paired_manifest_sha256,
+            "trial_spec_sha256": trial_spec_sha256,
+            "universe_roster_sha256": universe_roster_sha256,
+            "method_versions": methods,
+            "paired_rowset_sha256_by_anchor": paired_rowset_hashes,
+            "denominators": metrics,
+            "production_status": "research_only",
+            "probability_status": "uncalibrated_evaluation_only",
+        },
     }
     try:
         record = validate_record("evaluation_run", record)

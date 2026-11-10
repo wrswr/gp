@@ -424,4 +424,35 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
             return jsonify({"status": "not_evaluable", "reason": "evaluation_request_invalid"}), 400
         return jsonify(result), 200
 
+    @blueprint.post("/evaluate/paired-probability")
+    def evaluate_paired_probability_route():
+        """Run the M0/M1 descriptive evaluator without persisting or publishing."""
+        payload = request.get_json(silent=True)
+        required = ("paired_experiment_id", "trial_version_id", "target_version", "rows", "sampling_seed", "created_at")
+        if (not isinstance(payload, dict)
+                or any(not isinstance(payload.get(field), str) or not payload[field].strip() for field in required if field != "rows" and field != "sampling_seed")
+                or not isinstance(payload.get("rows"), list)
+                or isinstance(payload.get("sampling_seed"), bool)
+                or not isinstance(payload.get("sampling_seed"), int)
+                or any(not isinstance(row, dict) for row in payload["rows"])):
+            return jsonify({"status": "not_evaluable", "reason": "paired_probability_request_contract_invalid", "formal_chain_touched": False}), 400
+        method_versions = payload.get("method_versions", {})
+        if (not isinstance(method_versions, dict)
+                or any(not isinstance(key, str) or not key.strip() or not isinstance(value, str) or not value.strip() for key, value in method_versions.items())):
+            return jsonify({"status": "not_evaluable", "reason": "paired_probability_method_versions_invalid", "formal_chain_touched": False}), 400
+        try:
+            from analysis.research.paired_probability_evaluator import evaluate_paired_probability
+            result = evaluate_paired_probability(
+                paired_experiment_id=payload["paired_experiment_id"],
+                trial_version_id=payload["trial_version_id"], target_version=payload["target_version"],
+                rows=payload["rows"], sampling_seed=payload["sampling_seed"], created_at=payload["created_at"],
+                method_versions=method_versions or None,
+                paired_manifest_sha256=payload.get("paired_manifest_sha256"),
+                trial_spec_sha256=payload.get("trial_spec_sha256"),
+                universe_roster_sha256=payload.get("universe_roster_sha256"),
+            )
+        except (KeyError, TypeError, ValueError):
+            return jsonify({"status": "not_evaluable", "reason": "paired_probability_request_invalid", "formal_chain_touched": False}), 400
+        return jsonify({**result, "formal_chain_touched": False, "persisted": False}), 200
+
     return blueprint

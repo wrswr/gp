@@ -10,6 +10,7 @@
 - 只在成熟、非平盘标签上计算主 Brier；平盘、未成熟、缺失和 roster/hash 不一致分别计入分母与原因，不填零、不替换。
 - `p_eval=sigmoid(raw_score)` 只存在 evaluator 报告；`evaluation_record.metadata.probability_status=uncalibrated_evaluation_only`，`production_status=research_only`。
 - 结果按 anchor 保存 canonical paired rowset hash；无可评分配对行返回 `not_evaluable`，有可评分行仍为 `descriptive_only`，不提供统计显著性或置信界限。
+- `evaluation_record.metadata` 额外保留 paired manifest、trial spec、universe roster、method versions、按锚点 rowset hash 和完整 denominator；研究 API 只读返回该记录，默认不持久化。
 
 ## 验收
 
@@ -26,5 +27,5 @@
 
 ## 文件 SHA-256
 
-- `analysis/research/paired_probability_evaluator.py`: `C8F6AE7FF1C062FC8E07121D2088D05C85CC2A4D32FDEEABED6F10DAC39855C7`
+- `analysis/research/paired_probability_evaluator.py`: `598F93B952C9C3D60B4C3554DCC5D1ABB4C35D4ED260CD2C54D314B595FEB02D`
 - `tests/test_paired_probability_evaluator.py`: `B453327907301346B6C125EED22C72F4527E1628BDC27F7A7AF440621DB2814F`
