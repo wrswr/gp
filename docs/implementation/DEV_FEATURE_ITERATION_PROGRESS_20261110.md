@@ -210,7 +210,9 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 HTTP 503，其余准入拒绝继续使用 409，未改变认证、点时、P1 合同、B1、Kronos、5 分钟模型、70/20/10
 或量化交易链路。
 
-源码与测试哈希（提交前工作树）：
+实现提交：`e79fe7c`（`fix(dev): classify daily forecast runtime failures`）。
+
+源码与测试哈希：
 
 - `webui/services/daily_forecast_application_service.py`：
   `D2DFDCDBBC95D8E7956550751BE7A56845D0BCCC3650C9C68765F9026684AC63`
