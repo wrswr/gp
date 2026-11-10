@@ -8,7 +8,9 @@ from __future__ import annotations
 import os
 import shutil
 import sqlite3
+import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
 
@@ -77,6 +79,54 @@ def db_path() -> Path:
         target = _DEFAULT_REL_PATH
     _migrate_legacy_db(target)
     return target
+
+
+def readonly_db_path() -> Path:
+    """Resolve the database path without migration, directory creation, or writes."""
+    explicit = os.environ.get("KRONOS_SQLITE_PATH")
+    if explicit:
+        return Path(explicit).expanduser()
+    data_dir = os.environ.get("KRONOS_DATA_DIR")
+    if data_dir:
+        return Path(data_dir).expanduser() / "lumo_data.sqlite"
+    try:
+        from webui.services.user_context import current_user_id
+        active_id = current_user_id()
+    except Exception:
+        active_id = None
+    if active_id is not None:
+        configured = os.environ.get("KRONOS_USER_DIR")
+        if configured:
+            root = Path(configured).expanduser()
+        elif sys.platform == "darwin":
+            root = Path.home() / "Library" / "Application Support" / "com.lumo.trade"
+        elif os.name == "nt":
+            root = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "com.lumo.trade"
+        else:
+            root = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "com.lumo.trade"
+        if active_id != "legacy":
+            root = root / "accounts" / str(active_id)
+        return root / "data" / "lumo_data.sqlite"
+    return _DEFAULT_REL_PATH
+
+
+@contextmanager
+def readonly_conn():
+    """Yield a SQLite connection opened with ``mode=ro`` or ``None`` if absent."""
+    path = readonly_db_path()
+    if not path.is_file():
+        yield None
+        return
+    uri = path.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None,
+                           check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        yield conn
+    finally:
+        conn.close()
 
 
 def get_conn() -> sqlite3.Connection:

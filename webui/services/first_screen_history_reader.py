@@ -11,8 +11,9 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
-from data_store.connection import get_conn
-from data_store.market_data_repo import load_persisted_range
+import pandas as pd
+
+from data_store.connection import readonly_conn
 from data_store.source_contract_repo import validation_eligibility
 
 
@@ -69,9 +70,44 @@ def _window(*, as_of: str | None, requested_start: str | None,
     return start, end
 
 
-def _source_contract(source_id: str, code: str, start: str, end: str,
+def _load_exact_range(conn, code: str, start: str, end: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        """SELECT request_id, source_id, adjustment_basis, coverage_status,
+                  row_count, recorded_at
+             FROM market_data_fetch_range
+            WHERE dataset='ohlcv' AND instrument=? AND frequency='1d'
+              AND requested_start=? AND requested_end=?
+              AND coverage_status='provider_returned'
+            ORDER BY recorded_at DESC LIMIT 1""",
+        (code, start, end),
+    ).fetchone()
+    if not row:
+        return None
+    observations = conn.execute(
+        """SELECT event_at AS timestamps, open, high, low, close, volume, amount
+             FROM market_data_observation
+            WHERE dataset='ohlcv' AND instrument=? AND frequency='1d'
+              AND source_id=? AND adjustment_basis=?
+              AND event_at >= ? AND event_at <= ?
+            ORDER BY event_at""",
+        (code, row["source_id"], row["adjustment_basis"],
+         f"{start} 00:00:00", f"{end} 23:59:59"),
+    ).fetchall()
+    frame = pd.DataFrame([dict(item) for item in observations])
+    if not frame.empty:
+        frame["timestamps"] = pd.to_datetime(frame["timestamps"], errors="coerce")
+    return {
+        "request_id": row["request_id"],
+        "source_id": row["source_id"],
+        "adjustment_basis": row["adjustment_basis"],
+        "coverage_status": row["coverage_status"],
+        "recorded_at": row["recorded_at"],
+        "frame": frame,
+    }
+
+
+def _source_contract(conn, source_id: str, code: str, start: str, end: str,
                      adjustment_basis: str | None) -> dict[str, Any]:
-    conn = get_conn()
     versions = [
         row[0]
         for row in conn.execute(
@@ -129,16 +165,22 @@ def read_local_history(*, code: str, as_of: str | None = None,
     start_day, end_day = window
     start = start_day.isoformat()
     end = end_day.isoformat()
-    persisted = load_persisted_range(normalized, "1d", start, end, None)
-    if not persisted:
-        return _blocked("historical_local_range_missing", requested_start=start, requested_end=end)
-    frame = persisted.get("frame")
-    if frame is None or frame.empty:
-        return _blocked("historical_local_observations_empty", requested_start=start, requested_end=end)
-    contract = _source_contract(
-        str(persisted["source_id"]), normalized, start, end,
-        str(persisted.get("adjustment_basis") or "unknown"),
-    )
+    with readonly_conn() as conn:
+        if conn is None:
+            return _blocked("historical_local_database_missing", requested_start=start, requested_end=end)
+        try:
+            persisted = _load_exact_range(conn, normalized, start, end)
+        except Exception:
+            return _blocked("historical_local_schema_or_query_invalid", requested_start=start, requested_end=end)
+        if not persisted:
+            return _blocked("historical_local_range_missing", requested_start=start, requested_end=end)
+        frame = persisted.get("frame")
+        if frame is None or frame.empty:
+            return _blocked("historical_local_observations_empty", requested_start=start, requested_end=end)
+        contract = _source_contract(
+            conn, str(persisted["source_id"]), normalized, start, end,
+            str(persisted.get("adjustment_basis") or "unknown"),
+        )
     rows = frame.to_dict(orient="records")
     for row in rows:
         timestamp = row.pop("timestamps", None)
