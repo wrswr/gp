@@ -16,6 +16,7 @@
 | auto 历史降级 | 实时报价失败且请求给出显式历史范围时复用本地读取；无范围仍 `data_insufficient` | `921ccdf` / `dev-p0-1-auto-fallback-20261110` | 纯函数分支冒烟通过 |
 | P0.2 幂等登记 | `submit_data_ensure` → `BackgroundJobService.start_idempotent` → SQLite `BEGIN IMMEDIATE`；仅新建任务启动 worker | `8349976` / `ad8b52e` / `dev-p0-2-idempotency-20261110` | 临时 SQLite 原子幂等合成核验通过；连接提交/回滚后关闭 |
 | P0.2 租约/fence | `start_idempotent` → `claim(owner, fence, lease_until)` → worker 线程；过期任务可接管，旧 owner 的迟到进度/日志/结果拒绝；scope 仅同账户复用 | `fc1edf1` / `dev-p0-2-lease-fence-20261110` | AST、后台 worker 合成完成、过期接管与旧发布拒绝、跨 scope 幂等隔离均通过；未做多进程/崩溃回归 |
+| 补数 scope 快速查找 | `submit_data_ensure` 的近期任务预查 → 当前 `user_scope`；账户任务不跨 scope 复用，匿名旧记录仅匿名兼容 | `9a8a3de` | 纯合成三账户场景通过；不改变远端请求、额度或正式研判结果 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
 | A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
 
@@ -35,6 +36,8 @@
   `E5EEDA3E6A4640A0ADF4C8E822D36F0536552082F9DD3C146D39F30D9CA372AE`
 - `webui/services/background_jobs.py`：
   `4CACC07747734285E5A5E43FD8A0E61604E094C771B7DDD4E79A8544F8CD48B9`
+- `webui/services/data_ensure_jobs.py`：
+  `E4FB670552EAE4777E864F26CBA318C920D28A07283D5AD560CA121FC734DAE0`
 - `analysis/daily_direction_diagnostics.py`：
   `3711F872DFF95655E5392BF90387627241F1A65808CFCCD4EC2F54AB613A165E`
 - `webui/services/daily_forecast_evaluation_service.py`：
