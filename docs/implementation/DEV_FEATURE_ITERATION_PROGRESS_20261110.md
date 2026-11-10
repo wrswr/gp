@@ -9,7 +9,7 @@
 |---|---|---|---|
 | 因子来源盘点 | `GET /api/diagnostics/factor-inventory` → 纯函数盘点；不进评分 | `5594067` / `dev-factor-inventory-api-20261110` | CLI 合成输出 9 项；8 unknown、1 not_started；内容哈希已记录在命令输出 |
 | 首屏 V2 合同 | `stock-analysis-suite` + `contract=2`；旧请求保持原语义 | `29a2f7f` / `dev-first-screen-contract-20261110` | 支持 auto/historical/realtime 状态分支；unknown 不补默认价 |
-| V2 GET 刷新边界 | `contract=2` GET 收到 `refresh=1` 仅返回 `ignored_read_only`，不创建任务、不执行联网刷新 | 工作区待提交 | AST + 纯函数冒烟通过 |
+| V2 GET 刷新边界 | `contract=2` GET 收到 `refresh=1` 仅返回 `ignored_read_only`，不创建任务、不执行联网刷新 | `f2ede24` | AST + 纯函数冒烟通过 |
 | 本地历史读取 | V2 historical → 精确 `1d` 持久范围；不拼接区间、不联网 | `d8a51e5` / `dev-first-screen-history-20261110` | 合成 ready / missing 分支；历史 `as_of` 显式必需 |
 | 未验证来源边界 | 历史观察可展示；`formal_usable_for_prediction=false` 时不得入正式预测 | `dfd0faa` | 合成 `not_confirmed` 分支通过 |
 | 只读存储边界 | historical reader → `readonly_conn(mode=ro, query_only)`；不懒迁移、不写库 | `d98dca3` / `dev-p0-1-readonly-storage-20261110` | AST；临时 SQLite 只读核验通过 |
@@ -23,11 +23,12 @@
 | dev 状态可见性 | `/api/implementation-status` 增加 `dev_feature_iteration`，明确主目录已接入能力与未宣称门槛；不改量化 W7 原状态 | `1b9b201` | AST + 纯函数接口冒烟通过；真实页面渲染和 HTTP 回归待验 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
 | A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
-| D/H05 行业广度探针 | 冻结点时成员 + `next_3_valid_stock_bars_v1` → 目标股排除、有效/未知分母、可行范围和 `up_minus_down_breadth`；不进正式评分 | 工作区待提交 | AST + 合成 ready/unknown 分支通过；无历史点时成员或成熟样本时保持 `unknown` |
+| D/H05 行业广度探针 | 冻结点时成员 + `next_3_valid_stock_bars_v1` → 目标股排除、有效/未知分母、可行范围和 `up_minus_down_breadth`；不进正式评分 | `6895b04` | AST + 合成 ready/unknown 分支通过；无历史点时成员或成熟样本时保持 `unknown` |
+| 5 分钟方向诊断 | `/api/intraday-forecast/review/:trade_date` → 已持久化评估 → 反向侧别/成熟分母/覆盖率；只读不改模型和正式评分 | 工作区待提交 | AST + 合成 `up_to_down` / `down_to_up` / unknown 分支通过；无真实成熟标签时保持 `not_confirmed` |
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `6895b04`（D/H05 行业广度探针接入后）：
+截至 `d66f776`（D/H05 行业广度探针及台账记录后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -51,6 +52,10 @@
   `3711F872DFF95655E5392BF90387627241F1A65808CFCCD4EC2F54AB613A165E`
 - `webui/services/daily_forecast_evaluation_service.py`：
   `6DD91ABB015A40586124D7ED9DAAD5F94E3F83A7B90DB44DBE8561082FD634AA`
+- `analysis/intraday_direction_diagnostics.py`：
+  `748FF024BC98139C45EEE1FE47D7FD761D92CE9161E02692726B3A15D1272968`
+- `webui/services/intraday_forecast_journal.py`：
+  `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
 
 ## 尚未签收
 
@@ -62,3 +67,17 @@
 5. 全量 pytest/回测/真实数据验证按用户约定留到本地代码冻结后统一执行。
 
 未跟踪的隔离保留清单 JSON 是历史生成物，本轮没有加入 dev 源码提交。
+
+## 2026-11-10 5 分钟方向诊断补充
+
+新增 `analysis/intraday_direction_diagnostics.py`，并由 `review_day()` 输出
+`direction_diagnostics_by_horizon`。诊断按 5/15/30/60 分钟逐期限统计请求槽位、成熟槽位、方向覆盖、反向率、看涨转跌/看跌转涨及未知分母；缺失、未成熟、无方向和中性实际结果不补零。实现 SHA-256：
+
+- `analysis/intraday_direction_diagnostics.py`: `748FF024BC98139C45EEE1FE47D7FD761D92CE9161E02692726B3A15D1272968`
+- `webui/services/intraday_forecast_journal.py`: `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
+
+仅完成 AST 与合成诊断分支核验，正式 5 分钟模型、阈值、评分和交易链路未改；统一回归及真实成熟标签仍待后续冻结验收。
+
+## 2026-11-10 D/H05 台账校正
+
+行业广度探针已提交到 dev：`6895b04`。本轮只做静态 AST 与合成分支核验：目标股排除、点时成员日期、来源合同、日历哈希、成熟标签版本、有效/未知分母和可行区间均按 fail-closed 逻辑保留；`ready` 仅表示诊断输入齐全，不表示统计方法或预测效果通过。当前主目录工作树无该项未提交代码，后续统一回归仍待代码冻结门。

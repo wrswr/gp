@@ -31,6 +31,7 @@ def implementation_status() -> dict:
                 "first_screen_contract_v2_auto_historical_realtime",
                 "local_history_and_calendar_observation",
                 "daily_direction_diagnostics",
+                "intraday_direction_diagnostics",
                 "industry_breadth_shadow_probe",
                 "idempotent_scoped_data_ensure_jobs",
                 "leased_worker_fence_and_heartbeat",

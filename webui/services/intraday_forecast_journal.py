@@ -11,6 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from analysis.intraday_calibrated_model import target_at as _fixed_target_at
+from analysis.intraday_direction_diagnostics import build_intraday_direction_diagnostics
 from data_store.connection import get_conn
 from webui.services.intraday_data_provenance import confirmatory_label_admission, verified_completeness
 
@@ -610,7 +611,12 @@ def review_day(
                             "exclusion_reasons": dict(sorted(value["confirmatory_exclusions"].items())),
                         }}
         summary[key]["maturity_counts"] = dict(value["maturity"])
-    return {"trade_date": trade_date, "snapshot_count": len(rows), "summary_by_horizon": summary, "snapshots": results,
+    return {"trade_date": trade_date, "snapshot_count": len(rows), "summary_by_horizon": summary,
+            "direction_diagnostics_by_horizon": {
+                str(horizon): build_intraday_direction_diagnostics(results, str(horizon))
+                for horizon in _HORIZONS
+            },
+            "snapshots": results,
             "target_rule_version": "frozen-snapshot-target-at-v1 for modern; fixed-session-slots-v1 for legacy",
             "note": "现有 summary_by_horizon 直接指标为观察/诊断分数，不等于确认性成绩。确认性分数仅见各期限 confirmatory 字段；来源时间口径、收取时间或预测哈希未证的记录保留诊断值并列明排除原因。缺少计划目标K线时不顺延；无方向时价格/概率诊断与方向命中分开统计。"}
 
