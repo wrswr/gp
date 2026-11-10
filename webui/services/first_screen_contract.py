@@ -108,7 +108,9 @@ def build_contract_v2_response(
         reason_codes = ["realtime_quote_unavailable", "historical_local_reader_not_configured"]
         status_code = 200
 
-    refresh_status = "requested" if refresh_requested else "not_requested"
+    # V2 GET is strictly read-only: it never queues or executes a refresh.
+    # Keep the caller's request visible without implying that a job was created.
+    refresh_status = "ignored_read_only" if refresh_requested else "not_requested"
     is_historical = (
         normalized_mode in {"auto", "historical"}
         and isinstance(historical, Mapping)

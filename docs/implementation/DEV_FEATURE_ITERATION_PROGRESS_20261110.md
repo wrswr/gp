@@ -9,6 +9,7 @@
 |---|---|---|---|
 | 因子来源盘点 | `GET /api/diagnostics/factor-inventory` → 纯函数盘点；不进评分 | `5594067` / `dev-factor-inventory-api-20261110` | CLI 合成输出 9 项；8 unknown、1 not_started；内容哈希已记录在命令输出 |
 | 首屏 V2 合同 | `stock-analysis-suite` + `contract=2`；旧请求保持原语义 | `29a2f7f` / `dev-first-screen-contract-20261110` | 支持 auto/historical/realtime 状态分支；unknown 不补默认价 |
+| V2 GET 刷新边界 | `contract=2` GET 收到 `refresh=1` 仅返回 `ignored_read_only`，不创建任务、不执行联网刷新 | 工作区待提交 | AST + 纯函数冒烟通过 |
 | 本地历史读取 | V2 historical → 精确 `1d` 持久范围；不拼接区间、不联网 | `d8a51e5` / `dev-first-screen-history-20261110` | 合成 ready / missing 分支；历史 `as_of` 显式必需 |
 | 未验证来源边界 | 历史观察可展示；`formal_usable_for_prediction=false` 时不得入正式预测 | `dfd0faa` | 合成 `not_confirmed` 分支通过 |
 | 只读存储边界 | historical reader → `readonly_conn(mode=ro, query_only)`；不懒迁移、不写库 | `d98dca3` / `dev-p0-1-readonly-storage-20261110` | AST；临时 SQLite 只读核验通过 |
@@ -30,7 +31,7 @@
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
 - `webui/services/first_screen_contract.py`：
-  `4D7B5C46E2BB4261FD0610B98B5D5507B10FE3C069EE18D72FD646315FB6F3CA`
+  `8C372783B9A46F1B31D6BCFCBAA430265959CB34DD75C63114E0CAB941C2444E`
 - `data_store/connection.py`：
   `DDDDB0D2ED5DFB8B3BEC30D079E8BC3C6C05779221CCBCC33B72C21DEC07EAF3`
 - `webui/services/job_store.py`：
