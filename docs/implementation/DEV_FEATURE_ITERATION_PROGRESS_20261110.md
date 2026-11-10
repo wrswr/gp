@@ -16,10 +16,11 @@
 | auto 历史降级 | 实时报价失败且请求给出显式历史范围时复用本地读取；无范围仍 `data_insufficient` | `921ccdf` / `dev-p0-1-auto-fallback-20261110` | 纯函数分支冒烟通过 |
 | P0.2 幂等登记 | `submit_data_ensure` → `BackgroundJobService.start_idempotent` → SQLite `BEGIN IMMEDIATE`；仅新建任务启动 worker | `8349976` / `ad8b52e` / `dev-p0-2-idempotency-20261110` | 临时 SQLite 原子幂等合成核验通过；连接提交/回滚后关闭 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
+| A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `53e5f50`（首屏 auto 降级及文档同步后）：
+截至 `3b984dc`（A 日线方向诊断接入后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -33,14 +34,18 @@
   `D25975BCB1E047B298CD09B281C350948EBFD9112F0365FE17D2A03D2823493B`
 - `webui/services/background_jobs.py`：
   `9506FF3379C1C77DB59B023E8BB4923624A3D77BD907A8F2A301E842645A1D3F`
+- `analysis/daily_direction_diagnostics.py`：
+  `3711F872DFF95655E5392BF90387627241F1A65808CFCCD4EC2F54AB613A165E`
+- `webui/services/daily_forecast_evaluation_service.py`：
+  `6DD91ABB015A40586124D7ED9DAAD5F94E3F83A7B90DB44DBE8561082FD634AA`
 
 ## 尚未签收
 
 1. P0.1 三模式真实消费者回归、出站阻断和原路径回归尚未运行；当前只完成代码接线与合成核验。
 2. P0.2 多进程、崩溃恢复、账户权限及供应商未知计费仍未验收；幂等登记不等于远端恰好一次。
 3. 日历、来源权限、点时可得性、复权口径和完整覆盖仍按 `unknown/pending` 处理。
-4. A/C/D/E 只读诊断、H05 行业广度候选尚未进入正式评分/推荐；没有成熟 `next_3_valid_stock_bars_v1`
-   标签和独立日期块，不能宣称方向准确率或收益提升。
+4. C/D/E 只读诊断、H05 行业广度候选尚未进入正式评分/推荐；A 已接入诊断字段，但没有成熟
+   `next_3_valid_stock_bars_v1` 标签和独立日期块，不能宣称方向准确率或收益提升。
 5. 全量 pytest/回测/真实数据验证按用户约定留到本地代码冻结后统一执行。
 
 未跟踪的隔离保留清单 JSON 是历史生成物，本轮没有加入 dev 源码提交。
