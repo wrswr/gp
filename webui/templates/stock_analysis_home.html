@@ -3284,6 +3284,13 @@
                 return;
             }
             const serverForecast = preview?.forecast;
+            const previewStatus = String(preview?.status || 'unknown').trim().toLowerCase();
+            const previewStatusLabel = ({
+                confirmed: '已确认',
+                not_confirmed: '未确认',
+                unavailable: '不可用',
+                unknown: '状态未知',
+            })[previewStatus] || '状态未知';
             const serverRows = Array.isArray(serverForecast?.horizon_results)
                 ? serverForecast.horizon_results : [];
             const serverReady = serverRows.length === 3
@@ -3447,7 +3454,7 @@
                     .filter(Boolean).slice(0, 3).map(escapeHtml).join('；')
                 : '';
             panel.innerHTML = `
-                <div class="three-day-scenario-head"><div><h3>六根有效日线窗口：前三根实际 ＋ 后三根情景</h3><p>所选阶段：${escapeHtml(range.label)}${selectedPeriodReturnPct == null ? '' : ` · 全区间首尾实际涨跌 ${formatChange(selectedPeriodReturnPct)}（${escapeHtml(String(rangeRecords[0].date).slice(0, 10))} 至 ${escapeHtml(String(rangeRecords[rangeRecords.length - 1].date).slice(0, 10))}）`} · 预测起点（第3根实际日线）：${escapeHtml(latestDate)} · 数据源：${escapeHtml(source)} · 预测只使用起点及之前日 K。历史回看只用之后3根可用日线评分，不保证是固定自然日跨度。</p></div><span class="pill ${actualThreeDayChangePct == null ? 'warn' : actualThreeDayChangePct > 0 ? 'ok' : 'warn'}">${escapeHtml(backtestStatus)} · 预测${forecastDirection} ${formatChange(forecastChangePct)}</span></div>
+                <div class="three-day-scenario-head"><div><h3>六根有效日线窗口：前三根实际 ＋ 后三根情景</h3><p>所选阶段：${escapeHtml(range.label)}${selectedPeriodReturnPct == null ? '' : ` · 全区间首尾实际涨跌 ${formatChange(selectedPeriodReturnPct)}（${escapeHtml(String(rangeRecords[0].date).slice(0, 10))} 至 ${escapeHtml(String(rangeRecords[rangeRecords.length - 1].date).slice(0, 10))}）`} · 预测起点（第3根实际日线）：${escapeHtml(latestDate)} · 数据源：${escapeHtml(source)} · 预测只使用起点及之前日 K。历史回看只用之后3根可用日线评分，不保证是固定自然日跨度。</p></div><span class="pill ${actualThreeDayChangePct == null ? 'warn' : actualThreeDayChangePct > 0 ? 'ok' : 'warn'}">${escapeHtml(backtestStatus)} · 预测${forecastDirection} ${formatChange(forecastChangePct)} · 研究状态 ${escapeHtml(previewStatusLabel)}</span></div>
                 ${sourceCountHtml}
                 ${directionReviewHtml}
                 ${pathRiskHtml}
@@ -3471,7 +3478,7 @@
                     ${chartRecords.map((record, index) => `<line x1="${x(index).toFixed(1)}" y1="${y(record.high).toFixed(1)}" x2="${x(index).toFixed(1)}" y2="${y(record.low).toFixed(1)}" stroke="#64748b" stroke-width="2"/><circle cx="${x(index).toFixed(1)}" cy="${y(record.close).toFixed(1)}" r="4" fill="#334155"><title>${escapeHtml(record.date)} 实际收盘字段 ${formatPrice(record.close)}</title></circle><text x="${x(index).toFixed(1)}" y="${height - 9}" font-size="11" text-anchor="middle" fill="#475569">${escapeHtml(String(record.date).slice(5, 10))}${index === 2 ? ' 最新' : ''}</text>`).join('')}
                     ${[1, 2, 3].map((step) => `<circle cx="${x(futureStart + step).toFixed(1)}" cy="${y(mid[step]).toFixed(1)}" r="3.5" fill="#2563eb"><title>未来第${step}根有效日线情景中线 ${formatPrice(mid[step])}</title></circle><text x="${x(futureStart + step).toFixed(1)}" y="${height - 9}" font-size="11" text-anchor="${step === 3 ? 'end' : 'middle'}" fill="#2563eb">第${step}根</text>`).join('')}
                 </svg>
-                <p>蓝色虚线和范围是模型在预测起点给出的未来3根有效日线情景；灰色实线（仅后续行情已存在时出现）是预测冻结后的真实收盘，用来检验预测。目标日期依赖行情源返回的日线，尚未通过权威交易日历确认；停牌或缺行时，自然日跨度会延长。只有完整3根后续日线的累计收盘涨幅大于0%才记为“达标”；数据不足时不作结论。此量价预测不等于70/20/10综合研判，也不是收益保证。</p>
+                <p>蓝色虚线和范围是模型在预测起点给出的未来3根有效日线情景；灰色实线（仅后续行情已存在时出现）是预测冻结后的真实收盘，用来检验预测。当前研究状态：<b>${escapeHtml(previewStatusLabel)}</b>；未确认不等于已验证概率或正式推荐。目标日期依赖行情源返回的日线，尚未通过权威交易日历确认；停牌或缺行时，自然日跨度会延长。只有完整3根后续日线的累计收盘涨幅大于0%才记为“达标”；数据不足时不作结论。此量价预测不等于70/20/10综合研判，也不是收益保证。</p>
                 ${sixDayTable}
                 <div class="three-day-scenario-metrics">
                     <div class="mini-stat"><span>最新收盘参考</span><strong>${formatPrice(latest)}</strong></div>

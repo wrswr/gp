@@ -36,6 +36,7 @@
 | 预测不可用时保留实际日线 | 复权口径未知时不请求预测，但仍展示最近三根真实日线及高低范围；不把“预测不可用”渲染成“没有行情” | 本轮 `dev` | Node 回归覆盖 unknown 分支的状态、日期和实际行情表 |
 | 预测请求透传行情时点元数据 | 快速研判 → `/api/daily-forecast/preview` 透传来源、接收时间、供应商最后一根、缓存状态/来源、`data_stale` 与 `provenance_status`；陈旧缓存不能被重新标成新鲜 | 本轮 `dev` | Node 回归分别核验 fresh 与 stale 请求载荷；仍由服务端唯一生成正式预测 |
 | 新鲜度 unknown 保留 | 页面仅把明确的 `data_stale=false` 视为新鲜；字段缺失透传 `null`，由服务端按缺少时点证据处理，不再默认 fresh | 本轮 `dev` | Node 回归覆盖明确 fresh、明确 stale、字段缺失三态；不改变 B1 算法 |
+| 页面状态显式区分 | 快速研判读取服务端 `status` 并显示“未确认/不可用/状态未知”；不把研究预览或历史频率渲染成已验证概率或正式推荐 | 本轮 `dev` | Node 回归夹具返回 `not_confirmed` 并断言页面显示“研究状态 未确认” |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -94,9 +95,9 @@
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 - `webui/templates/stock_analysis_home.html`：
-  `D63D6EC6194FF80AE98147C9008023735E7F53E3458B9C1142D86967394BA1D0`
+  `F318C4318BB9097B89CF196976DF5102D047B989A17952C0076515679DA9519A`
 - `tests/review_home_regression.cjs`：
-  `39F1F14DBD355722FEB4316AD485C3295350DAFBD74CFB35D9B8A28F3C4EDE76`
+  `EE22599F4D7283965C0E9995F4BF8F84D29591693CE386EAF12837AEABFB2B42`
 
 ## 尚未签收
 
@@ -197,5 +198,5 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 历史不重叠三根日线频率、统一预览服务契约、来源计数缺失边界、正式推荐低分拒绝与
 同一任务重渲染；另验证复权口径缺失时页面显示 unknown 且不发起预测请求，并分别核验
 新鲜、陈旧缓存及缺失 `data_stale` 的来源/时点/缓存元数据会原样透传到预览服务，缺失值保持 `null`。
-测试只使用合成输入和内存 VM，
+同时核验服务返回 `not_confirmed` 时页面明确显示“研究状态 未确认”。测试只使用合成输入和内存 VM，
 不联网、不调用真实供应商或模型。

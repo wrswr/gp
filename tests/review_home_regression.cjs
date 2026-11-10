@@ -27,7 +27,7 @@ const context = vm.createContext({
   classifyThreeDayPattern: () => ({label: 'test-only pattern', evidence: [], conflicts: []}),
   requestJson: async (_url, options) => {
     previewRequests.push(JSON.parse(options.body));
-    return {success: true, forecast: {
+    return {success: true, status: 'not_confirmed', forecast: {
     horizon_results: [
       {horizon_sessions: 1, point_price: 32.1, upper_scenario: 33.1, lower_scenario: 31.1},
       {horizon_sessions: 2, point_price: 32.2, upper_scenario: 33.2, lower_scenario: 31.2},
@@ -77,6 +77,7 @@ assert.equal((panel.innerHTML.match(/data-six-day-type="actual"/g) || []).length
 assert.equal((panel.innerHTML.match(/data-six-day-type="scenario"/g) || []).length, 3);
 assert.ok(panel.innerHTML.includes('预测只使用起点及之前日 K'));
 assert.ok(panel.innerHTML.includes('按 39 个历史不重叠三根日线窗口统计'));
+assert.ok(panel.innerHTML.includes('研究状态 未确认'));
 assert.ok(panel.innerHTML.includes('浏览器不再重复计算旧版 B2 漂移回放'));
 assert.ok(panel.innerHTML.includes('data-history-count="3" data-future-count="3"'));
 assert.ok(panel.innerHTML.includes('本次股票来源：<b>2 条</b>'));
