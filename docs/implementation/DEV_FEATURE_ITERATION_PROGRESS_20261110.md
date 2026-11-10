@@ -262,7 +262,7 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 
 ## 2026-11-10 正式准入状态语义校正
 
-依据 FR-07/8.3，正式 `/api/daily-forecast/run` 的身份、时间、行情、P1 合同、目标日历、模型身份和
+实现提交：`03afdf4`（`fix(dev): distinguish unavailable daily forecast inputs`）。依据 FR-07/8.3，正式 `/api/daily-forecast/run` 的身份、时间、行情、P1 合同、目标日历、模型身份和
 输入存储等必要条件失败统一返回 `status=unavailable`；只有输入满足后对效果/候选验证不足才保留
 `not_confirmed`。这次仅把旧 `_blocked` 别名改为同一 `unavailable` 实现，并同步正式服务、Robyn/C6
 夹具断言；预览接口仍是浏览器未认证研究结果，保持 `status=not_confirmed`，不与正式归档混用。
