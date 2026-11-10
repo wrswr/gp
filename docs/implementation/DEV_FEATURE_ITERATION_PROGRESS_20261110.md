@@ -53,7 +53,9 @@
 - `webui/services/implementation_status.py`：
   `6FEFEAA9ABC3FE8B387D240D83FACB874C475F1440A42278021AAF6703030083`
 - `research/knowledge_graph/api.py`：
-  `EC5DEAE6183322BAD97994554D97A1988EE24B04DE43095A78C925360E86AEAB`
+  `1E10E960BF9F6DB75D7F8025A21ACF4E2A257EBE92B1E658AA2360E0FC1C05C0`
+- `research/knowledge_graph/view.py`：
+  `AB95D38182A853239EADE6B44E178BAA091F5DDEF34CD8B1FAE9DA68D0984A54`
 - `analysis/industry_breadth_diagnostics.py`：
   `1593BF311ED2846323E400221180101BA7DD33FE3BB08E608540E22250A24675`
 - `analysis/factor_inventory.py`：
@@ -172,3 +174,7 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 从而避免快速研判页和 C6 页出现两套正式预测结果。输入仍标为浏览器提供、来源/复权未认证，
 不改变正式评分、推荐、量化交易、5 分钟模型或 70/20/10。已同步调整 `tests/review_home_regression.cjs`
 为异步服务契约的静态测试夹具；本轮只做 Node 语法检查，未执行回归测试。
+
+同轮将研究知识网页面文案从“隔离研究台”校正为“主目录研究知识网”：明确代码已由主站挂载、
+数据落运行时研究卷，但仍不覆盖正式评分/推荐/交易链路。旧 `research_isolated` 状态值和兼容错误码保留，
+仅作为现有客户端合同，不代表代码仍在隔离项目目录。

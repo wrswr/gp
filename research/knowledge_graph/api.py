@@ -24,7 +24,7 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
     try:
         from flask import Blueprint, Response, jsonify, request
     except ImportError as exc:
-        raise RuntimeError("Flask is required only when enabling the isolated research API") from exc
+        raise RuntimeError("Flask is required only when enabling the main-directory research API") from exc
 
     blueprint = Blueprint("lumo_research_knowledge", __name__, url_prefix="/api/research/knowledge")
 
@@ -235,7 +235,7 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
 
     @blueprint.post("/forecast/daily-candidate")
     def daily_candidate_forecast():
-        """Run the isolated P0/B0/B1/C1 research assembly on a supplied P1 snapshot."""
+        """Run the main-directory P0/B0/B1/C1 research assembly on a supplied P1 snapshot."""
         payload = request.get_json(silent=True)
         required_strings = ("instrument_id", "anchor_at", "request_id", "generated_at")
         if (not isinstance(payload, dict)

@@ -1,4 +1,4 @@
-"""Escaped, read-only HTML renderer for isolated research snapshots."""
+"""Escaped, read-only HTML renderer for main-directory research snapshots."""
 from __future__ import annotations
 
 from html import escape
@@ -59,8 +59,8 @@ def render_research_index(records: list[dict[str, Any]]) -> str:
         reasons = escape(", ".join(str(item) for item in payload.get("reason_codes", []) if isinstance(item, str)))
         rows.append(f'<tr><td>{instrument}</td><td>{anchor}</td><td>{status}</td><td>{reasons}</td><td><a href="/api/research/knowledge/report/{escape(snapshot_id, quote=True)}">查看快照</a></td></tr>')
     body = "".join(rows) or '<tr><td colspan="5">暂无研究快照；历史缺少的数据不会被回填成已知。</td></tr>'
-    return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lumo 隔离研究台</title>
-<style>body{font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;background:#f3f6fb;color:#182230;padding:24px}main{max-width:1120px;margin:auto}.card{background:#fff;border:1px solid #dbe4ef;border-radius:12px;padding:20px}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px;border-bottom:1px solid #e4eaf2}.muted{color:#61738b}a{color:#245be8}</style></head><body><main><section class="card"><h1>Lumo 隔离研究台</h1><p class="muted">仅研究副本；不接入正式评分、推荐或交易链路。未知、未验证、弃权和不可用状态分别保留。</p><table><thead><tr><th>证券</th><th>锚点</th><th>状态</th><th>原因</th><th>详情</th></tr></thead><tbody>__ROWS__</tbody></table></section></main></body></html>""".replace("__ROWS__", body)
+    return """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lumo 研究知识网</title>
+<style>body{font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;background:#f3f6fb;color:#182230;padding:24px}main{max-width:1120px;margin:auto}.card{background:#fff;border:1px solid #dbe4ef;border-radius:12px;padding:20px}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:10px;border-bottom:1px solid #e4eaf2}.muted{color:#61738b}a{color:#245be8}</style></head><body><main><section class="card"><h1>Lumo 研究知识网</h1><p class="muted">已挂载到主目录；数据保存于运行时研究卷。当前仍不覆盖正式评分、推荐或交易链路，未知、未验证、弃权和不可用状态分别保留。</p><table><thead><tr><th>证券</th><th>锚点</th><th>状态</th><th>原因</th><th>详情</th></tr></thead><tbody>__ROWS__</tbody></table></section></main></body></html>""".replace("__ROWS__", body)
 
 
 def render_snapshot_report(record: dict[str, Any], *, mature_label: dict[str, Any] | None = None) -> str:
@@ -154,10 +154,10 @@ h1{font-size:26px;margin:0 0 8px}h2{font-size:18px;margin:0 0 8px}.status{paddin
 <div>证券：<b>__INSTRUMENT__</b>　锚点：<b>__ANCHOR__</b>　目标：<b>__TARGET__</b></div>
 <p class="status">__STATUS__</p><p>原因：__REASONS__</p>
 <div class="muted">运行ID：__SNAPSHOT__　模型：__MODEL__　因子集：__FACTOR_SET__　校准：__CALIBRATION__</div>
-<p>方向输出只用于隔离研究；工程报告不代表预测有效，也不构成交易建议。</p></header>
+<p>方向输出属于主目录研究链路；工程报告不代表预测有效，也不构成交易建议。</p></header>
 <div class="grid">__WINDOWS__</div>
 <section class="card"><h2>候选因素与输入状态</h2><pre>__FEATURES__</pre><div class="muted">输入引用：__REFS__</div></section>
-<section class="card"><h2>隔离三日候选与对照</h2><p class="status">仅研究对照：不覆盖现行预测、评分或推荐；C1 参数未验证，不代表概率或收益。</p><pre>__CANDIDATE_FORECASTS__</pre></section>
+<section class="card"><h2>三日候选与对照</h2><p class="status">研究对照：不覆盖现行预测、评分或推荐；C1 参数未验证，不代表概率或收益。</p><pre>__CANDIDATE_FORECASTS__</pre></section>
 <section class="card"><h2>可展示的原始证据引用</h2><ul>__SOURCES__</ul><p class="muted">研究检索结果不等于可展示原文；受限来源只保留 ID 与哈希。</p></section>
 <section class="card"><h2>事件语义与行情形态案例</h2><pre>__CASES__</pre><p class="muted">跨股票语义案例仅通过锚点前审核的共享实体关系进入；形态案例仍限同一证券。相似度不是因果关系或上涨概率。</p></section>
 <section class="card"><h2>三日复盘</h2><b>__LABEL_STATUS__</b><pre>__LABEL__</pre></section>
