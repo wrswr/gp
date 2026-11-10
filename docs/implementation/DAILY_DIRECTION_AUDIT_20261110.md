@@ -21,6 +21,7 @@
   `flat`，不进入双侧反向率分母。
 - `unpaired_reason_counts` 分开保留 `label_unmatured`、`label_missing`、
   `mature_truth_unusable`、`forecast_abstain`、`forecast_unavailable` 等原因。
+- 非 mapping 槽位也保留在 `requested_slots` 分母并计入 `invalid_slot`，不会因输入清洗被静默丢弃。
 - `reverse_side_counts` 仅统计 `up_to_down` 与 `down_to_up`；`effect_status` 固定为
   `not_confirmed`，没有成熟多股独立样本时不能宣称准确率或收益提升。
 

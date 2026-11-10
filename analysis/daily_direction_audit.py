@@ -68,9 +68,11 @@ def build_direction_audit(
     A row with a mature label but no valid actual value is retained as
     ``mature_truth_unusable`` rather than being silently dropped.
     """
-    materialized = [row for row in rows if isinstance(row, Mapping)]
-    requested = len(materialized) if requested_slots is None else int(requested_slots)
-    if requested < 0 or requested < len(materialized):
+    raw_rows = list(rows)
+    materialized = [row for row in raw_rows if isinstance(row, Mapping)]
+    invalid_rows = len(raw_rows) - len(materialized)
+    requested = len(raw_rows) if requested_slots is None else int(requested_slots)
+    if requested < 0 or requested < len(raw_rows):
         raise ValueError("requested_slots_invalid")
 
     label_states: Counter[str] = Counter()
@@ -84,6 +86,8 @@ def build_direction_audit(
     paired = 0
     mature_truth = 0
     mature_truth_unusable = 0
+    if invalid_rows:
+        counts["invalid_slot"] = invalid_rows
 
     for index, row in enumerate(materialized):
         slot_id = str(row.get("slot_id") or row.get("forecast_id") or index)
@@ -135,12 +139,13 @@ def build_direction_audit(
     )
     reverse_n = reverse["up_to_down"] + reverse["down_to_up"]
     unknown_slots = max(requested - paired, 0)
-    if requested < len(materialized):
-        counts["requested_row_mismatch"] += requested - len(materialized)
+    if requested < len(raw_rows):
+        counts["requested_row_mismatch"] += requested - len(raw_rows)
     return {
         "schema_version": "lumo-daily-direction-audit-v1",
         "requested_slots": requested,
         "observed_rows": len(materialized),
+        "invalid_slot_n": invalid_rows,
         "mature_truth_slots": mature_truth,
         "mature_truth_unusable_slots": mature_truth_unusable,
         "paired_direction_slots": paired,
