@@ -21,11 +21,27 @@ def implementation_status() -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "scope": "engineering_capability_only",
         "release_ready": False,
-        "verification": "focused_checks_passed_full_acceptance_pending",
+        "verification": "main_directory_targeted_regression_passed_external_gates_pending",
         "dev_feature_iteration": {
             "branch": "dev",
             "state": "main_directory_integrated_research_only",
-            "verification": "focused_ast_and_synthetic_checks_only",
+            "verification": "main_directory_knowledge_graph_and_review_regression_passed_external_gates_pending",
+            "verification_evidence": {
+                "knowledge_graph_regression": {
+                    "test_file_count": 29,
+                    "passed": 432,
+                    "failed": 0,
+                    "skipped": 0,
+                    "scope": "local_synthetic_and_temporary_storage",
+                },
+                "review_daily_forecast_c6_regression": {
+                    "test_file_count": 18,
+                    "passed": 313,
+                    "failed": 0,
+                    "subtests_passed": 27,
+                    "scope": "local_synthetic_and_temporary_storage",
+                },
+            },
             "implemented": [
                 "factor_inventory_read_only",
                 "first_screen_contract_v2_auto_historical_realtime",
@@ -43,7 +59,7 @@ def implementation_status() -> dict:
                 "leased_worker_fence_and_heartbeat",
             ],
             "not_claimed": [
-                "full_http_regression",
+                "unified_full_http_and_browser_regression",
                 "multi_process_crash_recovery",
                 "provider_rights_and_live_data",
                 "mature_direction_labels_or_accuracy_gain",

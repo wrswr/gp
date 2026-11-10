@@ -372,3 +372,15 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 - 18 个研判/三日预测/C6 定向文件 → `313 passed`、`27 subtests passed`、`0 failed`、`32.27s`。
 
 `git diff --check` 通过；无网络、真实供应商/模型或部署操作。
+
+## 2026-11-10 主目录状态合同与 Robyn 回归
+
+主目录 `/api/implementation-status` 原先仍返回 `focused_checks_passed_full_acceptance_pending`，与本轮已完成的
+知识网/研判定向回归不一致。本轮更新为“主目录定向回归通过、外部门禁仍待确认”，并嵌入可追溯的本地回归分母：
+
+- `webui/services/implementation_status.py`：`E691B6B458122E13F98F69BC662226AD2B9AF3E7B3790003881A1B069223148C`
+- 状态证据：知识网 `29` 文件 / `432 passed`；研判、三日预测和 C6 `18` 文件 / `313 passed`、`27` 个子测试；统一 HTTP/浏览器、真实数据和效果仍明确列为未声明项。
+- `tests/test_robyn_app.py`：`41C637B0F39F11D2379B49B00BA34D78EC4DEF443E33A79249C2F1F194BBDE99`
+- 认证夹具补齐后 Robyn 全量路由回归：`42 passed / 0 failed`，`75.90s`；`py_compile` 与 `git diff --check` 通过。
+
+本轮没有放宽 C6 身份、来源授权、交易日历或预测效果门槛；测试仍只使用本地合成输入和临时存储。

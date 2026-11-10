@@ -113,12 +113,18 @@ def test_source_access_and_daily_source_preferences_are_wired_to_dev_ui(robyn_mo
     assert b'implementationStatusBody' in status_asset.content
 
 
-def test_data_ensure_route_rejects_invalid_request_without_network_work(robyn_module):
+def test_data_ensure_route_rejects_invalid_request_without_network_work(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
+    class Auth:
+        def user_for_token(self, token):
+            return {"id": "alice", "username": "fixture"} if token == "A" * 54 else None
+
+    monkeypatch.setattr(robyn_module, "_c6_auth_service", lambda: Auth())
+    headers = {"Authorization": "Bearer " + "A" * 54}
     with TestClient(robyn_module.app) as client:
-        invalid = client.post("/api/data/ensure", json_data={"dataset": "ohlcv", "frequency": "5m"})
-        missing = client.get("/api/data/jobs/not-a-job")
+        invalid = client.post("/api/data/ensure", json_data={"dataset": "ohlcv", "frequency": "5m"}, headers=headers)
+        missing = client.get("/api/data/jobs/not-a-job", headers=headers)
 
     assert invalid.status_code == 422
     assert invalid.json()["reason_code"] == "provider_capability_unavailable"
