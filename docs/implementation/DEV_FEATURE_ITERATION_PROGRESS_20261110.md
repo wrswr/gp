@@ -34,7 +34,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `bcb2b74`（A 日线完整槽位审计、B 分项证据适配及知识网运行数据边界后）：
+截至 `0615f30`（A 日线完整槽位审计、B 分项证据适配、知识网运行数据边界及状态面同步后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
