@@ -34,7 +34,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `0615f30`（A 日线完整槽位审计、B 分项证据适配、知识网运行数据边界及状态面同步后）：
+截至 `80ee47c`（A 日线完整槽位审计、B 分项证据适配、知识网运行数据边界及主目录状态面同步后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -52,6 +52,8 @@
   `9A7B803CC0B43A9829CADF045F5C8247632CD9A717DB06BAC9D831B935835938`
 - `webui/services/implementation_status.py`：
   `6FEFEAA9ABC3FE8B387D240D83FACB874C475F1440A42278021AAF6703030083`
+- `research/knowledge_graph/api.py`：
+  `7667D954E3856D94717CB4EADBE50D0359F2281320BEF28678856DDDC785AB6B`
 - `analysis/industry_breadth_diagnostics.py`：
   `1593BF311ED2846323E400221180101BA7DD33FE3BB08E608540E22250A24675`
 - `analysis/factor_inventory.py`：
