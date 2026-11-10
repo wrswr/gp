@@ -429,3 +429,14 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
   `614aaeb7eaa3fc92313fd2e7526b4a1db53980f76b95f8afa4e1353ef3a57608`
 
 该回归只使用合成行情/认证并拦截外部 socket；不代表真实来源授权、成熟标签或预测效果通过。
+
+## 2026-11-10 状态接口同步离线浏览器证据
+
+离线浏览器回归已通过后，`/api/implementation-status` 的机器可读状态同步细分为“主目录定向回归和离线
+浏览器回归通过，生产环境门禁仍待确认”：
+
+- `webui/services/implementation_status.py` SHA-256：`C48EEBDC8E9DED40D26402FBB13C56D7E1ECE84A067D2C34B2A362ACD8FE7E5B`
+- 新增证据：2 个离线浏览器脚本、C6 14 个场景、Robyn 15 条路由、外部 socket 尝试 0 次；生产环境
+  HTTP/浏览器回归仍不宣称。
+- 状态合同验证：`py_compile` 通过；`tests/test_robyn_app.py` → `42 passed`、`80.67s`；
+  `git diff --check` 通过。

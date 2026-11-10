@@ -21,7 +21,7 @@ def implementation_status() -> dict:
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "scope": "engineering_capability_only",
         "release_ready": False,
-        "verification": "main_directory_targeted_regression_passed_external_gates_pending",
+        "verification": "main_directory_targeted_and_offline_browser_regression_passed_external_gates_pending",
         "dev_feature_iteration": {
             "branch": "dev",
             "state": "main_directory_integrated_research_only",
@@ -41,6 +41,13 @@ def implementation_status() -> dict:
                     "subtests_passed": 27,
                     "scope": "local_synthetic_and_temporary_storage",
                 },
+                "offline_browser_regression": {
+                    "scripts": 2,
+                    "c6_scenarios": 14,
+                    "robyn_routes": 15,
+                    "external_socket_attempts": 0,
+                    "scope": "local_synthetic_inputs_and_local_chrome",
+                },
             },
             "implemented": [
                 "factor_inventory_read_only",
@@ -59,7 +66,7 @@ def implementation_status() -> dict:
                 "leased_worker_fence_and_heartbeat",
             ],
             "not_claimed": [
-                "unified_full_http_and_browser_regression",
+                "production_environment_http_browser_regression",
                 "multi_process_crash_recovery",
                 "provider_rights_and_live_data",
                 "mature_direction_labels_or_accuracy_gain",
