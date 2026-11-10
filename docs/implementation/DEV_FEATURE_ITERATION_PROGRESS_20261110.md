@@ -546,6 +546,20 @@ W8 仍未开始：需对 W1-W7 的调用边界、台账哈希、测试分母和�
 - `tests/test_forward_shadow.py`: `542A50F4E85A5FDD8C4EA2522B3D262A80C354915AC054A1A0C50E69A2ECC42A`
 - `docs/implementation/FORWARD_SHADOW_TASK_20261111.md`: `9C7FAB78FC5C3B627FFEC3352602E33A8FC5C7551C0D2B01149AE2983CA9F9E0`
 
+## 2026-11-11 W8 配对研究决策评审
+
+新增 `analysis/research/paired_decision_review.py`：将 W2-W7 研究状态、配对/成熟分母、覆盖率、独立统计审查、模型增量、市场状态拆分和业务效应证据汇总为 `pass`/`fail`/`insufficient`。数据未 ready、成熟标签为 0、签名/审查/业务证据缺失时保持 `insufficient`；明确推断或业务失败才返回 `fail`。即使全部门槛齐全，输出仍固定 `production_status=research_only`、`production_update_allowed=false`，不修改生产权重、评分、推荐、概率或交易链路。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_decision_review.py --basetemp D:\电子书\服务器\lab_tmp\decision_review_test_tmp --disable-warnings --maxfail=1` → `3 passed / 0 failed`；使用 `PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_decision` 做 `py_compile`。未联网、未启动服务、未调用真实供应商/模型。当前真实状态仍为 `insufficient`：成熟标签 N=0、来源/PIT/授权和独立统计签署未确认。
+
+本地方案 W1-W8 代码合同已完成，统一真实数据回测和效果验收仍不能伪造；下一步仅能在真实授权、点时数据和成熟标签满足后运行研究 evaluator/bootstrap，并由独立审查决定是否有资格进入后续发布评审。
+
+本轮新增文件 SHA-256（提交前冻结）：
+
+- `analysis/research/paired_decision_review.py`: `F9355EB5131275442C950CDD7F2FCC987569EE920CBC44B998834AF8AFDD94F7`
+- `tests/test_paired_decision_review.py`: `FBAFE6F1B3412B1769AB459CD8A20E6A44FA84B3A67D9F19764D1ABBEBBDB34C`
+- `docs/implementation/PAIRED_DECISION_REVIEW_TASK_20261111.md`: `1D8D8FF9E5FA5B6ECED9F8F6A893AECA1FCAF29D383ABFD3C60293E4656C255B`
+
 ## 2026-11-11 W6 配对日块 Brier bootstrap
 
 新增 `analysis/research/paired_daily_brier_block_bootstrap.py`：按连续交易日块重抽 evaluator 的日均 `delta_brier(M1-M0)`，固定最小块长 3、Monte Carlo 重抽下限 10,000、seed/method/input/report hash，并明确 `exploratory_only` / `pending_review`，不输出正式通过或生产决策。
