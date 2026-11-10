@@ -31,6 +31,7 @@
 | A 日线完整槽位审计 | `evaluate_account_archive()` → `build_direction_audit()`；保留成熟真值、预测弃权/不可用和全槽位 unknown 分母 | `bcb2b74`（含 `e995cd6`） | AST + 合成成熟/未成熟/弃权/零收益/畸形槽位分支；只读诊断，`effect_status=not_confirmed` |
 | 知识网运行数据边界 | 主站 `/api/research/knowledge` → `<USER_ROOT>/research/knowledge_graph`（Compose 为 `/data/user`→`runtime`）；状态返回 main-directory/runtime-volume；源码目录不写 SQLite/索引 | `7303a33`（含 `80ee47c`） | AST + 静态路径核验；需保留 runtime 数据卷，未自动迁移旧数据 |
 | B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
+| 复权口径 fail-closed | `stock-kline` 明确返回 `price_adjustment`；Sina/本地未知保持 unknown，efinance 按既有 qfq 合同；快速研判未知口径不请求预测 | 本轮 `dev` | Node 回归覆盖已知 raw 与未知口径分支；K 线服务 AST 通过 |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -80,6 +81,8 @@
   `25974BCACAE061A84FD13B5D1E3997076F0C0FFF81C667526E1B24A49129324B`
 - `webui/services/implementation_status.py`：
   `546B0610F4C7838B478A4CCC25D8919096B416B6927C4A92E5FF09375E37FE44`
+- `webui/services/kline_service.py`：
+  `FC1BB1F9EBB33AFBE6ACE57D15F9F1C9058C064EBE9398EDBC3F120EECF7AF93`
 - `analysis/daily_horizon_windows.py`：
   `D52FEAA4EE121A638B8F020F82F79A1BFC9CAD19522722C1E35F0EDB60322A7B`
 - `analysis/daily_forecast_service.py`：
@@ -87,9 +90,9 @@
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 - `webui/templates/stock_analysis_home.html`：
-  `6519E749B4B864E55A55EDEF88B833716516E50774AD28792D73C8E54CAFCA68`
+  `16E27B5FEFC84BCE7EF2ACAB5C6CEC0D635CB20FC13D9D3436CB4DF4D303EBE7`
 - `tests/review_home_regression.cjs`：
-  `3C3CDD524BD0F968C9F9AF88FB52CAFF3EEF2D4AC42124BB040BB950DAE416AE`
+  `640B4606AF34E77B3D6C175637FEFC36F5E2F4E8716A726B9DF69710BD4C6259`
 
 ## 尚未签收
 
@@ -184,4 +187,5 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 
 本轮受控回归：`node tests/review_home_regression.cjs` 通过。夹具验证六根日线窗口、
 历史不重叠三根日线频率、统一预览服务契约、来源计数缺失边界、正式推荐低分拒绝与
-同一任务重渲染；测试只使用合成输入和内存 VM，不联网、不调用真实供应商或模型。
+同一任务重渲染；另验证复权口径缺失时页面显示 unknown 且不发起预测请求。测试只使用
+合成输入和内存 VM，不联网、不调用真实供应商或模型。
