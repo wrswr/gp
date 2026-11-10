@@ -532,6 +532,20 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 - `tests/test_paired_probability_evaluator.py`: `B453327907301346B6C125EED22C72F4527E1628BDC27F7A7AF440621DB2814F`
 - `docs/implementation/PAIRED_PROBABILITY_EVALUATOR_TASK_20261111.md`: `F717AE83FFE3EA583920A13C416AA4A4053889D38B7F2025AC796F7FFAA492D4`
 
+## 2026-11-11 W7 前瞻 shadow 槽位
+
+新增 `analysis/research/forward_shadow.py`：在候选 `forecast_snapshot` 锚点时创建只追加 shadow 槽位，保留来源合同、授权状态、快照 revision/payload hash 和完整 pending 状态；未来只接受同一快照、同一目标版本的 `label_event` ledger。未成熟标签保持 `pending_label`，成熟后才转为 `complete`；错配、损坏、正式链路触碰均 fail closed。该模块不生成概率、不写正式 forecast、不接推荐或交易链路。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_forward_shadow.py --basetemp D:\电子书\服务器\lab_tmp\forward_shadow_test_tmp --disable-warnings --maxfail=1` → `2 passed / 0 failed`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_shadow` 下 `py_compile` 通过。未联网、未启动服务、未调用真实供应商/模型；来源授权、成熟标签、效果与发布资格仍为 `unknown/pending`。
+
+W8 仍未开始：需对 W1-W7 的调用边界、台账哈希、测试分母和“未接正式链路”静态证据做一次总复核；不得把 shadow 槽位误接入生产评分。
+
+本轮新增文件 SHA-256（提交前冻结）：
+
+- `analysis/research/forward_shadow.py`: `CA7398B8AE7B61A43FF58B9939BBBF0C2A6AABBD79D7041C76C933D577C6D95D`
+- `tests/test_forward_shadow.py`: `542A50F4E85A5FDD8C4EA2522B3D262A80C354915AC054A1A0C50E69A2ECC42A`
+- `docs/implementation/FORWARD_SHADOW_TASK_20261111.md`: `9C7FAB78FC5C3B627FFEC3352602E33A8FC5C7551C0D2B01149AE2983CA9F9E0`
+
 ## 2026-11-11 W6 配对日块 Brier bootstrap
 
 新增 `analysis/research/paired_daily_brier_block_bootstrap.py`：按连续交易日块重抽 evaluator 的日均 `delta_brier(M1-M0)`，固定最小块长 3、Monte Carlo 重抽下限 10,000、seed/method/input/report hash，并明确 `exploratory_only` / `pending_review`，不输出正式通过或生产决策。
