@@ -299,3 +299,25 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 
 静态证据：Python `py_compile` 和 `git diff --check` 通过；新增合成日历/缺日历断言，pytest 待统一
 环境补齐后运行。
+
+## 2026-11-10 兼容链路按主目录迭代收口
+
+本轮没有保留第二套预测实现，也没有恢复已删除的隔离目录。针对定向回归暴露的旧逻辑/旧夹具，做了三项最小替换：
+
+1. `webui/core.py` 的正式获取适配器先校验 `STOCK_KLINE_SERVICE.get_payload()` 必须是 `(payload, error)` 二元合同；畸形返回统一转为 `kline_fetcher_return_contract_invalid`，不把 Python 解包异常泄漏给上层。
+2. API 测试改为显式注入合成认证会话、固定交易日历快照，并按真实账号作用域读取 `accounts/<user>/results`；这只修测试夹具，不放宽生产认证或路径隔离。
+3. 旧 decision-framework oracle 不再读取已删除的 `lab_tmp/p4_integration_20261027` 隔离 manifest，改为校验主目录合并基线 `analysis/decision_framework.py` 当前 SHA-256，并按当前正式输出合同移除已废弃的 `rule_version` 字段断言。没有为旧字段回补兼容分支。
+
+实现与验证文件哈希：
+
+- `webui/core.py`：`E294EB8F49B03CDCBC412C395DED170E8A88D448C46BA0833741EE1C9B8B3D2D`
+- `tests/test_daily_forecast_api_contract.py`：`5FE3ED5B4ECDBBAAED710ED29CDFFBB9CAA1D24387789300E710710FEF7556C5`
+- `tests/test_review_orchestration_service.py`：`FE197AA5FF8EA4C5F2204B439753C22DDCF6E8041D7EDCEF751191FD4D86CA1E`
+- `tests/test_robyn_app.py`：`AA9B988C78511EF0C2B5FA33A7D746AD33A86645CF2427361FA2D50BED121D7F`
+
+定向回归：
+
+- `.venv-intraday/Scripts/python.exe -m pytest -q tests/test_daily_forecast_api_contract.py --tb=short`：`21 passed`
+- `.venv-intraday/Scripts/python.exe -m pytest -q tests/test_review_orchestration_service.py tests/test_daily_forecast_application_service.py tests/test_robyn_app.py -k "daily_forecast or review_orchestration or formal_daily_forecast" --tb=short`：`35 passed, 35 deselected`
+
+边界仍保持：生产兼容 `/api/daily-forecast` 未配置权威目标交易日日历时 fail-closed（`target_calendar_unavailable`）；当前只在测试注入合成日历，未把工作日近似或旧缓存提升为官方日历。B1、Kronos、5 分钟模型、70/20/10、评分/推荐和量化交易链路未改。完整 pytest、真实供应商/模型、成熟标签和效果回测仍不是本轮结论。
