@@ -29,6 +29,7 @@
 | 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson/Spearman、配对/未知分母；只读不改权重 | `0696bb2` | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
 | W7 状态边界 | `/api/implementation-status` 将研究接口标记为 dev 主目录 shadow candidate；不声称正式发布 | `06e7d10` | 静态状态对象核验；正式评分/推荐/量化链路保持不变 |
 | A 日线完整槽位审计 | `evaluate_account_archive()` → `build_direction_audit()`；保留成熟真值、预测弃权/不可用和全槽位 unknown 分母 | `e995cd6` | AST + 合成成熟/未成熟/弃权/零收益分支；只读诊断，`effect_status=not_confirmed` |
+| 知识网运行数据边界 | 主站 `/api/research/knowledge` → `runtime/research/knowledge_graph`；源码目录不写 SQLite/索引 | 待提交 | AST + 静态路径核验；需保留 runtime 数据卷，未自动迁移旧数据 |
 | B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 
 ## 关键源码哈希（当前 HEAD）
@@ -71,6 +72,8 @@
   `A408FEAF68341116B2D9931BD15EFEF9B0F64BA4CBFDD978B563F575FFC79B85`
 - `webui/services/daily_forecast_evaluation_service.py`：
   `7FEBB9EE531074C254226EDD686121895E270765131EDC9CEBE5BC4EAA890B40`
+- `webui/services/knowledge_graph_application_service.py`：
+  `27E3540651DB6899530781B627EC0A17EAB62BB67CE7DBC6D6E2105C4A27EC1C`
 
 ## 尚未签收
 
@@ -106,6 +109,14 @@ horizon 输出 `direction_audit`。与原有已评分配对诊断并列保留请
 为 `flat`，不进入双侧反向率分母。实现不改变原 MAE/方向准确率/正式评分/推荐/交易链路，
 `effect_status` 固定为 `not_confirmed`。本轮仅做 AST 与内存合成分支核验，统一回归和成熟标签
 仍待冻结验收。
+
+## 2026-11-10 知识网运行数据边界补充
+
+主站内挂载知识网不再把 SQLite/不可变账本/索引写到源码目录
+`research/knowledge_graph`，默认改为 `runtime/research/knowledge_graph`，并把
+`runtime/research` 作为允许根。这样部署和源码更新不会混写或覆盖研究数据；旧目录如有
+数据仍需按文件哈希人工核对迁移，本轮不自动复制/删除。仅完成 AST 与静态路径核验，未启动
+服务或真实数据库。
 
 ## 2026-11-10 D/H05 台账校正
 

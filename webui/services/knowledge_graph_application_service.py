@@ -10,9 +10,13 @@ MAX_REQUEST_BYTES = 32 * 1024 * 1024
 def _application(root: str, token: str, semantic: bool):
     from research.knowledge_graph.run_lab_server import create_research_http_app
     base = Path(root).resolve()
+    # Keep runtime records outside the source package.  The repository contains
+    # the research implementation; immutable records, indexes and SQLite belong
+    # to the deployable runtime data volume so source cleanup cannot erase them.
+    runtime_root = base / "runtime"
     return create_research_http_app(
-        token=token, research_root=base / "research" / "knowledge_graph",
-        allowed_root=base / "research", enable_local_semantic_index=semantic,
+        token=token, research_root=runtime_root / "research" / "knowledge_graph",
+        allowed_root=runtime_root / "research", enable_local_semantic_index=semantic,
     )
 
 def dispatch(*, root: str | Path, token: str, semantic: bool, method: str,
