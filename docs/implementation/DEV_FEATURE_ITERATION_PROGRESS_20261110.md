@@ -132,3 +132,20 @@ horizon 输出 `direction_audit`。与原有已评分配对诊断并列保留请
 ## 2026-11-10 D/H05 台账校正
 
 行业广度探针已提交到 dev：`6895b04`。本轮只做静态 AST 与合成分支核验：目标股排除、点时成员日期、来源合同、日历哈希、成熟标签版本、有效/未知分母和可行区间均按 fail-closed 逻辑保留；`ready` 仅表示诊断输入齐全，不表示统计方法或预测效果通过。当前主目录工作树无该项未提交代码，后续统一回归仍待代码冻结门。
+
+## 2026-11-10 三日预测历史窗口诊断补充
+
+新增 `analysis/daily_horizon_windows.py`，并由主目录的
+`analysis.daily_forecast_service.DailyForecastService.predict()` 在同一份已验证的
+P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测逻辑：正式 B0/B1
+仍只使用既有近 5/近 20 收益与波动；新字段只回答“当前输入实际覆盖了多少历史”。
+
+- `available_history`：输入快照中全部有效日线，最早日期不冒充上市日；
+- `recent_year`：锚点前 365 个自然日，少于 200 根标记 `partial`；
+- `recent_20`：最近 20 根有效日线，不足 20 根标记 `partial`；
+- 空窗口标记 `unknown`，所有窗口保留实际起止日期、数量、证据口径和
+  `listing_coverage=unknown`，不补造缺失历史，也不改变正式评分、推荐、量化交易、B1、5 分钟模型或 70/20/10。
+
+静态证据：新增模块与日线服务 AST 解析通过，使用合成行验证了长历史、短历史、20 根、
+空窗口四种状态；本轮未运行 pytest、回测、真实数据请求。外部历史覆盖、来源授权、PIT
+完整性与成熟标签仍保持 `pending/unknown`。

@@ -15,6 +15,8 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from analysis.daily_horizon_windows import build_horizon_window_diagnostics
+
 
 SCHEMA_VERSION = "daily-forecast-v1"
 TARGET_DEFINITION_VERSION = "close-session-return-v1"
@@ -692,6 +694,10 @@ class DailyForecastService:
                 model_ref=model_descriptor, reasons=[str(exc)], calendar_ref=calendar_ref,
             )
         bars = context["bars"]
+        horizon_window_diagnostics = build_horizon_window_diagnostics(
+            bars,
+            anchor_date=anchor_date,
+        )
         # Keep the exact normalized rows consumed by the forecast with the
         # immutable result.  The raw P1 input hash remains the source-contract
         # identity; this second digest pins the normalized model input itself.
@@ -839,6 +845,7 @@ class DailyForecastService:
                 "sha256": model_input_sha256,
             },
             "model_ref": model_descriptor,
+            "horizon_window_diagnostics": horizon_window_diagnostics,
             "target_definition_version": TARGET_DEFINITION_VERSION,
             "target_contract": target_contract,
             "horizon_results": horizon_results,
