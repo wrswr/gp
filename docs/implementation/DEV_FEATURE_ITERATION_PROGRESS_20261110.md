@@ -82,6 +82,8 @@
   `D52FEAA4EE121A638B8F020F82F79A1BFC9CAD19522722C1E35F0EDB60322A7B`
 - `analysis/daily_forecast_service.py`：
   `E6E1D5D250F04C957559D22848DE86C315039236E73FC866DE9D885D3E404324`
+- `webui/static/lumo_c6_daily_forecast.js`：
+  `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 
 ## 尚未签收
 
@@ -153,3 +155,7 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 静态证据：新增模块与日线服务 AST 解析通过，使用合成行验证了长历史、短历史、20 根、
 空窗口四种状态；本轮未运行 pytest、回测、真实数据请求。外部历史覆盖、来源授权、PIT
 完整性与成熟标签仍保持 `pending/unknown`。
+
+同日更新 C6 日线预测页面：服务端快照中的三层历史窗口现在直接显示在状态行，包含窗口状态、
+实际条数和实际日期范围；缺失时显示覆盖未返回。页面只消费 `horizon_window_diagnostics`，
+不在浏览器重新计算预测中心线，避免新增第三套预测逻辑。JS 仅完成语法检查，完整浏览器回归留到代码冻结后统一执行。

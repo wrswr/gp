@@ -113,12 +113,28 @@
       : [];
     const evidenceSummary = `P3/F2证据 ${payload?.compatibility_status || "not_confirmed"}`
       + (evidenceReasons.length ? `（${[...new Set(evidenceReasons)].join("、")}）` : "（来源、复权、日历和特征时间仍需核验）");
+    const windowLabels = {
+      available_history: "可见历史",
+      recent_year: "最近一年",
+      recent_20: "最近20根",
+    };
+    const windowRows = Array.isArray(forecast.horizon_window_diagnostics?.windows)
+      ? forecast.horizon_window_diagnostics.windows : [];
+    const windowSummary = windowRows.length
+      ? `；历史窗口 ${windowRows.map((row) => {
+        const label = windowLabels[row?.name] || row?.name || "未知窗口";
+        const count = Number.isInteger(row?.bar_count) ? `${row.bar_count}根` : "数量未知";
+        const range = row?.available_from && row?.available_through
+          ? ` ${row.available_from}至${row.available_through}` : " 日期范围未知";
+        return `${label}=${row?.status || "unknown"}/${count}${range}`;
+      }).join("；")}`
+      : "；历史窗口覆盖未返回";
     const formalLabel = formal
       ? `服务端预测已归档（${payload.archive?.forecast_id || forecast.forecast_id || "ID 未知"}）；效果未确认`
       : modelSelect.value === "KRONOS"
         ? "基准预览；未归档（Kronos 仅走正式服务端路径）"
         : "基准预览；未归档";
-    status.textContent = `${model} ${formalLabel} · 锚点 ${anchor.date || "未知"} / ${anchor.price ?? "未知"} · 目标版本 ${forecast.target_contract?.version || "未知"} · 来源 ${forecast.input_ref?.source || "未知"} · 数据截止 ${forecast.input_evidence_ref?.decision_cutoff || "未核验"} · 请求 ${forecast.request_id || "未知"} · ${targetCompatibility} · ${evidenceSummary}；准确率仍未确认。`;
+    status.textContent = `${model} ${formalLabel} · 锚点 ${anchor.date || "未知"} / ${anchor.price ?? "未知"} · 目标版本 ${forecast.target_contract?.version || "未知"} · 来源 ${forecast.input_ref?.source || "未知"} · 数据截止 ${forecast.input_evidence_ref?.decision_cutoff || "未核验"} · 请求 ${forecast.request_id || "未知"} · ${targetCompatibility} · ${evidenceSummary}${windowSummary}；准确率仍未确认。`;
     for (const row of forecast.horizon_results) {
       const item = document.createElement("li");
       const horizon = Number(row?.horizon_sessions ?? row?.target_horizon);
