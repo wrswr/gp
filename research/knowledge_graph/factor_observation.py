@@ -31,6 +31,21 @@ def _mapped_value(definition: dict[str, Any], raw_value: Any, *, source_coverage
         if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)) or not math.isfinite(float(raw_value)) or float(raw_value) <= -1:
             return None, "missing", "log1p_input_missing_or_out_of_domain"
         return math.log1p(float(raw_value)), "available", None
+    if operator == "net_equal_weighted_breadth_v1":
+        # The PIT industry-breadth candidate is a bounded diagnostic, not a
+        # probability.  A value is usable only when the member coverage
+        # manifest proves that every expected member was classified.  Missing
+        # members must remain unknown; never turn them into zero or carry the
+        # prior observation forward.
+        if not source_coverage_complete:
+            return None, "unknown", "breadth_coverage_not_complete"
+        if (isinstance(raw_value, bool) or not isinstance(raw_value, (int, float))
+                or not math.isfinite(float(raw_value))):
+            return None, "unknown", "breadth_value_missing_or_invalid"
+        value = float(raw_value)
+        if value < -1.0 or value > 1.0:
+            return None, "unknown", "breadth_value_out_of_domain"
+        return value, "available", None
     return None, "unknown", "unsupported_or_unfrozen_calculation_operator"
 
 

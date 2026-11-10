@@ -118,6 +118,22 @@
 - `analysis/intraday_direction_diagnostics.py`: `ED3D5BB528B49B93915AE959C1C52938C576AD8602D36E2EDF6E8C022AD9CA57`
 - `webui/services/intraday_forecast_journal.py`: `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
 
+## 2026-11-11 W2 PIT 行业广度研究子项落地
+
+按因子增量方案新增研究专用 `analysis/research/industry_breadth_pit.py` 与任务卡
+`docs/implementation/INDUSTRY_BREADTH_PIT_TASK_20261111.md`。该函数只接受调用方已经冻结的点时成员快照和锚点前可得的过去 `return_3d`，要求来源、日历、复权、版本、可用时间和行哈希一致；未知成员保留分母并令 `value=null/status=unknown`，不以未来
+`next_3_valid_stock_bars_v1` 标签、0 或前值补齐。已知不适用成员单独计入排除分母，结果始终
+`formal_usable_for_prediction=false`，未接入正式 B1、推荐、评分、五分钟、70/20/10 或交易链路。
+
+当前只完成纯函数代码落点和静态合同，尚未接入 KG `factor_observation`、M0/M1 trial、配对 evaluator，
+也未运行统一 pytest、真实行情、来源授权或效果回测。下一子项必须先核对该函数的契约测试和既有
+`factor_observation` 字段映射，再决定是否接入研究存储。
+
+W2 第一轮契约测试已补入 `tests/test_industry_breadth_pit.py`，使用 `.venv-intraday` 和本地合成输入
+运行结果为 `5 passed / 0 failed`。测试执行过程中发现并修正了日期锚点与同日截止时间比较、以及 unknown
+结果未保留有效成员分母两个问题；修正后保留 `valid/up/down/flat/unknown/excluded` 计数和可行范围。
+本轮仍未接入 `factor_observation` 或任何正式预测链路；真实 PIT 来源、授权和成熟标签继续保持 pending/unknown。
+
 仅完成 AST 与合成诊断分支核验，正式 5 分钟模型、阈值、评分和交易链路未改；统一回归及真实成熟标签仍待后续冻结验收。
 
 ## 2026-11-10 因子关系诊断补充
@@ -440,3 +456,36 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
   HTTP/浏览器回归仍不宣称。
 - 状态合同验证：`py_compile` 通过；`tests/test_robyn_app.py` → `42 passed`、`80.67s`；
   `git diff --check` 通过。
+
+## 2026-11-11 W2 PIT 行业广度因子合同适配
+
+在 W2 纯函数构建器基础上补齐研究知识网的因子定义/观测合同适配，仍保持
+`industry_breadth_3d` 为 `research_candidate_shadow_only`，没有加入生产因子注册表：
+
+- `analysis/research/industry_breadth_observation.py` 新增版本化定义构建器和观测适配器；输入绑定 PIT roster/row 哈希，完整成员覆盖才添加 `coverage_manifest`，否则观测保持 `unknown`。
+- `research/knowledge_graph/factor_observation.py` 新增唯一的 `net_equal_weighted_breadth_v1` 映射：只接受 [-1,1] 有限值和完整覆盖，不把缺失成员变成 0 或前值。
+- `tests/test_industry_breadth_pit.py` 扩展为 7 个合成合同断言，覆盖 ready/unknown 观测、定义合同和 coverage manifest 边界。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_industry_breadth_pit.py --basetemp D:\电子书\服务器\lab_tmp\pit2_test_tmp --disable-warnings --maxfail=1` → `7 passed / 0 failed`，`0.71s`；未联网、未启动服务或调用真实供应商/模型。下一顺序缺口是冻结同一 T/B 交集的 M0/M1 trial manifest，暂不运行统一回测。
+
+本轮文件 SHA-256：
+
+- `analysis/research/industry_breadth_pit.py`: `D4D823BD78D085024075DDA0FAA4536963F16C7EC4FBA7835C9023CCF0B4A920`
+- `analysis/research/industry_breadth_observation.py`: `3F9DE66CE7CC8F1925F4E0299B409989BCA8929ABEBDD650CE881711D5FECE66`
+- `research/knowledge_graph/factor_observation.py`: `72F7416730BB02069FDF25F74563000BDEA6121919C65CD25714C33F67B8BB18`
+- `tests/test_industry_breadth_pit.py`: `FBC37996A2D03BD88C525B1468948148D2FA5D70EE8810640E28D5E72F9A1494`
+- `docs/implementation/INDUSTRY_BREADTH_PIT_TASK_20261111.md`: `E9BCB9FA14C965D2DF3A69FD64A04CBC99F22B5D29B2AB0C019D4903E1556B3D`
+
+## 2026-11-11 W3 M0/M1 配对样本清单
+
+继续按依赖链落地 W3 的最小本地合同：`analysis/research/paired_trial_manifest.py` 现在能从两侧研究候选行构建共同 T/B 交集，记录输入/公共行集/manifest 哈希、完整请求和排除分母；`validate_paired_trial_specs` 要求共同 fit cutoff、训练/验证/确认/universe 元数据一致，仅允许 M1 增加 `industry_breadth_3d` 候选面。该模块不训练、不写正式预测、不接生产评分。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_trial_manifest.py --basetemp D:\电子书\服务器\lab_tmp\paired_test_tmp2 --disable-warnings --maxfail=1` → `4 passed / 0 failed`，`0.53s`；另对 6 个本轮 Python 文件使用 `PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_w3` 做 `py_compile`，退出码 0。未联网、未调用真实供应商/模型或启动服务。
+
+当前 W3 仍未生成真实冻结 trial，也未进行统一回测；数据授权、点时覆盖、成熟标签与效果门禁保持 `pending/unknown`。下一顺序缺口是把该 manifest 作为 research assembler 输入，生成 M0/M1 研究快照前的可追溯 feature-observation 行集。
+
+本轮新增文件 SHA-256：
+
+- `analysis/research/paired_trial_manifest.py`: `B238C20A54BF345195EF7DCA9576C33ED414B7FDDF27EE45FA2E93EDD054576B`
+- `tests/test_paired_trial_manifest.py`: `42F7A46CFB3A4E3F55387C9DD40992E23E118B967F90C6D05092A888887FF6D8`
+- `docs/implementation/PAIRED_TRIAL_MANIFEST_TASK_20261111.md`: `9B6CBB4390D6BDF0A783F19D6A24A9CE8717E9FBFD7946C3C2CBA9E7E907D581`
