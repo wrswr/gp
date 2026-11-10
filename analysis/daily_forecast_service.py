@@ -611,6 +611,7 @@ def _unavailable(
         },
         "input_ref": safe_input_ref,
         "model_ref": safe_model_ref,
+        "horizon_window_diagnostics": None,
         "target_definition_version": TARGET_DEFINITION_VERSION,
         "horizon_results": [
             {
