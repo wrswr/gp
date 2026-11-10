@@ -19,6 +19,7 @@
 | P0.2 租约心跳 | worker 生命周期内按 owner+fence 自动 `renew`，退出后停止续租；不改变任务终态与远端请求语义 | 工作区待提交 | AST、短 worker + renew 合成核验通过；长任务、多进程和进程崩溃仍待验 |
 | 补数 scope 快速查找 | `submit_data_ensure` 的近期任务预查 → 当前 `user_scope`；账户任务不跨 scope 复用，匿名旧记录仅匿名兼容 | `9a8a3de` | 纯合成三账户场景通过；不改变远端请求、额度或正式研判结果 |
 | 补数任务读取授权 | `/api/data/ensure`、`/api/data/jobs/:id` → C6 Bearer `user_scope` → JobStore scope 过滤；跨账户详情按不存在处理 | `0d8f040` | AST、两账户任务详情/列表读取合成核验通过；真实 HTTP/C6 服务回归待验 |
+| dev 状态可见性 | `/api/implementation-status` 增加 `dev_feature_iteration`，明确主目录已接入能力与未宣称门槛；不改量化 W7 原状态 | 工作区待提交 | AST 通过；真实页面渲染和 HTTP 回归待验 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
 | A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
 
@@ -42,6 +43,8 @@
   `E4FB670552EAE4777E864F26CBA318C920D28A07283D5AD560CA121FC734DAE0`
 - `webui/robyn_app.py`：
   `9A7B803CC0B43A9829CADF045F5C8247632CD9A717DB06BAC9D831B935835938`
+- `webui/services/implementation_status.py`：
+  `95FE2225AC0032C277EA87CDA11741C756CE8865E188CADB70EBADBF052432A1`
 - `analysis/daily_direction_diagnostics.py`：
   `3711F872DFF95655E5392BF90387627241F1A65808CFCCD4EC2F54AB613A165E`
 - `webui/services/daily_forecast_evaluation_service.py`：

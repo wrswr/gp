@@ -22,6 +22,26 @@ def implementation_status() -> dict:
         "scope": "engineering_capability_only",
         "release_ready": False,
         "verification": "focused_checks_passed_full_acceptance_pending",
+        "dev_feature_iteration": {
+            "branch": "dev",
+            "state": "main_directory_integrated_research_only",
+            "verification": "focused_ast_and_synthetic_checks_only",
+            "implemented": [
+                "factor_inventory_read_only",
+                "first_screen_contract_v2_auto_historical_realtime",
+                "local_history_and_calendar_observation",
+                "daily_direction_diagnostics",
+                "idempotent_scoped_data_ensure_jobs",
+                "leased_worker_fence_and_heartbeat",
+            ],
+            "not_claimed": [
+                "full_http_regression",
+                "multi_process_crash_recovery",
+                "provider_rights_and_live_data",
+                "mature_direction_labels_or_accuracy_gain",
+            ],
+            "reason": "本轮代码已进入 dev 主目录；真实供应商、成熟标签和统一回测仍按门槛保持 pending/unknown。",
+        },
         "work_packages": [
             {"id": "W0", "engineering": "implemented", "operational": "configured_provider_unverified" if owner_confirmed else "blocked_or_documented",
              "state": "owner_confirmed_read_access" if owner_confirmed else "documented_registry_required",
