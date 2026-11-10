@@ -85,13 +85,17 @@ def build_contract_v2_response(
         analysis_mode = "realtime"
         reason_codes = ["realtime_quote_unavailable"]
         status_code = 503
-    elif normalized_mode == "historical" and isinstance(historical, Mapping):
+    elif normalized_mode in {"auto", "historical"} and isinstance(historical, Mapping):
         history_status = str(historical.get("status") or "unavailable")
-        status = "ready" if history_status == "ready" else (
-            "not_confirmed" if history_status == "not_confirmed" else "unavailable"
-        )
+        if history_status == "ready":
+            status = "ready"
+        elif history_status == "not_confirmed":
+            status = "not_confirmed"
+        else:
+            status = "unavailable" if normalized_mode == "historical" else "data_insufficient"
         analysis_mode = "historical"
-        reason_codes = [str(item) for item in historical.get("reason_codes", []) if item]
+        reason_codes = (["realtime_quote_unavailable"] if normalized_mode == "auto" else [])
+        reason_codes.extend(str(item) for item in historical.get("reason_codes", []) if item)
         status_code = 200
     elif normalized_mode == "historical":
         status = "unavailable"
@@ -105,7 +109,11 @@ def build_contract_v2_response(
         status_code = 200
 
     refresh_status = "requested" if refresh_requested else "not_requested"
-    is_historical = normalized_mode == "historical" and isinstance(historical, Mapping)
+    is_historical = (
+        normalized_mode in {"auto", "historical"}
+        and isinstance(historical, Mapping)
+        and analysis_mode == "historical"
+    )
     return {
         "success": status not in {"unavailable"},
         "contract_version": CONTRACT_VERSION,

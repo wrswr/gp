@@ -23,6 +23,8 @@ P0.2 的本地任务登记幂等已补入主目录，详见
 - `GET /api/stock-analysis-suite/:stock_code?contract=2&mode=historical` 只读
   本地已持久化的一个精确日线区间；必须提供 `as_of=YYYY-MM-DD`，也可用
   `start`/`end` 指定精确范围，不能用当前在线报价替代历史收盘。
+- `mode=auto` 在在线报价失败时仅在请求同时提供上述历史范围参数时降级到同一
+  本地读取器；没有明确历史锚点仍返回 `data_insufficient`，不会按当前时间猜日期。
 - 本地没有对应精确区间时返回 `historical_local_range_missing`；不会联网补抓、
   合并重叠区间或把缺失日期补成零值。
 - 来源权限/能力契约未验证时仍可作为带来源标识的历史价格观察返回，但状态为

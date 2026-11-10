@@ -1267,9 +1267,28 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
         if quote_error:
             if contract_version == "2":
                 from webui.services.first_screen_contract import build_contract_v2_response
+                historical = None
+                if contract_mode == "auto":
+                    from webui.services.first_screen_history_reader import read_local_history
+                    as_of = (_query_value(request, "as_of") or "").strip() or None
+                    requested_start = (_query_value(request, "start") or "").strip() or None
+                    requested_end = (_query_value(request, "end") or "").strip() or None
+                    lookback_raw = (_query_value(request, "lookback_days") or "").strip()
+                    try:
+                        lookback_days = int(lookback_raw) if lookback_raw else 120
+                    except ValueError:
+                        lookback_days = 0
+                    historical = read_local_history(
+                        code=code,
+                        as_of=as_of,
+                        requested_start=requested_start,
+                        requested_end=requested_end,
+                        lookback_days=lookback_days,
+                    )
                 response = build_contract_v2_response(
                     code=code, name=name, mode=contract_mode,
-                    quote_error=quote_error, refresh_requested=force_refresh,
+                    quote_error=quote_error, historical=historical,
+                    refresh_requested=force_refresh,
                 )
                 status_code = int(response.pop("status_code", 200))
                 return _json_response(
