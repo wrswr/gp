@@ -531,3 +531,17 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 - `analysis/research/paired_probability_evaluator.py`: `C8F6AE7FF1C062FC8E07121D2088D05C85CC2A4D32FDEEABED6F10DAC39855C7`
 - `tests/test_paired_probability_evaluator.py`: `B453327907301346B6C125EED22C72F4527E1628BDC27F7A7AF440621DB2814F`
 - `docs/implementation/PAIRED_PROBABILITY_EVALUATOR_TASK_20261111.md`: `F717AE83FFE3EA583920A13C416AA4A4053889D38B7F2025AC796F7FFAA492D4`
+
+## 2026-11-11 W6 配对日块 Brier bootstrap
+
+新增 `analysis/research/paired_daily_brier_block_bootstrap.py`：按连续交易日块重抽 evaluator 的日均 `delta_brier(M1-M0)`，固定最小块长 3、Monte Carlo 重抽下限 10,000、seed/method/input/report hash，并明确 `exploratory_only` / `pending_review`，不输出正式通过或生产决策。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_daily_brier_block_bootstrap.py --basetemp D:\电子书\服务器\lab_tmp\bootstrap_test_tmp --disable-warnings --maxfail=1` → `3 passed / 0 failed`，`0.66s`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_boot` 下 `py_compile` 通过。未联网、未启动服务、未调用真实模型。
+
+当前 W6 仍未有独立统计审查或成熟确认集，不能宣称显著/准确率提升；下一顺序缺口是把研究 evaluator/bootstrap 的输出封装为不改正式链路的 API/运行清单，或在无授权/无数据时明确 `blocked_data/blocked_permission`。
+
+本轮新增文件 SHA-256：
+
+- `analysis/research/paired_daily_brier_block_bootstrap.py`: `EDD69DD10CD6634F29D68AC2EFE6597CDF3AB2BF57E28B7ED9F7C67B927BBA7A`
+- `tests/test_paired_daily_brier_block_bootstrap.py`: `1C59768ADC9AE0D71B4A4C27D2E291D45BF1EDC57B53D6A408A39D2FA980394F`
+- `docs/implementation/PAIRED_DAILY_BRIER_BOOTSTRAP_TASK_20261111.md`: `A182452138846ED08352BF700A62B9252D94043260B9101088638BAB5CF395D9`
