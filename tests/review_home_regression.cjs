@@ -81,6 +81,7 @@ const unknownAdjustmentContext = {...stockContext};
 delete unknownAdjustmentContext.price_adjustment;
 await context.renderThreeDayScenario(records, 'fixture-source', panel, null, unknownAdjustmentContext);
 assert.ok(panel.innerHTML.includes('复权口径未知'));
+assert.ok(panel.innerHTML.includes('2026-10-16'));
 assert.ok(!panel.innerHTML.includes('不在浏览器回退计算另一套中线'));
 
 const explicitZero = context.renderSourceCounts({source_counts: [{platform: '零计数来源', count: 0}]});

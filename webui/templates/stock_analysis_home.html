@@ -3270,7 +3270,8 @@
                 scenarioStock?.price_adjustment || selectedKline?.price_adjustment || ''
             ).trim().toLowerCase();
             if (!['raw', 'qfq', 'hfq'].includes(previewAdjustment)) {
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">复权口径未知</span></div><p>当前行情没有返回可核验的复权口径；保持 unknown，不把原始价格默认当作 raw，也不生成三日预测。</p>`;
+                const actualOnlyRows = actualRecords.map((item) => `<tr><td>${escapeHtml(String(item.date || '').slice(0, 10) || '日期未知')}</td><td>${formatPrice(item.close)}</td><td>${formatPrice(item.low)} – ${formatPrice(item.high)}</td></tr>`).join('');
+                panel.innerHTML = `<div class="three-day-scenario-head"><h3>近三根实际日线</h3><span class="pill warn">复权口径未知</span></div><p>当前行情没有返回可核验的复权口径；保持 unknown，不把原始价格默认当作 raw，也不生成三日预测。</p><div class="six-day-table-wrap"><table class="six-day-table"><thead><tr><th>交易日</th><th>实际收盘</th><th>实际高低</th></tr></thead><tbody>${actualOnlyRows}</tbody></table></div>`;
                 return;
             }
             let preview;

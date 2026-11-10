@@ -33,6 +33,7 @@
 | B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 | 复权口径 fail-closed | `stock-kline` 明确返回 `price_adjustment`；Sina/本地未知保持 unknown，efinance 按既有 qfq 合同；快速研判未知口径不请求预测 | 本轮 `dev` | Node 回归覆盖已知 raw 与未知口径分支；K 线服务 AST 通过 |
 | 回放诊断命名收敛 | `estimateThreeSessionReplayDiagnostic()` 仅用于历史回放诊断；正式三日中线仍唯一来自 `/api/daily-forecast/preview` | 本轮 `dev` | 静态引用仅剩回放调用点与测试夹具，不再保留易误解的正式预测函数名 |
+| 预测不可用时保留实际日线 | 复权口径未知时不请求预测，但仍展示最近三根真实日线及高低范围；不把“预测不可用”渲染成“没有行情” | 本轮 `dev` | Node 回归覆盖 unknown 分支的状态、日期和实际行情表 |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -91,9 +92,9 @@
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 - `webui/templates/stock_analysis_home.html`：
-  `2B45AB776A352B31BD66E24C00A1232FCEDF0D4AE17DE01DE3CBFF1B4B878195`
+  `3382DAEBF8CEF7890E49481AD6E738FDABEB318A5899764905CEF12D63636711`
 - `tests/review_home_regression.cjs`：
-  `9504DEE49FBB85F269614D2A352712037F942C7D623F43E853DE645ADC338AF7`
+  `482BFE14FAC26E8D37605BD238A201EAC36741CF4B8D5A9AF0DA403931FC4A0E`
 
 ## 尚未签收
 
