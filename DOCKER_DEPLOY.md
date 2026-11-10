@@ -5,7 +5,7 @@
 ## 前置条件
 
 - Windows 上已安装并启动 Docker Desktop，容器模式为 Linux containers。
-- Docker Desktop 至少分配 8 GB 内存；首次构建会安装 PyTorch 等依赖，镜像和下载量较大。
+- Docker Desktop 至少分配 8 GB 内存；首次构建会安装 lite 运行依赖，镜像和下载量仍可能较大。
 - 可访问 Python 包源及项目所配置的数据服务。
 
 镜像基于 Debian 13（Python 3.13，满足项目 Python 3.11+ 要求）。如果某个第三方依赖尚未提供 Python 3.13 兼容包，构建会在 pip 安装阶段明确报错；此时应切换到 Python 3.11 基础镜像再构建。
@@ -92,6 +92,6 @@ docker compose down
 ## 故障排查
 
 - 容器 `unhealthy`：查看 `docker compose logs --tail 200 lumo-trade`。
-- 首次构建时间较长或占用磁盘较多：镜像包含完整 Python 依赖；模型权重在首次使用模型时再下载到 `runtime\models`。
+- 首次构建时间较长或占用磁盘较多：镜像包含 lite Python 运行依赖；当前 Docker 镜像不安装 PyTorch/Kronos，模型 profile 需另行扩展；模型权重在启用模型后才下载到 `runtime\models`。
 - TuShare / LLM 不可用：检查应用配置中的 Token、权限和网络；这些凭据保存在 `runtime\config`。
 - 浏览器无法打开：确认 `docker compose ps` 状态为 `healthy`，并检查本机 7070 端口是否被占用。

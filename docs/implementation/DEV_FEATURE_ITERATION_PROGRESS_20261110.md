@@ -413,4 +413,4 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 `LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX` 默认关闭、研究数据卷位置及 Basic Auth 示例；没有改变编排或
 正式链路。验证：临时占位 token 下 `docker compose config --no-interpolate` 退出码 0，并确认研究变量与
 `E:\lumo-trade\runtime` 映射存在；`git diff --check` 通过。文件 SHA-256：
-`B7AECBAEB996F14F58EFC6FF0B3141C3BF707C60389624145F93C9D974A2FDDC`。
+`67CA69FDF0E35A6BEECB0B49DD95B114CA5681AD69D5A6D7A1DC7D367F85657C`。
