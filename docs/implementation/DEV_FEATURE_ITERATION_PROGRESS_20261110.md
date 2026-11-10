@@ -13,19 +13,20 @@
 | 未验证来源边界 | 历史观察可展示；`formal_usable_for_prediction=false` 时不得入正式预测 | `dfd0faa` | 合成 `not_confirmed` 分支通过 |
 | 只读存储边界 | historical reader → `readonly_conn(mode=ro, query_only)`；不懒迁移、不写库 | `d98dca3` / `dev-p0-1-readonly-storage-20261110` | AST；临时 SQLite 只读核验通过 |
 | V2 缓存边界 | V2 JSON 统一 `Cache-Control: private, no-store` | `a593176` / `dev-first-screen-v2-20261110` | AST + diff 检查 |
+| auto 历史降级 | 实时报价失败且请求给出显式历史范围时复用本地读取；无范围仍 `data_insufficient` | `921ccdf` / `dev-p0-1-auto-fallback-20261110` | 纯函数分支冒烟通过 |
 | P0.2 幂等登记 | `submit_data_ensure` → `BackgroundJobService.start_idempotent` → SQLite `BEGIN IMMEDIATE`；仅新建任务启动 worker | `8349976` / `ad8b52e` / `dev-p0-2-idempotency-20261110` | 临时 SQLite 原子幂等合成核验通过；连接提交/回滚后关闭 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `c0ad9e0`：
+截至 `53e5f50`（首屏 auto 降级及文档同步后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
 - `webui/services/first_screen_contract.py`：
-  `8E653BD885D545D05212CAB4A73F63FB1DDDA8700BD00923748B16559DA04C69`
+  `4D7B5C46E2BB4261FD0610B98B5D5507B10FE3C069EE18D72FD646315FB6F3CA`
 - `webui/robyn_app.py`：
-  `C00B8AE40C4845904E40C3311FFF1B1B0DD9C8F533F94C7AA66F8FF59345D265`
+  `E8BD6434A191F42F43C5216BD082B48B934ED7DEB39607E641CEBBEAE29B7D68`
 - `data_store/connection.py`：
   `DDDDB0D2ED5DFB8B3BEC30D079E8BC3C6C05779221CCBCC33B72C21DEC07EAF3`
 - `webui/services/job_store.py`：
