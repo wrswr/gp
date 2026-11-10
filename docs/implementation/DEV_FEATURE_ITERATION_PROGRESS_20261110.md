@@ -34,7 +34,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `f14717b`（A 日线完整槽位审计、B 分项证据适配、知识网运行数据边界、主目录状态兼容及 T7 文档校正后）：
+截至 `50a825a`（快速研判页统一服务路径、历史窗口可见性、主目录研究知识网文案及回归夹具同步后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -89,7 +89,7 @@
 - `webui/templates/stock_analysis_home.html`：
   `6519E749B4B864E55A55EDEF88B833716516E50774AD28792D73C8E54CAFCA68`
 - `tests/review_home_regression.cjs`：
-  `BA75E4DF6F8D0FE2C360B937680AFF61935326872310A51E765D41FC4177A7E2`
+  `3C3CDD524BD0F968C9F9AF88FB52CAFF3EEF2D4AC42124BB040BB950DAE416AE`
 
 ## 尚未签收
 
@@ -181,3 +181,7 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 
 快速研判页也展示同一服务端返回的长期/近一年/近20根窗口状态、条数和日期范围；
 窗口不足或上市覆盖未知时原样展示 `partial/unknown`，不在前端补造历史。
+
+本轮受控回归：`node tests/review_home_regression.cjs` 通过。夹具验证六根日线窗口、
+历史不重叠三根日线频率、统一预览服务契约、来源计数缺失边界、正式推荐低分拒绝与
+同一任务重渲染；测试只使用合成输入和内存 VM，不联网、不调用真实供应商或模型。
