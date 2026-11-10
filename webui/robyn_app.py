@@ -12,7 +12,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
@@ -198,11 +198,15 @@ def _request_json(request: Request) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _json_response(payload: Any, status_code: int = 200) -> Response:
+def _json_response(payload: Any, status_code: int = 200,
+                   headers: Mapping[str, str] | None = None) -> Response:
     safe_payload = webui_core._json_safe(payload)
+    response_headers = {"Content-Type": "application/json; charset=utf-8"}
+    if headers:
+        response_headers.update({str(key): str(value) for key, value in headers.items()})
     return Response(
         status_code=status_code,
-        headers=Headers({"Content-Type": "application/json; charset=utf-8"}),
+        headers=Headers(response_headers),
         description=json.dumps(safe_payload, ensure_ascii=False, default=str),
     )
 
@@ -1253,7 +1257,11 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
             refresh_requested=force_refresh,
         )
         status_code = int(response.pop("status_code", 200))
-        return _json_response(response, status_code=status_code)
+        return _json_response(
+            response,
+            status_code=status_code,
+            headers={"Cache-Control": "private, no-store"},
+        )
     try:
         quote, quote_error = webui_core._online_quote_for_analysis(code)
         if quote_error:
@@ -1264,7 +1272,11 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
                     quote_error=quote_error, refresh_requested=force_refresh,
                 )
                 status_code = int(response.pop("status_code", 200))
-                return _json_response(response, status_code=status_code)
+                return _json_response(
+                    response,
+                    status_code=status_code,
+                    headers={"Cache-Control": "private, no-store"},
+                )
             return _json_response({
                 "success": False,
                 "state": "online_data_unavailable",
@@ -1302,7 +1314,10 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
                 suite=payload, refresh_requested=force_refresh,
             )
             response.pop("status_code", None)
-            return _json_response(response)
+            return _json_response(
+                response,
+                headers={"Cache-Control": "private, no-store"},
+            )
     except ValueError as exc:
         return _json_response({"success": False, "error": str(exc)}, status_code=400)
     except Exception as exc:  # noqa: BLE001
