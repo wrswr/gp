@@ -14,6 +14,10 @@
 2. 逐项增加候选因子契约和可回溯证据，不直接覆盖正式评分/推荐/预测结果。
 3. 全部本地代码冻结后，再统一运行主目录回归与独立时间外验证；没有成熟真实标签时不宣称准确率提升。
 
+P0.2 的本地任务登记幂等已补入主目录，详见
+[`P0_2_JOB_IDEMPOTENCY_20261110.md`](P0_2_JOB_IDEMPOTENCY_20261110.md)；真实多进程、
+崩溃恢复和供应商扣费仍待统一验收。
+
 ## 首屏历史模式（contract=2）
 
 - `GET /api/stock-analysis-suite/:stock_code?contract=2&mode=historical` 只读
