@@ -384,3 +384,19 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 - 认证夹具补齐后 Robyn 全量路由回归：`42 passed / 0 failed`，`75.90s`；`py_compile` 与 `git diff --check` 通过。
 
 本轮没有放宽 C6 身份、来源授权、交易日历或预测效果门槛；测试仍只使用本地合成输入和临时存储。
+
+## 2026-11-10 主目录接入状态文字校正
+
+复核发现最新主目录调用链已经由 `webui.robyn_app` 挂载
+`/api/research/knowledge`，但方案表中的 T7 行仍使用早期“正式产品页面未接入”的历史描述，且
+`research/knowledge_graph/lab_app.py` 的模块说明仍声称不会被正式应用导入。此次只校正状态文字与 Flask
+应用标签，不改变研究授权、运行时数据根、正式预测/评分/推荐或量化交易链路：
+
+- `research/knowledge_graph/lab_app.py` SHA-256：`82ABFB0884E12496F4D49056D975BA09849899E38353DB15642DA16B9389527C`
+- `research/knowledge_graph/run_lab_server.py` SHA-256：`572268434811D7E9FF5D941492190284D1D021BBA852DD24677B9E6560E33DFD`
+- `docs/implementation/LUMO_KG_MULTIFACTOR_EXECUTION_PLAN_20261108.md` SHA-256：`39F96B88D38F27B64BE0DCAD90E75B7CF2DF12CADBAEBBCDD27C8722AD20989D`
+- 验证：`tests/test_knowledge_graph_main_application.py`、`tests/test_knowledge_graph_lab_server.py`、
+  `tests/test_knowledge_graph_t7_research_ui.py` → `7 passed`；两份 Python 文件 `py_compile` 通过；
+  `git diff --check` 通过。
+
+仍保留 research-only 边界：研究数据写配置的 runtime research volume，正式评分/推荐/预测/交易链路不被替换；真实来源授权、PIT 覆盖、成熟标签和效果门仍为 `pending/unknown`。

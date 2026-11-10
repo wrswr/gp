@@ -1,4 +1,9 @@
-"""Opt-in local HTTP entry point for the isolated knowledge-graph research API."""
+"""Opt-in local HTTP entry point for the research API.
+
+The primary web application mounts the same research app in-process; this
+runner remains a standalone local entry point and does not alter the formal
+prediction or trading chain.
+"""
 from __future__ import annotations
 
 import base64

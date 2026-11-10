@@ -1,8 +1,9 @@
-"""Research-only Flask app, separate from the formal prediction/trading app.
+"""Research-only Flask app mounted by the primary application.
 
-This module is never imported by the formal application. The host must inject
-its own authentication predicate. The configured research store remains under
-its own data root and is never the formal user's primary result database.
+The host injects authentication, while the research store remains under its
+own configured data root and never becomes the formal prediction/trading
+result database. The same app can also be served by the standalone research
+runner for local operations.
 """
 from __future__ import annotations
 
@@ -45,7 +46,7 @@ def create_isolated_lab_app(
             embedder=provider,
         )
     service = KnowledgeGraphResearchService(store, evidence_index=evidence_index)
-    app = Flask("lumo_isolated_knowledge_research")
+    app = Flask("lumo_knowledge_research")
     app.config["LUMO_RESEARCH_ONLY"] = True
     app.config["LUMO_FORMAL_CHAIN_TOUCHED"] = False
     app.register_blueprint(create_blueprint(service, authorize_request=authorize_request))
