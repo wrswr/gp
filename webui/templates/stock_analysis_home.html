@@ -3195,7 +3195,7 @@
             return { start, end, label: `${start} 至 ${end}` };
         }
 
-        function estimateThreeSessionLogDrift(closeValues) {
+        function estimateThreeSessionReplayDiagnostic(closeValues) {
             if (!Array.isArray(closeValues) || closeValues.length < 21) return null;
             const logReturns = closeValues.slice(1).map((close, index) => Math.log(close / closeValues[index]));
             if (logReturns.length < 20 || logReturns.some((value) => !Number.isFinite(value))) return null;
@@ -3338,7 +3338,7 @@
             const replay = { samples: 0, directional: 0, hits: 0 };
             for (let anchor = 20; anchor + 3 < closes.length; anchor += 3) {
                 const prefix = closes.slice(0, anchor + 1);
-                const sampleEstimate = estimateThreeSessionLogDrift(prefix);
+                const sampleEstimate = estimateThreeSessionReplayDiagnostic(prefix);
                 if (!sampleEstimate) continue;
                 const predictedPct = Math.expm1(sampleEstimate.drift * 3) * 100;
                 const actualPct = (closes[anchor + 3] / closes[anchor] - 1) * 100;

@@ -32,6 +32,7 @@
 | 知识网运行数据边界 | 主站 `/api/research/knowledge` → `<USER_ROOT>/research/knowledge_graph`（Compose 为 `/data/user`→`runtime`）；状态返回 main-directory/runtime-volume；源码目录不写 SQLite/索引 | `7303a33`（含 `80ee47c`） | AST + 静态路径核验；需保留 runtime 数据卷，未自动迁移旧数据 |
 | B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 | 复权口径 fail-closed | `stock-kline` 明确返回 `price_adjustment`；Sina/本地未知保持 unknown，efinance 按既有 qfq 合同；快速研判未知口径不请求预测 | 本轮 `dev` | Node 回归覆盖已知 raw 与未知口径分支；K 线服务 AST 通过 |
+| 回放诊断命名收敛 | `estimateThreeSessionReplayDiagnostic()` 仅用于历史回放诊断；正式三日中线仍唯一来自 `/api/daily-forecast/preview` | 本轮 `dev` | 静态引用仅剩回放调用点与测试夹具，不再保留易误解的正式预测函数名 |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -90,9 +91,9 @@
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 - `webui/templates/stock_analysis_home.html`：
-  `16E27B5FEFC84BCE7EF2ACAB5C6CEC0D635CB20FC13D9D3436CB4DF4D303EBE7`
+  `2B45AB776A352B31BD66E24C00A1232FCEDF0D4AE17DE01DE3CBFF1B4B878195`
 - `tests/review_home_regression.cjs`：
-  `640B4606AF34E77B3D6C175637FEFC36F5E2F4E8716A726B9DF69710BD4C6259`
+  `9504DEE49FBB85F269614D2A352712037F942C7D623F43E853DE645ADC338AF7`
 
 ## 尚未签收
 

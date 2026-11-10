@@ -41,7 +41,7 @@ const context = vm.createContext({
 vm.runInContext(
   extract('estimateOhlcRangeVol', 'summarizeDailyPath') +
   extract('summarizeDailyPath', 'classifyThreeDayPattern') +
-  extract('estimateThreeSessionLogDrift', 'renderThreeDayScenario') +
+  extract('estimateThreeSessionReplayDiagnostic', 'renderThreeDayScenario') +
   extract('buildSixDayComparison', 'renderThreeDayScenario') +
   extract('renderThreeDayScenario', 'clamp') +
   extract('renderSourceCounts', 'renderFundamentalsSources'),
