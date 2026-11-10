@@ -3195,31 +3195,6 @@
             return { start, end, label: `${start} 至 ${end}` };
         }
 
-        function estimateThreeSessionReplayDiagnostic(closeValues) {
-            if (!Array.isArray(closeValues) || closeValues.length < 21) return null;
-            const logReturns = closeValues.slice(1).map((close, index) => Math.log(close / closeValues[index]));
-            if (logReturns.length < 20 || logReturns.some((value) => !Number.isFinite(value))) return null;
-            const tail5 = logReturns.slice(-5);
-            const tail20 = logReturns.slice(-20);
-            const average = (items) => items.reduce((sum, value) => sum + value, 0) / items.length;
-            const rawMean = (average(tail5) + average(tail20)) / 2;
-            const mean20 = average(tail20);
-            const variance20 = tail20.reduce((sum, value) => sum + ((value - mean20) ** 2), 0) / (tail20.length - 1);
-            const dailyVol = Math.sqrt(Math.max(variance20, 0));
-            if (!Number.isFinite(rawMean) || !Number.isFinite(dailyVol) || dailyVol <= 0) return null;
-
-            // Under independent daily returns, Var((mean_5 + mean_20) / 2) = 7/80 * sigma^2.
-            // This is an approximate signal/noise shrinkage weight, not a calibrated probability.
-            const standardError = dailyVol * Math.sqrt(7 / 80);
-            const signalToNoise = standardError > 0 ? rawMean / standardError : 0;
-            const absoluteSignal = Math.abs(signalToNoise);
-            const shrinkage = absoluteSignal === 0 ? 0
-                : absoluteSignal > 1 ? 1 / (1 + (1 / absoluteSignal) ** 2)
-                    : absoluteSignal ** 2 / (1 + absoluteSignal ** 2);
-            const drift = clamp(rawMean * shrinkage, -dailyVol * 0.5, dailyVol * 0.5);
-            return { rawMean, dailyVol, standardError, signalToNoise, shrinkage, drift };
-        }
-
         async function renderThreeDayScenario(rawRecords, source, targetPanel = $('#threeDayScenario'), rangeOverride = null, stockContext = null) {
             const panel = targetPanel;
             const scenarioStock = stockContext && typeof stockContext === 'object' ? stockContext : null;
@@ -3345,24 +3320,6 @@
             const threeDayUpProbability = threeDayProbabilityReady ? threeDayUpCount / forwardThreeDay.length * 100 : null;
             const threeDayDownProbability = threeDayProbabilityReady ? threeDayDownCount / forwardThreeDay.length * 100 : null;
             const threeDayFlatProbability = threeDayProbabilityReady ? threeDayFlatCount / forwardThreeDay.length * 100 : null;
-            // Walk-forward replay: each forecast uses a complete 20-return history;
-            // its next three available bars are used only for scoring.
-            const replay = { samples: 0, directional: 0, hits: 0 };
-            for (let anchor = 20; anchor + 3 < closes.length; anchor += 3) {
-                const prefix = closes.slice(0, anchor + 1);
-                const sampleEstimate = estimateThreeSessionReplayDiagnostic(prefix);
-                if (!sampleEstimate) continue;
-                const predictedPct = Math.expm1(sampleEstimate.drift * 3) * 100;
-                const actualPct = (closes[anchor + 3] / closes[anchor] - 1) * 100;
-                replay.samples += 1;
-                if (predictedPct > 0.5) {
-                    replay.directional += 1;
-                    if (actualPct > 0) replay.hits += 1;
-                } else if (predictedPct < -0.5) {
-                    replay.directional += 1;
-                    if (actualPct < 0) replay.hits += 1;
-                }
-            }
             const recentVolReturns = returns.slice(-20);
             const avg = (items) => items.length ? items.reduce((sum, item) => sum + item, 0) / items.length : 0;
             const variance = recentVolReturns.length > 1
@@ -3479,8 +3436,7 @@
             const historicalBase = threeDayProbabilityReady
                 ? `按 ${forwardThreeDay.length} 个历史不重叠三根日线窗口统计（上涨 >0.5%、下跌 <−0.5%、其余视为横盘）；上涨 ${threeDayUpCount} 次、下跌 ${threeDayDownCount} 次、横盘 ${threeDayFlatCount} 次。该统计未按当前高开回落/高振幅形态分组，是全历史参考频率。`
                 : `可用不重叠三根日线窗口仅 ${forwardThreeDay.length} 个，至少需要 20 个样本才展示频率估算；这些窗口也未按当前盘面形态分组。`;
-            const replayRate = replay.directional ? `${(replay.hits / replay.directional * 100).toFixed(1)}%` : '暂无方向样本';
-            const replayNote = `B2 同一股票历史逐点回放：${replay.hits}/${replay.directional} 个有方向样本命中（${replayRate}；方向中线绝对变化 >0.5% 才计入，按每3根有效日线取样以减少重叠；节假日、停牌或行情缺行会改变自然日跨度）。样本仍可能受相同市场阶段影响，仅作研究诊断，不代表未来胜率。`;
+            const replayNote = '浏览器不再重复计算旧版 B2 漂移回放；历史方向验证必须走统一服务端评估接口，避免页面出现第二套预测口径。';
             const probabilityCards = `<div class="three-day-probability-grid"><section class="three-day-probability-card up"><h4>历史上涨频率</h4><strong class="three-day-probability-value">${probabilityLabel(threeDayUpProbability)}</strong><p>${escapeHtml(historicalBase)}</p><p><b>总结：</b>${bullishEvidence.length ? `当前有 ${bullishEvidence.length} 条已核验偏多信息，作为定性依据参考；这些消息未直接换算为涨跌概率。` : '暂未取得已核验的偏多新闻、政策、业绩或资金依据；该频率只反映历史区间。'}</p>${directionalEvidenceHtml(bullishEvidence, '暂无已核验的偏多消息或业绩依据。')}</section><section class="three-day-probability-card down"><h4>历史下跌频率</h4><strong class="three-day-probability-value">${probabilityLabel(threeDayDownProbability)}</strong><p>${escapeHtml(historicalBase)}</p><p><b>总结：</b>${bearishEvidence.length ? `当前有 ${bearishEvidence.length} 条已核验偏空信息，作为定性风险参考；这些消息未直接换算为涨跌概率。` : '暂未取得已核验的偏空新闻、政策、业绩或资金依据；该频率只反映历史区间。'}</p>${directionalEvidenceHtml(bearishEvidence, '暂无已核验的偏空消息或业绩风险依据。')}</section></div><p class="quick-result-note">这是同一股票自身历史不重叠的三根有效日线窗口涨跌频率，不是校准后的预测概率，也不能保证未来走势；平盘频率 ${probabilityLabel(threeDayFlatProbability)}。窗口不重叠，但仍可能受相同市场阶段影响。每条消息仅展示可追溯原信息与规则总结，消息没有被换算成价格模型概率。</p>`;
             const quickEvidence = scenarioStock
                 ? [scenarioStock.sentiment, scenarioStock.technical, scenarioStock.reason,
@@ -3495,7 +3451,7 @@
                 ${pathRiskHtml}
                 ${historyWindowHtml}
                 ${probabilityCards}
-                <p class="quick-result-note"><b>规则回测：</b>${escapeHtml(replayNote)} 当前未用新闻情绪历史快照参与回测。</p>
+                <p class="quick-result-note"><b>历史验证边界：</b>${escapeHtml(replayNote)} 当前未用新闻情绪历史快照参与回测。</p>
                 <div class="three-day-scenario-basis"><b>量价形态判断：</b><strong>${escapeHtml(pattern.label)}</strong>${pattern.score == null ? '' : ` · 规则证据匹配度 ${pattern.score}/100（不是概率）`}${patternConflicts}<ul style="margin:5px 0 0;padding-left:20px">${patternEvidence}</ul><span>蜡烛图形态只提出待核实的线索，必须放在趋势和支撑/压力位置中看，并结合量能、收盘确认。匹配分不是概率；“出货、诱多、洗盘”不能仅凭 K 线证明主力真实意图，证据不足或相互冲突时应按未确认处理。</span></div>
                 <svg viewBox="0 0 ${width} ${height}" style="height:255px" role="img" aria-label="近三根实际日线与未来三根有效日线情景，共六根日线" data-history-count="3" data-future-count="3">
                     <rect x="${x(futureStart).toFixed(1)}" y="${top}" width="${(width - right - x(futureStart)).toFixed(1)}" height="${height - top - bottom}" fill="#eff6ff" opacity=".5"/>

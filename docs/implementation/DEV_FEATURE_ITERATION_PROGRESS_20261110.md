@@ -32,7 +32,7 @@
 | 知识网运行数据边界 | 主站 `/api/research/knowledge` → `<USER_ROOT>/research/knowledge_graph`（Compose 为 `/data/user`→`runtime`）；状态返回 main-directory/runtime-volume；源码目录不写 SQLite/索引 | `7303a33`（含 `80ee47c`） | AST + 静态路径核验；需保留 runtime 数据卷，未自动迁移旧数据 |
 | B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 | 复权口径 fail-closed | `stock-kline` 明确返回 `price_adjustment`；Sina/本地未知保持 unknown，efinance 按既有 qfq 合同；快速研判未知口径不请求预测 | 本轮 `dev` | Node 回归覆盖已知 raw 与未知口径分支；K 线服务 AST 通过 |
-| 回放诊断命名收敛 | `estimateThreeSessionReplayDiagnostic()` 仅用于历史回放诊断；正式三日中线仍唯一来自 `/api/daily-forecast/preview` | 本轮 `dev` | 静态引用仅剩回放调用点与测试夹具，不再保留易误解的正式预测函数名 |
+| 移除浏览器旧回放 | 删除浏览器侧旧 B2 漂移回放函数与命中率计算；快速研判只保留统一 `/api/daily-forecast/preview` 结果，历史方向验证改走服务端评估接口 | 本轮 `dev` | `rg` 无旧函数/旧回放文案；Node 回归确认页面展示统一服务边界 |
 | 预测不可用时保留实际日线 | 复权口径未知时不请求预测，但仍展示最近三根真实日线及高低范围；不把“预测不可用”渲染成“没有行情” | 本轮 `dev` | Node 回归覆盖 unknown 分支的状态、日期和实际行情表 |
 | 预测请求透传行情时点元数据 | 快速研判 → `/api/daily-forecast/preview` 透传来源、接收时间、供应商最后一根、缓存状态/来源、`data_stale` 与 `provenance_status`；陈旧缓存不能被重新标成新鲜 | 本轮 `dev` | Node 回归分别核验 fresh 与 stale 请求载荷；仍由服务端唯一生成正式预测 |
 
@@ -93,9 +93,9 @@
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 - `webui/templates/stock_analysis_home.html`：
-  `738950F3EF75297D2BB8A58EB105A2E440B2EED7535E62800CAE8CB928062A1F`
+  `ADE91E5B66A4E9CD034D5231916E94A5E3582129CE8F9328CB93CA4C9994C1E2`
 - `tests/review_home_regression.cjs`：
-  `BB59B9B8528ECC3CA24D3308B10F4E2D70BB5D6B82903C3F732CE2E939844E72`
+  `AB3E849BB1883650A527113098F2FAA4083D258FC6D04D37D312DBD9136C3518`
 
 ## 尚未签收
 
@@ -187,6 +187,10 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 
 快速研判页也展示同一服务端返回的长期/近一年/近20根窗口状态、条数和日期范围；
 窗口不足或上市覆盖未知时原样展示 `partial/unknown`，不在前端补造历史。
+
+本轮移除浏览器侧旧 B2 漂移回放函数及其命中率计算，避免快速研判同时存在
+服务端正式预测和浏览器旧预测两套口径；页面只显示统一服务端结果，历史方向验证保留在
+服务端评估接口和独立诊断报告中。
 
 本轮受控回归：`node tests/review_home_regression.cjs` 通过。夹具验证六根日线窗口、
 历史不重叠三根日线频率、统一预览服务契约、来源计数缺失边界、正式推荐低分拒绝与

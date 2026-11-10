@@ -45,7 +45,6 @@ const context = vm.createContext({
 vm.runInContext(
   extract('estimateOhlcRangeVol', 'summarizeDailyPath') +
   extract('summarizeDailyPath', 'classifyThreeDayPattern') +
-  extract('estimateThreeSessionReplayDiagnostic', 'renderThreeDayScenario') +
   extract('buildSixDayComparison', 'renderThreeDayScenario') +
   extract('renderThreeDayScenario', 'clamp') +
   extract('renderSourceCounts', 'renderFundamentalsSources'),
@@ -77,6 +76,7 @@ assert.equal((panel.innerHTML.match(/data-six-day-type="actual"/g) || []).length
 assert.equal((panel.innerHTML.match(/data-six-day-type="scenario"/g) || []).length, 3);
 assert.ok(panel.innerHTML.includes('预测只使用起点及之前日 K'));
 assert.ok(panel.innerHTML.includes('按 39 个历史不重叠三根日线窗口统计'));
+assert.ok(panel.innerHTML.includes('浏览器不再重复计算旧版 B2 漂移回放'));
 assert.ok(panel.innerHTML.includes('data-history-count="3" data-future-count="3"'));
 assert.ok(panel.innerHTML.includes('本次股票来源：<b>2 条</b>'));
 assert.ok(!panel.innerHTML.includes('旧全局来源'));
