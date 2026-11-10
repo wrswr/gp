@@ -255,7 +255,7 @@ P1 准入、B1/Kronos、5 分钟模型、70/20/10、评分/推荐和量化交易
 数据/准入/模型/归档失败统一为 503 并保留完整 `data`、稳定 `error.code`、去敏 `message` 和
 `reason_codes`；请求合同错误仍为 400，缺失快照仍为 404。没有新增模型、评分、推荐、5 分钟或量化链路。
 
-实现提交待本轮提交后登记；`webui/robyn_app.py` 当前 SHA-256：
+实现提交：`9054f46`（`fix(dev): restore daily forecast api error contract`）；`webui/robyn_app.py` 当前 SHA-256：
 `853CAA0939715627F0FC1911AD723905013731E2D3E6A2DCFF803B08397C7AC3`。
 静态证据：Python `py_compile`、`git diff --check` 通过；`tests/test_daily_forecast_api_contract.py` 的
 pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充通过。
