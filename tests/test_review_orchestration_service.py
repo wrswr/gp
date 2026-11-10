@@ -120,6 +120,11 @@ class _Forecast:
         }
 
 
+class _ExplodingForecast(_Forecast):
+    def predict(self, input_snapshot, model_ref, **kwargs):
+        raise RuntimeError("fixture model internals must not escape")
+
+
 def _service(fetcher, *, forecast=None, repo=None, factors=None):
     return ReviewOrchestrationService(
         kline_fetcher=fetcher,
@@ -218,6 +223,19 @@ def test_persistence_failure_keeps_computed_snapshot_but_is_not_success():
     assert result["daily_forecast"] is not None
     assert result["daily_forecast"]["data_status"] == "available"
     assert "forecast_persistence_failed" in result["reason_codes"]
+
+
+def test_model_runtime_failure_uses_stable_reason_without_exception_type():
+    result = _service(
+        lambda *_args, **_kwargs: (_payload(), None),
+        forecast=_ExplodingForecast(),
+    ).analyze(_request())
+
+    assert result["success"] is False
+    assert result["validation_status"] == "unavailable"
+    assert result["reason_codes"] == ["forecast_generation_failed"]
+    assert result["daily_forecast"] is None
+    assert all("RuntimeError" not in reason for reason in result["reason_codes"])
 
 
 def test_current_p1_gate_block_stops_factors_and_forecast_and_preserves_reason():

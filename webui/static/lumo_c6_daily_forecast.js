@@ -359,7 +359,13 @@
 
   const formalRunReasonLabels = {
     trusted_daily_evidence_resolver_not_configured: "服务器尚未安装管理员签名的数据源证据配置",
+    trusted_daily_evidence_resolution_failed: "可信日线证据解析服务暂时不可用",
     trusted_daily_evidence_unavailable: "当前请求范围没有可用的可信日线证据",
+    daily_storage_open_failed: "账户日线存储暂时不可用",
+    daily_input_read_failed: "账户日线输入读取失败",
+    daily_forecast_generation_failed: "三日预测生成服务暂时不可用",
+    kronos_daily_inference_unavailable: "Kronos 日预测服务暂时不可用",
+    daily_snapshot_persist_failed: "三日预测归档暂时不可用",
     request_identity_context_unverified: "登录身份尚未通过服务端核验",
     kronos_daily_runner_not_configured: "Kronos 日预测运行器尚未就绪",
     kronos_model_identity_unavailable: "Kronos 模型或分词器缺少可核验的版本身份",

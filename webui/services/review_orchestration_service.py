@@ -454,9 +454,12 @@ class ReviewOrchestrationService:
                     request_id=parsed["request_id"],
                     calendar_ref=calendar_ref,
                 )
-            except Exception as exc:
+            except Exception:
                 validation_status = "unavailable"
-                reasons.add(f"forecast_generation_failed:{type(exc).__name__}")
+                # Keep provider/runtime details out of the public contract.
+                # The caller can distinguish this from a normal admission or
+                # evidence block without learning implementation internals.
+                reasons.add("forecast_generation_failed")
             else:
                 reasons.update(item for item in snapshot.get("reason_codes", []) if isinstance(item, str))
                 if snapshot.get("data_status") == "unavailable":
@@ -464,7 +467,7 @@ class ReviewOrchestrationService:
                 try:
                     snapshot = self.repository.create_forecast(snapshot)
                     persistence = {"status": "saved"}
-                except Exception as exc:
+                except Exception:
                     persistence = {"status": "persistence_failed", "reason_code": "forecast_persistence_failed"}
                     validation_status = "persistence_failed"
                     reasons.add("forecast_persistence_failed")

@@ -226,3 +226,23 @@ HTTP 503，其余准入拒绝继续使用 409，未改变认证、点时、P1 �
 定向证据：`.venv-webui/Scripts/python.exe -m unittest tests.test_daily_forecast_application_service -q`
 通过 10 项；两份 Python 源码 `py_compile` 与 `git diff --check` 通过。Robyn pytest 路由回归未运行，
 因为当前项目解释器与 `.venv-webui` 均未安装 `pytest`；不以未运行冒充通过，待统一测试环境补齐后复测。
+
+## 2026-11-10 兼容日线研判入口异常语义收口
+
+主目录兼容入口 `/api/daily-forecast` 仍复用同一个 `DailyForecastService`，不是第二套模型；本轮只收口
+运行时异常边界：模型生成失败固定记录 `forecast_generation_failed`，不再把 Python 异常类型拼进公开
+`reason_codes`；归档失败继续使用 `forecast_persistence_failed`。C6 正式预测页面同步增加证据解析、存储、
+输入、模型和归档不可用的用户提示，`not_confirmed` 与“系统暂时不可用”不再混淆。预测公式、因子计算、
+P1 准入、B1/Kronos、5 分钟模型、70/20/10、评分/推荐和量化交易链路未改。
+
+实现提交待本轮提交后登记。当前源码哈希：
+
+- `webui/services/review_orchestration_service.py`：
+  `55D2E9692430D7FA655AC7059ECA7EEA0114EBF963A90AE901AF49E20003C9E1`
+- `webui/static/lumo_c6_daily_forecast.js`：
+  `0D1A22835EFFF4D975C8361C9E2F435578F0A5DB3CD9191FCD2D40E7214BEC10`
+- `tests/test_review_orchestration_service.py`：
+  `672225A7B3DA5D1FDE5515974234865E6B7B9F4BE6AD13BD2ACCE1B2AE0E87CA`
+
+静态证据：Node `--check`、Python `py_compile` 和 `git diff --check` 通过；pytest 路由/编排回归待统一
+测试环境补齐后执行，当前不以未运行冒充通过。
