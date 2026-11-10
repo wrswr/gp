@@ -70,7 +70,8 @@ assert.equal(six[3].label, '预测第1根有效日线'); // Do not fabricate fut
 assert.equal(six[2].label, '2026-10-16');
 assert.equal(six[3].close, 33); // Forecast anchor must not become an extra seventh day.
 const panel = {hidden: true, innerHTML: ''};
-const stockContext = {code: '000001', price_adjustment: 'raw', source_counts: [{platform: '本次股票来源', count: 2}], evidence: {items: []}};
+const stockContext = {code: '000001', price_adjustment: 'raw', data_stale: false,
+  data_received_at: '2026-10-16T08:00:00+08:00', source_counts: [{platform: '本次股票来源', count: 2}], evidence: {items: []}};
 await context.renderThreeDayScenario(records, 'fixture-source', panel, null, stockContext);
 assert.equal((panel.innerHTML.match(/data-six-day-type="actual"/g) || []).length, 3);
 assert.equal((panel.innerHTML.match(/data-six-day-type="scenario"/g) || []).length, 3);
@@ -99,6 +100,10 @@ await context.renderThreeDayScenario(records, 'fixture-source', panel, null, unk
 assert.ok(panel.innerHTML.includes('复权口径未知'));
 assert.ok(panel.innerHTML.includes('2026-10-16'));
 assert.ok(!panel.innerHTML.includes('不在浏览器回退计算另一套中线'));
+const unknownFreshnessContext = {...stockContext};
+delete unknownFreshnessContext.data_stale;
+await context.renderThreeDayScenario(records, 'fixture-source', panel, null, unknownFreshnessContext);
+assert.equal(previewRequests[2].kline_payload.data_stale, null);
 
 const explicitZero = context.renderSourceCounts({source_counts: [{platform: '零计数来源', count: 0}]});
 assert.ok(explicitZero.includes('零计数来源：<b>0 条</b>'));

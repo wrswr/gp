@@ -3250,7 +3250,9 @@
                 return;
             }
             const previewSource = String(selectedKline?.source || scenarioStock?.source || source || '').trim();
-            const previewDataStale = selectedKline?.data_stale === true || scenarioStock?.data_stale === true;
+            const previewDataStale = (selectedKline?.data_stale === true || scenarioStock?.data_stale === true)
+                ? true
+                : (selectedKline?.data_stale === false || scenarioStock?.data_stale === false) ? false : null;
             const previewReceivedAt = selectedKline?.data_received_at || scenarioStock?.data_received_at || null;
             const previewProviderLastBar = selectedKline?.provider_last_bar || scenarioStock?.provider_last_bar || null;
             const previewCacheStatus = selectedKline?.cache_status || scenarioStock?.cache_status || null;
