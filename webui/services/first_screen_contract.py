@@ -28,6 +28,28 @@ def _price_basis(quote: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _historical_price_basis(history: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(history, Mapping):
+        return {
+            "kind": "none",
+            "value": None,
+            "asof": None,
+            "source": None,
+            "source_status": "unavailable",
+            "usable_for_execution": False,
+        }
+    records = history.get("records")
+    latest = records[-1] if isinstance(records, list) and records else None
+    return {
+        "kind": "historical_close",
+        "value": latest.get("close") if isinstance(latest, Mapping) else None,
+        "asof": history.get("data_as_of"),
+        "source": history.get("source_id") or "unknown",
+        "source_status": "verified" if history.get("formal_usable_for_prediction") is True else "unverified",
+        "usable_for_execution": False,
+    }
+
+
 def build_contract_v2_response(
     *,
     code: str,
@@ -36,14 +58,15 @@ def build_contract_v2_response(
     quote: Mapping[str, Any] | None = None,
     quote_error: str | None = None,
     suite: Mapping[str, Any] | None = None,
+    historical: Mapping[str, Any] | None = None,
     refresh_requested: bool = False,
 ) -> dict[str, Any]:
     """Build a stable response without inventing historical or live values.
 
     ``contract=2`` callers use this wrapper only.  A missing quote is never
-    replaced by the latest historical close.  The historical local reader is a
-    separate implementation step; until it is configured, historical mode
-    reports an explicit unavailable status.
+    replaced by the latest historical close.  Historical mode receives an
+    explicit result from the local exact-range reader; missing or unverified
+    history remains unavailable/not-confirmed instead of being fabricated.
     """
     normalized_mode = str(mode or "auto").strip().lower()
     if normalized_mode not in _MODES:
@@ -62,6 +85,14 @@ def build_contract_v2_response(
         analysis_mode = "realtime"
         reason_codes = ["realtime_quote_unavailable"]
         status_code = 503
+    elif normalized_mode == "historical" and isinstance(historical, Mapping):
+        history_status = str(historical.get("status") or "unavailable")
+        status = "ready" if history_status == "ready" else (
+            "not_confirmed" if history_status == "not_confirmed" else "unavailable"
+        )
+        analysis_mode = "historical"
+        reason_codes = [str(item) for item in historical.get("reason_codes", []) if item]
+        status_code = 200
     elif normalized_mode == "historical":
         status = "unavailable"
         analysis_mode = "historical"
@@ -74,13 +105,21 @@ def build_contract_v2_response(
         status_code = 200
 
     refresh_status = "requested" if refresh_requested else "not_requested"
+    is_historical = normalized_mode == "historical" and isinstance(historical, Mapping)
     return {
         "success": status not in {"unavailable"},
         "contract_version": CONTRACT_VERSION,
         "analysis_mode": analysis_mode,
         "analysis_status": status,
-        "analysis_asof": quote.get("quote_date") if has_quote else None,
-        "price_basis": _price_basis(quote if has_quote else None),
+        "analysis_asof": (
+            quote.get("quote_date") if has_quote else
+            historical.get("data_as_of") if is_historical else None
+        ),
+        "price_basis": (
+            _price_basis(quote) if has_quote else
+            _historical_price_basis(historical) if is_historical else
+            _price_basis(None)
+        ),
         "reason_codes": reason_codes,
         "refresh": {"status": refresh_status, "job_id": None},
         "stock": {"code": str(code), "name": str(name or "")},
@@ -89,6 +128,7 @@ def build_contract_v2_response(
             "capital_flow": {"status": "unavailable", "value": None, "reason_codes": ["source_status_unknown"]},
         },
         "analysis": suite_payload,
+        "history": dict(historical) if is_historical else None,
         "status_code": status_code,
     }
 
