@@ -17,13 +17,13 @@
 | P0.2 幂等登记 | `submit_data_ensure` → `BackgroundJobService.start_idempotent` → SQLite `BEGIN IMMEDIATE`；仅新建任务启动 worker | `8349976` / `ad8b52e` / `dev-p0-2-idempotency-20261110` | 临时 SQLite 原子幂等合成核验通过；连接提交/回滚后关闭 |
 | P0.2 租约/fence | `start_idempotent` → `claim(owner, fence, lease_until)` → worker 线程；过期任务可接管，旧 owner 的迟到进度/日志/结果拒绝；scope 仅同账户复用 | `fc1edf1` / `dev-p0-2-lease-fence-20261110` | AST、后台 worker 合成完成、过期接管与旧发布拒绝、跨 scope 幂等隔离均通过；未做多进程/崩溃回归 |
 | 补数 scope 快速查找 | `submit_data_ensure` 的近期任务预查 → 当前 `user_scope`；账户任务不跨 scope 复用，匿名旧记录仅匿名兼容 | `9a8a3de` | 纯合成三账户场景通过；不改变远端请求、额度或正式研判结果 |
-| 补数任务读取授权 | `/api/data/ensure`、`/api/data/jobs/:id` → C6 Bearer `user_scope` → JobStore scope 过滤；跨账户详情按不存在处理 | 工作区待提交 | AST、两账户任务详情/列表读取合成核验通过；真实 HTTP/C6 服务回归待验 |
+| 补数任务读取授权 | `/api/data/ensure`、`/api/data/jobs/:id` → C6 Bearer `user_scope` → JobStore scope 过滤；跨账户详情按不存在处理 | `0d8f040` | AST、两账户任务详情/列表读取合成核验通过；真实 HTTP/C6 服务回归待验 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
 | A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `fc1edf1`（P0.2 租约/fence 接入后）：
+截至 `0d8f040`（P0.2 任务读取 scope 接入后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
