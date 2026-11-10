@@ -1225,9 +1225,29 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
     code = normalized[0]
     name = _query_value(request, "name", "")
     force_refresh = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
+    contract_version = str(_query_value(request, "contract", "") or "").strip()
+    if contract_version not in {"", "2"}:
+        return _json_response({"success": False, "error": "unsupported contract version"}, status_code=400)
+    contract_mode = str(_query_value(request, "mode", "auto") or "auto").strip().lower()
+    if contract_version == "2" and contract_mode == "historical":
+        from webui.services.first_screen_contract import build_contract_v2_response
+        response = build_contract_v2_response(
+            code=code, name=name, mode=contract_mode,
+            refresh_requested=force_refresh,
+        )
+        status_code = int(response.pop("status_code", 200))
+        return _json_response(response, status_code=status_code)
     try:
         quote, quote_error = webui_core._online_quote_for_analysis(code)
         if quote_error:
+            if contract_version == "2":
+                from webui.services.first_screen_contract import build_contract_v2_response
+                response = build_contract_v2_response(
+                    code=code, name=name, mode=contract_mode,
+                    quote_error=quote_error, refresh_requested=force_refresh,
+                )
+                status_code = int(response.pop("status_code", 200))
+                return _json_response(response, status_code=status_code)
             return _json_response({
                 "success": False,
                 "state": "online_data_unavailable",
@@ -1258,6 +1278,14 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
                 "cache_scope": "request_local_suite",
                 "minute_ohlcv_supported": False,
             }
+        if contract_version == "2":
+            from webui.services.first_screen_contract import build_contract_v2_response
+            response = build_contract_v2_response(
+                code=code, name=name, mode=contract_mode, quote=quote,
+                suite=payload, refresh_requested=force_refresh,
+            )
+            response.pop("status_code", None)
+            return _json_response(response)
     except ValueError as exc:
         return _json_response({"success": False, "error": str(exc)}, status_code=400)
     except Exception as exc:  # noqa: BLE001
