@@ -265,6 +265,8 @@ class RuntimeConfigurationService:
         llm = self.load_llm_config()
         provider_config = self.load_provider_config()
         tushare = self.load_tushare_config()
+        from data_store.daily_source_preferences import load_daily_priority
+        daily_priority = load_daily_priority(self.user_config_dir)
         enabled_models = set(llm.get("enabled_models", []))
         api_keys = llm.get("api_keys", {})
         available_model_keys = set()
@@ -322,7 +324,81 @@ class RuntimeConfigurationService:
                 "default_params": tushare.get("default_params", {}),
                 "config_path": str(self.user_config_dir / "tushare_config.json"),
             },
+            "data_sources": {
+                "daily_ohlcv_priority": list(daily_priority),
+                "daily_ohlcv_sources": [
+                    {"id": "eastmoney", "name": "东方财富", "default_rank": 1},
+                    {"id": "sina", "name": "新浪财经", "default_rank": 2},
+                    {"id": "baostock", "name": "BaoStock", "default_rank": 3},
+                    {"id": "tushare", "name": "TuShare Pro", "default_rank": 4},
+                ],
+                "config_path": str(self.user_config_dir / "data_source_preferences.json"),
+            },
+            "source_access": self.source_access_payload(),
             "auto_follow": self.load_auto_follow_config(),
+        }
+
+    def source_access_payload(self) -> dict[str, Any]:
+        from data_store.source_access_settings import load_access_settings, SOURCE_NAMES, settings_path
+
+        policy = load_access_settings(config_dir=self.user_config_dir)
+        try:
+            registry = json.loads((self.project_config_dir / "source_rights_registry.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            registry = {}
+        context = registry.get("project_context", {}) if isinstance(registry, dict) else {}
+        sources = registry.get("sources", {}) if isinstance(registry, dict) else {}
+        context = context if isinstance(context, dict) else {}
+        sources = sources if isinstance(sources, dict) else {}
+        return {
+            **policy,
+            "environment": context.get("environment", ""),
+            "confirmed_environment": policy.get("environment", ""),
+            "registry_licensee_subject": context.get("licensee_subject") or "",
+            "sources": [
+                {"id": source, "name": name}
+                for source, name in SOURCE_NAMES.items()
+                if source in sources
+            ],
+            "config_path": str(settings_path(self.user_config_dir)),
+            "provider_credentials_verified": False,
+        }
+
+    def save_source_access_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from data_store.source_access_settings import save_access_settings
+        from webui.services.user_context import current_user_id
+
+        if not isinstance(payload, dict):
+            raise ValueError("数据源访问配置格式无效")
+        current = self.source_access_payload()
+        if payload.get("mode") == "owner_confirmed":
+            known = {item["id"] for item in current["sources"]}
+            submitted = payload.get("confirmed_sources")
+            if (
+                not isinstance(submitted, list)
+                or any(not isinstance(item, str) or item not in known for item in submitted)
+            ):
+                raise ValueError("所选来源未在项目登记")
+        save_access_settings(
+            self.user_config_dir,
+            payload,
+            environment=current["environment"],
+            actor=current_user_id() or "project_owner",
+        )
+        return {"success": True, "source_access": self.source_access_payload()}
+
+    def save_data_source_preferences(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from data_store.daily_source_preferences import normalize_daily_priority
+
+        if not isinstance(payload, dict):
+            raise ValueError("数据源优先级配置格式无效")
+        priority = normalize_daily_priority(payload.get("daily_ohlcv_priority"))
+        saved = {"daily_ohlcv_priority": list(priority)}
+        path = self._save_user_config("data_source_preferences.json", saved)
+        return {
+            "success": True,
+            "path": str(path),
+            "settings": self.settings_payload(),
         }
 
     @staticmethod

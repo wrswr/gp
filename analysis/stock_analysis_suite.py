@@ -23,6 +23,8 @@ from analysis.analysis_overlay import build_overlay, merge_overlay
 from analysis.limit_up_patterns import RECENT_DAYS, backtest_all, bars_from_dataframe, detect_all
 from analysis import outcome_markers
 from data_store import kv_repo
+from data_store.data_coverage_repo import AdjustmentBasisConflictError
+from data_store.ohlcv_fetch import DailyRangeUnavailableError
 
 
 logger = logging.getLogger(__name__)
@@ -468,6 +470,9 @@ class StockAnalysisSuite:
         # code → 上次补偿尝试的 monotonic 时刻，用于去重：同一 payload 内 _load_ohlcv 被
         # _collect_inputs + compute_risk_control 调两次，且失败时避免逐请求反复打网络。
         self._fetch_attempts: Dict[str, float] = {}
+        # Keep the last strict current-review fetch failure per code so a
+        # stale local snapshot cannot silently masquerade as a fresh result.
+        self._daily_fetch_errors: Dict[str, Exception] = {}
         # code → 上次「因数据陈旧」发起补偿的时刻。行数够但日期旧时也要补，
         # 但停牌/退市/长假会永远补不动，故按 _STALE_REFRESH_TTL 退避，避免每次
         # 打开个股分析都空打一次网络。
@@ -556,11 +561,15 @@ class StockAnalysisSuite:
         try:
             inputs = self._collect_inputs(code)
             overview = self.compute_overview(code, inputs=inputs)
+        except (AdjustmentBasisConflictError, DailyRangeUnavailableError):
+            raise
         except Exception as exc:  # noqa: BLE001
             overview = None
             warnings_.append(f"overview 装配失败：{exc}")
         try:
             risk = self.compute_risk_control(code)
+        except (AdjustmentBasisConflictError, DailyRangeUnavailableError):
+            raise
         except Exception as exc:  # noqa: BLE001
             risk = {"available": False, "reason": str(exc)}
             warnings_.append(f"risk_control 装配失败：{exc}")
@@ -1199,6 +1208,10 @@ class StockAnalysisSuite:
         try:
             df = self._load_ohlcv(code)
             out["ohlcv"] = df
+        except (AdjustmentBasisConflictError, DailyRangeUnavailableError):
+            # Current-review provenance/coverage failures are safety gates;
+            # never turn them into a partial payload or stale-cache success.
+            raise
         except Exception as exc:  # noqa: BLE001
             out["ohlcv_error"] = str(exc)
             df = None
@@ -1556,15 +1569,31 @@ class StockAnalysisSuite:
             if last is not None and (now - last) < cooldown:
                 return False
             self._fetch_attempts[code] = now
+            self._daily_fetch_errors.pop(code, None)
         try:
-            from data_store.ohlcv_fetch import ensure_daily
+            from data_store.ohlcv_fetch import (
+                DailyRangeUnavailableError,
+                ensure_daily_with_meta,
+            )
 
             today = _dt.date.today()
             start = (today - _dt.timedelta(days=_FETCH_LOOKBACK_DAYS)).strftime("%Y%m%d")
             end = today.strftime("%Y%m%d")
-            df = ensure_daily(str(code).zfill(6), start, end)
+            df, _metadata = ensure_daily_with_meta(
+                str(code).zfill(6), start, end, purpose="current_review"
+            )
             return df is not None and not df.empty
-        except Exception:  # noqa: BLE001 — 补偿尽力而为，失败回退到分级降级路径
+        except Exception as exc:  # noqa: BLE001 — preserve basis conflicts, degrade other fetch failures
+            from data_store.data_coverage_repo import AdjustmentBasisConflictError
+            if isinstance(exc, AdjustmentBasisConflictError):
+                raise
+            if isinstance(exc, DailyRangeUnavailableError):
+                self._daily_fetch_errors[code] = exc
+                return False
+            wrapped = DailyRangeUnavailableError(
+                f"{code}: 当前研判日线获取/校验失败，已停止分析：{exc}"
+            )
+            self._daily_fetch_errors[code] = wrapped
             return False
 
     @staticmethod
@@ -1664,6 +1693,9 @@ class StockAnalysisSuite:
                 frame["timestamps"] = pd.to_datetime(frame["timestamps"])
                 frame.attrs.update(source="jvquant", adjustment_basis="raw", provenance_status="unverified")
                 return frame
+        fetch_error = self._daily_fetch_errors.get(code)
+        if stale and isinstance(fetch_error, DailyRangeUnavailableError):
+            raise fetch_error
         # 补不动的过期数据仍然可用（停牌/退市/长假），日期照实透传给下游。
         if ideal is not None:
             return ideal

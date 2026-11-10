@@ -1,0 +1,12 @@
+[
+  {
+    "source": "webui/services/paper_trading_service.py",
+    "baseline": "webui__services__paper_trading_service.py.txt",
+    "sha256": "5FCFE9081DEB2845DA69F2806E3274E3DC2A2DB27DEBB92C1D79671C35DF115E"
+  },
+  {
+    "source": "data_store/schema.py",
+    "baseline": "data_store__schema.py.txt",
+    "sha256": "0A32F1718044E12791DA10B98BB2DEEEFC8D08C34A205A9D4068474FB528E9EE"
+  }
+]

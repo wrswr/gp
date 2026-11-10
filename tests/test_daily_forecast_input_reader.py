@@ -303,7 +303,9 @@ class DailyForecastInputReaderTests(unittest.TestCase):
         conn.execute("CREATE TABLE schema_version(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
         conn.execute("INSERT INTO schema_version(version,applied_at) VALUES(30,'fixture')")
         conn.execute("CREATE TABLE data_source_contract(source_id TEXT, dataset TEXT, contract_version TEXT)")
-        self.assertEqual(migrate(conn), 31)
+        # v31 adds the validity window; current schema also applies the
+        # subsequent intraday audit/completeness migration in the same pass.
+        self.assertEqual(migrate(conn), 32)
         columns = {row[1] for row in conn.execute("PRAGMA table_info(data_source_contract)")}
         self.assertIn("valid_until", columns)
         conn.close()

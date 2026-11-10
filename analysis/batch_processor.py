@@ -14,6 +14,8 @@ from pathlib import Path
 import sys
 import logging
 import json
+import hashlib
+import re
 
 # 添加项目根目录到路径
 project_root = Path(__file__).parent.parent
@@ -37,6 +39,7 @@ class ProcessingStats:
     scoring_passed: int = 0
     scoring_failed: int = 0
     scoring_errors: int = 0
+    non_evaluable_stocks: int = 0
     
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
@@ -67,6 +70,10 @@ class ProcessingStats:
             if self.collection_success > 0
             else 0
         )
+        non_evaluable_line = (
+            f"    ⚠️ 不可评估:   {self.non_evaluable_stocks}\n"
+            if self.non_evaluable_stocks else ""
+        )
 
         return f"""
 ╔════════════════════════════════════════════╗
@@ -85,6 +92,7 @@ class ProcessingStats:
     ✅ 通过:       {self.scoring_passed}
     ⏭️ 未通过筛选: {self.scoring_failed}
     ❌ 评分异常:   {self.scoring_errors}
+{non_evaluable_line}
     通过率:       {passed_rate:.1f}%
     
   性能指标:
@@ -131,6 +139,7 @@ class BatchProcessor:
         market_data: Optional[Dict] = None,
         filter_strategy: str = "balanced",
         skip_scoring: bool = False,
+        pit_context: Optional[Dict] = None,
     ) -> Tuple[pd.DataFrame, Dict, ProcessingStats]:
         """
         处理一批股票（完整流程：采集 → 评分 → 过滤 → 排序）
@@ -141,6 +150,7 @@ class BatchProcessor:
             market_data: 市场环境数据
             filter_strategy: 过滤策略
             skip_scoring: 是否跳过评分（仅进行数据采集）
+            pit_context: 显式历史点时模式上下文；该模式不会调用实时采集器或评分器
 
         Returns:
             (排序后的结果DataFrame, 详细结果字典, 统计信息)
@@ -152,6 +162,11 @@ class BatchProcessor:
             total_stocks=len(stock_codes),
             start_time=datetime.now(),
         )
+
+        # Historical PIT replay is intentionally fail-closed: live collectors
+        # and scorers must never be reused to score an old decision timestamp.
+        if pit_context is not None:
+            return self._build_non_evaluable_pit_result(stock_codes, pit_context)
 
         self._log("🚀 开始批处理...")
         self._log(f"  📊 股票总数: {len(stock_codes)}")
@@ -209,6 +224,84 @@ class BatchProcessor:
         self._log(self.stats.to_summary_text())
 
         return result_df, detailed_results, self.stats
+
+    def _build_non_evaluable_pit_result(
+        self, stock_codes: List[str], pit_context: Dict
+    ) -> Tuple[pd.DataFrame, Dict, ProcessingStats]:
+        """Persist explicit non-evaluable rows until historical PIT feeds exist."""
+        from analysis.point_in_time_contract import build_non_evaluable_decision
+
+        run_id = str(pit_context.get("run_id") or "").strip()
+        decision_at = pit_context.get("decision_at")
+        feature_cutoff_at = pit_context.get("feature_cutoff_at")
+        model_version = str(pit_context.get("model_version") or "not_scored")
+        rule_version = str(pit_context.get("rule_version") or "current-unvalidated")
+        inputs_by_code = pit_context.get("inputs_by_code") or {}
+        securities_by_code = pit_context.get("security_state_by_code") or {}
+        reason = str(
+            pit_context.get("unavailable_reason")
+            or "historical_replay_sources_not_connected"
+        )
+
+        self._log(
+            "⏸️ PIT 历史回放：当前数据源没有可审计的历史输入；"
+            "本轮不联网采集、不调用评分器，所有代码标记为不可评估。"
+        )
+        ledger = []
+        rows = []
+        for raw_code in stock_codes:
+            code = str(raw_code or "").strip()
+            record = build_non_evaluable_decision(
+                run_id,
+                code,
+                decision_at,
+                feature_cutoff_at,
+                model_version=model_version,
+                rule_version=rule_version,
+                inputs=inputs_by_code.get(code) if isinstance(inputs_by_code, dict) else None,
+                security_state=securities_by_code.get(code)
+                if isinstance(securities_by_code, dict)
+                else None,
+                unavailable_reason=reason,
+            )
+            ledger.append(record)
+            horizon_states = {
+                str(item["horizon_trading_days"]): item["state"]
+                for item in record["horizons"]
+            }
+            rows.append(
+                {
+                    "股票代码": code,
+                    "decision_id": record["decision_id"],
+                    "decision_at": record["decision_at"],
+                    "feature_cutoff_at": record["feature_cutoff_at"],
+                    "PIT状态": record["status"],
+                    "PIT原因": "、".join(record["reasons"]),
+                    "1日标签状态": horizon_states.get("1"),
+                    "3日标签状态": horizon_states.get("3"),
+                    "5日标签状态": horizon_states.get("5"),
+                    "模型版本": record["model_version"],
+                    "规则版本": record["rule_version"],
+                }
+            )
+
+        self.stats.non_evaluable_stocks = len(ledger)
+        self.stats.completed_stocks = len(ledger)
+        self.stats.end_time = datetime.now()
+        self.stats.calculate_elapsed()
+        self._log(self.stats.to_summary_text())
+        return (
+            pd.DataFrame(rows),
+            {
+                "passed": {},
+                "failed": {},
+                "statistics": self.stats.to_dict(),
+                "pit_mode": True,
+                "pit_contract_version": "pit-decision-v1",
+                "decision_ledger": ledger,
+            },
+            self.stats,
+        )
 
     async def _collect_data_phase(
         self, stock_codes: List[str], data_types: List[str]
@@ -407,6 +500,7 @@ class BatchProcessor:
         result_df: pd.DataFrame,
         detailed_results: Dict,
         output_dir: str = "results",
+        run_context: Optional[Dict] = None,
     ):
         """保存处理结果"""
         output_path = Path(output_dir)
@@ -414,19 +508,68 @@ class BatchProcessor:
 
         # 保存CSV
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        csv_file = output_path / f"batch_results_{timestamp}.csv"
+        context = run_context if isinstance(run_context, dict) else {}
+        job_id = str(context.get("job_id") or "").strip()
+        safe_job_id = re.sub(r"[^A-Za-z0-9_-]+", "", job_id)[:80]
+        suffix = f"_{safe_job_id}" if safe_job_id else ""
+        csv_file = output_path / f"batch_results_{timestamp}{suffix}.csv"
         result_df.to_csv(csv_file, index=False, encoding="utf-8-sig")
         self._log(f"✅ 结果已保存到: {csv_file}")
 
         # 保存JSON详情
-        json_file = output_path / f"batch_details_{timestamp}.json"
+        json_file = output_path / f"batch_details_{timestamp}{suffix}.json"
 
         def _serialize(value):
             if isinstance(value, datetime):
                 return value.isoformat()
             raise TypeError(f"Unserializable type {type(value).__name__}")
 
+        allowed_request_keys = {
+            "stock_codes", "data_types", "filter_strategy", "skip_scoring",
+            "history_start", "history_end", "pit_mode", "pit_decision_at",
+            "pit_feature_cutoff_at", "max_concurrent", "collection_timeout",
+            "scoring_timeout",
+        }
+        raw_request = context.get("request") if isinstance(context.get("request"), dict) else {}
+        audit_request = {
+            key: raw_request[key] for key in allowed_request_keys if key in raw_request
+        }
+        if isinstance(audit_request.get("stock_codes"), (list, tuple)):
+            audit_request["stock_codes"] = [str(code) for code in audit_request["stock_codes"][:200]]
+        request_json = json.dumps(audit_request, ensure_ascii=False, sort_keys=True, default=_serialize)
+
+        raw_pulse = context.get("market_pulse") if isinstance(context.get("market_pulse"), dict) else None
+        pulse_summary = None
+        if raw_pulse is not None:
+            pulse_summary = {
+                key: raw_pulse.get(key)
+                for key in ("level", "index_status", "index_coverage", "as_of", "degraded", "position_advice")
+                if key in raw_pulse
+            }
+            index_keys = (
+                "symbol", "ts_code", "name", "pulse", "pulse_label", "as_of",
+                "close", "chg_5d", "chg_20d", "vol_ratio", "percentile_60d",
+                "above_ma20", "ma20_slope",
+            )
+            pulse_summary["indices"] = [
+                {key: card.get(key) for key in index_keys if key in card}
+                for card in (raw_pulse.get("indices") or []) if isinstance(card, dict)
+            ]
+        pulse_json = json.dumps(pulse_summary, ensure_ascii=False, sort_keys=True, default=_serialize)
+        run_audit = {
+            "schema_version": "batch-audit-v1",
+            "job_id": job_id or None,
+            "started_at": context.get("started_at"),
+            "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "request": audit_request,
+            "request_sha256": hashlib.sha256(request_json.encode("utf-8")).hexdigest(),
+            "market_pulse": pulse_summary,
+            "market_pulse_sha256": hashlib.sha256(pulse_json.encode("utf-8")).hexdigest(),
+        }
+
         json_safe_details = {
+            "processing_errors": detailed_results.get("processing_errors", []),
+            "run_audit": run_audit,
             "statistics": detailed_results.get("statistics", {}),
             "passed_count": len(detailed_results.get("passed", {})),
             "failed_count": len(detailed_results.get("failed", {})),
@@ -440,6 +583,9 @@ class BatchProcessor:
                     **{code: item.get('full_result', {}) for code, item in detailed_results.get('failed', {}).items() if isinstance(item, dict)},
                 }.items() if isinstance(score_data, dict) and score_data.get('review_evidence')
             },
+            "pit_mode": bool(detailed_results.get("pit_mode", False)),
+            "pit_contract_version": detailed_results.get("pit_contract_version"),
+            "decision_ledger": detailed_results.get("decision_ledger", []),
         }
 
         with open(json_file, "w", encoding="utf-8") as f:
@@ -457,6 +603,7 @@ async def process_stocks_batch(
     max_concurrent: int = 5,
     collection_timeout: int = 30,
     scoring_timeout: int = 60,
+    pit_context: Optional[Dict] = None,
 ) -> Tuple[pd.DataFrame, Dict, ProcessingStats]:
     """
     便利函数：处理一批股票
@@ -469,6 +616,7 @@ async def process_stocks_batch(
         max_concurrent: 最大并发数
         collection_timeout: 采集超时
         scoring_timeout: 评分超时
+        pit_context: 显式历史点时上下文；缺少历史输入时返回不可评估台账
 
     Returns:
         (结果DataFrame, 详细结果, 统计信息)
@@ -485,6 +633,7 @@ async def process_stocks_batch(
         data_types=data_types,
         market_data=market_data,
         filter_strategy=filter_strategy,
+        pit_context=pit_context,
     )
 
 
@@ -497,6 +646,7 @@ def process_stocks_batch_sync(
     max_concurrent: int = 5,
     collection_timeout: int = 30,
     scoring_timeout: int = 60,
+    pit_context: Optional[Dict] = None,
 ) -> Tuple[pd.DataFrame, Dict, ProcessingStats]:
     """同步包装：处理一批股票"""
     try:
@@ -515,6 +665,7 @@ def process_stocks_batch_sync(
                 max_concurrent,
                 collection_timeout,
                 scoring_timeout,
+                pit_context,
             )
         )
     finally:

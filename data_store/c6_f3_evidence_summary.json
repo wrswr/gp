@@ -1,0 +1,125 @@
+{
+  "schema": "lumo-c6-f3-evidence-summary-v2",
+  "status": "exploratory_data_integrity_audit_only_not_formal_source_acceptance",
+  "formal_f3_acceptance": "not_accepted",
+  "effect_status": "not_confirmed",
+  "source": {
+    "dataset": "BaoStock R05 selected exploratory package",
+    "raw_manifest_sha256": "782d44e4b6502ca06aba0530e81ac55c4f407e36141d81e9cf47848cffd3456f",
+    "raw_summary_sha256": "8b5459f86886062d5a6307443e2ca4615cab18cb93750713bae76bf432ae1f24",
+    "prepared_manifest_sha256": "21356728c187667fe6346bed23b518cef6c265193ba226686bb46fdadaa341ab"
+  },
+  "scope": {
+    "bar_artifacts": {
+      "completed": 5252,
+      "expected": 5252
+    },
+    "sampled_securities": 100,
+    "sessions": 261,
+    "coverage_rows": 26100,
+    "observed_bar_rows": 25734,
+    "missing_member_bars": 0,
+    "outside_provider_snapshot_rows": 366,
+    "universe_snapshots": 261,
+    "raw_universe_snapshot_rows": 1880509,
+    "snapshot_membership_mismatches": 0,
+    "latest_snapshot": {
+      "date": "2026-11-04",
+      "rows": 7448,
+      "sha256": "bf7e91a225409a43f1b230836d0bba2223dc4fb2aabafcc90b989533e0ad97fd"
+    }
+  },
+  "adjustments_and_events": {
+    "factor_artifacts": 100,
+    "factor_rows": 106,
+    "invalid_factor_rows": 0,
+    "duplicate_factor_keys": 0,
+    "dividend_artifacts": 200,
+    "dividend_rows": 173,
+    "dividend_rows_without_operation_date": 0,
+    "factor_dividend_operation_date_overlap": 99,
+    "factor_dates_without_sampled_dividend_row": 7,
+    "reconciled_factor_date_categories": {
+      "cash_dividend_ex_dates": 3,
+      "restructuring_or_capital_conversion_resumptions": 2,
+      "initial_listings": 2
+    }
+  },
+  "gates": {
+    "provider_data_use_rights": "not_independently_confirmed",
+    "historical_point_in_time_completeness": "not_proven",
+    "provider_publication_or_knowledge_time": "not_proven",
+    "complete_corporate_action_and_revision_ledger": "not_proven",
+    "formal_f3_acceptance": "not_accepted",
+    "prospective_forecast_effect": "not_confirmed",
+    "r05_qlib_runner_execution": "execution_verified"
+  },
+  "limitations": [
+    "The 100-security sample is selected from a 2026-11-03 provider snapshot and does not prove historical point-in-time universe completeness.",
+    "Provider publication and knowledge-time revisions are absent.",
+    "Adjustment-factor and sampled dividend artifacts are not a complete corporate-action, announcement, and revision ledger.",
+    "Provider data-use and redistribution rights have not been independently confirmed.",
+    "This package contains no joined contemporaneous Lumo forecast cohort; prospective effectiveness remains not_confirmed.",
+    "Integrity results apply only to the selected exploratory scope and are not formal source admission."
+  ],
+  "evidence": [
+    {
+      "report": "C6_F3_R05_AUDIT_CLOSEOUT_RUN46_20261107.md",
+      "prepared_manifest_sha256": "21356728c187667fe6346bed23b518cef6c265193ba226686bb46fdadaa341ab",
+      "dividend_audit_sha256": "8e048fd5fe6e9aecf5c49c0e75b36762840426a4e85e5a60ae7ade3bdc1bc8b",
+      "history_cross_audit_sha256": "7001e9468d67c60ef00742664f40b10f11961a6016aa68c67701d9f8e32f7701"
+    },
+    {
+      "report": "C6_F3_R05_FACTOR_EVENT_RECONCILIATION_RUN48_20261107.md",
+      "receipt_sha256": "5ed75047f8149aca21c3d27ef41fd7d16066097ce0c6a8afd85368595ea31e4b"
+    },
+    {
+      "report": "C6_F3_R05_UNIVERSE_EXCEPTION_RECONCILIATION_RUN49_20261107.md",
+      "receipt_sha256": "fd779e3df403f8e6fcd52209d47d6113a25fc733de64900a0c4c1e1207a25e74"
+    },
+    {
+      "report": "C6_F3_R05_QLIB_RUN_CLOSEOUT_RUN59_20261107.md",
+      "run_id": "c6-r05-f3-ccef29e36e374ecb8c54f5b1cbf8dbce",
+      "result_sha256": "cf513889711a2b2af4e42827ab58adfd8aa5ceafaad7f2c2a0e547b84437d3bd",
+      "receipt_sha256": "6550e4a8bfe2014511d8a8b6fd60982e1472fd628b7f084f835ad631c9fd5cef"
+    }
+  ],
+  "product_boundary": "Aggregate evidence only. No raw market data, user credentials, live forecast, recommendation, paper-account, order, portfolio, or trading action.",
+  "runner_execution": {
+    "status": "execution_verified",
+    "run_id": "c6-r05-f3-ccef29e36e374ecb8c54f5b1cbf8dbce",
+    "qlib_version": "0.9.7",
+    "forecast_expected": 3866,
+    "forecast_verified": 3866,
+    "result_sha256": "cf513889711a2b2af4e42827ab58adfd8aa5ceafaad7f2c2a0e547b84437d3bd",
+    "receipt_sha256": "6550e4a8bfe2014511d8a8b6fd60982e1472fd628b7f084f835ad631c9fd5cef",
+    "acceptance_status": "not_accepted",
+    "effect_status": "not_confirmed",
+    "trading_artifacts_allowed": false
+  },
+  "raw_intake_audit": {
+    "audit_run": "run-72",
+    "audit_status": "passed_for_selected_exploratory_scope",
+    "audit_report": "C6_F3_R05_FULL_SCOPE_REQUEST_IDENTITY_AUDIT_RUN72_20261107.md",
+    "audit_report_sha256": "62951d684852505f7e2f1a8717c16864830e8c74403fe56a5c5a6f3ab4c7fde4",
+    "manifest_sha256": "782d44e4b6502ca06aba0530e81ac55c4f407e36141d81e9cf47848cffd3456f",
+    "request_start": "2025-10-01",
+    "request_end": "2026-11-04",
+    "checked_artifacts": 5815,
+    "bar_instrument_files": 5252,
+    "bar_rows": 1355877,
+    "universe_snapshots": 261,
+    "universe_snapshot_rows": 1880509,
+    "same_date_membership_gaps": 0,
+    "factor_sample_files": 100,
+    "factor_rows": 106,
+    "dividend_artifacts": 200,
+    "dividend_rows": 173,
+    "coverage_note": "5252 lexicographically selected SH-format symbols capped by max-instruments; universe snapshots retain provider-returned SH/SZ-format rows only; no source knowledge-time or rights proof",
+    "provider_data_use_rights": "not_independently_confirmed",
+    "historical_point_in_time_completeness": "not_proven",
+    "provider_publication_or_knowledge_time": "not_provided",
+    "formal_f3_acceptance": "not_accepted",
+    "prospective_forecast_effect": "not_confirmed"
+  }
+}

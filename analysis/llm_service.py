@@ -678,12 +678,24 @@ class LLMAnalyzer:
         prompt = (payload or {}).get("prompt") or ""
         if not prompt:
             return False, "prompt 为空", None
+        max_tokens = int((payload or {}).get("max_tokens") or 1200)
+        response_format = (payload or {}).get('response_format')
         try:
             ok, text, usage = self._call_provider_raw(
                 prompt,
                 model_full_key,
-                max_tokens=int((payload or {}).get("max_tokens") or 1200),
-                response_format=(payload or {}).get('response_format'),
+                max_tokens=max_tokens,
+                response_format=response_format,
+            )
+        except TypeError as exc:
+            # Keep compatibility with test doubles and legacy provider hooks
+            # that still expose the pre-response_format three-argument shape.
+            if "response_format" not in str(exc):
+                raise
+            ok, text, usage = self._call_provider_raw(
+                prompt,
+                model_full_key,
+                max_tokens=max_tokens,
             )
         except Exception as exc:  # noqa: BLE001
             return False, f"LLM 调用异常：{exc}", None

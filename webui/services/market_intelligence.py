@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import threading
 import time
@@ -1104,6 +1105,8 @@ class MarketIntelligenceService:
 
     def _maybe_refresh_industry_map(self) -> None:
         """行业映射按天构建：首次/隔日在后台守护线程重建，绝不阻塞 load()。"""
+        if os.environ.get("LUMO_OFFLINE_MODE", "0").lower() in {"1", "true", "yes"}:
+            return
         today = self._today()
         with self._industry_lock:
             if self._industry_map_date == today or self._industry_building:

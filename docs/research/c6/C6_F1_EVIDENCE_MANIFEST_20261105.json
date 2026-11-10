@@ -1,0 +1,79 @@
+{
+  "schema": "lumo-c6-f1-evidence-manifest-v1",
+  "run_id": "F1-20261105-final",
+  "created_local_date": "2026-11-05",
+  "target_tree": "E:/lumo-trade-lab-20261022/lab_tmp/coordinator_isolated_patch_20261023/customer_api/working",
+  "scope_status": "isolated_engineering_pass_with_external_gates_open",
+  "python": {
+    "version": "3.11.5",
+    "pytest": "9.2.0",
+    "environment": "working/lab_tmp/ui-venv",
+    "env": {"KRONOS_DISABLE_TORCH": "1"},
+    "command": "python -m pytest -q -p no:cacheprovider --basetemp <working>/c6v3/run-f1-final/pytest-basetemp --rootdir <working> -k \"not test_data_source_preferences_endpoint_saves_user_priority\" <working>/tests/test_c6_candidate_snapshot_service.py <working>/tests/test_c6_request_auth.py <working>/tests/test_stock_screener_service.py <working>/tests/test_robyn_app.py",
+    "exit_code": 0,
+    "result": {"passed": 73, "deselected": 1, "warnings": 1, "failed": 0},
+    "log": {"path": "c6v3/run-f1-final/pytest-c6-f1.log", "sha256": "e6253685f1834e3fcdacf689c01ec4be4a6ec139e560cacaf240f4782b493bdb"},
+    "test_files_sha256": {
+      "tests/test_c6_candidate_snapshot_service.py": "69315ee5e3e64b3e7e9732825f21b4a6b6f8b3f8e0c4b60f3825cb3859f3980c",
+      "tests/test_c6_request_auth.py": "d2488d1a395f3193974c916fe47935b13ed54ec67d9fd77212f6775bc6a752ed",
+      "tests/test_stock_screener_service.py": "1419aa3a5b883bbb13ce5decb993fb87d7e960582d2c46bb0f525eda2ff2b27f",
+      "tests/test_robyn_app.py": "b3fe02bc6b5bfbc6cb2d5955e96974ed2dbeb5cb3111d47d05ac11fbbc250263"
+    },
+    "excluded_test": {
+      "id": "tests/test_robyn_app.py::test_data_source_preferences_endpoint_saves_user_priority",
+      "isolated_result": "1 failed",
+      "isolated_log": "c6v3/run-f1-priority-check/pytest.log",
+      "isolated_log_sha256": "a1fecd5160d5fb45b06c7d83f0951f01f8723f291bd0667c7d2919f089458efd",
+      "reason": "out of F1 C6 scope; expected three explicit data sources but response also includes the baostock fallback",
+      "disposition": "open_independent_regression; no change made"
+    }
+  },
+  "node": {
+    "version": "v22.16.0",
+    "command": "node <working>/tests/test_c6_candidate_pool_ui.cjs",
+    "result": {"scenarios": 9, "passed": 9, "failed": 0},
+    "log": {"path": "c6v3/run-f1c/node-c6-f1.log", "sha256": "b345685b6d3b0963bb524223e6dc126f8456da9311a62acf53c24c160263a93f"},
+    "test_sha256": "06c040fc260d9e870584e78d0ce5e4f45671748151564115f039d7dde4263925",
+    "ui_source_sha256": "9b6a45f8bd26718a6229e994e7c2ecc537697f7d58732fec56c9fedcc4c2fcf1"
+  },
+  "chromium": {
+    "playwright": "1.64.0",
+    "browser": "Chrome 156.0.8078.80",
+    "command": "C6_CHROME_EXECUTABLE=<system Chrome>; C6_BROWSER_OUT=<working>/c6v3/run-f1c/browser-artifacts; python <working>/tests/browser_c6_candidate_snapshot_smoke.py",
+    "result": {"scenarios": 8, "passed": 8, "requests": 14, "fixture_requests": 14, "non_fixture_requests": 0, "page_errors": 0},
+    "log": {"path": "c6v3/run-f1c/browser-c6-f1-final.log", "sha256": "550b366bb7ce44a2ad8c520ba3273bd954a62e7627233914030245f99e028f62"},
+    "result_json": {"path": "c6v3/run-f1c/browser-artifacts/candidate-result.json", "sha256": "6c155cfee770e62d232ed1379d0e70cd5221d56315f3f5b4babb3e73b40564ee"},
+    "test_sha256": "880208cf260dc670975157ca8a381e8d83df2309b6423821bf0e98ed980c2670",
+    "screenshots": {
+      "desktop": {"path": "c6v3/run-f1c/browser-artifacts/candidate-desktop.png", "sha256": "fc8e709d3aa7295b56238085332a7e256bd9ab8293e8804ce6004b17a2848770"},
+      "mobile": {"path": "c6v3/run-f1c/browser-artifacts/candidate-mobile.png", "sha256": "7589d0c1249d706a7a47c9bd1548d243c9426ec7612e011310737edcaf9c9c9d"}
+    }
+  },
+  "code_sha256": {
+    "webui/core.py": {"before": "cf7f099235eb9a8a5cf492cf6e95af4a95e91a408b1472a3e8bdfc9d91c172ca", "after": "d40247a3f8de178e38cc85ce68552e9015f4c0a9a68a0fd2adebeb56c3f3d1ed"},
+    "webui/robyn_app.py": {"before": "8f4d288f03472ad74d1e4a71c891e0767e6805fe7b5847cf586a9930dadc69f3", "after": "e4ebd16aa751f24bb436c028a45d1f09af255e3c656d005b1ec5c74dc608226b"},
+    "webui/services/stock_screener_service.py": {"before": "84378adf02726f46b1a013b5d0b42643a9cfb627686d1982e688c5f5318e3ba3", "after": "eea40c7cd2f73cb8f0f32127fa75739b3f07457d0da7a66741622d1065a9ba21"},
+    "webui/templates/desktop.html": {"before": "3069631d5411da843397134e6f354c2020ab057a27ccb8bdd0a1b6b69acdf387", "after": "4f721dcdea183142ce2a32c681ffccd9b1a140c39ee5e3941797a333926ae4d5"},
+    "webui/services/c6_candidate_snapshot_service.py": {"before": null, "after": "7d3be93b6953ebe01d527605627ef9f4b7b489dc5257baccc1a7db9e3c61115a"},
+    "webui/services/c6_request_auth.py": {"before": null, "after": "01091d9669449bbd5befcd77471b31e3195d73c8d6ff452b2e3baa44d15dc4dd"},
+    "webui/static/lumo_c6_candidate_pool.js": {"before": null, "after": "9b6a45f8bd26718a6229e994e7c2ecc537697f7d58732fec56c9fedcc4c2fcf1"},
+    "tests/test_c6_candidate_snapshot_service.py": {"before": null, "after": "69315ee5e3e64b3e7e9732825f21b4a6b6f8b3f8e0c4b60f3825cb3859f3980c"},
+    "tests/test_c6_request_auth.py": {"before": null, "after": "d2488d1a395f3193974c916fe47935b13ed54ec67d9fd77212f6775bc6a752ed"},
+    "tests/test_c6_candidate_pool_ui.cjs": {"before": null, "after": "06c040fc260d9e870584e78d0ce5e4f45671748151564115f039d7dde4263925"},
+    "tests/browser_c6_candidate_snapshot_smoke.py": {"before": null, "after": "880208cf260dc670975157ca8a381e8d83df2309b6423821bf0e98ed980c2670"}
+  },
+  "reference_reconciliation": {
+    "path": "docs/research/c6/C6_WORKING_TREE_RECONCILIATION_20261105.json",
+    "sha256": "41d4fda5a8563dc62b2f9ea83d96c89ec3363d1922311d8384940b78f6612804",
+    "reference_count": 686,
+    "same": 393,
+    "different": 139,
+    "missing": 154
+  },
+  "external_gates_open": [
+    "real deployed account session",
+    "authoritative full point-in-time market universe and source timeline",
+    "F4 contemporaneous forecast-to-mature-label evidence and 252 exchange sessions"
+  ],
+  "claim_boundary": "synthetic engineering integration only; no market/provider/model request and no prediction-quality claim"
+}

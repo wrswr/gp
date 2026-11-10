@@ -1,0 +1,9 @@
+# C4 supervisor run 5 results
+
+Run `r5` was executed by the supervisor after the user's takeover instruction. The new manifest SHA256 was `A5E4AF61A903F44E4B3AAFE954D4FEC267A878B1CB74BD4DFE6C153995C8933A`; 73 locked files matched, 32 fixed definitions were present. Its single-use approval was consumed. The raw logs, guard and run manifest are retained under `lab_tmp/portfolio_c4_20261029/runs/r5/`. No old approval was reused.
+
+Result: 32 executed, 23 passed, 9 failed, 0 skipped; pytest exit 3, runner status failed. Guard recorded network=0, child=0 and seven protected-write attempts, all audit `open` events for integer file descriptors 11 through 17. The guard blocked `os.fdopen` in the repository atomic writer; cleanup then encountered locked file errors. This is an execution refusal, not proof of successful storage or an authorization to bypass guard. Guard remains unchanged. Slots 25–29, 31 and 32 remain failed; slot31 observed an unexpected root while handling a bad hash, in a run affected by the blocked writer; the underlying behavior needs subsequent clean guarded verification.
+
+Slots 22 and 23 failed the mature-label baseline. Static inspection identifies a candidate defect: the label identity `forecast_hash` is compared against `forecast_identity.get('forecast_hash')`, even though the fixture supplies the per-security forecast hash on each member. Independent read-only review was requested. No assertion has been weakened.
+
+The compact ID, timezone tree, short run root and short temporary names were present in this run, but this result cannot establish that they fully resolve long path issues. No further runner execution may reuse the approval or bypass the guard refusal. C4 remains unaccepted; C5/C6 gated. Effect is not_confirmed and real integration evidence remains pending. Broad data_store package initialization was excluded by the isolated test harness.

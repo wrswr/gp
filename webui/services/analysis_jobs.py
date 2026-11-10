@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 
@@ -49,6 +50,15 @@ def normalize_stock_codes(raw_codes: Any) -> list[str]:
     return normalized
 
 
+def _raw_stock_code_requests(raw_codes: Any) -> list[Any]:
+    """Keep the submitted roster for audit; normalization is a separate view."""
+    if raw_codes is None:
+        return []
+    if isinstance(raw_codes, list):
+        return list(raw_codes)
+    return [item for item in re.split(r'[\s,，;；|/]+', str(raw_codes)) if item]
+
+
 class AnalysisJobRequestParser:
     allowed_opportunity_sources = {'multi', 'heat', 'moneyflow_dc', 'sector_hot'}
     allowed_batch_types = {'comprehensive', 'fundamental', 'sentiment'}
@@ -71,7 +81,8 @@ class AnalysisJobRequestParser:
         }, None
 
     def batch_params(self, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
-        stock_codes = normalize_stock_codes(payload.get('stock_codes'))
+        submitted_codes = _raw_stock_code_requests(payload.get('stock_codes'))
+        stock_codes = normalize_stock_codes(submitted_codes)
         if not stock_codes:
             return None, 'Please provide at least one 6-digit stock code'
 
@@ -91,8 +102,32 @@ class AnalysisJobRequestParser:
             history_start = ''
         if history_end and not date_pattern.fullmatch(history_end):
             history_end = ''
+        # history_start/history_end describe a UI history window; they are not
+        # evidence that a historical PIT replay can be reconstructed. Keep the
+        # replay mode explicit and require timezone-aware decision timestamps.
+        pit_mode = payload.get('pit_mode') is True
+        pit_decision_at = str(payload.get('pit_decision_at') or '').strip()
+        pit_feature_cutoff_at = str(payload.get('pit_feature_cutoff_at') or '').strip()
+        if pit_mode:
+            try:
+                decision = datetime.fromisoformat(pit_decision_at.replace('Z', '+00:00'))
+                cutoff = datetime.fromisoformat(pit_feature_cutoff_at.replace('Z', '+00:00'))
+                if decision.tzinfo is None or cutoff.tzinfo is None:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return None, 'PIT 历史回放需要带时区的 pit_decision_at 和 pit_feature_cutoff_at。'
+            if cutoff > decision:
+                return None, 'pit_feature_cutoff_at 不能晚于 pit_decision_at。'
         return {
             'stock_codes': stock_codes[:100],
+            # Portfolio research uses the exact query-and-save request as its
+            # cohort. Keep its complete raw roster separately from the legacy
+            # analysis cap and the normalized execution list.
+            'candidate_requested_codes_raw': submitted_codes,
+            'candidate_requested_codes_normalized': list(stock_codes),
+            'candidate_roster_complete': True,
+            'candidate_query_received_at': datetime.now().astimezone().isoformat(timespec='microseconds'),
+            'candidate_analysis_cap': 100,
             'data_types': data_types,
             'filter_strategy': filter_strategy,
             'max_concurrent': safe_int(payload.get('max_concurrent'), 5, minimum=1, maximum=20),
@@ -102,4 +137,7 @@ class AnalysisJobRequestParser:
             'save_prediction_history': save_prediction_history,
             'history_start': history_start or None,
             'history_end': history_end or None,
+            'pit_mode': pit_mode,
+            'pit_decision_at': pit_decision_at or None,
+            'pit_feature_cutoff_at': pit_feature_cutoff_at or None,
         }, None

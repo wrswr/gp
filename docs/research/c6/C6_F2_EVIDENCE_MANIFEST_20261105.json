@@ -1,0 +1,129 @@
+{
+  "schema": "c6-f2-working-tree-evidence-v1",
+  "as_of": "2026-11-05",
+  "working_root": "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working",
+  "reference_root_read_only": "E:\\lumo-trade",
+  "conclusion": {
+    "f2_local_contract_tests": "passed_for_listed_current_tree_sets",
+    "f2_real_model_runtime": "local_pinned_artifact_cpu_smoke_passed; target_service_environment_and_trusted_source_runtime_not_verified",
+    "f2_trusted_source_runtime": "blocked_not_configured_on_current_windows_environment",
+    "f3": "not_accepted",
+    "f4": "not_confirmed",
+    "mature_label_denominator": 0,
+    "c6_overall": "not_accepted"
+  },
+  "baseline_before_this_increment": {
+    "source_manifest": "docs/research/c6/C6_WORKING_TREE_RECONCILIATION_20261105.json",
+    "source_manifest_sha256": "41d4fda5a8563dc62b2f9ea83d96c89ec3363d1922311d8384940b78f6612804",
+    "webui/core.py": "d40247a3f8de178e38cc85ce68552e9015f4c0a9a68a0fd2adebeb56c3f3d1ed",
+    "webui/robyn_app.py": "a6dc4b14ddb93c1ba35e61b09f6fc1081c4459a1a96acc5fa0af9527bc722711",
+    "webui/services/model_runtime.py": "b2a0ecf123c2119a424685713320230813a38df7feb74e1cc60ab62387d3b846"
+  },
+  "current_sources": {
+    "webui/services/model_runtime.py": "9def962d75a1dd3b32223d8c894b472b0ea1105b62a0d3e605661c456525b23a",
+    "webui/core.py": "fe9dee472993a6306098fdcbf4bf2b5014b58203c205ac3e6b929fa94feb5586",
+    "webui/robyn_app.py": "56dabee6933aa04f101ab30f8b2aa952fa1e94c3e4100d7f1339b31fe69f615b",
+    "analysis/c6_kronos_daily_adapter.py": "79ecb7991043e41675f477dd9f3b2938c16e5073cdb9a06058e89de73830fa50",
+    "analysis/daily_forecast_service.py": "89224520319890971892b3aa9d576b790cedd9348460a8cac8d239c9cc7d6f2f",
+    "webui/services/daily_forecast_application_service.py": "9a26872b2fc35967f536889eb576751ae5b0149a0013e847bfa3aab6e29da935",
+    "webui/services/daily_forecast_preview_service.py": "7963b29960c9a45d356607e989c01d8a83beca5c3a71108f313cca45400abfe6",
+    "webui/services/daily_forecast_evaluation_service.py": "e70722b9ba1abdc6d9d7d0f24dd19632809088f0d70d6ac02b8a393b7fec1cd8",
+    "data_store/daily_forecast_repo.py": "ff65452c1c6551a77a10db189028667b7721702a40756c2784ecb164d2c3a9c1",
+    "data_store/daily_forecast_input_reader.py": "58235368679b4991a9f81784a0c4cc595c7bfcfe5fb5757d2c3f759a6c5ae4da",
+    "webui/services/c6_daily_evidence_resolver.py": "86f4639849dce01ebf27ac1b0295531b4ac768ace84e3547d3d2f61b8e8e0f98",
+    "analysis/c6_research_summary.py": "698ed9b215e82d11904cc8c8e31243efb8eed3e90dd564808706660d9f33b209",
+    "research/c6_p3_adapter.py": "0406942e40f1cac12337766d68e80a10a98ed3bb14908c313fdfeb4e3c3fb712",
+    "research/c6_p3_forecast_adapter.py": "6c8f21b6b729dbe206980698f43d57ae5c528b2395eab4674e57f473752be066",
+    "webui/templates/c6_research.html": "51540085c78eaf2dbc3c835ca74c2948feb1105cbc4e3e8d2b347d7c0a777d2e",
+    "webui/static/lumo_c6_daily_forecast.js": "ac1e4ff370583b82fbe31a989b88d8095218631c03f0ee63055b839b09f4aeb5",
+    "tests/test_c6_local_model_runtime.py": "d50f6e5b92edf9439cdf7ebc645ced676587ff2578cce55688bde2345ecffe74",
+    "tests/test_robyn_app.py": "b7b2ac9242eecf5177270fedafaa6033816ed6e29e42da8d99a7a19f0a58ca1b"
+  },
+  "runs": [
+    {
+      "id": "integration-05",
+      "command": "python -m pytest ...",
+      "outcome": "environment_preflight_failed_before_collection; python executable had no pytest module; 0 executed",
+      "evidence": "c6v3/run-f2-20261105/integration-05/python-default-env-preflight.txt"
+    },
+    {
+      "id": "integration-05-services",
+      "command": "lab_tmp/ui-venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp c6v3/run-f2-20261105/integration-05/temp --rootdir . tests/test_c6_local_model_runtime.py tests/test_daily_forecast_application_service.py tests/test_daily_forecast_preview_service.py tests/test_daily_forecast_repo.py tests/test_daily_forecast_evaluation_service.py tests/test_daily_forecast_api_contract.py tests/test_c6_p3_adapter.py tests/test_c6_daily_evidence_resolver.py tests/test_c6_p3_forecast_adapter.py",
+      "outcome": "124 passed; 1 failed; failure was missing pinned-revision fields in test fixture; preserved and corrected in new run",
+      "log_sha256": "b88060160298b5387b0d83fb63403a2c021d2e91b3c91608a70f432ce167e039"
+    },
+    {
+      "id": "integration-06-services",
+      "command": "lab_tmp/ui-venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp c6v3/run-f2-20261105/integration-06/temp --rootdir . tests/test_c6_local_model_runtime.py tests/test_daily_forecast_application_service.py tests/test_daily_forecast_preview_service.py tests/test_daily_forecast_repo.py tests/test_daily_forecast_evaluation_service.py tests/test_daily_forecast_api_contract.py tests/test_c6_p3_adapter.py tests/test_c6_daily_evidence_resolver.py tests/test_c6_p3_forecast_adapter.py",
+      "outcome": "125 passed; 0 failed; 0 skipped; 2 subtests passed; 1 warning; pytest 11.40 sec; process 14.95 sec; exit 0",
+      "log": "c6v3/run-f2-20261105/integration-06/pytest-f2-services.log",
+      "log_sha256": "57293c79d09faa0b5ce82f54ee116117cfa55c9a70f4343e561c3fc1630321f9",
+      "timing_sha256": "8aa83ef86fe74c8b2a8ec2e094245cc2e71302256a4797c05f2eac99348a69c5"
+    },
+    {
+      "id": "integration-06-api",
+      "command": "lab_tmp/ui-venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp c6v3/run-f2-20261105/integration-06/api-temp --rootdir . tests/test_robyn_app.py -k 'c6 or route_manifest'",
+      "outcome": "45 collected; 10 passed; 35 deselected; 0 failed; 1 warning; pytest 4.91 sec; process 8.65 sec; exit 0",
+      "log": "c6v3/run-f2-20261105/integration-06/pytest-c6-api.log",
+      "log_sha256": "ae57378bb15b018e2f31c81ff23627a733b229ab4acb0a322c17491d377ccf27",
+      "timing_sha256": "5ec906623fdd7b6fade7152b9f7ff1956e72546228ffeb15fb3e3bfc32b33ac8"
+    },
+    {
+      "id": "integration-06-node-f2",
+      "command": "node tests/test_c6_daily_forecast_ui.cjs",
+      "outcome": "10 scenarios passed; exit 0",
+      "log": "c6v3/run-f2-20261105/integration-06/node-c6-ui.log",
+      "log_sha256": "e55714ab5584206be697353ecbff25709c7f483fb35e128f2a13dfd1246c100d",
+      "timing_sha256": "1f0e4e00bd23881467a0a82ea6f94a24b90403d22360cbde843660742fb09b8f"
+    },
+    {
+      "id": "integration-06-f1-regression",
+      "command": "lab_tmp/ui-venv/Scripts/python.exe -m pytest -q -p no:cacheprovider --basetemp c6v3/run-f2-20261105/integration-06/f1-temp --rootdir . tests/test_c6_candidate_snapshot_service.py tests/test_c6_request_auth.py; node tests/test_c6_candidate_pool_ui.cjs",
+      "outcome": "Python 13 passed, 0 failed/skipped, 1 warning; Node 9 scenarios passed; both exit 0",
+      "python_log_sha256": "84e1334358d1db43f0a267a92001163ab57a34e64311600e9abb9a9fde7dc69a",
+      "node_log_sha256": "b345685b6d3b0963bb524223e6dc126f8456da9311a62acf53c24c160263a93f"
+    }
+  ],
+  "runtime_preflight": {
+    "evidence": "c6v3/run-f2-20261105/integration-05/python-default-env-preflight.txt",
+    "torch_in_ui_venv": false,
+    "huggingface_hub_version": "1.23.0",
+    "from_pretrained_has_local_files_only": true,
+    "python_playwright_installed": false,
+    "node_playwright_installed": false,
+    "KRONOS_USER_DIR": "unset",
+    "LUMO_KRONOS_MINI_MODEL_DIR": "unset",
+    "LUMO_KRONOS_MINI_TOKENIZER_DIR": "unset",
+    "default_model_artifact_directory_exists": false,
+    "default_tokenizer_artifact_directory_exists": false,
+    "signed_daily_evidence_resolver": "Linux-only; current Windows environment cannot configure it",
+    "historical_scope": "initial F2 integration-05/06 environment check; does not include later separate c6m/smoke_20261105b environment"
+  },
+  "evidence_boundaries": {
+    "real_market_data_requested": false,
+    "real_model_download_or_inference": "no remote model request/download; local pinned model inference smoke passed on synthetic OHLC input",
+    "persistent_service_started": false,
+    "production_database_or_files_written": false,
+    "forecast_accuracy_claim": false,
+    "f4_effect_status": "not_confirmed",
+    "f4_mature_label_n": 0,
+    "f4_confirmation_period_sessions_required": 252
+  },
+  "latest_local_model_smoke": {
+    "status": "LOCAL_CPU_MODEL_AND_INFERENCE_SMOKE_OK",
+    "path": "lab_tmp/c6v3/run-kronos-final-20261105-01/model-smoke.log",
+    "sha256": "40bceb5d6747298cb289bcefba99cdbc6fe2f179166c6a776469d00224d2d637",
+    "exit_code": 0,
+    "environment": "separate isolated c6m/smoke_20261105b venv; Python 3.11.5; PyTorch 2.10.0+cpu; CPU",
+    "model_revision": "f4e68697d9d5aed55cef5c96aabc3376bcad9f81",
+    "model_tree_sha256": "eb654743c847176651d643be10fee06795123c8f2eac77852e5b78558bdb2a08",
+    "tokenizer_revision": "26966d0035065a0cae0ebad7af8ece35bc1fb51c",
+    "tokenizer_tree_sha256": "2cc932c0c789aedd310cfbd3f3ad04b501157895bc7a4220df15118784547419",
+    "input": "64 synthetic OHLC bars",
+    "outputs": 3,
+    "archive_written": false,
+    "effect_status": "not_confirmed",
+    "network_guard_loaded": true,
+    "network_guard_event_log_created": false
+  }
+}

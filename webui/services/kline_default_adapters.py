@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from data_store.bar_timeline_adapter import StockBarTimelineAdapter
-from webui.services.kline_service import StockKlineService
+from webui.services.capture_kline_service import StockKlineService
 
 
 def build_default_stock_kline_service(

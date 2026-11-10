@@ -1,0 +1,34 @@
+{
+  "schema": "lumo-c6-f4-research-summary-v1",
+  "status": "exploratory_retrospective_not_formal_acceptance",
+  "effect_status": "not_confirmed",
+  "source": {
+    "dataset": "public Qlib CN retrospective sample",
+    "dataset_manifest_sha256": "ec3c450ce17555a89cb657d3b80c5af12e196a75430864917b2cc63ae6965eba",
+    "runner_report": "docs/research/c6/C6_F4_QLIB_TARGET_ALIGNED_HORIZON_RUN_20261102.md",
+    "raw_evidence_sha256": "d6cb78ecbd60b5914a8a61004f67905afd665b52e308b63e187f622ca066b5b2",
+    "forecast_origin": "retrospective_replay",
+    "qlib_version": "0.9.5",
+    "confirmation_start": "2024-01-02",
+    "confirmation_end": "2024-01-31",
+    "confirmation_sessions": 22,
+    "requested_rows_per_horizon": 2200,
+    "unscored_rows_per_horizon": 0,
+    "target": "C[t+h]/C[t]-1",
+    "target_unit": "Qlib sessions",
+    "score_scale": "cross-sectional z-score; not raw return"
+  },
+  "horizons": [
+    {"sessions": 1, "requested": 2200, "scored": 2200, "direction_vs_cross_section_mean": 0.49363636363636365, "mean_daily_rank_ic": -0.02921386632362577, "mae_z": 0.7287940555162853, "zero_score_mae_z": 0.7286911963504231},
+    {"sessions": 2, "requested": 2200, "scored": 2200, "direction_vs_cross_section_mean": 0.48772727272727273, "mean_daily_rank_ic": -0.04151405181192784, "mae_z": 0.7562686958841889, "zero_score_mae_z": 0.7550348722774982},
+    {"sessions": 3, "requested": 2200, "scored": 2200, "direction_vs_cross_section_mean": 0.49, "mean_daily_rank_ic": -0.06887011542978587, "mae_z": 0.7568230873926854, "zero_score_mae_z": 0.7556440172725442}
+  ],
+  "limitations": [
+    "Historical model replay, not a Lumo forecast archived at the historical decision cutoff.",
+    "Historical point-in-time universe and corporate-action/adjustment lineage are not independently certified.",
+    "Only 22 confirmation sessions; date-cluster uncertainty intervals include zero.",
+    "Metrics are relative cross-sectional diagnostics on normalized labels, not calibrated probabilities or raw-return errors.",
+    "Upstream dataset license and redistribution rights are not confirmed; raw dataset is not bundled here."
+  ],
+  "product_boundary": "Research summary only. No live forecast, recommendation, paper-account, order, portfolio, or trading action."
+}

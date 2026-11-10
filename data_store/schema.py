@@ -1042,6 +1042,7 @@ _MIGRATIONS: List[Tuple[int, str]] = [
         31,
         "",
     ),
+    (32, ""),
 ]
 
 
@@ -1110,6 +1111,34 @@ def _migrate_v30_paper_execution_certainty(conn: sqlite3.Connection) -> None:
     _add_column_if_missing(conn, "paper_trade", "fill_certainty", "fill_certainty TEXT")
 
 
+def _add_intraday_audit_columns(conn: sqlite3.Connection) -> None:
+    """Add provenance, input fingerprints, and per-horizon maturity audit fields."""
+    snapshot_columns = (
+        ("data_source", "data_source TEXT"),
+        ("received_at", "received_at TEXT"),
+        ("input_sha256", "input_sha256 TEXT"),
+        ("feature_sha256", "feature_sha256 TEXT"),
+        ("model_sha256", "model_sha256 TEXT"),
+        ("observed_through_at", "observed_through_at TEXT"),
+        ("watermark_state", "watermark_state TEXT NOT NULL DEFAULT 'unknown'"),
+    )
+    sample_columns = snapshot_columns + (
+        ("label_status_json", "label_status_json TEXT"),
+        ("label_status_updated_at", "label_status_updated_at TEXT"),
+    )
+    for column, ddl in snapshot_columns:
+        _add_column_if_missing(conn, "intraday_forecast_snapshot", column, ddl)
+    for column, ddl in sample_columns:
+        _add_column_if_missing(conn, "intraday_prediction_sample", column, ddl)
+
+
+def _add_intraday_completeness_columns(conn: sqlite3.Connection) -> None:
+    """Persist explicit completeness watermarks separately from observed bars."""
+    for table in ("intraday_forecast_snapshot", "intraday_prediction_sample"):
+        _add_column_if_missing(conn, table, "complete_through_at", "complete_through_at TEXT")
+        _add_column_if_missing(conn, table, "completeness_evidence", "completeness_evidence TEXT")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply pending migrations. Returns the final version.
 
@@ -1140,6 +1169,9 @@ def migrate(conn: sqlite3.Connection) -> int:
             _add_column_if_missing(conn, "data_source_contract", "valid_until", "valid_until TEXT")
             if sql.strip():
                 conn.executescript(sql)
+        elif version == 32:
+            _add_intraday_audit_columns(conn)
+            _add_intraday_completeness_columns(conn)
         elif sql.strip():
             conn.executescript(sql)
         conn.execute(

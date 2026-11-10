@@ -1,0 +1,5 @@
+# C4 descriptor cleanup after guard refusal
+
+The supervisor modified `data_store/portfolio_snapshot_repo.py`, before SHA256 `72267040A4081D815C187D83A9E40D821A5C8992AB2771B4E66876EF2ECE039C`, after SHA256 `8A493ABE3548057C07472E53A57AD5D92C98374F4429C1313F08B4B762471CCC`. When `os.fdopen` raises before taking descriptor ownership, the atomic writer now closes the descriptor before its existing temp cleanup, then re-raises the original exception. This addresses the descriptor leak and Windows sharing violation observed after guard refusal, without allowing or bypassing the refused operation. The guard is unchanged.
+
+The supervisor added a synthetic fdopen refusal/cleanup assertion to fixed slot 29. Test SHA256 is `075151AA319641FB5F3E3B277E5C77CA2C687C02A76CDA1EF484147D1388E0C9`. Full fixed denominator remains 32. The changes require a newly frozen, single-use approved regression; no success or completeness is claimed from static inspection. The guard still rejects descriptor open; no change to that boundary is authorized.

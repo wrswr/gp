@@ -1,4 +1,5 @@
 import datetime as dt
+import hashlib
 import json
 
 import numpy as np
@@ -8,6 +9,7 @@ import pytest
 from analysis import intraday_calibrated_model as model
 from analysis.intraday_entry_review import analyze_intraday_entry
 from data_store.connection import get_conn, reset_for_testing
+from data_store.prediction_input_ref import get_run
 from webui.services import intraday_forecast_journal as journal
 from webui.services import intraday_prediction_service as service
 
@@ -86,6 +88,8 @@ def test_separate_probabilities_scope_and_freshness(artifact):
     now = dt.datetime.fromisoformat("2026-10-20T10:35:15+08:00")
     result = model.predict("600000", records(), "2026-10-20 10:35:00", now=now)
     assert result["prediction_available"]
+    assert result["model_sha256"] == hashlib.sha256(model.artifact_path().read_bytes()).hexdigest()
+    assert result["feature_version"] == model.FEATURE_VERSION
     p = result["horizons"]["5"]["probability"]
     assert p == {"down": .2, "neutral": .2, "up": .6}
     assert sum(p.values()) == pytest.approx(1)
@@ -94,6 +98,49 @@ def test_separate_probabilities_scope_and_freshness(artifact):
     assert model.predict("600000", records(), "2026-10-20 10:30:00", now=now)["model_status"] == "stale_anchor"
     old = dt.datetime.fromisoformat("2026-10-19T10:35:15+08:00")
     assert model.predict("600000", records(), "2026-10-19 10:35:00", now=old)["model_status"] == "historical_anchor"
+
+
+def test_model_snapshot_keeps_hash_and_identity_after_file_replacement(artifact):
+    path = model.artifact_path()
+    snapshot = model.load_model_snapshot()
+    assert snapshot is not None
+    updated = {**artifact, "artifact_id": "replacement"}
+    path.write_text(json.dumps(updated), encoding="utf-8")
+    now = dt.datetime.fromisoformat("2026-10-20T10:35:15+08:00")
+    anchor = "2026-10-20 10:35:00"
+
+    first = model.predict("600000", records(), anchor, now=now, model_snapshot=snapshot)
+    second = model.predict("600000", records(), anchor, now=now)
+    assert first["model_version"] == snapshot["artifact_id"]
+    assert first["model_sha256"] == snapshot["sha256"]
+    assert second["model_version"] == "replacement"
+    assert second["model_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert second["model_sha256"] != first["model_sha256"]
+
+
+def test_live_collection_links_saved_forecast_to_run(database, artifact):
+    now = dt.datetime.fromisoformat("2026-10-20T10:35:15+08:00")
+    anchor = "2026-10-20 10:35:00"
+    raw = [row for row in records() if row["date"] <= anchor]
+    metadata = {"source": "sina", "data_received_at": now.isoformat(), "source_contract_version": "sina-kline-v1"}
+    result = service.collect_and_label("600000", raw, anchor, now=now, input_metadata=metadata)
+
+    assert result["snapshot"]["saved"]
+    run_id = result["prediction_run"]["run_id"]
+    run = get_run(run_id, conn=database)
+    snapshot, = journal.list_day("2026-10-20")
+    forecast = snapshot["predictions"]["5"]
+    assert forecast["run_id"] == run_id
+    assert forecast["input_batch_sha256"] == run["input_batch_sha256"]
+    assert forecast["model_sha256"] == run["model_sha256"] == snapshot["model_sha256"]
+    assert snapshot["input_source"] == "sina"
+    assert snapshot["input_received_at"] == now.isoformat()
+    assert run["source_contract_version"] == "sina-kline-v1"
+    assert run["horizon_plan"]["5"]["state"] == "pending"
+
+    stale = service.collect_and_label("600000", raw, anchor, now=now, input_metadata={**metadata, "data_stale": True})
+    assert "prediction_run" not in stale
+    assert database.execute("SELECT COUNT(*) FROM intraday_prediction_input_ref").fetchone()[0] == 1
 
 
 def save_modern(direction="uncertain"):
@@ -177,7 +224,7 @@ def test_legacy_replay_uses_fixed_clock_when_planned_lunch_bar_is_missing(databa
     expected = {"600001": ("15", "13:05"), "600002": ("5", "13:05"), "600003": ("15", "13:15")}
     for code, (horizon, target_time) in expected.items():
         value = by_code[code][horizon]
-        assert value["status"] == "actual_bar_missing"
+        assert value["status"] == "source_incomplete"
         assert value["target_at"].endswith(target_time + ":00")
         assert value["target_rule_version"] == "fixed-session-slots-v1"
     assert result["summary_by_horizon"]["5"]["scored"] == 0
@@ -210,7 +257,7 @@ def test_legacy_replay_archives_a_superseded_wrong_target_score(database):
     first = journal.review_day("2026-10-20", base_bars,
                                now=dt.datetime.fromisoformat("2026-10-20T13:20:00+08:00"))
     missing = first["snapshots"][0]["evaluation"]["5"]
-    assert missing["status"] == "actual_bar_missing"
+    assert missing["status"] == "source_incomplete"
     assert missing["superseded_evaluations"][0]["actual_at"] == "2026-10-20 13:10:00"
 
     complete_bars = {"600005": base_bars["600005"] + [{"date": "2026-10-20 13:05:00", "close": 10.1}]}

@@ -7,10 +7,10 @@ estimates, rather than the same slope multiplied by an increasing horizon.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -149,25 +149,40 @@ def artifact_path() -> Path:
     return (Path(user) if user else Path(__file__).resolve().parents[1] / "runtime") / "models/intraday/mainboard_v2.json"
 
 
-@lru_cache(maxsize=2)
-def _load(path: str, modified: int) -> dict:
-    artifact = json.loads(Path(path).read_text(encoding="utf-8"))
+def load_model_snapshot() -> dict[str, Any] | None:
+    """Bind the model identity and digest to the exact bytes used for inference."""
+    try:
+        raw = artifact_path().read_bytes()
+        artifact = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(artifact, dict):
+        return None
     if artifact.get("feature_version") != FEATURE_VERSION or artifact.get("features") != list(FEATURES):
-        raise ValueError("模型特征版本不匹配")
-    return artifact
+        return None
+    return {
+        "artifact": artifact,
+        "artifact_id": str(artifact.get("artifact_id") or VERSION),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
 
 
 def current_model_identity() -> str | None:
     """Identify the selected artifact before looking up frozen forecasts."""
-    path = artifact_path()
-    try:
-        artifact = _load(str(path), path.stat().st_mtime_ns)
-    except (OSError, ValueError, KeyError):
-        return None
-    return str(artifact.get("artifact_id") or VERSION)
+    snapshot = load_model_snapshot()
+    return snapshot["artifact_id"] if snapshot else None
 
 
-def predict(code: str, records: list[dict], anchor_at: str | None, *, now: dt.datetime | None = None) -> dict:
+def current_model_hash() -> str | None:
+    """Return the SHA-256 of the exact artifact selected for inference."""
+    snapshot = load_model_snapshot()
+    return snapshot["sha256"] if snapshot else None
+
+
+def predict(
+    code: str, records: list[dict], anchor_at: str | None, *,
+    now: dt.datetime | None = None, model_snapshot: dict[str, Any] | None = None,
+) -> dict:
     """Return horizon-specific estimates only after the corresponding evidence gate."""
     current = now or dt.datetime.now(TZ)
     if current.tzinfo is None:
@@ -179,11 +194,10 @@ def predict(code: str, records: list[dict], anchor_at: str | None, *, now: dt.da
     age = (current.astimezone(TZ) - anchor).total_seconds()
     if anchor.date() != current.astimezone(TZ).date() or age < 0 or age > 120:
         return {**result, "model_status": "stale_anchor", "note": "预测锚点超过两分钟，暂不生成短周期概率；等待新收完的5分钟K。"}
-    path = artifact_path()
-    try:
-        artifact = _load(str(path), path.stat().st_mtime_ns)
-    except (OSError, ValueError, KeyError):
+    snapshot = model_snapshot if model_snapshot is not None else load_model_snapshot()
+    if snapshot is None:
         return {**result, "model_status": "model_unavailable"}
+    artifact = snapshot["artifact"]
     if anchor.date().isoformat() <= artifact["evaluation_through"]:
         return {**result, "model_status": "historical_anchor", "note": "历史回看不调用见过该日期的模型，避免用事后模型伪造预测。"}
     if (anchor.date() - dt.date.fromisoformat(artifact["evaluation_through"])).days > 31:
@@ -194,7 +208,8 @@ def predict(code: str, records: list[dict], anchor_at: str | None, *, now: dt.da
     x = frame.iloc[[-1]][list(FEATURES)].to_numpy(dtype=np.float32)
     domain = artifact["domain"]
     outside = int(((x[0] < np.asarray(domain["lower"])) | (x[0] > np.asarray(domain["upper"]))).sum())
-    result.update({"model_status": "retrospective_reference_forward_validation", "model_version": artifact.get("artifact_id", VERSION),
+    result.update({"model_status": "retrospective_reference_forward_validation", "model_version": snapshot["artifact_id"],
+                   "model_sha256": snapshot["sha256"], "feature_version": FEATURE_VERSION,
                    "validation": artifact["validation_summary"], "anchor_bar_at": anchor_at,
                    "anchor_price": float(frame.iloc[-1]["close"]), "out_of_domain_features": outside,
                    "note": "概率来自分周期量价模型及时间留出校准；方向和幅度均可能出错，需继续前瞻留存验证。"})

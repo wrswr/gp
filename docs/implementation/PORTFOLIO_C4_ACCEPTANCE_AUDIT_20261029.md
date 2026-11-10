@@ -1,0 +1,7 @@
+# C4 acceptance audit
+
+Supervisor reviewed run r9 and the current guard source. Run r9 executed all 32 fixed synthetic cases, 32 passed, no skipped or failed, runner and pytest exit 0, guard counters zero and blocked paths empty. The frozen manifest `6E772F4D2827FAA161304481230F811CE9BB04C1417975F98DBE68E434A3FDEB` matched 114 locked files after the run. Raw records remain in `lab_tmp/portfolio_c4_20261029/runs/r9`.
+
+The guard checks Windows handle file type and attributes, canonical final local path and strict current-run containment. The existing tests directly check helper outcomes for in-run, outside-run, invalid and closed descriptors, and exercise positive storage writes. They do not demonstrate actual audit-hook denials for outside-root descriptors, UNC, devices or reparse cases; nor do they establish safety under hostile native threads, descriptor reuse or concurrent namespace changes. The guard explicitly disclaims hostile native thread and concurrent namespace protection. No independent security reviewer has approved the revised guard. The author/supervisor's own inspection is not an independent review.
+
+Conclusion: scoped synthetic regression passed; formal C4 package acceptance remains pending the frozen task card's independent review gate. Broad data_store package initialization, real providers/models, production integration and real strategy effect remain unverified. Effect is not_confirmed and external gate pending. The scheduled monitor remains paused.

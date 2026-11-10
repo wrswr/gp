@@ -1,0 +1,8 @@
+# C1 source integration baseline
+
+Read-only actual source checks, 2026-10-28. No project tests or source edits by supervisor.
+
+- webui/core.py:4867 _stocks_from_result_df(result_df, limit=50, details=None). _run_batch_analysis_job saves full processor output first, then calls this default-limited helper. Its result stores rows, csv/json paths, stocks=review_rows, passed_count and stocks_truncated=(len(result_df)>len(review_rows)). Therefore result.stocks alone is explicitly incomplete and future C5 must capture full pre-display result rather than claiming all candidates from stocks. C1 must accept explicit complete/source_total and fail coverage honestly when truncated.
+- webui/services/job_store.py: JobStore.__init__ calls _init_schema; _connect creates parent dirs, opens sqlite, sets journal_mode=WAL and commits. Do not instantiate this as a supposedly side-effect-free reader in C1.
+- webui/services/paper_trading_service.py: account_summary calls ensure_account, positions calls _quotes and falls back to avg_cost if price absent/invalid. C1 facade does not import/call these methods; account reading must come from explicitly injected immutable envelope, quote provenance from its separate frozen price reader.
+- Current C1 files absent when dispatched. Source ownership is new-file-only; live batch/API wiring belongs separate approved C5 card. Foundation-only acceptance must not claim full live candidate capture or page functionality.

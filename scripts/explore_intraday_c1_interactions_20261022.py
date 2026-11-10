@@ -1,13 +1,14 @@
 """Single, explicitly exploratory C1 comparison. Reads production artifacts only.
 
-This script writes only below the isolated lab directory. The dated test split
-was already examined by prior experiments; results must never be described as
-blind, confirmation, or deployment evidence.
+This script writes only below the configured research root. The dated test
+split was already examined by prior experiments; results must never be
+described as blind, confirmation, or deployment evidence.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -16,8 +17,9 @@ import pandas as pd
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
-LAB = Path(r"E:\lumo-trade-lab-20261022")
-PROD = Path(r"E:\lumo-trade")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+LAB = Path(os.environ.get("LUMO_RESEARCH_ROOT", PROJECT_ROOT))
+PROD = PROJECT_ROOT
 OUT = LAB / "lab_tmp" / "results" / "intraday_c1_exploration_20261022"
 DATA = PROD / "runtime/research/intraday_calibration_v2/feature_dataset.npz"
 BASELINE_MODEL = LAB / "lab_tmp/models/frozen_mainboard_v2.json"

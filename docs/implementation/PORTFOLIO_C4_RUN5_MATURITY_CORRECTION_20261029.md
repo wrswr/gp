@@ -1,0 +1,7 @@
+# C4 run 5 maturity correction
+
+User directed supervisor to complete C4 personally without messaging other workers. Isolated lab source `analysis/portfolio/forecast.py` was revised after run r5, before SHA256 `5722A8816D484592E31B2AAE9C561B333518EB93D4F2DFF2F44C21898E077A0F`, after SHA256 `CAFAC37291C94D00835EF683A66BC712B7806D69539BAAA74DB7289339954469`.
+
+The label's normalized `forecast_hash` must be compared to the requested member's forecast hash; other label identity aliases remain compared to the portfolio forecast identity. Previously the comparison to a missing portfolio-level forecast_hash caused otherwise valid labels to be considered missing. Existing slot 22 includes valid maturity and incorrect forecast hash rejection, and slot 23 covers a missing member and full denominator. This is a static correction only and remains unverified by execution; no claim of test success or effect confirmation.
+
+Run r5's seven guard denials occurred at `os.fdopen` on integer descriptors. Guard explicitly rejects these and remains unchanged; no bypass or alternate execution entry is authorized. Correct guarded handling needs an independently reviewed design that establishes descriptor provenance and containment without allowing arbitrary descriptor writes, followed by a new frozen manifest and fresh approval. The test harness excludes broad data_store initialization. C4 unaccepted, effect not_confirmed, external gates pending.

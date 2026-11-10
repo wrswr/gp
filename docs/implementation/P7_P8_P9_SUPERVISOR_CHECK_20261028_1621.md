@@ -1,0 +1,7 @@
+# Supervisor preflight check — 2026-10-28 16:21 Asia/Shanghai
+
+- Read current manifest/plan and unchanged runner source; no tests or runner executed.
+- Detected preflight schema mismatch: manifest status prepared_rev6b_for_supervisor_review would be rejected by the unchanged runner, which requires prepared_for_supervisor_review. Sent one minimal correction to the unique lab owner; subsequent read confirms original required status restored.
+- Detected stale embedded manifest SHA in current plan header after each manifest metadata amendment. Directed owner to bind through the manifest sidecar and separate exact approval instead of repeatedly embedding a changing value. Final plan/stop-writing report still pending; no approval issued.
+- Previously checked all 67 manifest file entries against actual bytes with zero mismatches; sidecar matched. Last observed manifest CF7F17E4E6F1597831A8734FC07305B46DC47829FECAD6BAF90DF64951D3269E, sidecar same; plan 673D129ADD97CDB5E65F979A79702DF029D2873885E7729B413EB59F84D16000. These are observations, not authorization, since lead remains preparing.
+- Source implementation and behavioral assertions remain frozen as previously audited. No new source defect or user action identified. Real Qlib, CLI receipt, browser E2E and effect not_confirmed gates remain unchanged.

@@ -1,0 +1,48 @@
+Frozen isolated pytest file list (32 modules), run as one Python pytest process:
+tests/test_ohlcv_deadline_contract.py
+tests/test_ohlcv_source_coverage_contract.py
+tests/test_ohlcv_staleness_refresh.py
+tests/test_ohlcv_repo.py
+tests/test_bar_timeline_adapter.py
+tests/test_kline_service.py
+tests/test_kline_frozen_bar_overlay.py
+tests/test_data_ensure_jobs.py
+tests/test_job_store.py
+tests/test_robyn_app.py
+tests/test_capital_rankings_source_rights_boundary.py
+tests/test_research_collectors_source_rights_boundary.py
+tests/test_sector_api_source_rights_boundary.py
+tests/test_intraday_kline_availability_contract.py
+tests/test_import_ohlcv_manifest_contract.py
+tests/test_intraday_forecast_monitor_capacity_v1.py
+tests/test_intraday_forecast_monitor_capacity_v2.py
+tests/test_intraday_forecast_monitor_response_clock_v1.py
+tests/test_capture_receipt_cutoff_policy.py
+tests/test_intraday_forecast_monitor_integration.py
+tests/test_intraday_capture_atomic_commit.py
+tests/test_intraday_forecast_runner.py
+tests/test_intraday_customer_evidence_contract.py
+tests/test_intraday_confirmatory_admission_r5.py
+tests/test_intraday_calibrated_model.py
+tests/test_batch_processor_audit_snapshot.py
+tests/test_batch_result_links.py
+tests/test_point_in_time_contract.py
+tests/test_decision_score_completion_contract.py
+tests/test_llm_service.py
+tests/test_opportunity_report_quality_guards.py
+tests/test_intraday_capture_process_crash_recovery.py
+
+PowerShell invocation pattern (run from customer_api/working; all paths are isolated):
+python -m pytest -q --basetemp lab_tmp/pytest-w0w7-closeout-final2-20261026 <the 32 paths above>
+
+Required environment for the recorded run:
+KRONOS_PROJECT_ROOT=<customer_api/working>
+KRONOS_USER_DIR=<customer_api/working/lab_tmp/user>
+KRONOS_SQLITE_PATH=<customer_api/working/lab_tmp/w0w7-closeout-final2.sqlite>
+KRONOS_DATA_DIR=<customer_api/working/lab_tmp/data>
+KRONOS_CONFIG_DIR=<customer_api/working/config>
+KRONOS_RESULTS_DIR=<customer_api/working/lab_tmp/results>
+KRONOS_LOGS_DIR=<customer_api/working/lab_tmp/logs>
+KRONOS_MODELS_DIR=<customer_api/working/lab_tmp/models>
+PYTHONPATH=<customer_api/working/lab_tmp/testdeps>;<customer_api/working>
+TUSHARE_TOKEN=(empty)

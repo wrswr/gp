@@ -60,7 +60,7 @@ from webui.services.http_client import request_text
 from webui.services.job_store import JobStore
 from webui.services.prediction_history_service import PredictionHistoryService
 from webui.services.official_policy_service import OfficialPolicyService
-from webui.services.kline_service import StockKlineService
+from webui.services.kline_default_adapters import build_default_stock_kline_service
 from webui.services.intraday_review_service import IntradayReviewService
 from webui.services.intraday_prediction_service import collect_and_label as collect_intraday_prediction_sample
 from analysis.intraday_entry_review import analyze_intraday_entry
@@ -108,7 +108,7 @@ PRIMARY_OPPORTUNITY_REPORT_RE = re.compile(r"^opportunity_top10_\d{8}_\d{6}\.md$
 CONFIGURATION_SERVICE = RuntimeConfigurationService(PROJECT_ROOT, USER_ROOT)
 JOB_STORE = JobStore(USER_ROOT / "data" / "webui_jobs.sqlite")
 ANALYSIS_JOB_PARSER = AnalysisJobRequestParser()
-STOCK_KLINE_SERVICE = StockKlineService(USER_ROOT / "data")
+STOCK_KLINE_SERVICE = build_default_stock_kline_service(USER_ROOT / "data")
 PREDICTION_HISTORY_SERVICE = PredictionHistoryService(USER_ROOT / "data" / "prediction_history.json")
 OFFICIAL_POLICY_SERVICE = OfficialPolicyService()
 MARKET_INTELLIGENCE_SERVICE = MarketIntelligenceService()
@@ -4137,8 +4137,13 @@ def _market_cloud_payload(force_refresh=False, limit=5000, trade_date=None):
     }
 
 
-def _get_stock_kline_payload(stock_code, period='daily', limit=120):
-    payload, error = STOCK_KLINE_SERVICE.get_payload(stock_code, period=period, limit=limit)
+def _get_stock_kline_payload(stock_code, period='daily', limit=120, *, force_refresh=False, purpose=None):
+    options = {}
+    if force_refresh:
+        options['force_refresh'] = True
+    if purpose is not None:
+        options['purpose'] = purpose
+    payload, error = STOCK_KLINE_SERVICE.get_payload(stock_code, period=period, limit=limit, **options)
     from webui.services.jvquant_fallback_service import supplement
     codes = normalize_stock_codes([stock_code])
     if codes:
@@ -4148,32 +4153,64 @@ def _get_stock_kline_payload(stock_code, period='daily', limit=120):
     return payload, error
 
 
-def _intraday_review_payload(stock_code, stock_name='', industry=''):
-    """Independent intraday alert payload; daily/three-day scoring is untouched."""
+def _intraday_review_payload(stock_code, stock_name='', industry='', *, now=None):
+    """Display observed minute bars and assess eligible closed bars separately."""
+    from zoneinfo import ZoneInfo
+
+    from webui.services.intraday_prediction_service import _evidence_class
+
+    tz = ZoneInfo('Asia/Shanghai')
+    current = now or datetime.datetime.now(tz)
+    current = current.replace(tzinfo=tz) if current.tzinfo is None else current.astimezone(tz)
     codes = normalize_stock_codes([stock_code])
     if not codes:
         return None, 'Invalid stock code'
     code = codes[0]
     # Keep enough history to compare each bar's volume with the same intraday
     # slot from prior sessions; the chart itself can remain on a shorter window.
-    kline, error = _get_stock_kline_payload(code, period='5m', limit=500)
+    kline, error = _get_stock_kline_payload(
+        code, period='5m', limit=500, force_refresh=True, purpose='display_history'
+    )
     if error:
         return None, error
+    kline = kline or {}
+    observations = []
+    for row in kline.get('records') or []:
+        raw_time = str(row.get('date') or '') if isinstance(row, dict) else ''
+        if len(raw_time) < 16:
+            continue
+        try:
+            stamp = datetime.datetime.fromisoformat(raw_time)
+        except ValueError:
+            continue
+        stamp = stamp.replace(tzinfo=tz) if stamp.tzinfo is None else stamp.astimezone(tz)
+        if stamp <= current:
+            observations.append((stamp, row))
+    if not observations:
+        return None, '未获取到带有效时间的5分钟行情，停止分析预测。'
+    observations.sort(key=lambda item: item[0])
+    records = [row for _, row in observations]
+    observed_at = observations[-1][0].strftime('%Y-%m-%d %H:%M:%S')
+    convention = kline.get('bar_timestamp_convention') or 'unknown'
+    source = kline.get('source') or kline.get('cache_source') or 'unknown'
+    stale = bool(kline.get('data_stale'))
     context = INTRADAY_REVIEW_SERVICE.snapshot(code, name=stock_name, industry=industry)
     context = dict(context)
-    context['bar_timestamp_convention'] = (kline or {}).get('bar_timestamp_convention', 'unknown')
-    review = analyze_intraday_entry(
-        (kline or {}).get('records') or [],
-        context=context,
+    context['bar_timestamp_convention'] = convention
+    review = analyze_intraday_entry(records, context=context, now=current)
+    anchor = review.get('latest_bar_at')
+    allow_forecast = (
+        not stale and bool(anchor) and convention == 'end'
+        and review.get('state') not in {'data_stale', 'outside_session', 'data_insufficient', 'unavailable'}
     )
     # Store only as-of closed-bar features. Later refreshes backfill actual
     # same-session returns. Each model output has its own validation gate;
     # failed heads remain unavailable while live forecasts are frozen for review.
     try:
         review['prediction_model'] = collect_intraday_prediction_sample(
-            code, (kline or {}).get('records') or [], review.get('latest_bar_at'),
-            allow_forecast=(context['bar_timestamp_convention'] == 'end' and review.get('state') not in
-                            {'data_stale', 'outside_session', 'data_insufficient', 'unavailable'}),
+            code, records, anchor if not stale and convention == 'end' else None,
+            input_metadata=kline,
+            allow_forecast=allow_forecast,
         )
         model = review['prediction_model']
         if not model.get('prediction_available') and not model.get('frozen_snapshot'):
@@ -4199,16 +4236,21 @@ def _intraday_review_payload(stock_code, stock_name='', industry=''):
         'code': code,
         'name': stock_name or (kline or {}).get('name') or '',
         'industry': context.get('industry') or industry or '',
-        'kline_available': bool((kline or {}).get('available')),
-        # Only current-session bars are needed for the 5m scenario chart; avoid
-        # sending the full 500-bar same-slot volume history on each poll.
-        'trend_records': [
-            row for row in ((kline or {}).get('records') or [])
-            if str(row.get('date') or '').replace('T', ' ')[:10] == str(review.get('bar_date') or '')
-        ][-48:],
-        'kline_source': (kline or {}).get('source') or 'unknown',
-        'quote_updated_at': (kline or {}).get('quote_updated_at'),
-        'quote_applied': bool((kline or {}).get('quote', {}).get('applied')),
+        'kline_available': bool(kline.get('available')),
+        'current_session_closed_bar_available': bool(anchor and not stale),
+        'data_as_of': observed_at,
+        'trend_records': records[-96:],
+        'kline_source': source,
+        'kline_provenance': {
+            'source': source,
+            'received_at': kline.get('data_received_at') or kline.get('received_at'),
+            'bar_timestamp_convention': convention,
+            'price_adjustment': kline.get('adjustment_method') or kline.get('adjustment') or 'unknown',
+            'synthetic': _evidence_class(records, source) == 'synthetic_test_only',
+            'stale': stale,
+        },
+        'quote_updated_at': kline.get('quote_updated_at'),
+        'quote_applied': bool((kline.get('quote') or {}).get('applied')),
         'event_status': context.get('event_status') or 'pending',
         'event_updated_at': context.get('updated_at'),
         'source_errors': context.get('source_errors') or [],
@@ -4818,6 +4860,7 @@ def _run_batch_analysis_job(job_id, params):
     _append_job_log(job_id, '开始执行批量分析')
     market_pulse = {}
     sector_triage = []
+    assessments = {}
     if params.get('update_recommendations'):
         source_names = {
             'eastmoney_market_cloud': '东方财富行情云图',

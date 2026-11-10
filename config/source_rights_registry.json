@@ -1,0 +1,1988 @@
+{
+  "registry_version": "w0-source-rights-registry-v1",
+  "default_rights_status": "pending_written_evidence",
+  "project_context": {
+    "licensee_subject": null,
+    "environment": "development"
+  },
+  "sources": {
+    "baostock": {
+      "product_id": "unknown-unlicensed-product",
+      "source_contract_version": "unknown",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            },
+            "5m": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "eastmoney": {
+      "product_id": "unknown-direct-endpoint-product",
+      "source_contract_version": "unknown",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            },
+            "5m": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "quote": {
+          "frequencies": {
+            "realtime": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "fundamental": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "sentiment": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "sector": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "news": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "tushare_pro": {
+      "product_id": "unverified-project-account-product",
+      "source_contract_version": "unknown",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            },
+            "5m": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "fundamental": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "sentiment": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "sector": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sina": {
+      "product_id": "unknown-market-data-endpoint-product",
+      "source_contract_version": "unknown",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            },
+            "5m": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "sentiment": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "sector": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "news": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "licensed_data_package": {
+      "product_id": "not-yet-received",
+      "source_contract_version": "unknown",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            },
+            "5m": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "tencent": {
+      "product_id": "unknown-unlicensed-product",
+      "source_contract_version": "unknown",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "quote": {
+          "frequencies": {
+            "realtime": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "fundamental": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "sentiment": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "sector": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "jin10": {
+      "product_id": "unknown-unlicensed-product",
+      "rights_status": "pending_written_evidence",
+      "source_contract_version": "unknown",
+      "datasets": {
+        "news": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "10jqka": {
+      "product_id": "unknown-unlicensed-product",
+      "rights_status": "pending_written_evidence",
+      "source_contract_version": "unknown",
+      "datasets": {
+        "news": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "evidence": null,
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "current_review": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "data_access": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

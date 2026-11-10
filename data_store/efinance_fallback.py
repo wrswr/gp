@@ -116,7 +116,7 @@ def _fetch_sync(code: str, start: str, end: str, klt: int) -> pd.DataFrame:
     frame["timestamps"] = frame["_parsed_date"].dt.strftime("%Y-%m-%d %H:%M:%S")
     for column in ("open", "high", "low", "close", "volume", "amount"):
         if column not in frame.columns:
-            frame[column] = 0.0
+            frame[column] = pd.NA if column == "amount" else 0.0
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame = frame.dropna(subset=["open", "high", "low", "close"])
     frame = frame[(frame[["open", "high", "low", "close"]] > 0).all(axis=1)]
@@ -124,7 +124,12 @@ def _fetch_sync(code: str, start: str, end: str, klt: int) -> pd.DataFrame:
     if frame.empty:
         return _empty_frame()
     frame["volume"] = frame["volume"].fillna(0.0)
-    frame["amount"] = frame["amount"].fillna(0.0)
+    #成交额 is optional in efinance responses; preserve missingness so the
+    # source contract can distinguish unknown from a real zero turnover.
+    # efinance daily history reports volume in lots (手); the project-wide
+    # OHLCV contract stores shares.  Intraday intervals already use shares.
+    if int(klt) == 101:
+        frame["volume"] = frame["volume"] * 100.0
     return frame[OHLCV_COLUMNS].sort_values("timestamps").drop_duplicates("timestamps").reset_index(drop=True)
 
 

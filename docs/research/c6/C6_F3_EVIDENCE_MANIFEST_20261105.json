@@ -1,0 +1,73 @@
+{
+  "schema": "c6-f3-working-tree-evidence-v1",
+  "as_of": "2026-11-05",
+  "working_root": "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working",
+  "readonly_reference_root": "E:\\lumo-trade",
+  "conclusion": {
+    "f3_local_contract_and_runner_tests": "passed_for_listed_current_tree_set",
+    "f3_real_data_admission": "blocked_external_evidence",
+    "pit_universe_and_event_timeline": "not_verified",
+    "docker_qlib_smoke_this_run": false,
+    "f4_effect": "not_confirmed",
+    "c6_overall": "not_accepted"
+  },
+  "fix": {
+    "file": "research/c6_f3_linux_docker_runner.py",
+    "before_sha256": "6f8d97a1e62aafbcac1bb1b84bc1f55038fbf310158c9eed3add61222720d4b4",
+    "after_sha256": "6894fe42d05f79a8d9567d39be62a3f7a3deddb6896c52127a95edb1b43c9cae",
+    "description": "Removed host os.getuid availability from the pure root-owned/0444 stat predicate. Linux-only execution guard in execute_approved_run remains unchanged."
+  },
+  "current_sources": {
+    "research/c6_daily_input_admission.py": "80d57773629991df54de694709e365523cc833dc45b276f4ea157805a1a7279a",
+    "research/c6_f3_synthetic_preflight.py": "281ccdc5bf5fbf6895a76deedccc40c1f53fbde061aaff95d8090813144edb3f",
+    "research/c6_f3_synthetic_runner.py": "27f9994b42d2731c5092eacb03ab4247821349df78e9e26421a917e96fc68dcb",
+    "research/c6_f3_linux_docker_runner.py": "6894fe42d05f79a8d9567d39be62a3f7a3deddb6896c52127a95edb1b43c9cae",
+    "research/c6_f3_container_entrypoint.py": "de20ab34da807d76598a63eb7f1f4b6d7eef61f9688b3c51eceec7207ee9f3dd",
+    "research/c6_f3_synthetic_fixture.py": "58feb9b7ad314c758cd1a670b1bd63925911574d0165621b042fd3bbc34a592b",
+    "research/c6_prospective_forecast_contract.py": "706433b005f21a552fc3d9e214a0cd1d281c67219055f6840e871e7c7af0a17c",
+    "research/Dockerfile.c6-f3-synthetic": "c114c77a3bbaf35de771014746543e4a5d6cda6ad93fe31bb4530816c8cf8d90",
+    "research/requirements-qlib.lock": "61e1152b2849f6a746e837312f9682fe5a911737c6c10d8ca01a8b8c157ce850",
+    "tests/test_c6_daily_input_admission.py": "fc7d661cb75941f7aa7d1745999560b730b8e1c9f3d86d7afbe183b2961c174b",
+    "tests/test_c6_f3_synthetic_preflight.py": "47508ba6d700f4d711ab554ccd0394fd0577bfef203a601802d21eac1467473a",
+    "tests/test_c6_f3_synthetic_runner.py": "21188d54aac7e72bf228b7e4517869c1c64b849e8d1a6ccfb0dc622c6a3ddb0d",
+    "tests/test_c6_f3_linux_docker_runner.py": "d3d8702c2427f0d2f838eda7b94dc0586bb468bcdfbe6bb6c0d324e2c0654002"
+  },
+  "runs": [
+    {
+      "id": "current-tree-01",
+      "command": "pytest -q -p no:cacheprovider --basetemp <new-run>/temp --rootdir <working> tests/test_c6_daily_input_admission.py tests/test_c6_f3_synthetic_preflight.py tests/test_c6_f3_synthetic_runner.py tests/test_c6_f3_linux_docker_runner.py",
+      "outcome": "collection_error; PYTHONPATH omitted tests directory; 0 executed",
+      "log": "c6v3/run-f3-20261105/current-tree-01/pytest-f3-targeted.log",
+      "log_sha256": "48d675d5f8b1ee72d624219355238e66c1ffdf7e2b3a4a283f928d6e061ed8dd",
+      "timing_sha256": "6c9dacd26de8afeb2dc40a6dc743ec78c150a4dd72ae857519de1f2a0e045916"
+    },
+    {
+      "id": "current-tree-02",
+      "command": "PYTHONPATH=<working>\\tests;<working> <working>\\lab_tmp\\ui-venv\\Scripts\\python.exe -m pytest -q -p no:cacheprovider --basetemp <new-run>\\temp --rootdir <working> tests/test_c6_daily_input_admission.py tests/test_c6_f3_synthetic_preflight.py tests/test_c6_f3_synthetic_runner.py tests/test_c6_f3_linux_docker_runner.py",
+      "outcome": "49 passed; 1 failed; 3 subtests passed; failed pure stat-policy test because helper tied file metadata decision to host os.getuid availability",
+      "log": "c6v3/run-f3-20261105/current-tree-02/pytest-f3-targeted.log",
+      "log_sha256": "843107ebce9029ace16ad39eb8dfe164cb925767e52254e24c972f96f073d616",
+      "timing_sha256": "adcd4333c8ac8fb13cf8dc60d5967389c00c83d50ef5a9dbc968f047000a8f77"
+    },
+    {
+      "id": "current-tree-03",
+      "command": "PYTHONPATH=<working>\\tests;<working> <working>\\lab_tmp\\ui-venv\\Scripts\\python.exe -m pytest -q -p no:cacheprovider --basetemp <new-run>\\temp --rootdir <working> tests/test_c6_daily_input_admission.py tests/test_c6_f3_synthetic_preflight.py tests/test_c6_f3_synthetic_runner.py tests/test_c6_f3_linux_docker_runner.py",
+      "outcome": "50 passed; 0 failed; 0 skipped; 3 subtests passed; 1 existing anyio/pytest deprecation warning; pytest 2.22 seconds; process 5.65 seconds; exit 0",
+      "log": "c6v3/run-f3-20261105/current-tree-03/pytest-f3-targeted.log",
+      "log_sha256": "0e2147e9a5ffbd35be92af0cc9590896722fa586c10eba84da46836493d44d6c",
+      "timing": "c6v3/run-f3-20261105/current-tree-03/timing.txt",
+      "timing_sha256": "b959fe22ac8b4f492d2a42d046ef89aa23c842db498078a14f901a35242b43ef"
+    }
+  ],
+  "boundary": {
+    "docker_invoked": false,
+    "qlib_container_started": false,
+    "real_market_data_requested": false,
+    "model_download_or_inference": false,
+    "persistent_service_started": false,
+    "production_files_or_database_written": false,
+    "forecast_accuracy_claim": false,
+    "trusted_pit_dataset_present": false,
+    "mature_label_denominator": 0
+  }
+}

@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import os
 import hmac
+import re
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -47,6 +48,8 @@ def _artifact_tree_sha256(root: Path) -> str:
         raise ValueError("model_artifact_empty")
     digest = hashlib.sha256()
     for path in files:
+        if path.is_symlink():
+            raise ValueError("model_artifact_symlink_not_allowed")
         relative = path.relative_to(root).as_posix().encode("utf-8")
         digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
@@ -56,6 +59,116 @@ def _artifact_tree_sha256(root: Path) -> str:
                 file_digest.update(chunk)
         digest.update(file_digest.digest())
     return digest.hexdigest()
+
+
+def _c6_artifact_path(env_name: str, default_path: Path) -> Path:
+    configured = os.environ.get(env_name, "").strip()
+    return Path(configured).expanduser().resolve() if configured else Path(default_path).resolve()
+
+
+def _verify_c6_artifact(path: Path, expected_sha256: str, label: str) -> str:
+    if not path.is_dir() or not (path / "config.json").is_file():
+        raise ValueError(f"c6_{label}_artifact_missing")
+    actual = _artifact_tree_sha256(path)
+    expected = str(expected_sha256 or "").strip().lower()
+    if len(expected) != 64 or not hmac.compare_digest(actual, expected):
+        raise ValueError(f"c6_{label}_artifact_hash_mismatch")
+    return actual
+
+
+def load_c6_pinned_model_payload(
+    data: dict[str, Any], context: ModelRuntimeContext
+) -> tuple[dict[str, Any], int]:
+    """Load C6's frozen Kronos-mini pair from verified local files only.
+
+    Unlike the general interactive loader this never falls back to ModelScope or
+    another network downloader. A missing or changed artifact fails closed.
+    """
+    if (not isinstance(data, dict) or data.get("model_key") != "kronos-mini"
+            or data.get("device", "cpu") != "cpu"):
+        return {"success": False, "error": "c6_model_request_invalid",
+                "daily_archive_ready": False}, 422
+    model_config = context.available_models.get("kronos-mini")
+    local = model_config.get("local_artifacts") if isinstance(model_config, dict) else None
+    if not isinstance(local, dict):
+        return {"success": False, "error": "c6_kronos_local_artifact_not_configured",
+                "daily_archive_ready": False}, 503
+    model_env = str(local.get("model_path_env") or "")
+    tokenizer_env = str(local.get("tokenizer_path_env") or "")
+    if not model_env or not tokenizer_env:
+        return {"success": False, "error": "c6_kronos_local_artifact_not_configured",
+                "daily_archive_ready": False}, 503
+    model_revision = str(local.get("model_revision") or "").strip().lower()
+    tokenizer_revision = str(local.get("tokenizer_revision") or "").strip().lower()
+    if (not re.fullmatch(r"[0-9a-f]{40}", model_revision)
+            or not re.fullmatch(r"[0-9a-f]{40}", tokenizer_revision)):
+        return {"success": False, "error": "c6_model_revision_unpinned",
+                "daily_archive_ready": False}, 503
+    model_path = _c6_artifact_path(
+        model_env, context.user_root / "models" / "c6-pinned" / "Kronos-mini"
+    )
+    tokenizer_path = _c6_artifact_path(
+        tokenizer_env, context.user_root / "models" / "c6-pinned" / "Kronos-Tokenizer-2k"
+    )
+    if not model_path.is_dir() or not tokenizer_path.is_dir():
+        return {"success": False, "error": "c6_kronos_local_artifact_not_configured",
+                "daily_archive_ready": False}, 503
+    if (not context.model_available()
+            or any(value is None for value in (context.kronos_cls, context.tokenizer_cls, context.predictor_cls))):
+        return {"success": False, "error": "c6_model_runtime_unavailable",
+                "daily_archive_ready": False}, 503
+    if not callable(getattr(context, "set_loaded_model_descriptor", None)):
+        return {"success": False, "error": "c6_model_identity_store_unavailable",
+                "daily_archive_ready": False}, 503
+    try:
+        # Verify the pair before either deserializer is called.
+        model_hash = _verify_c6_artifact(
+            model_path, local.get("model_tree_sha256"), "model"
+        )
+        tokenizer_hash = _verify_c6_artifact(
+            tokenizer_path, local.get("tokenizer_tree_sha256"), "tokenizer"
+        )
+        tokenizer = context.tokenizer_cls.from_pretrained(
+            str(tokenizer_path), local_files_only=True
+        )
+        model = context.kronos_cls.from_pretrained(
+            str(model_path), local_files_only=True
+        )
+        predictor = context.predictor_cls(
+            model, tokenizer, device="cpu", max_context=int(model_config["context_length"])
+        )
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+        reason = str(exc)
+        known_reasons = {
+            "c6_model_artifact_missing", "c6_tokenizer_artifact_missing",
+            "c6_model_artifact_hash_mismatch", "c6_tokenizer_artifact_hash_mismatch",
+            "model_artifact_directory_missing", "model_artifact_empty",
+            "model_artifact_symlink_not_allowed",
+        }
+        error = reason if reason in known_reasons else "c6_local_model_load_failed"
+        return {"success": False, "error": error, "daily_archive_ready": False}, 503
+    descriptor = {
+        "model_id": str(local.get("model_id") or "NeoQuasar/Kronos-mini"),
+        "model_version": model_revision, "version": model_revision,
+        "artifact_source": "local_hash_pinned",
+        "tokenizer_id": str(local.get("tokenizer_id") or "NeoQuasar/Kronos-Tokenizer-2k"),
+        "tokenizer_version": tokenizer_revision,
+        "weights_sha256": model_hash, "tokenizer_sha256": tokenizer_hash,
+        "device": "cpu", "context_length": int(model_config["context_length"]),
+    }
+    context.set_loaded_model(tokenizer, model, predictor)
+    context.set_loaded_model_descriptor(descriptor)
+    return {
+        "success": True, "message": "C6 Kronos-mini loaded from verified local artifacts",
+        "daily_archive_ready": True, "effect_status": "not_confirmed",
+        "model_info": {
+            "name": model_config.get("name", "Kronos-mini"),
+            "context_length": descriptor["context_length"],
+            "artifact_source": descriptor["artifact_source"],
+            "artifact_sha256": model_hash, "tokenizer_sha256": tokenizer_hash,
+            "model_version": model_revision, "tokenizer_version": tokenizer_revision,
+        },
+    }, 200
 
 
 def _resolve_device(requested_device: Any) -> str:

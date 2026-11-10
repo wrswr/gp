@@ -1,0 +1,1328 @@
+{
+  "schema": "c6-current-working-tree-acceptance-v1",
+  "created_local": "2026-11-05",
+  "status": "not_accepted_external_gates_open_current_tree_engineering_and_synthetic_browser_smoke_pass",
+  "root": "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working",
+  "production_root": "E:/lumo-trade (read-only reference)",
+  "python_run": {
+    "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/pytest-c6-all.log",
+    "sha256": "1cddda544df0d529ebd3f21f04b20225de30b9118f503636bce7225b23b7cf40",
+    "command": "python.exe -m pytest -q -p no:cacheprovider --basetemp <working>/_t/c6x11 --rootdir <working> <36 paths listed in python_test_files>",
+    "command_argv_prefix": [
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\lab_tmp\\ui-venv\\Scripts\\python.exe",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--basetemp",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\_t\\c6x11"
+    ],
+    "python_version": "Python 3.11.5",
+    "pytest_version": "pytest 9.2.0",
+    "included_file_count": 36,
+    "included_files": [
+      "tests/test_c6_alphadojo_parquet_audit.py",
+      "tests/test_c6_baostock_intake.py",
+      "tests/test_c6_baostock_qlib_adapter.py",
+      "tests/test_c6_candidate_snapshot_service.py",
+      "tests/test_c6_daily_evidence_resolver.py",
+      "tests/test_c6_daily_input_admission.py",
+      "tests/test_c6_f3_alphadojo_dataset.py",
+      "tests/test_c6_f3_alphadojo_entrypoint.py",
+      "tests/test_c6_f3_alphadojo_runner.py",
+      "tests/test_c6_f3_baostock_runner.py",
+      "tests/test_c6_f3_linux_docker_runner.py",
+      "tests/test_c6_f3_public_market_sample.py",
+      "tests/test_c6_f3_real_market_runner.py",
+      "tests/test_c6_f3_synthetic_preflight.py",
+      "tests/test_c6_f3_synthetic_runner.py",
+      "tests/test_c6_f4_confirmatory_statistics.py",
+      "tests/test_c6_f4_daily_qlib_probe.py",
+      "tests/test_c6_f4_extended_p3_replay.py",
+      "tests/test_c6_f4_extended_qlib_eval_helpers.py",
+      "tests/test_c6_f4_preregistered_slots.py",
+      "tests/test_c6_f4_verify_public_data.py",
+      "tests/test_c6_f5_archive_evaluator.py",
+      "tests/test_c6_f5_research_summary.py",
+      "tests/test_c6_forecast_quality_eval.py",
+      "tests/test_c6_kronos_daily_adapter.py",
+      "tests/test_c6_local_model_runtime.py",
+      "tests/test_c6_p3_adapter.py",
+      "tests/test_c6_p3_forecast_adapter.py",
+      "tests/test_c6_prospective_forecast_contract.py",
+      "tests/test_c6_public_duckdb_audit.py",
+      "tests/test_c6_public_duckdb_stream.py",
+      "tests/test_c6_public_parquet_audit.py",
+      "tests/test_c6_public_zip_audit.py",
+      "tests/test_c6_qlib_public_structure.py",
+      "tests/test_c6_request_auth.py",
+      "tests/test_c6_trend_factor_candidate.py"
+    ],
+    "excluded_files": [],
+    "passed": 296,
+    "failed": 0,
+    "skipped": 0,
+    "deselected": 0,
+    "warnings": 1,
+    "subtests_passed": 10,
+    "pytest_reported_seconds": 36.89,
+    "exit_code": 0,
+    "python_network_guard_loaded": true,
+    "python_network_guard_path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/sitecustomize.py",
+    "python_network_guard_log_path": null,
+    "python_network_guard_attempts": 0,
+    "python_network_guard_note": "guard preflight loaded; no guard event log created and zero non-loopback attempts observed",
+    "python_network_guard_preflight": {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/python-guard-preflight.log",
+      "sha256": "50d4f4efe7511a7ff9f8177f369a6289d7330c03fe50fd968421f7fa1f84929d",
+      "loaded": true
+    },
+    "command_argv": [
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\lab_tmp\\ui-venv\\Scripts\\python.exe",
+      "-m",
+      "pytest",
+      "-q",
+      "-p",
+      "no:cacheprovider",
+      "--basetemp",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\_t\\c6x11",
+      "--rootdir",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_alphadojo_parquet_audit.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_baostock_intake.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_baostock_qlib_adapter.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_candidate_snapshot_service.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_daily_evidence_resolver.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_daily_input_admission.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_alphadojo_dataset.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_alphadojo_entrypoint.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_alphadojo_runner.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_baostock_runner.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_linux_docker_runner.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_public_market_sample.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_real_market_runner.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_synthetic_preflight.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f3_synthetic_runner.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f4_confirmatory_statistics.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f4_daily_qlib_probe.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f4_extended_p3_replay.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f4_extended_qlib_eval_helpers.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f4_preregistered_slots.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f4_verify_public_data.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f5_archive_evaluator.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_f5_research_summary.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_forecast_quality_eval.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_kronos_daily_adapter.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_local_model_runtime.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_p3_adapter.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_p3_forecast_adapter.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_prospective_forecast_contract.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_public_duckdb_audit.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_public_duckdb_stream.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_public_parquet_audit.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_public_zip_audit.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_qlib_public_structure.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_request_auth.py",
+      "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working\\tests\\test_c6_trend_factor_candidate.py"
+    ],
+    "source_manifest_before": {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/test-sources-before.json",
+      "sha256": "4e0fa233c7f4b8f881d210b1aac4fa428197d7a6109bfb71e326fb4e1782a157",
+      "test_source_count": 39,
+      "application_source_count": 51,
+      "browser_smoke_script_count": 1
+    },
+    "source_manifest_after": {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/test-sources-after.json",
+      "sha256": "4e0fa233c7f4b8f881d210b1aac4fa428197d7a6109bfb71e326fb4e1782a157",
+      "test_source_count": 39,
+      "application_source_count": 51,
+      "browser_smoke_script_count": 1
+    },
+    "source_hashes_stable_during_tests": true
+  },
+  "node_run": {
+    "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/node-c6-all.log",
+    "sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e",
+    "node_version": "v22.16.0",
+    "files_run": [
+      "tests\\test_c6_candidate_pool_ui.cjs",
+      "tests\\test_c6_daily_forecast_ui.cjs",
+      "tests\\test_c6_quote_snapshot_ui.cjs"
+    ],
+    "current_file_count": 3,
+    "scenario_results": [
+      {
+        "file": "tests/test_c6_candidate_pool_ui.cjs",
+        "passed_scenarios": 9
+      },
+      {
+        "file": "tests/test_c6_daily_forecast_ui.cjs",
+        "passed_scenarios": 10
+      },
+      {
+        "file": "tests/test_c6_quote_snapshot_ui.cjs",
+        "passed_scenarios": 4
+      }
+    ],
+    "scenario_total": 23,
+    "exit_code": 0,
+    "node_network_guard_path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/network-guard.cjs",
+    "network_guard_log_path": null,
+    "network_guard_attempts": 0,
+    "network_guard_note": "guard preload passed; no guard event log created and zero non-loopback attempts observed",
+    "missing_reference_file": null,
+    "missing_reference_asset": null,
+    "historical_reference_node_files": [
+      "tests\\test_c6_candidate_pool_ui.cjs",
+      "tests\\test_c6_daily_forecast_ui.cjs",
+      "tests\\test_c6_quote_snapshot_ui.cjs"
+    ],
+    "node_network_guard_preflight": {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/node-guard-preflight.log",
+      "sha256": "2129a37f38c0dcf60a319abad04ad2661f27f2ecdc45533f00e43bc9547f0e4c",
+      "preloaded": true
+    }
+  },
+  "browser_e2e": {
+    "status": "synthetic_chromium_smoke_passed; actual_authenticated_e2e_not_run",
+    "reason": "Nine real-Chromium UI scenarios passed with every API intercepted by synthetic fixtures; no non-production test account, trusted resolver, or real archive was used.",
+    "smoke_script": {
+      "path": "tests/browser_c6_research_flow_smoke.py",
+      "sha256": "f943d8ef234e3329596307cd670cd611162f60bc3bcc1e59dcb20b98765cb025"
+    },
+    "playwright_installed": true,
+    "playwright_version": "1.64.0",
+    "browser_version": "156.0.8078.80",
+    "runner_environment": "read-only E:/lumo-trade/.venv-webui Python executable; smoke script, app sources and outputs were in working",
+    "synthetic_smoke": {
+      "status": "passed",
+      "data_kind": "synthetic_fixture_only",
+      "scenario_count": 9,
+      "request_count": 12,
+      "non_fixture_request_count": 0,
+      "page_errors": 0,
+      "real_provider_or_model_api_called": false,
+      "archive_written": false,
+      "effect_status": "not_confirmed",
+      "log_path": "lab_tmp/c6v3/run-browser-final-20261105-03/browser-c6-research-flow.log",
+      "log_sha256": "c22e0808a535110ddc33f72c0e8c252f5aef63dc34b9a3935a97f64800ea6ffa",
+      "result_path": "lab_tmp/c6v3/run-browser-final-20261105-03/c6-research-browser-result.json",
+      "result_sha256": "dbf4436303095ac61ed0e0eea869b4376249d949420b270c29ddc9f2bfd5595d",
+      "screenshot_path": "lab_tmp/c6v3/run-browser-final-20261105-03/c6-research-mobile.png",
+      "screenshot_sha256": "25320f964f8372be7f853f8db4e9ac068ca435bcf28d8f820a308a29b22a6c86"
+    }
+  },
+  "source_files": [
+    {
+      "path": "research/c6_alphadojo_parquet_audit.py",
+      "sha256": "2eb690c9bb46ad4b10fa455fe287a4c23e3555bf7ea1970729c13f08e7f4e669",
+      "bytes": 11755,
+      "present": true
+    },
+    {
+      "path": "research/c6_baostock_intake.py",
+      "sha256": "056d018d97693a4f3bf07a69450ada4c410fdc08829e615ee818fa13342d3b43",
+      "bytes": 30877,
+      "present": true
+    },
+    {
+      "path": "research/c6_baostock_qlib_adapter.py",
+      "sha256": "7e92686065904e139a93f62a4ba95e18eda34ddd7459cad371159e3391575d39",
+      "bytes": 32447,
+      "present": true
+    },
+    {
+      "path": "research/c6_daily_input_admission.py",
+      "sha256": "80d57773629991df54de694709e365523cc833dc45b276f4ea157805a1a7279a",
+      "bytes": 8184,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_alphadojo_container_entrypoint.py",
+      "sha256": "cebcd87e36ff53b9b9111af5ec4836415e2a3ec00e60f674466ca8e9b2b5c7b3",
+      "bytes": 14140,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_alphadojo_dataset.py",
+      "sha256": "56515a5055515dec1842a25ac752d58930b8d78139d1e05762b7c7b5e8c8e4f0",
+      "bytes": 20411,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_alphadojo_runner.py",
+      "sha256": "5bbfde50997e7bb48511fdf3ff91cf23e118a0b0394fdc16d94fc3c5f08d647f",
+      "bytes": 27135,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_baostock_container_entrypoint.py",
+      "sha256": "b15dc9cdc45d6c6d59bc2ad1ec73f8d32bd49795f26b7eec0aada6c53bea516a",
+      "bytes": 26532,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_baostock_linux_runner.py",
+      "sha256": "5972e8703f41acc77f8e55efcc38b7944f82803e38fe20d011ffe7db086ef478",
+      "bytes": 26170,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_container_entrypoint.py",
+      "sha256": "de20ab34da807d76598a63eb7f1f4b6d7eef61f9688b3c51eceec7207ee9f3dd",
+      "bytes": 10231,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_linux_docker_runner.py",
+      "sha256": "6894fe42d05f79a8d9567d39be62a3f7a3deddb6896c52127a95edb1b43c9cae",
+      "bytes": 38986,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_real_market_container_entrypoint.py",
+      "sha256": "9701eebd84ce2330c137432af4606a1ff44f083e47e4ce83f9d2c67a59abd7c7",
+      "bytes": 11693,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_real_market_runner.py",
+      "sha256": "de48c804d26032acfa32fb8b3108c77461a56aa89e654790e077bc3ee0d5f268",
+      "bytes": 43068,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_synthetic_fixture.py",
+      "sha256": "58feb9b7ad314c758cd1a670b1bd63925911574d0165621b042fd3bbc34a592b",
+      "bytes": 3437,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_synthetic_preflight.py",
+      "sha256": "281ccdc5bf5fbf6895a76deedccc40c1f53fbde061aaff95d8090813144edb3f",
+      "bytes": 5732,
+      "present": true
+    },
+    {
+      "path": "research/c6_f3_synthetic_runner.py",
+      "sha256": "27f9994b42d2731c5092eacb03ab4247821349df78e9e26421a917e96fc68dcb",
+      "bytes": 15763,
+      "present": true
+    },
+    {
+      "path": "research/c6_f4_confirmatory_statistics.py",
+      "sha256": "305e1bf8904f95eb62b78bcbaf8b7cf8ae9d922fcf4d59f08b6228b93016c154",
+      "bytes": 9859,
+      "present": true
+    },
+    {
+      "path": "research/c6_f4_preregistered_slots.py",
+      "sha256": "76d00bd6b27cfbbec6ef2c272d7bcf6a2a255c8df9cc0508ef7617e65428fd54",
+      "bytes": 13630,
+      "present": true
+    },
+    {
+      "path": "research/c6_f5_archive_evaluator.py",
+      "sha256": "a6d812442abe0315ed08da31f499a537a764193f9dc2240e65993dbe63fefea2",
+      "bytes": 35053,
+      "present": true
+    },
+    {
+      "path": "research/c6_forecast_quality_eval.py",
+      "sha256": "146d7c9234c73842720d8614251d45222bbcd98dff9b1cf7b2c872dea72f598e",
+      "bytes": 9755,
+      "present": true
+    },
+    {
+      "path": "research/c6_p3_adapter.py",
+      "sha256": "0406942e40f1cac12337766d68e80a10a98ed3bb14908c313fdfeb4e3c3fb712",
+      "bytes": 13040,
+      "present": true
+    },
+    {
+      "path": "research/c6_p3_forecast_adapter.py",
+      "sha256": "6c8f21b6b729dbe206980698f43d57ae5c528b2395eab4674e57f473752be066",
+      "bytes": 24948,
+      "present": true
+    },
+    {
+      "path": "research/c6_prospective_forecast_contract.py",
+      "sha256": "5298946a2cc2ba6fc4b03552e4ddc5943a249b637e4393a75c37729991b4698e",
+      "bytes": 35992,
+      "present": true
+    },
+    {
+      "path": "research/c6_public_parquet_audit.py",
+      "sha256": "7ea2e5db7e825c14733129b7d7f8601747acbf257774f994e53d8211bf1a8826",
+      "bytes": 18629,
+      "present": true
+    },
+    {
+      "path": "research/c6_qlib_public_structure.py",
+      "sha256": "00ec2f51336a178971f0d6f785880b147da6ed6fb294bce370686404f6516b83",
+      "bytes": 14213,
+      "present": true
+    },
+    {
+      "path": "research/c6_trend_factor_candidate.py",
+      "sha256": "d6f84657cb3d20291f9601f3d3a378aa10ad2a1469b9a918c6b19bc461ff385e",
+      "bytes": 19516,
+      "present": true
+    },
+    {
+      "path": "research/Dockerfile.c6-f3-baostock",
+      "sha256": "13548257fe6f5c936a57085e8581f8f5caf975916c3756a86e8ce6e9d828274f",
+      "bytes": 500,
+      "present": true
+    },
+    {
+      "path": "research/Dockerfile.c6-f3-real-market",
+      "sha256": "3fce63a63affdf980b74513997e7f33fdef197d44da49c49e70443b083251d44",
+      "bytes": 498,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_f4_daily_qlib_probe.py",
+      "sha256": "c6a5e86636ce07fef5eceb501b1f0b6238924a975771788041dbf10b659f68ef",
+      "bytes": 9348,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_f4_extended_p3_replay.py",
+      "sha256": "a289181da226a1101cf8b447194d0446d901eb477c4914d2520f470fc0792f39",
+      "bytes": 7978,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_f4_qlib_extended_eval.py",
+      "sha256": "c2797475fd20350291928c4312242c67bc2542f5a964d3a7100542993e2eb5b1",
+      "bytes": 20439,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_f4_verify_public_data.py",
+      "sha256": "5b612d6fb2bf81d04d88a4b4dbe4f599cc8e0d833e283e3503e072544537f959",
+      "bytes": 4559,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_f5_archive_eval.py",
+      "sha256": "5018fca936eba285457b335d931cbc404f4e61ca88fba6625770202f97c5a4da",
+      "bytes": 7531,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_forecast_quality_eval.py",
+      "sha256": "fd5aec24699920f8613a3afb7f5a0944dec4671ca2f034371e12bd688e9a639a",
+      "bytes": 3315,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_public_duckdb_audit.py",
+      "sha256": "31532943334c4c469d05f2905b886ad00db40d5b8f403a8bd3637c7c664fd640",
+      "bytes": 16374,
+      "present": true
+    },
+    {
+      "path": "scripts/research_c6_public_duckdb_stream.py",
+      "sha256": "33057a48d96def2de5f6c4f3f4b07ecb038990ca1d3116d69b1711fa44150df2",
+      "bytes": 8811,
+      "present": true
+    },
+    {
+      "path": "webui/core.py",
+      "sha256": "fe9dee472993a6306098fdcbf4bf2b5014b58203c205ac3e6b929fa94feb5586",
+      "bytes": 304704,
+      "present": true
+    },
+    {
+      "path": "webui/robyn_app.py",
+      "sha256": "96a82755c238496a7d871474da4d4038652ec4fabe09ce224828756936f509e1",
+      "bytes": 169944,
+      "present": true
+    },
+    {
+      "path": "webui/services/c6_candidate_snapshot_service.py",
+      "sha256": "7d3be93b6953ebe01d527605627ef9f4b7b489dc5257baccc1a7db9e3c61115a",
+      "bytes": 10885,
+      "present": true
+    },
+    {
+      "path": "webui/services/c6_daily_evidence_resolver.py",
+      "sha256": "86f4639849dce01ebf27ac1b0295531b4ac768ace84e3547d3d2f61b8e8e0f98",
+      "bytes": 21090,
+      "present": true
+    },
+    {
+      "path": "webui/services/c6_request_auth.py",
+      "sha256": "01091d9669449bbd5befcd77471b31e3195d73c8d6ff452b2e3baa44d15dc4dd",
+      "bytes": 2716,
+      "present": true
+    },
+    {
+      "path": "webui/static/lumo_c6_candidate_pool.js",
+      "sha256": "9b6a45f8bd26718a6229e994e7c2ecc537697f7d58732fec56c9fedcc4c2fcf1",
+      "bytes": 9798,
+      "present": true
+    },
+    {
+      "path": "webui/static/lumo_c6_daily_forecast.js",
+      "sha256": "85f7e3ae5632947a1e8f4fda76ea822300317a8b63bf3095877795747cbb4935",
+      "bytes": 18308,
+      "present": true
+    },
+    {
+      "path": "webui/templates/c6_research.html",
+      "sha256": "9dc0afbfd1d3c448799ea9792db84a1783f65dc84bfa401ab051f06ec274d682",
+      "bytes": 9374,
+      "present": true
+    },
+    {
+      "path": "webui/templates/desktop.html",
+      "sha256": "4f721dcdea183142ce2a32c681ffccd9b1a140c39ee5e3941797a333926ae4d5",
+      "bytes": 106873,
+      "present": true
+    },
+    {
+      "path": "webui/static/lumo_c6_quote_snapshot.js",
+      "sha256": "facdd745fb3a2bb0d56b5c85523390ae765876242e721d455eabaf7069f59db5",
+      "bytes": 1819,
+      "present": true
+    },
+    {
+      "path": "webui/services/kline_service.py",
+      "sha256": "6b2db308e81bab91944d4ea5ab50b694554346522e8db156f45d7a033e85c17b",
+      "bytes": 84735,
+      "present": true
+    },
+    {
+      "path": "webui/services/model_runtime.py",
+      "sha256": "9def962d75a1dd3b32223d8c894b472b0ea1105b62a0d3e605661c456525b23a",
+      "bytes": 22935,
+      "present": true
+    },
+    {
+      "path": "model/kronos.py",
+      "sha256": "8432106409980edd5053fafa0a6e4fed5a66a53eafc83f0a5f7fe87c43587042",
+      "bytes": 30432,
+      "present": true
+    },
+    {
+      "path": "model/module.py",
+      "sha256": "2d0d6e3ca19327b0292ffa81e805b7c6da1c5b1bee9123b5863465492c913edf",
+      "bytes": 23593,
+      "present": true
+    },
+    {
+      "path": "c6m/smoke_20261105b/run_kronos_local_smoke.py",
+      "sha256": "ea27bbf42c432eee3ecb6bf87fc4505a6d6ade89feec06c919b88892642a82a5",
+      "bytes": 3951,
+      "present": true
+    }
+  ],
+  "test_file_hashes": [
+    {
+      "path": "tests/test_c6_alphadojo_parquet_audit.py",
+      "sha256": "f2ea6242bc7538234b7bfdc57cb3687a573ac9f362eeeef6243ddb79e89eba1c",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_baostock_intake.py",
+      "sha256": "eb4ecf18815c02ad64414a7cbc043486a2f930ac8c4c5cc81b0f421db1c6f8f0",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_baostock_qlib_adapter.py",
+      "sha256": "bc3bda43a0e10ef6418208ad115e820f07f267f12f3ca0ce61580a342f059b31",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_candidate_snapshot_service.py",
+      "sha256": "69315ee5e3e64b3e7e9732825f21b4a6b6f8b3f8e0c4b60f3825cb3859f3980c",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_daily_evidence_resolver.py",
+      "sha256": "8d196feaf38aa2e95d5919eb0d65367fa7083e20fe8f8625db5ac1edc5b2929c",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_daily_input_admission.py",
+      "sha256": "fc7d661cb75941f7aa7d1745999560b730b8e1c9f3d86d7afbe183b2961c174b",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_alphadojo_dataset.py",
+      "sha256": "444e380acf47d1f2a2ae856ee18473a8ffd6b7b97dc950180a549ea153f1f456",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_alphadojo_entrypoint.py",
+      "sha256": "76d29d9c0971ba964cdab235172d03d1d591ed12448e6925975d75bd72cf0df1",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_alphadojo_runner.py",
+      "sha256": "ad4d1f867c5550bfb95a516c9a0ebcc2b04eea66b9563e49d7b5ec74d7e32ca5",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_baostock_runner.py",
+      "sha256": "a4a137a64b01503fbd8c6781893796b8ee722daa817bc56e61d2a125409f8ed8",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_linux_docker_runner.py",
+      "sha256": "d3d8702c2427f0d2f838eda7b94dc0586bb468bcdfbe6bb6c0d324e2c0654002",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_public_market_sample.py",
+      "sha256": "16e3a1812641699792d7a03dcd7b08589924adcc0d463b3f1cd9e4619fbac038",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_real_market_runner.py",
+      "sha256": "376138c022598ba2db4237aa4318abcc9824f32ad43d74290f9f073da022101a",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_synthetic_preflight.py",
+      "sha256": "47508ba6d700f4d711ab554ccd0394fd0577bfef203a601802d21eac1467473a",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f3_synthetic_runner.py",
+      "sha256": "21188d54aac7e72bf228b7e4517869c1c64b849e8d1a6ccfb0dc622c6a3ddb0d",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f4_confirmatory_statistics.py",
+      "sha256": "7ff6effaa8e6cf1324b0dc83f7e045aface0f1bde3d722ebc1f6c41f6c8d2dd7",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f4_daily_qlib_probe.py",
+      "sha256": "65d417e1102650482cc7a05672a89c02a8525a0b07ecb46eec5610275ca25856",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f4_extended_p3_replay.py",
+      "sha256": "a75dd23ef539c63382f8bcde908baea373658879a8c7f94e0cd478220e1ff40a",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f4_extended_qlib_eval_helpers.py",
+      "sha256": "d2efcaeeb68a0db557b23f2dea3e8d9fa780a7966db38694c176286a96c135bb",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f4_preregistered_slots.py",
+      "sha256": "dff91e019f9c1bc93b78a800d905a75ef419ea31b0c24aea4bc3f36652665f74",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f4_verify_public_data.py",
+      "sha256": "732510524dc98a7ff93c110b7eba07bcbf8aca2c492f2c48c0ba5fbd82611050",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f5_archive_evaluator.py",
+      "sha256": "d830a618cf46c87f54814b4890e1a84fadb2973e495649b8ebe375f556ee21c7",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_f5_research_summary.py",
+      "sha256": "ea63cf154529def4ea2d48bbe729cff979aa73b97087783696919992804b5308",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_forecast_quality_eval.py",
+      "sha256": "7c827be57d1cdb06c6813634c89672236aa23d2dda111b83145aab82a8b8ad89",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_kronos_daily_adapter.py",
+      "sha256": "439f3eee0711b8a81db5dfdc6f856fad132acf56462f9efc2fde1a13b2d7d9a7",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_local_model_runtime.py",
+      "sha256": "d50f6e5b92edf9439cdf7ebc645ced676587ff2578cce55688bde2345ecffe74",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_p3_adapter.py",
+      "sha256": "297273f80c03481e9a583811dfc5e2ed8ac37a277017f89537411de20501c0c5",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_p3_forecast_adapter.py",
+      "sha256": "fd4bc80735499e407ce63d9656c8ae6b451986c704c5cc516fac7d47a73b2bd9",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_prospective_forecast_contract.py",
+      "sha256": "62836224a421d87ad19929084f41c390b9d99cb27f81d9c146537a5f4a6d0783",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_public_duckdb_audit.py",
+      "sha256": "ac80aa82f466156235d72601976b66539c658e5885f3983dfc4c8532a0832ddb",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_public_duckdb_stream.py",
+      "sha256": "46f51ff53b1c9b87d98c57fbb1fdcaa1de47780f9effcd9368ac2606550641f4",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_public_parquet_audit.py",
+      "sha256": "c6d91924ecd99f987ed7813ae93f81e9c7dfc50898acd62f9a9c71ac5b889e31",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_public_zip_audit.py",
+      "sha256": "7e82a2f5b7eb09f84ab7cdbca41afbb5dc9363a81d17fb2471b1dfb84c17c22e",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_qlib_public_structure.py",
+      "sha256": "1567a34f58aa0fee50a45811904064701d40127cdd58f3d74df8800dde146093",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_request_auth.py",
+      "sha256": "d2488d1a395f3193974c916fe47935b13ed54ec67d9fd77212f6775bc6a752ed",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_trend_factor_candidate.py",
+      "sha256": "2bfeb69b0f11f8027f5407900bc5c8bf2a831b1aa6b55f449d24a4b76f25135b",
+      "included_in_python_run": true,
+      "included_in_node_run": false
+    },
+    {
+      "path": "tests/test_c6_candidate_pool_ui.cjs",
+      "sha256": "06c040fc260d9e870584e78d0ce5e4f45671748151564115f039d7dde4263925",
+      "included_in_python_run": false,
+      "included_in_node_run": true
+    },
+    {
+      "path": "tests/test_c6_daily_forecast_ui.cjs",
+      "sha256": "9c6bc502b0b3315ffb7842c3f0f6fc47dac5373c74cbdac8d41982eb75374352",
+      "included_in_python_run": false,
+      "included_in_node_run": true
+    },
+    {
+      "path": "tests/test_c6_quote_snapshot_ui.cjs",
+      "sha256": "73adc80c495572428ec04921291fa14408b1b6a14e1038c0437a05327f06d2a4",
+      "included_in_python_run": false,
+      "included_in_node_run": true
+    },
+    {
+      "path": "tests/browser_c6_research_flow_smoke.py",
+      "sha256": "f943d8ef234e3329596307cd670cd611162f60bc3bcc1e59dcb20b98765cb025",
+      "included_in_python_run": false,
+      "included_in_node_run": false,
+      "browser_smoke_only": true
+    }
+  ],
+  "dockerfile_reference_copy": [
+    {
+      "working_path": "research/Dockerfile.c6-f3-baostock",
+      "working_sha256": "13548257fe6f5c936a57085e8581f8f5caf975916c3756a86e8ce6e9d828274f",
+      "read_only_reference_sha256": "13548257fe6f5c936a57085e8581f8f5caf975916c3756a86e8ce6e9d828274f",
+      "match": true
+    },
+    {
+      "working_path": "research/Dockerfile.c6-f3-real-market",
+      "working_sha256": "3fce63a63affdf980b74513997e7f33fdef197d44da49c49e70443b083251d44",
+      "read_only_reference_sha256": "3fce63a63affdf980b74513997e7f33fdef197d44da49c49e70443b083251d44",
+      "match": true
+    }
+  ],
+  "offline_optional_test_dependencies": {
+    "lock_path": "lab_tmp/c6-acceptance-recheck-20261104/run-03/optional-test-deps.lock",
+    "lock_sha256": "41cb2cd3e09134cc1f7adf071cb70d6599ad7b641e25ebf710d65b24ed6b12d7",
+    "wheels": [
+      {
+        "path": "lab_tmp/c6-acceptance-recheck-20261104/run-03/wheelhouse/duckdb-2.0.0-cp311-cp311-win_amd64.whl",
+        "sha256": "a387d4907b535a4bd82ba8aede6809d0bf023dfbb21362832f3c9848aea7743c",
+        "bytes": 15370691
+      },
+      {
+        "path": "lab_tmp/c6-acceptance-recheck-20261104/run-03/wheelhouse/pyarrow-26.0.0-cp311-cp311-win_amd64.whl",
+        "sha256": "13b0972a3dc71b642050d1bc72664a3916e14f59c943d8c1368154d6e4b0c2d5",
+        "bytes": 28522657
+      }
+    ],
+    "installed_in": "working/lab_tmp/ui-venv only",
+    "network_used": false
+  },
+  "fixture_copy_receipt": {
+    "path": "lab_tmp/c6v3/fixture-copy-20261105-01/fixture-copy-receipt.json",
+    "sha256": "9d8aa37c929c17aee6e400f8e1d5a2e7661007e5482cda0bdab78068f443e07b",
+    "data_status": "exploratory only; licensing not_confirmed; PIT not_proven; predictive_effect not_confirmed; acceptance not_accepted",
+    "acceptance_claim": "none"
+  },
+  "exploratory_input_bundles": [
+    {
+      "id": "exploratory_market_sample",
+      "path": "lab_tmp/c6_public_data_intake_20261103/integration-20261103-01",
+      "files": [
+        {
+          "name": "bars.jsonl",
+          "sha256": "88ea26a7a5ec6b7765d2733c5b06ee4d7f1bbad417d65918f940cfd1cb4ba905",
+          "bytes": 1466391
+        },
+        {
+          "name": "bars.jsonl.receipt.json",
+          "sha256": "a31db554f2e895e86c95243d65825e6ea8a272724ea549b2751274800bcb68b2",
+          "bytes": 6019
+        },
+        {
+          "name": "selection.json",
+          "sha256": "281dedb3c38984c66dcc105b69a0a29d8236ed7082318bfca9ce8be6098b5a27",
+          "bytes": 2753
+        }
+      ],
+      "receipt_status": {
+        "acceptance_status": "not_accepted",
+        "effect_status": "not_confirmed",
+        "license_status": "not_confirmed",
+        "pit_eligibility": "not_proven",
+        "source_authenticity": "not_confirmed",
+        "status": "exploratory_rows_streamed"
+      }
+    },
+    {
+      "id": "baostock_qlib_exploratory",
+      "path": "lab_tmp/c6_public_data_intake_20261104/baostock_qlib_inputs/baostock-100-2026-10-30-lineage2-run-03",
+      "files": [
+        {
+          "name": "coverage.jsonl",
+          "sha256": "bad85e196380474cb542e052bbabd2d4c2893fdc1005d4cd4de4d643b2f0be09",
+          "bytes": 927733
+        },
+        {
+          "name": "manifest.json",
+          "sha256": "1efff5f5cba4f693dd86e1d47ffddcc25400355a7c29ab2befe115fb31584e09",
+          "bytes": 4367
+        },
+        {
+          "name": "preparation-receipt.json",
+          "sha256": "56739a8961b2d20949e2146c2422318b53342ee37f57a3072e7733bad1f6a913",
+          "bytes": 1155
+        },
+        {
+          "name": "rows.jsonl",
+          "sha256": "23ba0e2b67612dcb07443fd2a53fdc66b1c81ec8eeaec6071161d71c1fb15e08",
+          "bytes": 389342
+        }
+      ],
+      "receipt_status": {
+        "acceptance_status": "not_accepted",
+        "effect_status": "not_confirmed",
+        "preparation_status": "prepared_for_exploratory_qlib_plumbing_only"
+      }
+    }
+  ],
+  "run_logs": [
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-03/pytest-c6-current-tree.log",
+      "sha256": "d2a0106533941afe41270ef2d872ddd034418e36e46168dbe5383f3fe504a461",
+      "bytes": 1109
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-03/node-c6-current-tree.log",
+      "sha256": "3859d37f5562eef2c0b55a04ab464bd1bc50a9b249fba3ab1ea4d63748f1af28",
+      "bytes": 75
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-03/python-network-guard.jsonl",
+      "sha256": null,
+      "bytes": null
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-03/node-network-guard.jsonl",
+      "sha256": null,
+      "bytes": null
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-02/pytest-c6-working-filtered.log",
+      "sha256": null,
+      "bytes": null
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-02/node-c6-working.log",
+      "sha256": null,
+      "bytes": null
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-01/pytest-c6-working.log",
+      "sha256": null,
+      "bytes": null
+    },
+    {
+      "path": "lab_tmp/c6v3/run-frozen-working-20261105-09/pytest-frozen.log",
+      "sha256": "9ed5c3ec711acf7a22d2846ac0ceeacdaf4d338d2130a4f099c09bab368c8e93",
+      "bytes": 55747
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-06/pytest-c6-all.log",
+      "sha256": "ef52b8ff76ba39d418009ebd6c3a0235ee01832d342e139343497e33d7e88a88",
+      "bytes": 437,
+      "note": "final successful regression"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-06/node-c6-all.log",
+      "sha256": "c85258c47e46c8013cd05362f9798594f20aa0164a9bff457c22111d80b7b4b7",
+      "bytes": 235,
+      "note": "final successful regression"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-06/test-sources-before.json",
+      "sha256": "439b7773619228e7141eb5a9d5824541e0183f7865d5d2de1b2ea6cfe172e8a0",
+      "bytes": 5792,
+      "note": "final successful regression"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-06/product-source-hashes-before.json",
+      "sha256": "8cc6798f459c47dec696a43dc7d8f2f9fed8f1ce73f96cb6b5967ca7bfe42933",
+      "bytes": 845,
+      "note": "final successful regression"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-06/post-run-source-hashes.json",
+      "sha256": "3261762a5e708136be45bc2530bdca536c61b3e457cd485f2aa3c31a67a44bd3",
+      "bytes": 14292,
+      "note": "final successful regression"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-05/node-c6-all.log",
+      "sha256": "5db0909c4be06f0af7641d3cf648b0ed9202ab8a58ac7b018846ee2de7cd1bbc",
+      "bytes": 2244,
+      "note": "preserved failed assertion trial; corrected in final run"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-kronos-final-20261105-01/model-smoke.log",
+      "sha256": "40bceb5d6747298cb289bcefba99cdbc6fe2f179166c6a776469d00224d2d637",
+      "bytes": 1066,
+      "note": "offline local model and synthetic inference smoke"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-06/python-guard-preflight.log",
+      "sha256": "33f6a6e5e4bd84940ebbafbbbd81e976156dacb8eb109ddf36c06219bd06fb5c",
+      "bytes": 172,
+      "note": "isolated offline guard preload verification"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-06/node-guard-preflight.log",
+      "sha256": "4c760eaad1159908da706eaa4fa8b0a2d8147b16a83d0941e486178c3610ee96",
+      "bytes": 207,
+      "note": "isolated offline guard preload verification"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/pytest-c6-all.log",
+      "sha256": "1cddda544df0d529ebd3f21f04b20225de30b9118f503636bce7225b23b7cf40",
+      "bytes": 1109,
+      "note": "latest passing full current-tree C6 regression; 36 files, 296 passed"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/node-c6-all.log",
+      "sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e",
+      "bytes": 226,
+      "note": "latest passing Node C6 UI regression; 23 scenarios"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/test-sources-before.json",
+      "sha256": "4e0fa233c7f4b8f881d210b1aac4fa428197d7a6109bfb71e326fb4e1782a157",
+      "bytes": 16213,
+      "note": "39 test sources plus 51 application sources and browser smoke hash before run"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/test-sources-after.json",
+      "sha256": "4e0fa233c7f4b8f881d210b1aac4fa428197d7a6109bfb71e326fb4e1782a157",
+      "bytes": 16213,
+      "note": "same complete source list after run; byte hashes unchanged"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/run-receipt.json",
+      "sha256": "719fecb6563f18242d77042aea17c3ac77c51fb26a0f7500b981a5082b211c6e",
+      "bytes": 10751,
+      "note": "exact command, counts, guards and run receipt"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/python-guard-preflight.log",
+      "sha256": "50d4f4efe7511a7ff9f8177f369a6289d7330c03fe50fd968421f7fa1f84929d",
+      "bytes": 186,
+      "note": "Python network guard preload verification"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11/node-guard-preflight.log",
+      "sha256": "2129a37f38c0dcf60a319abad04ad2661f27f2ecdc45533f00e43bc9547f0e4c",
+      "bytes": 30,
+      "note": "Node network guard preload verification"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-08/pytest-c6-all.log",
+      "sha256": "cda90e1d7b878d993d77cf42dd501d402b350c805f09e8ab9bc2ff66fd406930",
+      "bytes": 1769,
+      "note": "not_counted_runner_collection_failure; preserved and excluded from final passing denominator"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-08/node-c6-all.log",
+      "sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e",
+      "bytes": 226,
+      "note": "not_counted_runner_collection_failure; preserved and excluded from final passing denominator"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-09/pytest-c6-all.log",
+      "sha256": "7bc54ead05342170df1f06de2ecac04260707796705cef0db0bdd3fcd90e97b5",
+      "bytes": 44364,
+      "note": "not_counted_runner_path_length_failure; preserved and excluded from final passing denominator"
+    },
+    {
+      "path": "lab_tmp/c6v3/run-current-tree-final-20261105-09/node-c6-all.log",
+      "sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e",
+      "bytes": 226,
+      "note": "not_counted_runner_path_length_failure; preserved and excluded from final passing denominator"
+    }
+  ],
+  "frozen_baseline_note": {
+    "path": "lab_tmp/c6v3/run-frozen-working-20261105-09/pytest-frozen.log",
+    "sha256": "9ed5c3ec711acf7a22d2846ac0ceeacdaf4d338d2130a4f099c09bab368c8e93",
+    "summary": "265 passed, 23 failed, 3 skipped, 11 deselected, 5 subtests passed; separate frozen snapshot, not comparable to current-tree run"
+  },
+  "external_gates": [
+    {
+      "gate": "F1 real account session and authoritative PIT candidate universe",
+      "status": "not_proven_real_session_or_authoritative_PIT_universe"
+    },
+    {
+      "gate": "F2 pinned Kronos runtime and trusted Linux evidence resolver",
+      "status": "Ubuntu_24.04_Docker_daemon_pinned_image_root_owned_pin_and_matching_C6_signer_available; signed_evidence_bundle_and_real_account_input_not_configured",
+      "local_smoke_receipt": "lab_tmp/c6v3/run-kronos-final-20261105-01/model-smoke.log",
+      "local_smoke_sha256": "40bceb5d6747298cb289bcefba99cdbc6fe2f179166c6a776469d00224d2d637",
+      "model_revision": "f4e68697d9d5aed55cef5c96aabc3376bcad9f81",
+      "model_tree_sha256": "eb654743c847176651d643be10fee06795123c8f2eac77852e5b78558bdb2a08",
+      "tokenizer_revision": "26966d0035065a0cae0ebad7af8ece35bc1fb51c",
+      "tokenizer_tree_sha256": "2cc932c0c789aedd310cfbd3f3ad04b501157895bc7a4220df15118784547419",
+      "torch": "2.10.0+cpu",
+      "input_kind": "synthetic_smoke_only",
+      "archive_written": false,
+      "effect_status": "not_confirmed",
+      "preflight_ref": "linux_runner_preflight",
+      "blocker": "SIGNED_C6_APPROVAL_PAYLOAD_AND_TRUSTED_INPUT_BUNDLE_NOT_YET_CONFIGURED; no Docker execution has been started"
+    },
+    {
+      "gate": "F3 accepted data rights, full PIT membership/actions/calendar/availability timeline",
+      "status": "not_accepted_PIT_timeline_actions_calendar_and_usable_at_evidence_missing; user-declared official authorization treated as approved premise"
+    },
+    {
+      "gate": "F4 mature confirmatory labels and prospective exchange sessions",
+      "status": "not_confirmed",
+      "mature_label_n": 0,
+      "required_exchange_sessions": 252
+    },
+    {
+      "gate": "F5 actual authenticated browser/archive flow",
+      "status": "synthetic_chromium_smoke_passed_9_scenarios; actual_authenticated_session_resolver_archive_e2e_not_run",
+      "evidence": "lab_tmp/c6v3/run-browser-final-20261105-03/c6-research-browser-result.json; all 12 API requests fixture-intercepted; zero non-fixture requests"
+    },
+    {
+      "gate": "cross-phase actual browser E2E and authenticated archive flow",
+      "status": "synthetic_chromium_smoke_passed; actual_browser_account_and_trusted_resolver_flow_not_run"
+    },
+    {
+      "gate": "local UI frozen file-list reconciliation",
+      "status": "resolved_for_python_36_and_node_3_files; current-tree regression passed; synthetic Chromium smoke passed; actual authenticated E2E not_run"
+    }
+  ],
+  "latest_run": {
+    "path": "lab_tmp/c6v3/run-current-tree-final-20261105-11",
+    "python_exit_code": 0,
+    "python_test_files": 36,
+    "python_passed": 296,
+    "python_failed": 0,
+    "python_skipped": 0,
+    "python_deselected": 0,
+    "python_subtests_passed": 10,
+    "python_warnings": 1,
+    "python_reported_seconds": 36.89,
+    "python_log_sha256": "1cddda544df0d529ebd3f21f04b20225de30b9118f503636bce7225b23b7cf40",
+    "python_test_manifest_sha256": "4e0fa233c7f4b8f881d210b1aac4fa428197d7a6109bfb71e326fb4e1782a157",
+    "node_exit_code": 0,
+    "node_files": 3,
+    "node_scenarios_passed": 23,
+    "node_log_sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e",
+    "source_hashes_stable_during_tests": true,
+    "all_test_and_application_source_hashes_unchanged": true,
+    "python_network_guard_loaded": true,
+    "python_network_guard_attempts": 0,
+    "node_network_guard_loaded": true,
+    "node_network_guard_attempts": 0,
+    "browser_smoke": "lab_tmp/c6v3/run-browser-final-20261105-03/c6-research-browser-result.json",
+    "browser_smoke_scenarios": 9,
+    "actual_authenticated_browser_e2e": "not_run",
+    "local_model_smoke": "lab_tmp/c6v3/run-kronos-final-20261105-01/model-smoke.log"
+  },
+  "full_frozen_manifest_reconciliation": {
+    "status": "all_listed_current_tree_python_and_node_test_sources_present_and_executed; synthetic_chromium_smoke_passed",
+    "python_test_file_count": 36,
+    "python_excluded_count": 0,
+    "node_ui_file_count": 3,
+    "node_missing_count": 0,
+    "quote_snapshot_test_and_asset_present": true,
+    "browser_e2e_status": "9-scenario synthetic Chromium smoke passed; actual authenticated resolver/archive E2E not_run"
+  },
+  "ui_source_hashes": [
+    {
+      "path": "webui\\templates\\c6_research.html",
+      "sha256": "9dc0afbfd1d3c448799ea9792db84a1783f65dc84bfa401ab051f06ec274d682"
+    },
+    {
+      "path": "webui\\static\\lumo_c6_daily_forecast.js",
+      "sha256": "85f7e3ae5632947a1e8f4fda76ea822300317a8b63bf3095877795747cbb4935"
+    },
+    {
+      "path": "webui\\static\\lumo_c6_quote_snapshot.js",
+      "sha256": "facdd745fb3a2bb0d56b5c85523390ae765876242e721d455eabaf7069f59db5"
+    },
+    {
+      "path": "webui\\services\\kline_service.py",
+      "sha256": "6b2db308e81bab91944d4ea5ab50b694554346522e8db156f45d7a033e85c17b"
+    },
+    {
+      "path": "webui\\core.py",
+      "sha256": "fe9dee472993a6306098fdcbf4bf2b5014b58203c205ac3e6b929fa94feb5586"
+    },
+    {
+      "path": "webui\\robyn_app.py",
+      "sha256": "96a82755c238496a7d871474da4d4038652ec4fabe09ce224828756936f509e1"
+    }
+  ],
+  "quote_snapshot_ui_fix": {
+    "status": "fixed_and_node_tested",
+    "issue": "quote_updated_at is produced by datetime.datetime.now().isoformat(timespec=seconds), a naive server-local snapshot-generation timestamp; UI mislabeled it as UTC receive time",
+    "fix": "display quote_updated_at as server snapshot generation time with timezone unspecified; ignore quote.received_at for this field",
+    "files": [
+      "webui/static/lumo_c6_quote_snapshot.js",
+      "tests/test_c6_quote_snapshot_ui.cjs"
+    ],
+    "test": "tests/test_c6_quote_snapshot_ui.cjs: 4 scenarios passed in final run",
+    "no_forecast_or_scoring_logic_changed": true
+  },
+  "final_assessment": "not_accepted: current-tree Python and Node engineering regressions pass, but F1/F2/F3/F4/F5 external/runtime gates remain open; no forecast-effectiveness claim",
+  "model_smoke": {
+    "status": "LOCAL_CPU_MODEL_AND_INFERENCE_SMOKE_OK",
+    "path": "lab_tmp/c6v3/run-kronos-final-20261105-01/model-smoke.log",
+    "sha256": "40bceb5d6747298cb289bcefba99cdbc6fe2f179166c6a776469d00224d2d637",
+    "exit_code": 0,
+    "wall_seconds": 7.4,
+    "environment": "isolated c6m/smoke_20261105b venv; Python 3.11.5; torch 2.10.0+cpu; CPU only",
+    "model_file_sha256": "a7d5f37e2e9fbd9891f7d7d4f72574512dd1f704fee14223e0a8cd0fbf54197c",
+    "tokenizer_file_sha256": "b97ec46b3b72160509e289183eaf7bdf5f0dac5bb9b49522f6d46638a99a8717",
+    "input_bars": 64,
+    "predicted_bars": 3,
+    "target_dates": [
+      "2026-04-03",
+      "2026-04-06",
+      "2026-04-07"
+    ],
+    "predicted_closes": [
+      105.0566177368164,
+      105.1799087524414,
+      105.48888397216797
+    ],
+    "network_guard_loaded": true,
+    "network_guard_event_log_created": false,
+    "does_not_prove": [
+      "real market data admission",
+      "production API invocation",
+      "archive persistence",
+      "forecast accuracy",
+      "F3 PIT data acceptance",
+      "F4 effectiveness"
+    ]
+  },
+  "phase_manifests": {
+    "F2": {
+      "path": "docs/research/c6/C6_F2_EVIDENCE_MANIFEST_20261105.json",
+      "sha256": "d0dc8db802ceca6367e38ae74b8c57097a16be19562872c516ccf44d7e83ef10"
+    },
+    "F5": {
+      "path": "docs/research/c6/C6_F5_EVIDENCE_MANIFEST_20261105.json",
+      "sha256": "878abf30d3809b1888a7354b55cfe75667a8ed960bce20a726fd41e658c3bcaa"
+    }
+  },
+  "non_passing_runner_attempts": [
+    {
+      "run_id": "c6-current-tree-final-20261105-08",
+      "status": "not_counted_runner_collection_failure",
+      "python_exit_code": 2,
+      "cause": "new explicit runner omitted working/tests from PYTHONPATH; top-level test helper import failed during collection; no product assertion executed",
+      "python_log": "lab_tmp/c6v3/run-current-tree-final-20261105-08/pytest-c6-all.log",
+      "python_log_sha256": "cda90e1d7b878d993d77cf42dd501d402b350c805f09e8ab9bc2ff66fd406930",
+      "node_exit_code": 0,
+      "node_log": "lab_tmp/c6v3/run-current-tree-final-20261105-08/node-c6-all.log",
+      "node_log_sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e"
+    },
+    {
+      "run_id": "c6-current-tree-final-20261105-09",
+      "status": "not_counted_runner_path_length_failure",
+      "python_exit_code": 1,
+      "cause": "9 temp-write tests hit Windows WinError 206 because basetemp path was too long; source assertions were not weakened; re-run with short _t/c6x11 passed",
+      "python_summary": "287 passed, 9 failed, 1 warning, 10 subtests passed",
+      "python_log": "lab_tmp/c6v3/run-current-tree-final-20261105-09/pytest-c6-all.log",
+      "python_log_sha256": "7bc54ead05342170df1f06de2ecac04260707796705cef0db0bdd3fcd90e97b5",
+      "node_exit_code": 0,
+      "node_scenarios": 23,
+      "node_log": "lab_tmp/c6v3/run-current-tree-final-20261105-09/node-c6-all.log",
+      "node_log_sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e",
+      "receipt_internal_run_id_mismatch": "run-receipt.json says -08 although its files are in the -09 directory; raw logs are authoritative and this attempt is excluded from final pass"
+    }
+  ],
+  "required_external_evidence": [
+    {
+      "gate": "F1/F5 real identity and browser/archive",
+      "owner": "user/operator of the isolated environment",
+      "needed": "A non-production test account/session configured locally (do not paste credentials into chat); access to the working-tree app or equivalent isolated deployed build; a disposable test archive root.",
+      "close_when": "Browser login maps to the intended test account, account isolation is demonstrated, and list/detail/archive success and failure cases are recorded."
+    },
+    {
+      "gate": "F2 trusted daily input resolver",
+      "owner": "user/operator with Linux host access",
+      "needed": "A non-production Linux runner; root-owned read-only evidence-bundle directory; signed manifest and pinned signer public-key fingerprint; resolver config pointing only at the test bundle. Keep signing/private keys and account secrets local.",
+      "close_when": "Pinned signature verifies, resolver emits a trustworthy input identity/cutoff/source-time record, formal request fails closed on invalid/missing bundle and succeeds only for a valid test bundle; no production service/database."
+    },
+    {
+      "gate": "F3 PIT/data timeline",
+      "owner": "authorized data-source operator",
+      "needed": "A bounded, licensed sample bundle from the already-authorized source with source/version and field definitions; as-of/effective and available/received timestamps; point-in-time membership and delisted/name-change changes; trading calendar, suspensions, corporate actions and adjustment factors. Authorization is treated as user-declared approved; no new rights paperwork requested here.",
+      "close_when": "Bundle can be independently hashed and reproduced, row counts/missingness are retained, and PIT/action/calendar/time semantics pass the frozen admission checks; otherwise status stays blocked_external_evidence."
+    },
+    {
+      "gate": "F5 authenticated archive end-to-end",
+      "owner": "user/operator after F1/F2 environment is prepared",
+      "needed": "Use the non-production account and trusted test resolver above; allow browser to exercise login, preview/formal-run denial/success, account-scoped archive list/detail, and evaluation denominator display against disposable test data.",
+      "close_when": "Browser/API receipts prove actual account context and archive persistence/readback; fixture-only Chromium smoke does not satisfy this gate."
+    },
+    {
+      "gate": "F4 prospective effect confirmation",
+      "owner": "system operation after F1-F3 pass",
+      "needed": "Begin immutable contemporaneous forecast/input snapshots and daily mature-label collection only after trusted input admission is live. Keep every requested, missing, pending and mature sample in the denominator.",
+      "close_when": "The preregistered 252 actual exchange-session confirmation period is accumulated with mature labels and frozen comparison statistics. Current mature-label N=0 and period_started=false; this cannot be completed by a one-time command or historical backfill."
+    }
+  ],
+  "run_receipt_sha256": "719fecb6563f18242d77042aea17c3ac77c51fb26a0f7500b981a5082b211c6e",
+  "additional_local_data_audit": {
+    "schema": "c6-existing-baostock-sample-audit-v4",
+    "audit_json": "lab_tmp/c6v3/audit-existing-baostock-sample-20261105-02/audit.json",
+    "audit_json_sha256": "b42cf0409cc4c305b2e66c7b7d90fc793dad2a27dbfcb8bc092346672fd42af5",
+    "audit_script": "lab_tmp/c6v3/audit-existing-baostock-sample-20261105-02/audit_baostock_bundle.py",
+    "audit_script_sha256": "427ec3a35dff79de864da588271f082d2c0a56b3c6f154659678fe8414efd423",
+    "source_sample_bundle": "lab_tmp/c6_public_data_intake_20261104/baostock_qlib_inputs/baostock-100-2026-10-30-lineage2-run-03",
+    "checks_passed": true,
+    "selected_securities": 100,
+    "source_coverage_rows": 1700,
+    "source_coverage_sessions_per_security": 17,
+    "model_input_rows_after_embargo": 1600,
+    "model_input_sessions_per_security": 16,
+    "split_rows": {
+      "forecast": 400,
+      "train": 1000,
+      "validation": 200
+    },
+    "forecast_rows_with_mature_label": 0,
+    "acceptance_status": "not_accepted",
+    "effect_status": "not_confirmed",
+    "limitations": "sample hash, denominator, key lineage and split integrity are reproducible; F3 remains not_accepted because source release/rights and per-row knowledge time are not proven, the selection is a 2026-10-30 provider snapshot rather than historical PIT universe, adjustment-factor coverage is incomplete and BSE is absent. This is not contemporaneous Lumo forecast evidence; F4 remains not_confirmed.",
+    "checks_total": 11,
+    "model_security_ids_match_coverage_security_ids": true,
+    "model_input_keys_are_subset_of_coverage_keys": true,
+    "each_security_has_exactly_one_embargo_exclusion": true,
+    "per_security_split_counts_are_10_2_4": true,
+    "model_inputs_equal_coverage_model_disposition_and_exclude_embargo_rows": true
+  },
+  "public_data_candidate_intake": {
+    "repository_url": "https://github.com/noblechang/a-share-data",
+    "release_asset_url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+    "repository_self_description": "FREE_DATA_v0; daily history 2010-01-04 through 2026-09-24; repository describes use as learning/research only",
+    "asset_size_as_listed": "955 MB",
+    "asset_sha256_as_listed": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+    "matches_frozen_f3_runner_expected_sha256": true,
+    "expected_local_path": "lab_tmp/c6_public_data_intake_20261104/ashare_pit.duckdb",
+    "local_file_present": false,
+    "download_probe": {
+      "command": "curl.exe -I -L --max-time 30 https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+      "result": "connection reset before HTTP status; no download completed",
+      "http_status": null
+    },
+    "interpretation": "candidate for offline exploratory/parser audit only; repository claims are not independently verified; no formal data license was verified; does not satisfy F3 PIT/source-lineage acceptance by itself"
+  },
+  "linux_runner_preflight": {
+    "scope": "read-only host/runner prerequisite inspection; no approval signing and no Docker container execution",
+    "distribution": "Ubuntu-24.04 available under WSL; execution uid 1000",
+    "docker_cli": "available",
+    "docker_daemon": "available",
+    "pinned_image_ref": "lumo-c6-f3-real-market@sha256:7aaac23b0bb896a1bde554f20409636d6a89ea0baf2a2b4cbe567476185596ad",
+    "pinned_image_inspect_result": "sha256:7aaac23b0bb896a1bde554f20409636d6a89ea0baf2a2b4cbe567476185596ad",
+    "trust_pin_path": "/etc/lumo-c6/approved-signer.sha256",
+    "trust_pin_owner_mode": "root:root 0444",
+    "trusted_fingerprint_returned_by_runner_helper": "efbbf58c8f0c454854f86b6b854bca943e5c54a960f3458f90726e995f31dd2d",
+    "standard_c6_public_key_path": "/home/admin123/.local/share/lumo-c6-approval/approval-public.pem",
+    "standard_c6_public_key_sha256": "811c1c082726aacf733ae03f8774b889b3307a6e189797fd17e403116fee7a07",
+    "standard_c6_private_key_present": false,
+    "public_key_matches_trust_pin": true,
+    "requirements_lock_sha256": "61e1152b2849f6a746e837312f9682fe5a911737c6c10d8ca01a8b8c157ce850",
+    "requirements_lock_noncomment_rows": 190,
+    "requirements_lock_malformed_rows": 0,
+    "pyqlib_pin": "pyqlib==0.9.7 --hash=sha256:ce445d9a948f451cdd8f21b5cf7551301fbda41d16f74caa7fd2a53036d253df",
+    "assessment": "host, Docker daemon, pinned image, lock and a C6-specific signing keypair matching the protected trust pin are available. The default C6 key path and C5 key are different and must not be used for this pin. No approval payload has been generated or signed; source database, trusted data bundle and real non-production account input remain missing.",
+    "matching_approved_public_key_path": "/home/admin123/.local/share/lumo-c6-approval-20261102/approval-public.pem",
+    "matching_approved_public_key_sha256": "efbbf58c8f0c454854f86b6b854bca943e5c54a960f3458f90726e995f31dd2d",
+    "matching_approved_public_key_owner_mode": "1000:1000 0644",
+    "matching_approved_private_key_path": "/home/admin123/.local/share/lumo-c6-approval-20261102/approver-private.pem",
+    "matching_approved_private_key_present": true,
+    "matching_approved_private_key_owner_mode": "1000:1000 0600"
+  }
+}

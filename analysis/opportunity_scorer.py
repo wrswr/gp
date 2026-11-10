@@ -53,6 +53,8 @@ from analysis.scoring_rules import (
     evaluate_shared_rules, is_degraded_quant,
 )
 from analysis.price_action_assessment import assess_daily_price_action
+from data_store.data_coverage_repo import AdjustmentBasisConflictError
+from data_store.ohlcv_fetch import DailyRangeUnavailableError
 
 SCORING_LOGIC_VERSION = f"{RULESET_VERSION}-fundamental-news-dedup-financial-quality-v3-long-trend-audit"
 
@@ -951,6 +953,9 @@ class OpportunityScorer:
             else:
                 logger.info(f"✓ {stock_code} 最终报告评分: {final_score}分 ({final_rating}级)")
 
+        except (AdjustmentBasisConflictError, DailyRangeUnavailableError):
+            # Strict current-review data gates must not return a partial score.
+            raise
         except Exception as e:
             logger.error(f"计算 {stock_code} 综合评分失败: {e}", exc_info=True)
 
@@ -997,17 +1002,51 @@ class OpportunityScorer:
             from data_store import ohlcv_fetch
             end_date = pd.Timestamp.today().strftime('%Y%m%d')
             start_date = (pd.Timestamp.today() - pd.Timedelta(days=750)).strftime('%Y%m%d')
-            df = ohlcv_fetch.ensure_daily(str(stock_code).zfill(6), start_date, end_date)
+            df, _metadata = ohlcv_fetch.ensure_daily_with_meta(
+                str(stock_code).zfill(6), start_date, end_date,
+                purpose="current_review",
+            )
             df = self._normalize_historical_df(df)
             if df is not None and len(df) >= min_rows:
                 logger.info(f"{stock_code}: 公共日线源获取K线 ({len(df)}行)")
                 return df
+        except AdjustmentBasisConflictError:
+            raise
         except Exception as exc:
             logger.warning(f"{stock_code}: 公共日线源获取失败: {exc}")
+            return None
         return None
 
     def _fetch_historical_data(self, stock_code: str) -> Optional[pd.DataFrame]:
-        """获取历史K线数据（日线，优先使用统一缓存）"""
+        """获取当前研判日线，并通过统一 W0 来源/覆盖契约验收。"""
+        # Current-review scoring must not fall back to an unbounded legacy
+        # cache or an unaudited provider after the W0 gate has run.  This is
+        # deliberately the first return path; the historical compatibility
+        # code below remains for reference until the next cleanup pass.
+        from data_store import ohlcv_fetch
+        now = pd.Timestamp.now(tz="Asia/Shanghai")
+        end_date = now.strftime("%Y%m%d")
+        start_date = (now - pd.Timedelta(days=750)).strftime("%Y%m%d")
+        try:
+            frame, metadata = ohlcv_fetch.ensure_daily_with_meta(
+                str(stock_code).zfill(6), start_date, end_date, purpose="current_review"
+            )
+            normalized = self._normalize_historical_df(frame)
+            if normalized is None or normalized.empty:
+                raise DailyRangeUnavailableError(
+                    f"{stock_code}: 当前研判未取得可用日线；覆盖状态={metadata.get('coverage_status', 'unknown')}"
+                )
+            logger.info(
+                "%s: current-review daily data accepted; rows=%s source=%s received_at=%s",
+                stock_code, len(normalized), metadata.get("source"), metadata.get("received_at"),
+            )
+            return normalized
+        except (AdjustmentBasisConflictError, DailyRangeUnavailableError):
+            raise
+        except Exception as exc:
+            raise DailyRangeUnavailableError(
+                f"{stock_code}: 当前研判日线获取/校验失败，已停止评分：{exc}"
+            ) from exc
         try:
             # 1. 优先从统一文件缓存读取 (超过1小时视为过期, 自动重新获取)
             try:

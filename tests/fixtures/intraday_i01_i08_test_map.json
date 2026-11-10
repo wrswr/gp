@@ -1,0 +1,90 @@
+{
+  "schema_version": "intraday-i01-i08-test-map-v2",
+  "runtime_root": "../working",
+  "tests": [
+    {
+      "id": "I01",
+      "module": "tests/test_intraday_i01_i08.py",
+      "functions": [
+        "test_i01_target_maturity_boundary_is_pending_then_labels_exact_bar"
+      ],
+      "fixture_case_id": "I01_target_maturity_boundary",
+      "expected": "pending before maturity; exact target labels at maturity; stage=not_triggered/target_not_mature before maturity",
+      "baseline_actual": "not_run"
+    },
+    {
+      "id": "I02",
+      "module": "tests/test_intraday_i01_i08.py",
+      "functions": [
+        "test_i02_missing_exact_target_is_insufficient_and_never_rolls_forward"
+      ],
+      "fixture_case_id": "I02_missing_target_no_roll_forward",
+      "expected": "source_incomplete; target remains 10:40; stage=data_insufficient/target_bar_missing",
+      "baseline_actual": "not_run"
+    },
+    {
+      "id": "I03",
+      "module": "tests/test_intraday_confirmatory_admission_r5.py",
+      "functions": [
+        "test_complete_matching_target_watermark_enters_confirmatory_scores",
+        "test_incomplete_or_mismatched_target_watermark_is_excluded"
+      ],
+      "fixture_case_id": "I03_exact_bar_complete_matching_provenance",
+      "expected": "matching mocked trusted provenance admitted; all mismatch variants excluded with reasons",
+      "baseline_actual": "not_run"
+    },
+    {
+      "id": "I04",
+      "module": "tests/test_intraday_confirmatory_admission_r5.py",
+      "functions": [
+        "test_late_completeness_evidence_is_only_admitted_on_later_review"
+      ],
+      "fixture_case_id": "I04_late_receipt_first_reject_then_new_review",
+      "test_revision": "r5-audit-nesting-v2",
+      "prior_review_contract_path": "prior_reviews[0].evaluation.confirmatory_admission",
+      "expected": "late evidence excluded in review 1; review 2 may admit it; review 1 immutable",
+      "baseline_actual": "not_run"
+    },
+    {
+      "id": "I05",
+      "module": "tests/test_intraday_confirmatory_admission_r5.py",
+      "functions": [
+        "test_revised_target_bar_is_a_new_review_and_keeps_previous_bar_immutable"
+      ],
+      "fixture_case_id": "I05_revised_bar_keeps_prior_review",
+      "expected": "revision creates a new review; previous bar/hash remains immutable",
+      "baseline_actual": "not_run"
+    },
+    {
+      "id": "I06",
+      "module": "tests/test_intraday_confirmatory_admission_r5.py",
+      "functions": [
+        "test_equal_collection_receipt_can_be_admitted_with_explicit_origin",
+        "test_equal_receipt_without_origin_is_unknown_not_admitted"
+      ],
+      "fixture_case_id": "I06_cutoff_equal_vs_after",
+      "expected": "cutoff equality admitted only with explicit receipt origin; late/unknown evidence excluded",
+      "baseline_actual": "not_run"
+    },
+    {
+      "id": "I07",
+      "module": "tests/test_intraday_i01_i08.py",
+      "functions": [
+        "test_i07_session_clock_stale_data_and_unavailable_model_are_distinct"
+      ],
+      "fixture_case_id": "I07_lunch_and_close_clock",
+      "expected": "lunch target=13:10; after-close refused; stale anchor=data_stale; missing model=prediction_unavailable",
+      "baseline_actual": "not_run"
+    },
+    {
+      "id": "I08",
+      "module": "tests/test_intraday_i01_i08.py",
+      "functions": [
+        "test_i08_save_and_write_failure_return_distinct_durable_states"
+      ],
+      "fixture_case_id": "I08_persistence_success_and_failure_observable",
+      "expected": "success= saved/snapshot_persisted with readable id; failed write=persistence_failed/snapshot_write_failed without false saved",
+      "baseline_actual": "not_run"
+    }
+  ]
+}

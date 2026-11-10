@@ -1,0 +1,5 @@
+# C3 adapter revision 2 — 2026-10-29
+
+Status: authorized minimal semantic correction. Reviewer report `PORTFOLIO_C3_IMPLEMENTATION_REVIEW_WC_20261029.md` SHA-256 `DDDCBE3EF88DAA4BE24391980685105116AE788D861B171904CD952157B8159C`. Permitted owner: Worker A only. Permitted path: `research/portfolio_optimizer_adapter.py`; required before SHA-256 `9FD562E3E417384EA50826A9653CF6B8AB58F1CFAB3F242ED5F4236EEBFA2CB9`.
+
+The four revision-1 findings are statically closed. Resolve only the remaining reserved-status semantic: `_result` currently maps an invalid internal status to `invalid_result`, but this package implements no stored-result recovery. Map that defensive internal error to `backend_error` (or another non-reserved live error); retain `invalid_result` only if actual persisted/corrupt-result recovery is later implemented under a separately approved scope. Preserve no-weights-on-failure and existing contracts. No tests/imports/probes/runner; do not edit other paths. Stop at exact after SHA and report one-file diff. W4 must re-review this exact new hash; no tests may be prepared/run until that closes.

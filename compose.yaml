@@ -71,6 +71,7 @@ services:
     environment:
       KRONOS_SQLITE_PATH: /data/user/data/lumo_data.sqlite
       KRONOS_USER_DIR: /data/user
+      LUMO_INTRADAY_RUNTIME_ROOT: /data/user
       KRONOS_RESULTS_DIR: /data/user/results
       KRONOS_CONFIG_DIR: /data/user/config
       TUSHARE_ENABLED: "0"

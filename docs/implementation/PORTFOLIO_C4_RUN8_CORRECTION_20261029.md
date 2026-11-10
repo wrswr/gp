@@ -1,0 +1,7 @@
+# C4 run 8 diagnosis and correction
+
+Run r8 executed 32 cases: 29 passed, 3 failed, 0 skipped; guard clean with network/child/protected-write counters zero. Approval `SUP-C4-97820b5470eb44d98af8ef86c61310ee` was consumed; preserve `runs/r8` and the frozen manifest. The guard descriptor provenance acceptance remains bounded by the documented trusted Python execution and static namespace assumptions, and is not a hostile-native-thread sandbox.
+
+Slot 25: repository label identity failed to accept the canonical `price_adjustment_basis` field used by forecast and fixture. Added it as an equal-identity alias; conflicting aliases remain rejected and the original append assertions remain. Slot 29: the new atomic test target was mistakenly outside the repository root; moved it beneath the same isolated repository without changing assertions. Slot 32: CLI output used sys.stdout bound at import time, defeating runtime capture; resolve default stdout at call time. All 32 node names remain unchanged. A wrong-alias rejection assertion was added to slot 25. No success is claimed before the next authorized regression.
+
+Post-correction SHA256: repository `B1A34347EB7A015EBF29C16BE4F3E7D07600A5DEEB57F75AE13E0C39A9DECAA6`; CLI `B7FC37F6915370DCA47F0C64914E6590EF408DFDF60FD5CFA03B45A5543199D1`; test `B52E53E0D97624D08142338F16FE13E23F8E913D3856E440CED49EDD25526642`. No change to guard after r8. Effects remain not_confirmed and external gates pending.

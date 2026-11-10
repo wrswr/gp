@@ -1,0 +1,222 @@
+{
+  "schema_version": "intraday-i01-i08-fixture-v1",
+  "fixture_only": true,
+  "market_vendor_calls": false,
+  "timezone": "Asia/Shanghai",
+  "security": {
+    "code": "600000",
+    "period": "5m",
+    "source": "trusted-fixture",
+    "data_version": "fixture-v1"
+  },
+  "common_forecast": {
+    "anchor_at": "2026-10-23T10:35:00+08:00",
+    "anchor_price": 10.0,
+    "target_at": "2026-10-23T10:40:00+08:00",
+    "forecast_created_at": "2026-10-23T10:35:15+08:00",
+    "forecast_received_at": "2026-10-23T10:35:12+08:00",
+    "input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "feature_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "model_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "cases": [
+    {
+      "id": "I01_target_maturity_boundary",
+      "target_bar_at": "2026-10-23T10:40:00+08:00",
+      "actual_close": 10.02,
+      "review_at_before_maturity": "2026-10-23T10:39:59+08:00",
+      "review_at_mature": "2026-10-23T10:40:10+08:00",
+      "expected": {
+        "before": "pending",
+        "at_maturity": "score_exact_target_only",
+        "stage_state": "not_triggered",
+        "reason_code": "target_not_mature",
+        "before_no_label": true
+      }
+    },
+    {
+      "id": "I02_missing_target_no_roll_forward",
+      "target_bar_at": "2026-10-23T10:40:00+08:00",
+      "available_bars": [
+        "2026-10-23T10:45:00+08:00"
+      ],
+      "watermark": null,
+      "expected": {
+        "state": "source_incomplete",
+        "actual_at": null,
+        "successor_bar_used": false,
+        "stage_state": "data_insufficient",
+        "reason_code": "target_bar_missing"
+      }
+    },
+    {
+      "id": "I03_exact_bar_complete_matching_provenance",
+      "target_bar_at": "2026-10-23T10:40:00+08:00",
+      "actual_close": 10.02,
+      "source_available_at": "2026-10-23T10:40:12+08:00",
+      "received_at": "2026-10-23T10:40:12+08:00",
+      "complete_through_at": "2026-10-23T10:40:30+08:00",
+      "completeness_state": "complete_verified",
+      "symbol": "600000",
+      "period": "5m",
+      "data_version": "fixture-v1",
+      "negative_variants": [
+        {
+          "field": "source",
+          "value": "untrusted-fixture",
+          "expected_reason": "source_mismatch"
+        },
+        {
+          "field": "symbol",
+          "value": "000001",
+          "expected_reason": "symbol_mismatch"
+        },
+        {
+          "field": "period",
+          "value": "1m",
+          "expected_reason": "period_mismatch"
+        },
+        {
+          "field": "data_version",
+          "value": "fixture-v0",
+          "expected_reason": "data_version_mismatch"
+        },
+        {
+          "field": "target_bar_at",
+          "value": "2026-10-23T10:45:00+08:00",
+          "expected_reason": "target_timestamp_mismatch"
+        },
+        {
+          "field": "completeness_state",
+          "value": "incomplete",
+          "expected_reason": "source_incomplete"
+        }
+      ],
+      "expected": {
+        "eligible": true,
+        "target_bar_only": true
+      }
+    },
+    {
+      "id": "I04_late_receipt_first_reject_then_new_review",
+      "target_bar_at": "2026-10-23T10:40:00+08:00",
+      "first_review_at": "2026-10-23T10:46:00+08:00",
+      "evidence_received_at": "2026-10-23T10:46:30+08:00",
+      "second_review_at": "2026-10-23T10:47:00+08:00",
+      "expected": {
+        "first_eligible": false,
+        "second_eligible": true,
+        "first_review_hash_unchanged": true
+      }
+    },
+    {
+      "id": "I05_revised_bar_keeps_prior_review",
+      "target_bar_at": "2026-10-23T10:40:00+08:00",
+      "revision_1": {
+        "revision": "r1",
+        "content_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "close": 10.02
+      },
+      "revision_2": {
+        "revision": "r2",
+        "content_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "close": 10.03
+      },
+      "expected": {
+        "new_review_created": true,
+        "revision_1_review_immutable": true,
+        "revision_2_used_only_after_received_at": true
+      }
+    },
+    {
+      "id": "I06_cutoff_equal_vs_after",
+      "review_cutoff_at": "2026-10-23T10:46:00+08:00",
+      "equal_evidence_received_at": "2026-10-23T10:46:00+08:00",
+      "late_evidence_received_at": "2026-10-23T10:46:01+08:00",
+      "expected": {
+        "equal_cutoff_eligible": true,
+        "after_cutoff_eligible": false,
+        "reason_machine_readable": true,
+        "policy": "received_at <= review_cutoff_at is eligible; received_at > cutoff is excluded"
+      }
+    },
+    {
+      "id": "I07_lunch_and_close_clock",
+      "lunch_anchor_at": "2026-10-23T11:25:00+08:00",
+      "lunch_horizon_minutes": 15,
+      "expected_lunch_target_at": "2026-10-23T13:10:00+08:00",
+      "close_anchor_at": "2026-10-23T15:00:00+08:00",
+      "close_horizon_minutes": 5,
+      "expected_close_target": null,
+      "after_close_new_snapshot_allowed": false,
+      "stale_anchor": {
+        "expected_reason_code": "forecast_anchor_stale",
+        "anchor_at": "2026-10-23T14:55:00+08:00",
+        "now": "2026-10-23T15:00:00+08:00",
+        "expected_stage_state": "data_stale"
+      },
+      "model_unavailable": {
+        "artifact_missing": true,
+        "anchor_at": "2026-10-23T14:55:00+08:00",
+        "expected_reason_code": "model_artifact_unavailable",
+        "expected_stage_state": "prediction_unavailable"
+      },
+      "expected_stage_state": "session_refused",
+      "expected_reason_code": "target_outside_session"
+    },
+    {
+      "id": "I08_persistence_success_and_failure_observable",
+      "valid_forecast": true,
+      "persistence_fault": "fixture raises sqlite3.OperationalError before commit",
+      "expected": {
+        "success_has_durable_snapshot_id": true,
+        "failure_never_reports_saved": true,
+        "failure_observable": true,
+        "existing_input_hash_unchanged": true,
+        "stage_state_success": "saved",
+        "reason_code_success": "snapshot_persisted",
+        "stage_state_failure": "persistence_failed",
+        "reason_code_failure": "snapshot_write_failed"
+      }
+    }
+  ],
+  "mock_policy": {
+    "TRUSTED_BAR_TIMESTAMP_BASIS": {
+      "trusted-fixture": "end"
+    },
+    "TRUSTED_COMPLETENESS_SOURCES": [
+      "trusted-fixture"
+    ],
+    "provider_timestamp_semantics": "mocked_only_unverified"
+  },
+  "stage_state_contract": [
+    {
+      "reason_code": "target_not_mature",
+      "state": "not_triggered"
+    },
+    {
+      "reason_code": "target_outside_session",
+      "state": "session_refused"
+    },
+    {
+      "reason_code": "target_bar_missing",
+      "state": "data_insufficient"
+    },
+    {
+      "reason_code": "forecast_anchor_stale",
+      "state": "data_stale"
+    },
+    {
+      "reason_code": "model_artifact_unavailable",
+      "state": "prediction_unavailable"
+    },
+    {
+      "reason_code": "snapshot_write_failed",
+      "state": "persistence_failed"
+    },
+    {
+      "reason_code": "snapshot_persisted",
+      "state": "saved"
+    }
+  ]
+}

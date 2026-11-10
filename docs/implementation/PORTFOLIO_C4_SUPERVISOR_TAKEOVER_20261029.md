@@ -1,0 +1,7 @@
+# C4 supervisor takeover
+
+The user directed the supervisor to take over C4 test preparation, isolated execution and closeout from the lead. The previous lead stopped writing and confirmed hashes. Existing source ownership remains as recorded in the revision cards; this handover permits the supervisor to maintain the C4 lab tests, plan, freeze, approval and runner execution. The scheduled monitor remains paused.
+
+The four prior runs and approvals remain preserved and consumed. Current C4 is unaccepted. Run 4 executed 32 cases: 17 passed, 15 failed; its protected-write attempts from pytest's optional symlink were blocked. The timezone/fixture repair, CLI evidence repair, compact ID and compact temporary name are separately documented revisions. The current fixed denominator remains 32, with no skipped, xfailed or parametrized slots. The supervisor added compact-ID event/label and temporary collision/failed-link assertions in existing slots; old-ID synthetic reading is covered without claiming support for creating old-format IDs in arbitrary long roots. A fresh hash-bound single-use approval is required after review.
+
+All runs remain synthetic, guard-enforced and confined to the existing isolated lab; no network, provider, production writes, services or deployments. This validates the C4 synthetic contracts only. Real effect is not_confirmed, external gates remain pending, and broad `data_store` package initialization is outside the isolated child-module coverage.

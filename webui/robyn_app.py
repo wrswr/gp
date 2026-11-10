@@ -28,7 +28,7 @@ if __package__ in (None, ""):
 # 仍绑定真实用户目录),曾把测试占位 Token 写进真实 tushare_config.json。
 import webui.core as webui_core
 from webui.parent_watchdog import start_parent_watchdog
-from webui.services.model_runtime import load_model_payload, loaded_model_info, run_prediction_payload
+from webui.services.model_runtime import load_c6_pinned_model_payload, load_model_payload, loaded_model_info, run_prediction_payload
 from webui.services import futures_service, quant_radar_service, star_orbit_service
 from webui.services import license_service
 from webui.services import stock_screener_service
@@ -568,7 +568,7 @@ def c6_load_model(request: Request) -> Response:
             body = _request_json(request)
             if body.get("model_key") != "kronos-mini" or body.get("device", "cpu") != "cpu":
                 return _json_response({"success": False, "error": "c6_model_profile_unsupported"}, status_code=422)
-            payload, status_code = load_model_payload(
+            payload, status_code = load_c6_pinned_model_payload(
                 {"model_key": "kronos-mini", "device": "cpu"},
                 webui_core._model_runtime_context(),
             )
@@ -786,7 +786,9 @@ def get_model_status(request: Request) -> Response:
 
 @_native_get("/api/settings")
 def get_settings(request: Request) -> Response:
-    return _json_response(webui_core.CONFIGURATION_SERVICE.settings_payload())
+    response = _json_response(webui_core.CONFIGURATION_SERVICE.settings_payload())
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @_native_post("/api/settings/llm")
@@ -797,6 +799,54 @@ def save_llm_settings(request: Request) -> Response:
 @_native_post("/api/settings/tushare")
 def save_tushare_settings(request: Request) -> Response:
     return _json_response(webui_core.CONFIGURATION_SERVICE.save_tushare_settings(_request_json(request)))
+
+
+@_native_post("/api/settings/data-sources")
+def save_data_source_preferences(request: Request) -> Response:
+    try:
+        response = _json_response(
+            webui_core.CONFIGURATION_SERVICE.save_data_source_preferences(_request_json(request))
+        )
+    except ValueError as exc:
+        response = _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except OSError:
+        response = _json_response(
+            {"success": False, "error": "数据源优先级配置保存失败，请检查配置目录。"},
+            status_code=503,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@_native_get("/api/settings/source-access")
+def get_source_access_settings(request: Request) -> Response:
+    response = _json_response(webui_core.CONFIGURATION_SERVICE.source_access_payload())
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@_native_post("/api/settings/source-access")
+def save_source_access_settings(request: Request) -> Response:
+    try:
+        response = _json_response(
+            webui_core.CONFIGURATION_SERVICE.save_source_access_settings(_request_json(request))
+        )
+    except ValueError as exc:
+        response = _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except OSError:
+        response = _json_response(
+            {"success": False, "error": "数据源访问配置保存失败，请检查配置目录。"},
+            status_code=503,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@_native_get("/api/implementation-status")
+def get_implementation_status(request: Request) -> Response:
+    from webui.services.implementation_status import implementation_status
+
+    return _json_response(implementation_status())
 
 
 def _jvquant_settings_response(request: Request, *, save: bool = False) -> Response:
@@ -879,6 +929,59 @@ def get_stock_kline(request: Request, stock_code=None) -> Response:
     return _json_response({"success": True, "data": payload})
 
 
+@_native_post("/api/data/ensure")
+def ensure_data_range(request: Request) -> Response:
+    """Queue an explicit W0-gated daily OHLCV coverage/ensure request."""
+    from webui.services.data_ensure_jobs import DataEnsureRequestError, submit_data_ensure
+
+    try:
+        result, status_code = submit_data_ensure(webui_core.JOB_SERVICE, _request_json(request))
+    except DataEnsureRequestError as exc:
+        return _json_response(
+            {"success": False, "error": exc.message, "reason_code": exc.code},
+            status_code=exc.status_code,
+        )
+    job = result["job"]
+    return _json_response(
+        {
+            "success": True,
+            "job_id": job["id"],
+            "status": job["status"],
+            "reused": result["reused"],
+            "status_url": f"/api/data/jobs/{job['id']}",
+        },
+        status_code=status_code,
+    )
+
+
+@_native_get("/api/data/jobs/:job_id")
+def get_data_ensure_job(request: Request, job_id=None) -> Response:
+    job = webui_core._get_job_snapshot(_path_param(request, "job_id", job_id))
+    if not job or job.get("type") != "data_ensure":
+        return _json_response(
+            {"success": False, "error": "数据补齐任务不存在", "reason_code": "job_not_found"},
+            status_code=404,
+        )
+    result = job.get("result") or {}
+    return _json_response(
+        {
+            "success": True,
+            "job_id": job["id"],
+            "status": job["status"],
+            "created_at": job.get("created_at"),
+            "updated_at": job.get("updated_at"),
+            "progress": job.get("progress"),
+            "request": {
+                key: (job.get("params") or {}).get(key)
+                for key in ("dataset", "instrument", "start", "end", "frequency", "purpose")
+            },
+            "result": result,
+            "error": job.get("error"),
+            "real_order_sent": False,
+        }
+    )
+
+
 @_native_post("/api/daily-forecast")
 def daily_forecast_create(request: Request) -> Response:
     from webui.services.review_orchestration_service import ReviewRequestError
@@ -894,6 +997,31 @@ def daily_forecast_create(request: Request) -> Response:
     return _json_response({"success": result.get("success") is True, "data": result},
                           status_code=200 if result.get("success") is True else 409)
 
+
+@_native_get("/api/daily-forecast/evaluation")
+def evaluate_daily_forecast_archive(request: Request) -> Response:
+    """Return a read-only, explicitly unaccepted evaluation for this account."""
+    try:
+        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+            from webui.services.paths import user_root
+            from data_store.daily_forecast_repo import DailyForecastRepository
+            from webui.services.daily_forecast_evaluation_service import evaluate_account_archive
+
+            result = evaluate_account_archive(
+                DailyForecastRepository(user_root() / "data"), limit=1000
+            )
+    except C6AuthenticationError as exc:
+        response = _c6_auth_error(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except (OSError, ValueError) as exc:
+        response = _json_response({"success": False, "status": "not_confirmed",
+                                   "error": str(exc)}, status_code=409)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    response = _json_response({"success": True, **result})
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 @_native_get("/api/daily-forecast/:forecast_id")
 def daily_forecast_get(request: Request, forecast_id=None) -> Response:
@@ -995,31 +1123,6 @@ def run_daily_forecast(request: Request) -> Response:
         503 if "trusted_daily_evidence_resolver_not_configured" in result.get("reasons", []) else 409)
     return _json_response(result, status_code=status_code)
 
-
-@_native_get("/api/daily-forecast/evaluation")
-def evaluate_daily_forecast_archive(request: Request) -> Response:
-    """Return a read-only, explicitly unaccepted evaluation for this account."""
-    try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
-            from webui.services.paths import user_root
-            from data_store.daily_forecast_repo import DailyForecastRepository
-            from webui.services.daily_forecast_evaluation_service import evaluate_account_archive
-
-            result = evaluate_account_archive(
-                DailyForecastRepository(user_root() / "data"), limit=1000
-            )
-    except C6AuthenticationError as exc:
-        response = _c6_auth_error(exc)
-        response.headers["Cache-Control"] = "no-store"
-        return response
-    except (OSError, ValueError) as exc:
-        response = _json_response({"success": False, "status": "not_confirmed",
-                                   "error": str(exc)}, status_code=409)
-        response.headers["Cache-Control"] = "no-store"
-        return response
-    response = _json_response({"success": True, **result})
-    response.headers["Cache-Control"] = "no-store"
-    return response
 
 
 @_native_get("/api/intraday-review/:stock_code")
@@ -1400,6 +1503,857 @@ def get_job(request: Request, job_id=None) -> Response:
     if not job:
         return _json_response({"error": "Job not found"}, status_code=404)
     return _json_response({"job": job})
+
+
+def _safe_portfolio_user_id(value: Any) -> bool:
+    """Accept only one conservative, non-device Windows path component."""
+    if (not isinstance(value, str) or not value or value in {".", ".."}
+            or value != value.strip() or value.endswith((".", " "))
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", value)):
+        return False
+    device_stem = value.split(".", 1)[0].upper()
+    return device_stem not in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+                               *(f"COM{n}" for n in range(1, 10)),
+                               *(f"LPT{n}" for n in range(1, 10))}
+
+
+def _portfolio_authenticated_user_id(request: Request) -> tuple[str | None, Response | None]:
+    """Resolve C5 identity only from every Authorization header value."""
+    def unavailable() -> tuple[None, Response]:
+        return None, _json_response({
+            "success": False, "status": "blocked",
+            "reason_codes": ["portfolio_auth_unavailable"],
+        }, status_code=503)
+
+    try:
+        from webui.services.portfolio_auth import PortfolioAuthError, resolve_portfolio_user_id
+    except Exception:
+        return unavailable()
+
+    try:
+        headers = getattr(request, "headers", None)
+        multi_items = getattr(headers, "multi_items", None)
+        if not callable(multi_items):
+            return None, _json_response({
+                "success": False, "status": "blocked",
+                "reason_codes": ["authorization_header_api_unavailable"],
+            }, status_code=503)
+        items = multi_items()
+        authorization_values: list[str] = []
+        for item in items:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                return None, _json_response({
+                    "success": False, "status": "blocked",
+                    "reason_codes": ["authorization_header_api_unavailable"],
+                }, status_code=503)
+            name, value = item
+            if not isinstance(name, str):
+                return None, _json_response({
+                    "success": False, "status": "blocked",
+                    "reason_codes": ["authorization_header_api_unavailable"],
+                }, status_code=503)
+            if name.casefold() == "authorization":
+                authorization_values.append(value)
+        user_id = resolve_portfolio_user_id(authorization_values)
+        if not _safe_portfolio_user_id(user_id):
+            return None, _json_response({
+                "success": False, "status": "blocked",
+                "reason_codes": ["auth_identity_invalid"],
+            }, status_code=503)
+        return user_id, None
+    except PortfolioAuthError as exc:
+        status_code = exc.status_code if exc.status_code in {401, 403, 503} else 503
+        reason_code = (exc.reason_code if status_code in {401, 403}
+                       else "portfolio_auth_unavailable"
+                       if exc.reason_code not in {
+                           "auth_root_not_configured", "auth_root_invalid", "auth_store_unavailable",
+                           "auth_session_record_invalid", "auth_identity_invalid",
+                       } else exc.reason_code)
+        return None, _json_response({
+            "success": False, "status": "blocked", "reason_codes": [reason_code],
+        }, status_code=status_code)
+    except Exception:
+        # Header/API/storage details are deliberately not reflected to clients.
+        return unavailable()
+
+
+def _portfolio_authenticated(handler):
+    """Keep the validated identity scope active for the complete route call."""
+    from functools import wraps
+    import inspect
+    from webui.services.user_context import user_scope
+
+    if inspect.iscoroutinefunction(handler):
+        @wraps(handler)
+        async def async_authenticated(request: Request, *args, **kwargs):
+            user_id, error_response = _portfolio_authenticated_user_id(request)
+            if error_response is not None:
+                return error_response
+            with user_scope(user_id):
+                return await handler(request, *args, **kwargs)
+
+        return async_authenticated
+
+    @wraps(handler)
+    def sync_authenticated(request: Request, *args, **kwargs):
+        user_id, error_response = _portfolio_authenticated_user_id(request)
+        if error_response is not None:
+            return error_response
+        with user_scope(user_id):
+            return handler(request, *args, **kwargs)
+
+    return sync_authenticated
+
+
+def _portfolio_user_context():
+    """Return only a trusted, validated request identity and tenant root."""
+    from webui.services.user_context import current_user_id
+
+    user_id = current_user_id()
+    if not _safe_portfolio_user_id(user_id):
+        return None, None
+    return user_id, _portfolio_readonly_tenant_root(user_id)
+
+
+def _portfolio_secure_open_directory(path: Path, expected_identity=None):
+    """Open a service-owned directory without following unsafe path components."""
+    import stat
+
+    if (expected_identity is not None
+            and (not isinstance(expected_identity, tuple) or len(expected_identity) != 2
+                 or any(type(value) is not int or value < 0 for value in expected_identity))):
+        return None
+    if (not isinstance(path, Path) or not path.is_absolute()
+            or any(part in {"", ".", ".."} for part in path.parts[1:])
+            or os.name != "posix" or not hasattr(os, "O_DIRECTORY")
+            or not hasattr(os, "O_NOFOLLOW")
+            or os.open not in getattr(os, "supports_dir_fd", set())
+            or not hasattr(os, "geteuid") or os.geteuid() == 0):
+        return None
+    directory_access = getattr(os, "O_PATH", os.O_RDONLY)
+    flags = directory_access | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = None
+    keep_descriptor = False
+    try:
+        descriptor = os.open(path.anchor, flags)
+        for component in path.parts[1:]:
+            child = None
+            try:
+                child = os.open(component, flags, dir_fd=descriptor)
+                info = os.fstat(child)
+                if not stat.S_ISDIR(info.st_mode):
+                    return None
+                # A different local UID must not be able to rename any traversed
+                # component after this check. Root-owned sticky directories are
+                # safe for private per-user descendants; same-UID processes remain
+                # inside the service account trust boundary.
+                sticky_root_temp = info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+                if (info.st_uid not in {0, os.geteuid()}
+                        or (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                            and not sticky_root_temp)):
+                    return None
+                parent = descriptor
+                descriptor = child
+                child = None
+                os.close(parent)
+            finally:
+                if child is not None:
+                    os.close(child)
+        info = os.fstat(descriptor)
+        if (not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            return None
+        identity = (info.st_dev, info.st_ino)
+        if expected_identity is not None and identity != expected_identity:
+            return None
+        keep_descriptor = True
+        return descriptor, identity
+    except (OSError, TypeError, ValueError):
+        return None
+    finally:
+        if descriptor is not None and not keep_descriptor:
+            os.close(descriptor)
+
+
+def _portfolio_readonly_tenant_root_ref(user_id: str, expected_identity=None):
+    """Return an existing tenant path and its identity from a no-follow open."""
+    if not _safe_portfolio_user_id(user_id):
+        return None
+    base = Path(os.environ.get("KRONOS_USER_DIR") or webui_core.USER_ROOT).expanduser()
+    if not base.is_absolute() or any(part == ".." for part in base.parts):
+        return None
+    candidate = base if user_id == "legacy" else base / "accounts" / user_id
+    try:
+        root = Path(os.path.abspath(str(candidate)))
+        opened = _portfolio_secure_open_directory(root, expected_identity)
+        if opened is None:
+            return None
+        descriptor, identity = opened
+        os.close(descriptor)
+        return root, identity
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _portfolio_readonly_tenant_root(user_id: str) -> Path | None:
+    """Resolve an existing account root without creating directories or stores."""
+    root_ref = _portfolio_readonly_tenant_root_ref(user_id)
+    return root_ref[0] if root_ref is not None else None
+
+
+def _portfolio_history_rows_readonly(root: Path, expected_root_identity: tuple[int, int]) -> list[dict[str, Any]]:
+    """Read the tenant's bounded prediction-history JSON without creating it."""
+    import stat
+    from webui.services.portfolio_local_readers import MAX_HISTORY_BYTES
+
+    opened_root = _portfolio_secure_open_directory(root, expected_root_identity)
+    if opened_root is None:
+        raise ValueError("prediction_history_tenant_root_identity_mismatch")
+    max_bytes = MAX_HISTORY_BYTES
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    file_flags = (os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+                  | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+    root_fd, opened_identity = opened_root
+    if opened_identity != expected_root_identity:
+        os.close(root_fd)
+        raise ValueError("prediction_history_tenant_root_identity_mismatch")
+    data_fd = None
+    descriptor = None
+    try:
+        try:
+            data_fd = os.open("data", dir_flags, dir_fd=root_fd)
+        except FileNotFoundError:
+            return []
+        try:
+            descriptor = os.open("prediction_history.json", file_flags, dir_fd=data_fd)
+        except FileNotFoundError:
+            return []
+        opened = os.fstat(descriptor)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_size < 0 or opened.st_size > max_bytes:
+            raise ValueError("prediction_history_path_or_size_invalid")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        payload = b"".join(chunks)
+        after = os.fstat(descriptor)
+        before_identity = (opened.st_dev, opened.st_ino, opened.st_size,
+                           getattr(opened, "st_mtime_ns", None), getattr(opened, "st_ctime_ns", None))
+        after_identity = (after.st_dev, after.st_ino, after.st_size,
+                          getattr(after, "st_mtime_ns", None), getattr(after, "st_ctime_ns", None))
+        if (len(payload) > max_bytes or not stat.S_ISREG(after.st_mode)
+                or before_identity != after_identity):
+            raise ValueError("prediction_history_changed_or_unsafe_during_read")
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if data_fd is not None:
+            os.close(data_fd)
+        os.close(root_fd)
+
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("prediction_history_duplicate_json_key")
+            result[key] = value
+        return result
+
+    def reject_non_finite_constant(value: str) -> None:
+        raise ValueError(f"prediction_history_non_finite_json_number:{value}")
+
+    rows = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=reject_duplicate_keys,
+                       parse_constant=reject_non_finite_constant)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("prediction_history_root_or_row_invalid")
+    return rows
+
+
+def _portfolio_query_candidate_binding(*, user_id: str, root: Path,
+                                        tenant_root_identity: tuple[int, int],
+                                        history_id: str, as_of: str) -> dict[str, Any]:
+    """Recompute an explicit query-save candidate snapshot from one tenant record."""
+    from analysis.portfolio.contracts import build_candidate_snapshot
+    from webui.services.portfolio_local_readers import PortfolioLocalCandidateReader
+
+    reader = PortfolioLocalCandidateReader(
+        trusted_tenant_root=root,
+        trusted_tenant_id=user_id,
+        expected_tenant_root_identity=tenant_root_identity,
+        history_record_id=history_id,
+        as_of=as_of,
+        trusted_receipt_key=os.environ.get("C5_HISTORY_RECEIPT_KEY"),
+    )
+    evidence = reader.read_candidate_evidence()
+    raw_evidence = evidence.get("raw_evidence")
+    history_content_sha256 = None
+    if isinstance(raw_evidence, dict):
+        import hashlib
+        canonical_evidence = json.dumps(
+            raw_evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        history_content_sha256 = hashlib.sha256(canonical_evidence).hexdigest()
+    requested = evidence.get("requested_codes")
+    requested = requested if isinstance(requested, list) else []
+    evidence_rows = evidence.get("candidates")
+    evidence_rows = evidence_rows if isinstance(evidence_rows, list) else []
+    records: list[dict[str, Any]] = []
+    fully_ready = (evidence.get("complete") is True and evidence.get("c1_ready") is True
+                   and evidence.get("c1_adapter_usable") is True)
+    for row in evidence_rows:
+        if not isinstance(row, dict):
+            records.append({"code": None, "status": "failed", "coverage": {
+                "reason_codes": ["candidate_evidence_row_invalid"]}})
+            continue
+        code = row.get("code")
+        if code is None:
+            code = row.get("requested_code")
+        records.append({
+            "code": code,
+            "status": "ready" if fully_ready and row.get("disposition") == "evidence_present" else "failed",
+            "score": row.get("score"),
+            "assessment_ref": row.get("assessment_ref"),
+            "received_at": row.get("received_at"),
+            "coverage": {
+                "history_record_id": history_id,
+                "history_content_sha256": history_content_sha256,
+                "disposition": row.get("disposition"),
+                "reason_codes": row.get("reason_codes", []),
+                "assessment_sha256": row.get("assessment_sha256"),
+                "first_available_at": row.get("first_available_at"),
+                "first_available_semantics": row.get("first_available_semantics"),
+                "source_refs": row.get("source_refs"),
+                "trust_status": evidence.get("trust", {}).get("local_writer_receipt"),
+            },
+        })
+    requested_unique = evidence.get("requested_unique_codes")
+    requested_unique = requested_unique if isinstance(requested_unique, list) else []
+    source_count = evidence.get("record_row_count")
+    source_total = max(source_count, len(requested_unique)) if (
+        isinstance(source_count, int) and not isinstance(source_count, bool) and source_count >= 0
+    ) else len(requested_unique)
+    snapshot = build_candidate_snapshot(
+        source_id=f"query-save:{history_id}",
+        source_kind="batch",
+        as_of=as_of,
+        requested_codes=requested,
+        records=records,
+        source_total=source_total,
+        complete=fully_ready and source_count == len(records),
+    )
+    return {"evidence": evidence, "candidate_snapshot": snapshot,
+            "candidate_records": records, "candidate_complete": fully_ready and source_count == len(records),
+            "source_total": source_total}
+
+
+def _portfolio_query_as_of(request: Request) -> str | None:
+    pairs = _iter_query_pairs(getattr(request, "query_params", None))
+    times = [value for key, value in pairs if key == "as_of"]
+    return times[0] if len(times) == 1 else None
+
+
+def _portfolio_preview_rows(rows: Any, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Keep the full row denominator while omitting nested raw research payloads."""
+    if not isinstance(rows, list):
+        return []
+    sanitized: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            sanitized.append({"disposition": "malformed", "reason_codes": ["preview_row_invalid"]})
+            continue
+        sanitized.append({key: row[key] for key in fields if key in row})
+    return sanitized
+
+
+@_native_get("/api/portfolio/query-save-history")
+@_portfolio_authenticated
+def list_portfolio_query_save_history(request: Request) -> Response:
+    """List explicit tenant history IDs; never choose a default/latest source."""
+    from webui.services.portfolio_local_readers import HISTORY_ID_PATTERN, POOL_SCHEMA
+
+    from webui.services.user_context import current_user_id
+    user_id = current_user_id()
+    root_ref = _portfolio_readonly_tenant_root_ref(user_id)
+    if root_ref is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["tenant_history_root_unavailable"]}, status_code=503)
+    root, tenant_root_identity = root_ref
+    pairs = _iter_query_pairs(getattr(request, "query_params", None))
+    limits = [value for key, value in pairs if key == "limit"]
+    offsets = [value for key, value in pairs if key == "offset"]
+    if len(limits) > 1 or len(offsets) > 1 or any(key not in {"limit", "offset"}
+                                                   for key, _value in pairs):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["history_pagination_parameter_invalid_or_duplicate"]},
+                              status_code=400)
+    try:
+        limit = int(limits[0]) if limits else 50
+        offset = int(offsets[0]) if offsets else 0
+    except (TypeError, ValueError, OverflowError):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["history_pagination_parameter_invalid"]}, status_code=400)
+    if not 1 <= limit <= 100 or not 0 <= offset <= 100000:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["history_pagination_parameter_out_of_bounds"]}, status_code=400)
+    try:
+        rows = _portfolio_history_rows_readonly(root, tenant_root_identity)
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["tenant_history_read_unavailable"]}, status_code=503)
+    items = []
+    seen_ids: set[str] = set()
+    duplicate_ids: set[str] = set()
+    for row in rows:
+        history_id = row.get("id")
+        if isinstance(history_id, str) and HISTORY_ID_PATTERN.fullmatch(history_id):
+            if history_id in seen_ids:
+                duplicate_ids.add(history_id)
+            seen_ids.add(history_id)
+        pool = row.get("portfolio_candidate_pool")
+        pool = pool if isinstance(pool, dict) else {}
+        requested = pool.get("requested_codes")
+        evidence_rows = pool.get("records")
+        items.append({
+            "history_id": history_id if isinstance(history_id, str) else None,
+            "job_id": row.get("job_id") if isinstance(row.get("job_id"), str) else None,
+            "created_at": row.get("created_at") if isinstance(row.get("created_at"), str) else None,
+            "start_date": row.get("start_date") if isinstance(row.get("start_date"), str) else None,
+            "end_date": row.get("end_date") if isinstance(row.get("end_date"), str) else None,
+            "history_schema": pool.get("schema_version") if isinstance(pool.get("schema_version"), str) else None,
+            "candidate_pool_versioned": pool.get("schema_version") == POOL_SCHEMA,
+            "requested_count": len(requested) if isinstance(requested, list) else None,
+            "saved_record_count": len(evidence_rows) if isinstance(evidence_rows, list) else None,
+            "selection_status": "blocked_duplicate_history_id" if history_id in duplicate_ids else (
+                "explicit_selection_required" if isinstance(history_id, str)
+                and HISTORY_ID_PATTERN.fullmatch(history_id) else "history_id_invalid"),
+            "effect_status": "not_confirmed",
+        })
+    for item in items:
+        if item["history_id"] in duplicate_ids:
+            item["selection_status"] = "blocked_duplicate_history_id"
+    return _json_response({"success": True, "items": items[offset:offset + limit],
+                           "total_history_records": len(items), "offset": offset,
+                           "limit": limit, "has_more": offset + limit < len(items),
+                           "invalid_history_id_count": sum(item["selection_status"] == "history_id_invalid"
+                                                            for item in items),
+                           "duplicate_history_id_count": len(duplicate_ids),
+                           "effect_status": "not_confirmed"})
+
+
+@_native_get("/api/portfolio/query-save-history/:history_id/preview")
+@_portfolio_authenticated
+def preview_portfolio_query_save_history(request: Request, history_id=None) -> Response:
+    from webui.services.portfolio_local_readers import HISTORY_ID_PATTERN
+    from webui.services.user_context import current_user_id
+    user_id = current_user_id()
+    root_ref = _portfolio_readonly_tenant_root_ref(user_id)
+    if root_ref is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["tenant_history_root_unavailable"]}, status_code=503)
+    root, tenant_root_identity = root_ref
+    selected_id = _path_param(request, "history_id", history_id)
+    if not isinstance(selected_id, str) or not HISTORY_ID_PATTERN.fullmatch(selected_id):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["history_id_invalid"]}, status_code=400)
+    as_of = _portfolio_query_as_of(request)
+    pairs = _iter_query_pairs(getattr(request, "query_params", None))
+    if (len([value for key, value in pairs if key == "as_of"]) != 1
+            or any(key != "as_of" for key, _value in pairs) or as_of is None):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["preview_requires_one_explicit_as_of"]}, status_code=400)
+    try:
+        binding = _portfolio_query_candidate_binding(
+            user_id=user_id, root=root, tenant_root_identity=tenant_root_identity,
+            history_id=selected_id, as_of=as_of)
+    except (OSError, ValueError, TypeError, RuntimeError, OverflowError, RecursionError):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["query_save_preview_unavailable"]}, status_code=503)
+    evidence = binding["evidence"]
+    snapshot = binding["candidate_snapshot"]
+    return _json_response({
+        "success": True,
+        "history_id": selected_id,
+        "source_id": f"query-save:{selected_id}",
+        "source_kind": "batch",
+        "as_of": snapshot.get("as_of"),
+        "candidate_snapshot_id": snapshot.get("snapshot_id"),
+        "candidate_input_hash": snapshot.get("input_hash"),
+        "status": "blocked" if not evidence.get("c1_ready") else snapshot.get("status"),
+        "complete": evidence.get("complete") is True,
+        "c1_ready": evidence.get("c1_ready") is True,
+        "counts": snapshot.get("counts", {}),
+        "requested_codes": evidence.get("requested_codes", []),
+        "requested_dispositions": evidence.get("requested_dispositions", []),
+        "candidates": _portfolio_preview_rows(evidence.get("candidates"), (
+            "ordinal", "requested_code", "parser_normalized_code", "code", "disposition",
+            "reason_codes", "record_version", "assessment_ref", "assessment_sha256",
+            "assessment_hash_integrity", "assessment_status", "score", "decision_score",
+            "score_validation_status", "source_refs", "received_at", "first_available_at",
+            "first_available_semantics",
+        )),
+        "record_row_count": evidence.get("record_row_count"),
+        "record_row_dispositions": _portfolio_preview_rows(evidence.get("record_row_dispositions"), (
+            "ordinal", "code", "disposition", "reason_codes",
+        )),
+        "result_row_summary": evidence.get("result_row_summary", {}),
+        "diagnostics": evidence.get("diagnostics", []),
+        "trust": evidence.get("trust", {}),
+        "effect_status": "not_confirmed",
+    })
+
+
+def _portfolio_service_for(root, *, candidate_reader=None, account_reader=None, price_reader=None):
+    """Build C5 with explicit, fail-closed readers/adapters and tenant storage."""
+    from data_store.portfolio_snapshot_repo import PortfolioSnapshotRepository
+    from webui.services.portfolio_service import PortfolioService
+    from webui.services.portfolio_snapshot_service import PortfolioSnapshotService
+
+    repository = PortfolioSnapshotRepository(root / "data" / "portfolio_c5")
+    # The host has no approved C1 readers or C2/C4 adapters registered yet.
+    # Query-save history can supply a bound, research-only candidate snapshot;
+    # account/price evidence remains explicitly unavailable until separately
+    # reviewed adapters satisfy their protected contracts.
+    snapshots = PortfolioSnapshotService(
+        candidate_reader=candidate_reader,
+        account_reader=account_reader,
+        price_reader=price_reader,
+    )
+    return PortfolioService(snapshot_service=snapshots, repository=repository)
+
+
+def _run_portfolio_build(job_id: str, params: dict[str, Any]) -> None:
+    from webui.services.user_context import current_user_id, user_scope
+
+    # BackgroundJobService captures this trusted ContextVar when the job is
+    # created. Never select a tenant from mutable job params or fall back to
+    # the shared/legacy service.
+    trusted_user_id = current_user_id()
+    if not _safe_portfolio_user_id(trusted_user_id):
+        webui_core.logger.critical(
+            "C5 job %s cannot be finalized: trusted tenant context is missing or invalid", job_id)
+        return
+    param_user_id = params.get("_user_id")
+    jobs = None
+    try:
+        # Resolve the JobService from the trusted context first. A forged or
+        # missing parameter tenant can then be terminally recorded in that
+        # tenant's job store without requiring any filesystem root or touching
+        # a worker/service factory.
+        jobs = webui_core._account_proxy("JOB_SERVICE").for_user(trusted_user_id)
+        if not _safe_portfolio_user_id(param_user_id) or param_user_id != trusted_user_id:
+            jobs.update(job_id, status="failed", error="portfolio_job_tenant_identity_mismatch",
+                        finished_at=webui_core.datetime.datetime.now().isoformat())
+            return
+        raw_root_identity = params.get("_tenant_root_identity")
+        if (not isinstance(raw_root_identity, (list, tuple)) or len(raw_root_identity) != 2
+                or any(type(value) is not int or value < 0 for value in raw_root_identity)):
+            webui_core.logger.critical(
+                "C5 job %s cannot be finalized: tenant-root identity is missing or invalid "
+                "(tenant=%s)", job_id, trusted_user_id)
+            return
+        expected_root_identity = (raw_root_identity[0], raw_root_identity[1])
+        root_ref = _portfolio_readonly_tenant_root_ref(
+            trusted_user_id, expected_root_identity)
+        if root_ref is None:
+            webui_core.logger.critical(
+                "C5 job %s cannot be finalized: trusted tenant root is unavailable or unsafe "
+                "(tenant=%s)", job_id, trusted_user_id)
+            return
+        root, tenant_root_identity = root_ref
+        with user_scope(trusted_user_id):
+            source_id = params.get("source_id")
+            history_id = params.get("_query_save_history_id")
+            source_match = re.fullmatch(r"query-save:([0-9a-f]{32})", source_id or "")
+            candidate_reader = None
+            if source_match is not None and history_id == source_match.group(1):
+                def candidate_reader(request_source_id: str, request_source_kind: str):
+                    if request_source_id != source_id or request_source_kind != "batch":
+                        raise ValueError("query_save_candidate_request_binding_mismatch")
+                    bound = _portfolio_query_candidate_binding(
+                        user_id=trusted_user_id, root=root, history_id=history_id,
+                        tenant_root_identity=tenant_root_identity, as_of=params["as_of"])
+                    evidence = bound["evidence"]
+                    return {
+                        "requested_codes": evidence.get("requested_codes", []),
+                        "records": bound["candidate_records"],
+                        "source_total": bound["source_total"],
+                        "complete": bound["candidate_complete"],
+                    }
+            def execute_build(account_reader=None, price_reader=None):
+                service = _portfolio_service_for(
+                    root, candidate_reader=candidate_reader,
+                    account_reader=account_reader, price_reader=price_reader)
+                return service.build(
+                    source_id=params["source_id"], source_kind=params["source_kind"],
+                    as_of=params["as_of"],
+                    candidate_snapshot_id=params["candidate_snapshot_id"],
+                    candidate_input_hash=params["candidate_input_hash"],
+                    returns=params["returns"],
+                    risk_config=params["risk_config"], constraints=params["constraints"],
+                    search=params["search"], allocation_method=params["allocation_method"],
+                    forecast_inputs=params["forecast_inputs"], scenario_inputs=params["scenario_inputs"],
+                    max_age_seconds=params["max_age_seconds"], persist=True,
+                )
+
+            reader_diagnostics: dict[str, Any]
+            if candidate_reader is None:
+                result = execute_build()
+                reader_diagnostics = {
+                    "status": "blocked",
+                    "reason_codes": ["query_save_candidate_source_unavailable"],
+                    "effect_status": "not_confirmed",
+                }
+            else:
+                try:
+                    from webui.services.portfolio_local_account_price_readers import (
+                        PortfolioLocalAccountPriceReaders,
+                    )
+                    local_readers = PortfolioLocalAccountPriceReaders(
+                        authenticated_tenant_id=trusted_user_id,
+                        trusted_tenant_root=root,
+                        as_of=params["as_of"],
+                    )
+                except Exception as exc:
+                    result = execute_build()
+                    reader_diagnostics = {
+                        "status": "blocked",
+                        "reason_codes": ["local_account_price_reader_initialization_failed"],
+                        "diagnostic_class": type(exc).__name__,
+                        "effect_status": "not_confirmed",
+                    }
+                else:
+                    with local_readers.c1_readers() as reader_bindings:
+                        result = execute_build(
+                            reader_bindings["account_reader"], reader_bindings["price_reader"])
+                        reader_diagnostics = reader_bindings["diagnostics"]
+            stages = result.get("stages")
+            if isinstance(stages, dict):
+                stages["local_account_price_readers"] = reader_diagnostics
+            finished = webui_core.datetime.datetime.now().isoformat()
+            response = service.to_response(result)
+            response["counts"] = result.get("counts", {})
+            response["persistence_status"] = result.get("persistence_status", "confirmed"
+                                                        if result.get("snapshot_id") else "not_confirmed")
+            succeeded = result.get("status") == "ready" and bool(result.get("snapshot_id"))
+            jobs.update(job_id, status="finished" if succeeded else "failed",
+                        result=response,
+                        error=None if succeeded else json.dumps({
+                            "status": result.get("status", "blocked"),
+                            "reason_codes": result.get("reason_codes", ["portfolio_build_blocked"]),
+                            "stage_errors": result.get("stage_errors", []),
+                            "counts": result.get("counts", {}),
+                        }, ensure_ascii=False, sort_keys=True),
+                        finished_at=finished)
+    except Exception as exc:
+        try:
+            if jobs is None:
+                jobs = webui_core._account_proxy("JOB_SERVICE").for_user(trusted_user_id)
+            jobs.update(job_id, status="failed", error=f"portfolio_build_failed:{type(exc).__name__}",
+                        finished_at=webui_core.datetime.datetime.now().isoformat())
+        except Exception as persist_exc:
+            webui_core.logger.critical(
+                "C5 job %s failed and tenant-scoped terminal state could not be persisted "
+                "(tenant=%s, worker_error=%s, persistence_error=%s)",
+                job_id, trusted_user_id, type(exc).__name__, type(persist_exc).__name__)
+
+
+@_native_post("/api/portfolio/build")
+@_portfolio_authenticated
+def build_portfolio(request: Request) -> Response:
+    """Queue an isolated C5 research build; missing evidence remains blocked."""
+    user_id, _root = _portfolio_user_context()
+    if user_id is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["trusted_user_scope_required"]}, status_code=503)
+    payload = _request_json(request)
+    candidate_snapshot_id = payload.get("candidate_snapshot_id")
+    candidate_input_hash = payload.get("candidate_input_hash")
+    if candidate_snapshot_id is None or candidate_input_hash is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["candidate_binding_pair_incomplete"]}, status_code=422)
+
+    binding_errors: list[str] = []
+    snapshot_id_valid = (
+        isinstance(candidate_snapshot_id, str)
+        and re.fullmatch(r"candidate-v1:[0-9a-f]{64}", candidate_snapshot_id) is not None
+    )
+    input_hash_valid = (
+        isinstance(candidate_input_hash, str)
+        and re.fullmatch(r"[0-9a-f]{64}", candidate_input_hash) is not None
+    )
+    if not snapshot_id_valid:
+        binding_errors.append("candidate_snapshot_id_format_invalid")
+    if not input_hash_valid:
+        binding_errors.append("candidate_input_hash_format_invalid")
+    if (snapshot_id_valid and input_hash_valid
+            and candidate_snapshot_id != f"candidate-v1:{candidate_input_hash}"):
+        binding_errors.append("candidate_binding_id_hash_disagree")
+    if binding_errors:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": binding_errors}, status_code=422)
+
+    required = ("source_id", "source_kind", "as_of", "returns", "risk_config",
+                "constraints", "search", "allocation_method", "forecast_inputs", "scenario_inputs")
+    if any(key not in payload for key in required):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["portfolio_request_fields_missing"]}, status_code=422)
+    objects = ("returns", "risk_config", "constraints", "search", "forecast_inputs", "scenario_inputs")
+    if (not all(isinstance(payload.get(key), dict) for key in objects)
+            or not all(isinstance(payload.get(key), str) and payload[key].strip()
+                       for key in ("source_id", "source_kind", "as_of", "allocation_method"))):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["portfolio_request_fields_invalid"]}, status_code=422)
+
+    query_source_match = re.fullmatch(r"query-save:([0-9a-f]{32})", payload["source_id"])
+    if query_source_match is None or payload["source_kind"] != "batch":
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["explicit_query_save_history_source_required"]},
+                              status_code=422)
+    readonly_root_ref = _portfolio_readonly_tenant_root_ref(user_id)
+    if readonly_root_ref is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["tenant_history_root_unavailable"]}, status_code=503)
+    readonly_root, tenant_root_identity = readonly_root_ref
+    try:
+        bound = _portfolio_query_candidate_binding(
+            user_id=user_id, root=readonly_root, tenant_root_identity=tenant_root_identity,
+            history_id=query_source_match.group(1), as_of=payload["as_of"])
+    except (OSError, ValueError, TypeError, RuntimeError, OverflowError, RecursionError):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["query_save_candidate_binding_unavailable"]}, status_code=503)
+    actual_candidate = bound["candidate_snapshot"]
+    if (actual_candidate.get("snapshot_id") != candidate_snapshot_id
+            or actual_candidate.get("input_hash") != candidate_input_hash):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["candidate_binding_does_not_match_selected_history"]},
+                              status_code=409)
+    evidence = bound["evidence"]
+    if (evidence.get("complete") is not True or evidence.get("c1_ready") is not True
+            or evidence.get("c1_adapter_usable") is not True
+            or bound.get("candidate_complete") is not True):
+        return _json_response({
+            "success": False,
+            "status": "blocked",
+            "reason_codes": ["selected_query_save_is_not_a_c1_ready_candidate_source"],
+            "candidate_diagnostics": evidence.get("diagnostics", []),
+            "effect_status": "not_confirmed",
+        }, status_code=422)
+
+    import hashlib
+    attempt_id = payload.get("retry_attempt_id")
+    if attempt_id is not None and (not isinstance(attempt_id, str) or not attempt_id.strip()
+                                   or len(attempt_id) > 128):
+        return _json_response({"success": False, "reason_codes": ["retry_attempt_id_invalid"]}, status_code=422)
+    identity_request = {key: value for key, value in payload.items() if key != "retry_attempt_id"}
+    identity_request["candidate_snapshot_id"] = candidate_snapshot_id
+    identity_request["candidate_input_hash"] = candidate_input_hash
+    identity_request["_tenant_root_identity"] = list(tenant_root_identity)
+    identity = {"user_id": user_id, "request": identity_request}
+    request_hash = hashlib.sha256(json.dumps(
+        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        default=str).encode("utf-8")).hexdigest()
+    params = {**payload,
+              "candidate_snapshot_id": candidate_snapshot_id,
+              "candidate_input_hash": candidate_input_hash,
+              "max_age_seconds": payload.get("max_age_seconds", 86400),
+              "_user_id": user_id, "_request_hash": request_hash,
+              "_tenant_root_identity": list(tenant_root_identity),
+              "_query_save_history_id": (query_source_match.group(1)
+                                         if query_source_match is not None else None)}
+    idempotency_identity = request_hash + ":" + (attempt_id or "initial")
+    params["_idempotency_identity"] = idempotency_identity
+    jobs = webui_core._account_proxy("JOB_SERVICE").for_user(user_id)
+    job, created = jobs.start_idempotent(
+        "portfolio_c5_build", params, _run_portfolio_build,
+        key_name="_idempotency_identity", key_value=idempotency_identity,
+    )
+    if not created and job.get("status") in {"failed", "cancelled"}:
+        return _json_response({"success": False, "status": "failed",
+                               "job_id": job["id"],
+                               "reason_codes": ["retry_attempt_id_required" if attempt_id is None
+                                                else "new_retry_attempt_id_required"],
+                               "retry_field": "retry_attempt_id"}, status_code=409)
+    return _json_response({"success": True, "job_id": job["id"], "status": job["status"],
+                           "reused": not created, "attempt_id": attempt_id or "initial",
+                           "status_url": f"/api/portfolio/jobs/{job['id']}"},
+                          status_code=202)
+
+
+@_native_get("/api/portfolio/jobs/:job_id")
+@_portfolio_authenticated
+def get_portfolio_job(request: Request, job_id=None) -> Response:
+    """Read only portfolio jobs from the caller's trusted tenant store."""
+    user_id, root = _portfolio_user_context()
+    if user_id is None or root is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["trusted_user_scope_or_tenant_root_unavailable"]},
+                              status_code=503)
+    job = webui_core._account_proxy("JOB_SERVICE").for_user(user_id).get(
+        _path_param(request, "job_id", job_id))
+    if not job or job.get("type") != "portfolio_c5_build":
+        return _json_response({"success": False, "reason_codes": ["portfolio_job_not_found"]}, status_code=404)
+    result = job.get("result") if isinstance(job.get("result"), dict) else None
+    portfolio_id = result.get("portfolio_id") if result else None
+    return _json_response({"success": True, "job": {
+        "id": job.get("id"), "status": job.get("status"),
+        "progress": job.get("progress"), "progress_message": job.get("progress_message"),
+        "portfolio_id": portfolio_id, "result": result,
+        "error": job.get("error"), "created_at": job.get("created_at"),
+        "finished_at": job.get("finished_at"),
+    }})
+
+
+@_native_get("/api/portfolio/:portfolio_id")
+@_portfolio_authenticated
+def get_portfolio(request: Request, portfolio_id=None) -> Response:
+    user_id, root = _portfolio_user_context()
+    if user_id is None or root is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["trusted_user_scope_or_tenant_root_unavailable"]},
+                              status_code=503)
+    service = _portfolio_service_for(root)
+    result = service.get(_path_param(request, "portfolio_id", portfolio_id))
+    if result.get("status") == "unavailable":
+        return _json_response({"success": False, "portfolio": result}, status_code=404)
+    return _json_response({"success": True, "portfolio": service.to_response(result)})
+
+
+@_native_post("/api/portfolio/:portfolio_id/review")
+@_portfolio_authenticated
+def append_portfolio_review(request: Request, portfolio_id=None) -> Response:
+    user_id, root = _portfolio_user_context()
+    if user_id is None or root is None:
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["trusted_user_scope_or_tenant_root_unavailable"]},
+                              status_code=503)
+    headers = getattr(request, "headers", None)
+    key = headers.get("Idempotency-Key") if headers is not None and hasattr(headers, "get") else None
+    payload = _request_json(request)
+    review_payload = dict(payload)
+    for identity_field in ("user_id", "tenant_id", "_user_id", "actor_id",
+                           "created_by", "owner_id", "account_id"):
+        review_payload.pop(identity_field, None)
+    review_payload["actor_id"] = user_id
+    if not isinstance(key, str) or not key.strip():
+        import hashlib
+        key_material = json.dumps({"portfolio_id": _path_param(request, "portfolio_id", portfolio_id),
+                                   "review": review_payload}, sort_keys=True, separators=(",", ":"),
+                                  ensure_ascii=False, default=str).encode("utf-8")
+        key = hashlib.sha256(key_material).hexdigest()
+    service = _portfolio_service_for(root)
+    result = service.append_review(_path_param(request, "portfolio_id", portfolio_id),
+                                   review_payload, key.strip())
+    if result.get("status") != "appended":
+        return _json_response({"success": False, **result}, status_code=422)
+    return _json_response({"success": True, **result})
+
+
 
 
 @_native_get("/api/trading-clients")

@@ -1,0 +1,7 @@
+# Supervisor blocker record — 2026-10-28 17:01 Asia/Shanghai
+
+Lead thread 01a1407b-182e-7032-8618-c11173e3962f ended with usage-limit error, notLoaded/failed. Original error says try again at 7:39 PM. Independent usage-limit query was unavailable, so exact current quota/reset cannot be confirmed. No runner execution was rejected; no alternate execution attempted.
+
+Retry8 P7P8P9-20261028-162942-16452 remains last actual run: P8 Rev6B 30/30; fixed184=170 passed14 blocked0 failed0 not_run; pytest176 passed14 skipped. Rev7 source already stopped and two reviews passed. Current hashes read: service73EE1BA1863A9FFDE5A35E974DA2798EC6CD0286B2FC2106C1C139D167584A40; testsAB4049A2CFA272BC19354302E4054EEF3EAAF589C6980B304258BF30FF20C500; review99B244BA7C43F48F08370F62A4F01DF6ECA3FFF1B33AC6D0A8548D878AC48C2B. Rev7 final manifest/plan and retry9 remain unprepared/unrun. Existing manifest and approval bind retry8 only, cannot be reused.
+
+Unique lead writer/runner ownership retained. Resume only the precise remaining freeze and one approved regression when lead can work again; do not spawn replacement runner or change tools to bypass limits. Monitor updated to actual state, preserving quiet policy. No production write or live service/provider activity.

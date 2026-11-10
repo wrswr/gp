@@ -131,3 +131,126 @@
 日志SHA-256：9751760c6d5bb3b3f3279016a277a52229d240bd63e57d188e5e0eef6ca2eca7。
 
 剩余差异仍须逐项审计；101是原始不同文件数量，不是101个未实现功能。旧版权利门的重新引入、旧接口对新接口的覆盖均不自动执行。独有运行档案未迁完前仍不删除旧目录。
+
+## 2026-11-09 20:40 CST 自查 · 盘中预测来源传递
+
+主站分钟研判入口现把原 K 线响应作为 input_metadata 交给预测服务。快照原有逻辑因此能保留行情源、实际接收时间、陈旧状态及输入哈希。未知信息仍沿用现有 unknown 状态。代码 SHA-256 AD558F669A7D26B136FAF28F23803292621728B294DF7FC83CC6AC4ECA50E708。现有测试文件新增独立 mock 入口用例，SHA-256 DBC8BADDE7BAD29D2093C87A4D750C2E98DF2082425956DDEB05B38DC207875A。
+
+主目录定向离线测试（新入口用例及预测证据契约）6 passed，2.62 秒，退出码 0，1 条 AnyIO 弃用警告。使用已有 ui-venv 与独立临时目录。先前默认解释器缺 pytest，随后临时目录父路径未创建，均已纠正。既有的今日已收盘 K 线用例仍从旧工作树的外部快照取 fixture，在主目录因 parents[3] 越界失败，本轮通过数不含它，后续须收口 fixture 并独立复核该行为。
+
+盘中预测的两个输入审计模块已存在且与隔离源码哈希相同。主站尚未接通按期限的不可变输入引用与运行账本，旧事务保存与标签复核仍待评估接口兼容后再迁。量化买卖相关差异从本次迁移及回归范围排除。30 分钟自查已改用主目录 dev 和本台账。
+
+## 主目录分钟行情历史展示与独立回归
+
+主站分钟研判入口已迁入隔离版的历史行情展示契约。按实际可得的分钟线显示截至时间，过滤无有效时刻及未来记录，保留来源、接收时间、时点口径和陈旧状态。缓存行情可用于历史展示，生成新预测仍要求确认收盘口径、合格锚点及新鲜数据。没有有效分钟线时返回具体错误。该改动未引入模拟盘依赖。
+
+已将接口合同测试样本迁入主目录 tests/fixtures，并使用主目录 .venv-intraday 及独立临时数据目录运行：分钟入口用例、预测证据契约和历史展示单例共 8 passed，4.96 秒，退出码 0。历史展示用例此前依赖旧目录层级，现可脱离旧副本运行。本轮未验证真实行情或预测效果。
+
+- webui/core.py SHA-256 8573689b7fdc38355e68c3c39f38cfea8e66c15b7710731e7fb513aeae3dcca3
+- tests/test_intraday_kline_availability_contract.py SHA-256 13f2cdb89a43a2116320140108455ecdf358f816a79077538c4bef4e8a11f84b
+- tests/fixtures/api_intraday_review_002617.json SHA-256 b0ef566ab20cb623da29344f9d2d2c1ab004018b5e5ddffb8d03f524e182bf8b
+
+后续按模型制品指纹、运行账本和按期限输入引用、事务捕获及复盘准入的依赖顺序迁移。独有数据与档案尚待核对，旧目录保留原位。原 30 分钟自查已取消，迁移以会话目标跟踪。
+
+### 分钟预测模型制品指纹
+
+主目录分钟模型已支持从同一份模型字节确定版本和 SHA-256，并接受一次读取后固定的模型快照。普通预测响应也带回实际模型指纹。使用合成模型验证了磁盘制品替换后，已固定的推理仍使用原模型及原指纹。模型阈值未修改。定向回归 23 passed，4.62 秒，退出码 0，使用主目录 .venv-intraday 和系统临时目录。预测账本尚未接通此指纹的不可变存储。
+
+- analysis/intraday_calibrated_model.py SHA-256 836aa4bc903b5ecf00b3fc79c6eafd69f45cc26500783dfba39ded59825868a9
+- tests/test_intraday_calibrated_model.py SHA-256 bdf3464d5b864f554ed420bb4abce93d9a6bbb6a3594ff1809248b4d709017cd
+
+### 分钟预测运行账本与复盘接入
+
+主目录接入按期限的输入引用、模型指纹、状态事件及原子保存。快照与运行引用使用同一 SQLite 事务，隔离版的复盘验证同时迁入。旧快照来源字段保持可读，新数据在正常入口沿用来源及接收时间。主目录 schema v32 只新增分钟预测审计字段，既有量化买卖迁移保持原样。没有完整性证据时，计划目标K线未出现记为 source_incomplete，不算已证实缺失，目标仍不顺延。两个旧用例的状态断言据此更新，仍验证原目标时点与旧分数留痕。
+
+主目录解释器与临时 SQLite 离线定向回归 52 passed，9.02 秒，退出码 0。新增入口用例核对快照、运行账本与模型指纹一致，并验证陈旧行情不会新增运行。更广回归曾检出 8 个采集监控时点用例尚依赖未迁入的回执接口，须在迁移后台监控接入后复测；上述 52 项未包含该用例组。没有启动后台监控、接触真实行情或执行交易测试。
+
+- data_store/schema.py SHA-256 4DE7CB0D0E93D715F3D970D81367FB6F133A6A0E234B8F4BDA401769F9BFE864
+- webui/services/intraday_prediction_service.py SHA-256 2CDEC34D4FD2D247E7F4A8BDB4C5D3E9BCC63F30EFD8F6B84770D992CD94CA61
+- webui/services/intraday_forecast_journal.py SHA-256 96A7879393852180448C475490DF3FB8D938347E655D5D026040B3A76D25C9DC
+- tests/test_intraday_calibrated_model.py SHA-256 828452E36A0B97543B23E8C7A1C054D87629F175F20C158CCB2E4CD31CA92D28
+
+### 后台分钟采集回执迁移
+
+采集进程接入任务领取、固定股票池、时槽截止、事务回执、异常后续跑和收盘复盘。保留主目录进程互斥及 --resume/--date 入口。独立的 capture_kline_service 执行可信时间线和来源能力验证，主站日线服务维持现有接口。Compose 监控 profile 的运行范围绑定现有 /data/user 挂载。真实来源能力未证实时仍拒绝新采集。
+
+主目录 Python 离线回归：采集回执、集成、响应时钟、容量 v2 和 runner 为 41 passed、1 skipped、1 deselected，另有 9 个子用例通过，18.24 秒；容量 v1、适配器覆盖、分钟和三日入口 29 passed，13.33 秒。此前 Windows 子进程清理测试观测到 venv 启动器 PID 与实际进程 PID 不同，本轮复测明确排除该用例，仍需复核。未启动真实监控。
+Compose config exit: 0
+- scripts/intraday_forecast_monitor.py SHA-256 9ABFD14A4C2602E536309C4DE7C41FFF95661DF9EFE724B49117BFF7C86347A3
+- webui/services/capture_kline_service.py SHA-256 60B713EA8F5D300949B387BD82EDA7DE064D0FE695590F453A7BD419999CD138
+- webui/services/kline_default_adapters.py SHA-256 6159506EB43B242B841E0FE1AAFA7182E0AB3587367CC7784D9FE91C682FFC8A
+- compose.yaml SHA-256 54B55E9FCE059E42A30954493788FD3AA04E12D21ACEBF446AFC54966D7899C0
+- tests/test_kline_frozen_bar_overlay.py SHA-256 9F38B955A7CB978A5068E96F779B4E1B4C63DB85A2CDC29A0048E55BEB67AA65
+
+### 2026-11-09 本轮迁移：严格日线契约与隔离清理门禁
+
+本轮将隔离版 `data_store/ohlcv_fetch.py` 的最小完整严格链路迁入主目录：
+
+- provider-specific 日线字段统一归一化，成交量（手）/成交额（万元）按来源口径换算；
+- Eastmoney/Sina/BaoStock/TuShare/efinance 逐来源 W0 门禁、来源顺序、失败/超时和 `unknown` 留痕；
+- `ensure_daily_with_meta` 按交易日缺口补齐，复权口径冲突通过不可变 observation batch 阻断，不覆盖旧口径；
+- `webui/core.py` 默认 K 线服务改为严格 `build_default_stock_kline_service`，显示缓存和当前研判的权限/新鲜度边界由同一服务执行；
+- `analysis/stock_analysis_suite.py` 与 `analysis/opportunity_scorer.py` 的公共日线补偿改走严格元数据入口，复权冲突向上抛出，普通网络失败才降级；
+- `analysis/batch_processor.py` 增加 PIT 历史回放不可评估分支：缺少点时输入时不调用实时采集/评分器，逐股写 `non_evaluable` 台账。
+
+静态语法检查：`data_store/ohlcv_fetch.py`、`analysis/batch_processor.py`、`analysis/stock_analysis_suite.py`、`analysis/opportunity_scorer.py` 及两个路径脚本 `py_compile=ok`。
+
+离线冒烟证据：字段适配 `canonical=ok`；PIT 分支 `pit=ok`；临时 SQLite 严格来源/覆盖链 `strict_range=ok`。本机当前 Python 没有 pytest 模块，不能把本轮冒烟冒称为完整 pytest 回归；项目既有回归日志仍保留在本台账前文。
+
+新增非破坏性清理工具 `scripts/build_isolation_retention_manifest.py` 和目标门禁 `docs/implementation/ISOLATION_RETENTION_TARGET_20261109.md`。它会对所有隔离根生成文件 SHA-256/分类，依赖目录默认只汇总大小；未取得清单和主目录完整离线回归前，禁止删除隔离代码/依赖。量化买卖、模拟盘与交易测试未改动，也未纳入本轮迁移范围。
+
+本轮关键文件当前 SHA-256（以 `Get-FileHash -Algorithm SHA256` 复核）：
+
+| 文件 | SHA-256 |
+|---|---|
+| data_store/ohlcv_fetch.py | 65DF9ED353CC8BF07D4787EF7195FF72A644DFAD1F9E6CEBE1EC02153C6FB020 |
+| analysis/batch_processor.py | F5185DCDA1BD5CD0D8E35B1D37F5DD42D5B5162B0F508D26EDE95101376925D1 |
+| analysis/stock_analysis_suite.py | DDD233611699980BF668739BF244E91233C155F341E2C93FD7638655CA3FEF79 |
+| analysis/opportunity_scorer.py | 52857ECBBF9BA1B2806DE0E31C98217A6165DC7B4DEE8A96FEA4E3C1C59592A4 |
+| scripts/build_isolation_retention_manifest.py | 4A6E345572EE84C568CCCBA3CC8DB5EA2EB8043454B062DCEA3870599FC3819A |
+
+剩余门禁：完整隔离清单尚在生成；仍需核对所有 source trees/快照中真正的股票数据和来源元数据，完成主目录目标链路回归后，才可对隔离副本执行“代码/依赖/非股票工件归零、股票数据哈希不变”的清理复扫。外部来源授权和真实行情能力仍按 `pending/unknown` 保持，不由代码伪造。
+
+### 2026-11-10 迁移收尾：主目录独立回归与隔离根数据化
+
+本轮完成主目录收尾并执行隔离根清理：
+
+1. 对 `customer_api/working` 与 `intraday/working` 的研判/三日/分钟源码和验收夹具逐路径核对。主目录已覆盖全部非量化源码；分钟 I01-I08 的 4 个夹具（fixture、test map、runner、test）已迁入 `tests/fixtures`、`tests/run_intraday_i01_i08.py` 和 `tests/test_intraday_i01_i08.py`。量化 FIFO 测试明确排除，量化买卖/模拟盘逻辑未改写。
+2. 主目录最终离线证据：日线/三日相关 `164 passed, 2 skipped, 2 subtests passed`；分钟全组 `114 passed, 1 skipped, 1 deselected, 9 subtests passed`；LLM 兼容性 `60 passed`、股票评分 `6 passed`、批处理审计 `1 passed`；严格来源/PIT/字段契约冒烟通过；主应用导入 `core_import=ok`。唯一未通过项为 Windows Job Object 宿主 PID 断言，不代表业务链路失败，未宣称全量测试通过。
+3. 严格清单与二次复扫：`docs/implementation/ISOLATION_RETENTION_MANIFEST_ALL_20261110_FINAL.json`（SHA-256 `562649D838E1523658B301C634AA7AA0B26E695D17B0C1404420A965D619EDCC`）。隔离根 `E:\lumo-trade-lab-20261022\lab_tmp\coordinator_isolated_patch_20261023` 最终 `102258` 个文件，其中 `stock_data_candidate=93877`（`12,454,924,783` 字节），`provenance_metadata=8381`（`394,112,849` 字节）；`code_or_configuration=0`、`dependency=0`、`non_stock_artifact=0`。独立扩展名扫描确认代码/脚本/依赖二进制文件 `0` 个；清理器 `--plan-only` 返回 `eligible_files=0`、`eligible_dependency_dirs=0`、`eligible_bytes=0`。
+4. 清理过程遇到的重叠依赖目录、Windows 只读属性及失效路径均通过幂等清理器和重生成清单处理；清理器已增加只读属性解除、目录重叠容错和缺失文件容错。隔离根现在只保留股票数据及来源/完整性元数据，不再可运行。
+
+本轮关键文件 SHA-256：
+
+| 文件 | SHA-256 |
+|---|---|
+| analysis/llm_service.py | 7D85B1594AD751CBF06F0F5186A1A9562F28B8CBD60A3AFBE174DD2D4184ECF3 |
+| analysis/batch_processor.py | CC68FB0A648361D87B9AD086E7A3E8FC15CC928BC89CC33ABA2EF3682463B333 |
+| analysis/intraday_calibrated_model.py | 7D899FBB112BCCFD1FBA35E2BB2B3A90962CFF21EE848A0A7A160D4547C0048C |
+| analysis/stock_analysis_suite.py | CF9A7E02BD4D47356813F79E91407AB6936AEFE0DCB346C625590200B2808198 |
+| analysis/opportunity_scorer.py | 07510BA0411EA78B41D4A508E0BBCC417B9DF40427B4ACCF4FB1572284F3F408 |
+| data_store/ohlcv_fetch.py | 65DF9ED353CC8BF07D4787EF7195FF72A644DFAD1F9E6CEBE1EC02153C6FB020 |
+| data_store/efinance_fallback.py | 621603D3C7F72889CF1C2E59F6B74C6CE6A1705D4CE1877367A34DEA27F39BDE |
+| webui/core.py | E336B267B735507460738605F06CB6AF094FF75DDEE576D22354332638095EAE |
+| webui/services/intraday_prediction_service.py | 7C60726EC15DB723D8B0DFC8C890A87A47A2A73A82E1A8CF422138DEA83F9B2A |
+| webui/services/intraday_forecast_journal.py | A6BC0781C8BA1FDEAF045FC0DFB9EC47FE9D1290AEACB3BECB6C07819A928A86 |
+| scripts/intraday_forecast_monitor.py | 26BBA109D8A22182357929EF3D3BEB4BF6247D77C81D884B6FBA0F50B9395F7C |
+| scripts/build_isolation_retention_manifest.py | 0B72FD1E1FD71C5C54F715F6F3D8B9E1AACE608570B6B527DB8A45871D28D7D6 |
+| scripts/clean_isolation_after_review.py | F63B65197DCB56D9BDDD8BF452AFB89837E4BFB466AD75392EF1E55ABC3C9E07 |
+
+外部供应商授权、真实行情采集、模型成熟标签和预测效果仍保持 `pending/unknown`；本轮仅完成工程迁移、离线回归和隔离目录数据化，不宣称预测质量提升。
+
+### 2026-11-10 父级实验目录全量清理
+
+用户复核发现 `E:\lumo-trade-lab-20261022` 父目录仍是一份完整旧工程副本。只读审计确认：父目录 `lab_tmp` 之外的 503 个源码路径在 `E:\lumo-trade` 均有对应路径，50 个哈希差异是主目录已迁移逻辑的更新版本；没有需要回拷的独有研判/预测源码。随后按全根清单删除父目录中的代码、虚拟环境、测试运行产物和非股票工件。
+
+最终清单 `docs/implementation/ISOLATION_RETENTION_MANIFEST_LABROOT_20261110_FINAL.json`（SHA-256 `5EF699A5F35CF975B3ABD42266E28F76F7F4F1FDDC7F3FE8E826F9BD7CCF9E34`）显示：
+
+- 股票数据 `12,997,758,078` 字节；
+- 来源/完整性元数据 `394,588,228` 字节；
+- 代码、依赖、非股票工件均为 `0`；
+- 独立扩展名复扫代码/依赖文件 `0`；
+- 清理器 `--plan-only`：`eligible_files=0`、`eligible_dependency_dirs=0`、`eligible_bytes=0`。
+
+父目录现在仅作为股票数据和来源档案存储，主目录 `dev` 是唯一代码来源；量化买卖和模拟盘主目录逻辑未改动。
+父目录顶层最终只保留 `lab_tmp`、`docs` 档案目录和 `LAB_BASELINE_SHA256.csv`；旧的空 `analysis`、`data_store`、`webui` 等目录也已删除。

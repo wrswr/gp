@@ -1,0 +1,109 @@
+{
+  "schema": "c6-f5-working-tree-evidence-v1",
+  "as_of": "2026-11-05",
+  "working_root": "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working",
+  "conclusion": {
+    "service_api_node_contracts": "passed_for_listed_current_tree_sets",
+    "browser_e2e": "synthetic_chromium_smoke_passed_9_scenarios; actual_authenticated_nonproduction_e2e_not_run",
+    "trusted_daily_evidence_resolver": "blocked_not_configured_on_current_windows_environment",
+    "real_user_session": "not_run_no_test_account",
+    "real_effect": "not_confirmed",
+    "c6_overall": "not_accepted",
+    "synthetic_chromium_smoke": "passed_all_apis_fixture_intercepted_zero_real_requests"
+  },
+  "current_sources": {
+    "webui/services/daily_forecast_application_service.py": "9a26872b2fc35967f536889eb576751ae5b0149a0013e847bfa3aab6e29da935",
+    "webui/services/daily_forecast_preview_service.py": "7963b29960c9a45d356607e989c01d8a83beca5c3a71108f313cca45400abfe6",
+    "webui/services/daily_forecast_evaluation_service.py": "e70722b9ba1abdc6d9d7d0f24dd19632809088f0d70d6ac02b8a393b7fec1cd8",
+    "webui/services/c6_daily_evidence_resolver.py": "86f4639849dce01ebf27ac1b0295531b4ac768ace84e3547d3d2f61b8e8e0f98",
+    "webui/services/c6_request_auth.py": "01091d9669449bbd5befcd77471b31e3195d73c8d6ff452b2e3baa44d15dc4dd",
+    "data_store/daily_forecast_repo.py": "ff65452c1c6551a77a10db189028667b7721702a40756c2784ecb164d2c3a9c1",
+    "data_store/daily_forecast_input_reader.py": "58235368679b4991a9f81784a0c4cc595c7bfcfe5fb5757d2c3f759a6c5ae4da",
+    "webui/robyn_app.py": "96a82755c238496a7d871474da4d4038652ec4fabe09ce224828756936f509e1",
+    "webui/templates/c6_research.html": "9dc0afbfd1d3c448799ea9792db84a1783f65dc84bfa401ab051f06ec274d682",
+    "webui/static/lumo_c6_daily_forecast.js": "85f7e3ae5632947a1e8f4fda76ea822300317a8b63bf3095877795747cbb4935",
+    "tests/test_daily_forecast_application_service.py": "e5e879831df18cd6e21a3eb9559b40bdcc6a719508e0e2f1d9ad1f332f9c05c1",
+    "tests/test_daily_forecast_preview_service.py": "193eb8ffb7578a9309bf2a5ec24b9588d1204301fef2e33f02dd82ce88fe74ca",
+    "tests/test_daily_forecast_repo.py": "3d92846d72b996b1c1e2c8b58d2e56f9064ca11b9dacb9b21f2e14cccb59e4d8",
+    "tests/test_daily_forecast_evaluation_service.py": "08f07d5bfff12dbf111e6eaf7f13402367d85c0551746ecd360a7d753083164e",
+    "tests/test_daily_forecast_api_contract.py": "a2e67bb7f59c2cbc3ff2028c2dcac937c4bbd2e507058f866348791e0720c6c9",
+    "tests/test_c6_daily_evidence_resolver.py": "8d196feaf38aa2e95d5919eb0d65367fa7083e20fe8f8625db5ac1edc5b2929c",
+    "tests/test_c6_local_model_runtime.py": "d50f6e5b92edf9439cdf7ebc645ced676587ff2578cce55688bde2345ecffe74",
+    "tests/test_c6_daily_forecast_ui.cjs": "9c6bc502b0b3315ffb7842c3f0f6fc47dac5373c74cbdac8d41982eb75374352",
+    "tests/test_robyn_app.py": "b7b2ac9242eecf5177270fedafaa6033816ed6e29e42da8d99a7a19f0a58ca1b",
+    "tests/browser_c6_research_flow_smoke.py": "f943d8ef234e3329596307cd670cd611162f60bc3bcc1e59dcb20b98765cb025"
+  },
+  "runs": [
+    {
+      "id": "current-tree-01-service-api-adapter",
+      "outcome": "125 passed; 0 failed; 0 skipped; 2 subtests passed; 1 warning; pytest 12.38 seconds; process 15.0 seconds; exit 0",
+      "log": "c6v3/run-f5-20261105/current-tree-01/pytest-f5-service-api.log",
+      "log_sha256": "889e467c22c2735a64af5c1639894a5e3a62c7bb443fea79276c0d257c4e3e3c",
+      "timing": "c6v3/run-f5-20261105/current-tree-01/service-timing.txt",
+      "timing_sha256": "e152f0d2756a5471c4dc6f8c0ae8efcffe4fdd9bf8ae6b53f4947e574f6cbfeb"
+    },
+    {
+      "id": "current-tree-01-robyn-c6-routes",
+      "command": "pytest tests/test_robyn_app.py -k 'c6 or route_manifest'",
+      "outcome": "45 collected; 10 passed; 35 deselected by the explicit non-C6 selector; 0 failed; 1 warning; pytest 4.81 seconds; exit 0",
+      "log": "c6v3/run-f5-20261105/current-tree-01/pytest-f5-robyn-api.log",
+      "log_sha256": "99043195a7fcb190f07059322a92fef287bc9c7b9aa75d0cbe77691225aa8dec",
+      "timing": "c6v3/run-f5-20261105/current-tree-01/api-timing.txt",
+      "timing_sha256": "dbc4261d740325e6e64a1754fad92e3cd93588dd2d3ed2eb8d3f5e80fa0ea855"
+    },
+    {
+      "id": "current-tree-01-node-ui-contract",
+      "command": "node tests/test_c6_daily_forecast_ui.cjs",
+      "outcome": "10 scenarios passed; exit 0; test stub, not browser",
+      "log": "c6v3/run-f5-20261105/current-tree-01/node-f5-ui.log",
+      "log_sha256": "e55714ab5584206be697353ecbff25709c7f483fb35e128f2a13dfd1246c100d",
+      "timing": "c6v3/run-f5-20261105/current-tree-01/node-timing.txt",
+      "timing_sha256": "ff3e28eeac2d13e460c582af8a74f087caf7e1d8c3d8864fc619fbf36ae23892"
+    },
+    {
+      "id": "current-tree-02-chromium-synthetic-smoke",
+      "outcome": "9/9 actual Chromium UI scenarios passed; 12 synthetic fixture API requests; 0 non-fixture requests; 0 page errors; no archive written; effect not_confirmed",
+      "script": "tests/browser_c6_research_flow_smoke.py",
+      "script_sha256": "f943d8ef234e3329596307cd670cd611162f60bc3bcc1e59dcb20b98765cb025",
+      "log": "c6v3/run-browser-final-20261105-03/browser-c6-research-flow.log",
+      "log_sha256": "c22e0808a535110ddc33f72c0e8c252f5aef63dc34b9a3935a97f64800ea6ffa",
+      "result": "c6v3/run-browser-final-20261105-03/c6-research-browser-result.json",
+      "result_sha256": "dbf4436303095ac61ed0e0eea869b4376249d949420b270c29ddc9f2bfd5595d",
+      "result_data_kind": "synthetic_fixture_only",
+      "real_account_resolver_archive_e2e": "not_run"
+    },
+    {
+      "id": "current-tree-03-full-regression",
+      "outcome": "36 Python files: 296 passed, 0 failed, 0 skipped, 0 deselected; 10 subtests; 1 warning; 36.89 seconds; exit 0. Node 3 files: 23/23 scenarios; exit 0. 39 test sources and 51 application sources hash-stable before/after.",
+      "command": "exact argv recorded in lab_tmp/c6v3/run-current-tree-final-20261105-11/run-receipt.json",
+      "log": "c6v3/run-current-tree-final-20261105-11/pytest-c6-all.log",
+      "log_sha256": "1cddda544df0d529ebd3f21f04b20225de30b9118f503636bce7225b23b7cf40",
+      "node_log": "c6v3/run-current-tree-final-20261105-11/node-c6-all.log",
+      "node_log_sha256": "bd7332777b52f9a3b5053afba1d19c303a80f97007ba8ee410f3fc74f1faf88e",
+      "source_manifest_before": "c6v3/run-current-tree-final-20261105-11/test-sources-before.json",
+      "source_manifest_after": "c6v3/run-current-tree-final-20261105-11/test-sources-after.json",
+      "source_manifest_sha256": "4e0fa233c7f4b8f881d210b1aac4fa428197d7a6109bfb71e326fb4e1782a157",
+      "source_manifest_after_sha256": "4e0fa233c7f4b8f881d210b1aac4fa428197d7a6109bfb71e326fb4e1782a157",
+      "run_receipt": "c6v3/run-current-tree-final-20261105-11/run-receipt.json"
+    }
+  ],
+  "environment_preflight": {
+    "playwright_node": "absent",
+    "puppeteer_node": "absent",
+    "trusted_signed_daily_evidence_bundle": "not_configured",
+    "real_test_account_session": false,
+    "playwright_python_readonly_reference_venv": "1.64.0; used to execute only the working-tree synthetic Chromium smoke",
+    "chromium": "156.0.8078.80; system Chrome; all non-static API calls intercepted by synthetic fixtures"
+  },
+  "boundary": {
+    "project_service_started": false,
+    "real_market_data_requested": false,
+    "model_download_or_inference": false,
+    "production_database_or_files_written": false,
+    "archive_modified": false,
+    "accuracy_claim": false,
+    "synthetic_browser_api_requests": 12,
+    "non_fixture_browser_requests": 0,
+    "browser_page_errors": 0
+  }
+}

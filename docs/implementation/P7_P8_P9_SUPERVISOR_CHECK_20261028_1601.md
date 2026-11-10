@@ -1,0 +1,7 @@
+# Supervisor check — 2026-10-28 16:01 Asia/Shanghai
+
+- P8 route/template/chart independently rehashed; all match the 15:51 audit and W3 frozen after hashes. Guard remains SHA-256 4A347A2E0C20F14EA3F617E67864E0D70BE5119C111243D72413CC07CF3B081B.
+- Read actual lab test source, modified 15:57:31. It executes the extracted real route handler with synthetic journal/provider mocks and now checks embedded evaluation/actual/label removal, missing top-level evaluation remaining unknown, and horizon-based unknown counts.
+- Specific remaining coverage gap found before any execution: refresh regression currently relies on source-string assertions; the provider mock ignores actual arguments. Sent one precise instruction to the unique test owner to record calls and assert actual code/period/limit and no force_refresh=True within existing P8 slots. No denominator expansion.
+- Lead remains actively preparing. Manifest/plan still carry old source baseline hashes; no new freeze report or approval received. No tests/runner executed by supervisor or authorized this round. Old 184-slot PARTIAL_BLOCKED result is not current-route acceptance.
+- Qlib implementation, Skill CLI receipts and browser E2E gates unchanged; effect remains not_confirmed. No user action required.

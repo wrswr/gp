@@ -40,12 +40,111 @@ def test_robyn_route_manifest_contains_native_routes(robyn_module):
         ("GET", "/api/settings"),
         ("POST", "/api/settings/llm"),
         ("POST", "/api/settings/tushare"),
+        ("POST", "/api/settings/data-sources"),
+        ("GET", "/api/settings/source-access"),
+        ("POST", "/api/settings/source-access"),
+        ("GET", "/api/implementation-status"),
+        ("POST", "/api/data/ensure"),
+        ("GET", "/api/data/jobs/:job_id"),
+        ("GET", "/api/portfolio/query-save-history"),
+        ("GET", "/api/portfolio/query-save-history/:history_id/preview"),
+        ("POST", "/api/portfolio/build"),
+        ("GET", "/api/portfolio/jobs/:job_id"),
+        ("GET", "/api/portfolio/:portfolio_id"),
+        ("POST", "/api/portfolio/:portfolio_id/review"),
         ("POST", "/api/predict"),
         ("POST", "/api/load-model"),
     }
     assert expected_native <= manifest
     assert expected_native <= native_manifest
     assert manifest == native_manifest
+
+
+
+def test_source_access_and_daily_source_preferences_are_wired_to_dev_ui(robyn_module):
+    from robyn.testing import TestClient
+
+    with TestClient(robyn_module.app) as client:
+        initial = client.get("/api/settings/source-access")
+        settings = client.get("/api/settings")
+        page = client.get("/desktop/settings")
+        report_page = client.get('/desktop/reports')
+        status_asset = client.get('/static/lumo_implementation_status.js')
+        invalid = client.post(
+            "/api/settings/source-access",
+            json_data={"mode": "owner_confirmed", "confirmed": True, "confirmed_sources": ["not-registered"]},
+        )
+        saved = client.post(
+            "/api/settings/source-access",
+            json_data={
+                "mode": "owner_confirmed",
+                "confirmed": True,
+                "confirmed_sources": ["baostock"],
+                "purposes": ["historical_research"],
+            },
+        )
+        priority = client.post(
+            "/api/settings/data-sources",
+            json_data={"daily_ohlcv_priority": ["baostock", "sina", "eastmoney", "tushare"]},
+        )
+        status = client.get("/api/implementation-status")
+
+    assert initial.status_code == 200
+    assert initial.headers.get("Cache-Control") == "no-store"
+    assert initial.json()["mode"] == "documented"
+    assert initial.json()["provider_credentials_verified"] is False
+    assert settings.status_code == 200
+    assert settings.headers.get("Cache-Control") == "no-store"
+    assert settings.json()["data_sources"]["daily_ohlcv_priority"] == ["eastmoney", "sina", "baostock", "tushare"]
+    assert invalid.status_code == 400
+    assert saved.status_code == 200
+    assert saved.json()["source_access"]["purposes"] == ["historical_research"]
+    assert saved.json()["source_access"]["provider_credentials_verified"] is False
+    assert priority.status_code == 200
+    assert priority.json()["settings"]["data_sources"]["daily_ohlcv_priority"] == ["baostock", "sina", "eastmoney", "tushare"]
+    assert status.status_code == 200
+    assert b"sourceAccessForm" in page.content
+    assert b"dataSourcePriorityForm" in page.content
+    assert b"lumo_source_access_settings.js" in page.content
+    assert report_page.status_code == 200
+    assert b'W0' in report_page.content
+    assert b'lumo_implementation_status.js' in report_page.content
+    assert status_asset.status_code == 200
+    assert b'implementationStatusBody' in status_asset.content
+
+
+def test_data_ensure_route_rejects_invalid_request_without_network_work(robyn_module):
+    from robyn.testing import TestClient
+
+    with TestClient(robyn_module.app) as client:
+        invalid = client.post("/api/data/ensure", json_data={"dataset": "ohlcv", "frequency": "5m"})
+        missing = client.get("/api/data/jobs/not-a-job")
+
+    assert invalid.status_code == 422
+    assert invalid.json()["reason_code"] == "provider_capability_unavailable"
+    assert missing.status_code == 404
+    assert missing.json()["reason_code"] == "job_not_found"
+
+
+def test_portfolio_routes_fail_closed_without_auth_store_and_render_research_panel(
+        robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+
+    auth_root = tmp_path / "missing-c5-auth-root"
+    monkeypatch.setenv("C5_AUTH_ROOT", str(auth_root))
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/portfolio/query-save-history")
+        page = client.get("/desktop/screener")
+        static_asset = client.get("/static/lumo_portfolio.js")
+
+    assert response.status_code == 503
+    assert response.json()["reason_codes"] == ["auth_store_unavailable"]
+    assert not auth_root.exists()
+    assert page.status_code == 200
+    assert b"portfolioWorkbench" in page.content
+    assert b"/static/lumo_portfolio.js" in page.content
+    assert static_asset.status_code == 200
+    assert b"portfolio-candidate-snapshot-v1" in static_asset.content
 
 
 def test_watchlist_storage_error_is_not_a_successful_empty_response(robyn_module):
@@ -492,7 +591,7 @@ def test_c6_model_load_requires_auth_and_limits_profile(robyn_module, monkeypatc
     calls = []
     monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     monkeypatch.setattr(robyn_module.webui_core, "_model_runtime_context", lambda: SimpleNamespace())
-    monkeypatch.setattr(robyn_module, "load_model_payload", lambda body, _ctx: (
+    monkeypatch.setattr(robyn_module, "load_c6_pinned_model_payload", lambda body, _ctx: (
         calls.append(body) or ({"success": True, "daily_archive_ready": True}, 200)
     ))
     with TestClient(robyn_module.app) as client:

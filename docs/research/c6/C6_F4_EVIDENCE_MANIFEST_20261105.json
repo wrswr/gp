@@ -1,0 +1,39 @@
+{
+  "schema": "c6-f4-working-tree-evidence-v1",
+  "as_of": "2026-11-05",
+  "working_root": "E:\\lumo-trade-lab-20261022\\lab_tmp\\coordinator_isolated_patch_20261023\\customer_api\\working",
+  "conclusion": {
+    "local_contract_and_metric_tests": "passed_for_listed_current_tree_set",
+    "prospective_effect": "not_confirmed",
+    "mature_label_denominator": 0,
+    "confirmation_sessions_required": 252,
+    "confirmation_period_started": false,
+    "qlib_model_run_this_test": false,
+    "real_market_data_accessed": false,
+    "c6_overall": "not_accepted"
+  },
+  "current_sources": {
+    "research/c6_prospective_forecast_contract.py": "706433b005f21a552fc3d9e214a0cd1d281c67219055f6840e871e7c7af0a17c",
+    "research/c6_forecast_quality_eval.py": "85f17f7dd700626bca4214525f1456406ffbbcdc19df644e4eb0c4248060433c",
+    "scripts/research_c6_f4_daily_qlib_probe.py": "c6a5e86636ce07fef5eceb501b1f0b6238924a975771788041dbf10b659f68ef",
+    "tests/test_c6_prospective_forecast_contract.py": "ed3816231cb17ede0cfe989c557eaa1d7708dfc5b3111ef9d9eec99571abe5f0",
+    "tests/test_c6_forecast_quality_eval.py": "2e1312508aa58928beabe9a53d0c8b92cf479accc9126c32546c9f2f04508825",
+    "tests/test_c6_f4_daily_qlib_probe.py": "65d417e1102650482cc7a05672a89c02a8525a0b07ecb46eec5610275ca25856"
+  },
+  "run": {
+    "id": "current-tree-01",
+    "command": "PYTHONPATH=<working>\\tests;<working> <working>\\lab_tmp\\ui-venv\\Scripts\\python.exe -m pytest -q -p no:cacheprovider --basetemp <new-run>\\temp --rootdir <working> tests/test_c6_prospective_forecast_contract.py tests/test_c6_forecast_quality_eval.py tests/test_c6_f4_daily_qlib_probe.py",
+    "outcome": "35 passed; 0 failed; 0 skipped; 1 existing anyio/pytest deprecation warning; pytest 1.25 seconds; process 3.90 seconds; exit 0",
+    "log": "c6v3/run-f4-20261105/current-tree-01/pytest-f4-targeted.log",
+    "log_sha256": "a9c732982f4eb486cbcf721d36712c5b903f068eba2737ea562a8dd9045db434",
+    "timing": "c6v3/run-f4-20261105/current-tree-01/timing.txt",
+    "timing_sha256": "a5df2f3529b091dd944fc3a1bd4ebfded6af6e2813ca60a45306bd6c50d9a467"
+  },
+  "boundary": {
+    "source_or_model_requests": false,
+    "historical_replay_used_as_confirmation": false,
+    "production_database_written": false,
+    "persistent_service_started": false,
+    "accuracy_improvement_claim": false
+  }
+}

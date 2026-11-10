@@ -522,6 +522,18 @@
               </div>
             </div>
           </div>
+          <div class="panel" id="portfolioResearchPanel">
+            <div class="panel-header">
+              <h2 class="panel-title">组合研究</h2>
+              <span class="panel-meta">研究模式；通过证据门后才可构建</span>
+            </div>
+            <div class="panel-body">
+              <p class="status info" id="portfolioIntegrationBlocker">
+                组合只读取当前账户可追溯的查询历史和证据快照。候选分母、账户/价格输入或来源完整性不满足时会明确阻断；不会把展示列表、模拟盘余额或未经验证的预测当成完整组合依据，也不承诺收益最大化。
+              </p>
+              <div id="portfolioWorkbench"></div>
+            </div>
+          </div>
         </section>
         {% endif %}
 
@@ -1081,7 +1093,7 @@
         {% if active_page == 'reports' %}
         <section class="panel" style="margin-bottom: 14px;">
           <div class="panel-header">
-            <h2 class="panel-title">评分健康度</h2>
+            <section class="panel" style="margin-bottom: 14px;"><div class="panel-header"><h2 class="panel-title">W0–W7 实施状态与发布门</h2><span id="implementationStatusMeta" class="panel-meta">读取中</span></div><div id="implementationStatusBody" class="panel-body" aria-live="polite"><p class="muted">正在读取工程与运营边界…</p></div></section><section class="panel" style="margin-bottom: 14px;"><div class="panel-header"><h2 class="panel-title">评分健康度</h2>
             <span id="scoringHealthMeta" class="panel-meta">读取中</span>
           </div>
           <div id="scoringHealthBody" class="panel-body">
@@ -1268,6 +1280,59 @@
             </div>
 
             {% include 'jvquant_settings_panel.html' %}
+
+            <div class="panel" id="sourceAccessPanel">
+              <div class="panel-header">
+                <h2 class="panel-title">数据源访问配置</h2>
+                <span id="sourceAccessMeta" class="panel-meta">读取中</span>
+              </div>
+              <form id="sourceAccessForm" class="panel-body">
+                <p class="item-meta">按负责人已确认的本地用途开放所选来源，或继续按来源登记逐项校验。这里的项目确认不代表供应商登录成功、账户套餐可用或取得官方合同授权。</p>
+                <div class="form-grid">
+                  <label>准入模式
+                    <select id="sourceAccessMode" name="mode">
+                      <option value="documented">按来源登记校验</option>
+                      <option value="owner_confirmed">负责人已确认本地使用范围</option>
+                    </select>
+                  </label>
+                  <label>授权主体（可选记录）
+                    <input id="sourceAccessSubject" name="licensee_subject" maxlength="256" placeholder="填写实际被授权公司或个人，可稍后补录" />
+                  </label>
+                </div>
+                <p class="item-meta">历史研究仅用于本地缓存和离线诊断。项目确认不会开放模型训练、原始数据转发或对外分享；供应商凭据和请求可用性仍需单独核验。</p>
+                <div id="sourceAccessPurposes" class="form-grid" style="margin-top: 12px;"></div>
+                <div id="sourceAccessSources" class="form-grid" style="margin-top: 12px;"></div>
+                <label><input id="sourceAccessConfirmed" type="checkbox" /> 我已线下确认所选来源允许所选用途及本地缓存</label>
+                <div class="actions" style="margin-top: 12px;"><button id="sourceAccessSave" class="button" type="submit" disabled>保存数据源访问配置</button></div>
+                <p id="sourceAccessResult" class="item-meta" role="status" style="margin-top: 10px;"></p>
+              </form>
+            </div>
+
+            <div class="panel">
+              <div class="panel-header">
+                <h2 class="panel-title">日线行情来源优先级</h2>
+                <span id="dataSourcePriorityMeta" class="panel-meta">按顺序尝试</span>
+              </div>
+              <form id="dataSourcePriorityForm" class="panel-body">
+                <p class="item-meta">设置个人首选顺序。系统只在来源准入通过后尝试；权限未通过的来源会被跳过。东方财富与 efinance 归为同一来源。</p>
+                <div class="form-grid">
+                  <label>东方财富等级
+                    <select name="eastmoney_rank" data-source-rank="eastmoney"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                  </label>
+                  <label>新浪财经等级
+                    <select name="sina_rank" data-source-rank="sina"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                  </label>
+                  <label>BaoStock 等级
+                    <select name="baostock_rank" data-source-rank="baostock"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                  </label>
+                  <label>TuShare Pro 等级
+                    <select name="tushare_rank" data-source-rank="tushare"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                  </label>
+                </div>
+                <div class="actions"><button class="button" type="submit">保存数据源顺序</button></div>
+                <p id="dataSourcePriorityPath" class="item-meta" style="margin-top: 10px;"></p>
+              </form>
+            </div>
 
             <div class="panel">
               <div class="panel-header">
@@ -1737,10 +1802,20 @@
     <script src="/static/lumo_jvquant_settings.js?v={{ asset_v('lumo_jvquant_settings.js') }}"></script>
     <script src="/static/lumo_desktop_app.js?v={{ asset_v('lumo_desktop_app.js') }}"></script>
     <script src="/static/lumo_c6_candidate_pool.js?v={{ asset_v('lumo_c6_candidate_pool.js') }}"></script>
+    {% if active_page == 'screener' %}
+    <script src="/static/lumo_portfolio.js?v={{ asset_v('lumo_portfolio.js') }}"></script>
+    <script>
+      if (window.LumoPortfolio) {
+        window.LumoPortfolio.mount(document.getElementById('portfolioWorkbench'));
+      }
+    </script>
+    {% endif %}
     <script src="/static/lumo_operations.js?v={{ asset_v('lumo_operations.js') }}"></script>
     <script src="/static/lumo_chip_supply.js?v={{ asset_v('lumo_chip_supply.js') }}"></script>
     <script src="/static/lumo_research_semantics.js?v={{ asset_v('lumo_research_semantics.js') }}"></script>
     <script src="/static/lumo_quant_sector_clicks.js?v={{ asset_v('lumo_quant_sector_clicks.js') }}"></script>
     <script src="/static/lumo_market_cloud.js?v={{ asset_v('lumo_market_cloud.js') }}"></script>
+    {% if active_page == 'reports' %}<script src="/static/lumo_implementation_status.js?v={{ asset_v('lumo_implementation_status.js') }}"></script>{% endif %}
+    {% if active_page == 'settings' %}<script src="/static/lumo_source_access_settings.js?v={{ asset_v('lumo_source_access_settings.js') }}"></script>{% endif %}
   </body>
 </html>

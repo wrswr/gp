@@ -1,7 +1,7 @@
-import csv, datetime as dt, hashlib, json, math, pathlib, statistics
+import csv, datetime as dt, hashlib, json, math, os, pathlib, statistics
 from collections import Counter, defaultdict
 
-ROOT = pathlib.Path(r'E:\lumo-trade-lab-20261022')
+ROOT = pathlib.Path(os.environ.get('LUMO_RESEARCH_ROOT', pathlib.Path(__file__).resolve().parents[1]))
 DATA = ROOT / 'lab_tmp/data/intraday_readonly_snapshot_20261022'
 SNAP_PATH = DATA / 'intraday_forecast_snapshot.jsonl'
 SAMPLE_PATH = DATA / 'intraday_prediction_sample.jsonl'
