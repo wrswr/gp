@@ -28,6 +28,7 @@
 | 5 分钟方向诊断 | `/api/intraday-forecast/review/:trade_date` → 已持久化评估 → 反向侧别/成熟分母/覆盖率；只读不改模型和正式评分 | `a171fd3` + `1aefde9` | AST + 合成 `up_to_down` / `down_to_up` / unknown 分支通过；无真实成熟标签时保持 `not_confirmed` |
 | 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson、配对/未知分母；只读不改权重 | `dba4740` | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
 | W7 状态边界 | `/api/implementation-status` 将研究接口标记为 dev 主目录 shadow candidate；不声称正式发布 | 工作区待提交 | 静态状态对象核验；正式评分/推荐/量化链路保持不变 |
+| B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | 工作区待提交 | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -36,7 +37,7 @@
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
 - `webui/services/first_screen_contract.py`：
-  `8C372783B9A46F1B31D6BCFCBAA430265959CB34DD75C63114E0CAB941C2444E`
+  `4D930A226245BA52CA0B71AC92C1AA47F1FADBC8034D691FB1A2AC36DCBA5045`
 - `data_store/connection.py`：
   `DDDDB0D2ED5DFB8B3BEC30D079E8BC3C6C05779221CCBCC33B72C21DEC07EAF3`
 - `webui/services/job_store.py`：
@@ -53,6 +54,8 @@
   `1593BF311ED2846323E400221180101BA7DD33FE3BB08E608540E22250A24675`
 - `analysis/factor_inventory.py`：
   `247422FFB1DCB5FAB694FA155C0A9EA6D0CBF939F23F29AD278DAF42FDDBB59A`
+- `analysis/evidence_sections.py`：
+  `E4F4C58F413BA91B33D346DED8F5BAB6055EC42768832C96C566B1D88DBDC221`
 - `analysis/daily_direction_diagnostics.py`：
   `3711F872DFF95655E5392BF90387627241F1A65808CFCCD4EC2F54AB613A165E`
 - `webui/services/daily_forecast_evaluation_service.py`：

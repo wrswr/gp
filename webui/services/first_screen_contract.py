@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from analysis.evidence_sections import build_evidence_sections_v1
+
 
 CONTRACT_VERSION = 2
 _MODES = {"auto", "historical", "realtime"}
@@ -133,10 +135,9 @@ def build_contract_v2_response(
         "reason_codes": reason_codes,
         "refresh": {"status": refresh_status, "job_id": None},
         "stock": {"code": str(code), "name": str(name or "")},
-        "evidence_sections_v1": {
-            "direction": {"status": "not_qualified", "value": None, "reason_codes": reason_codes},
-            "capital_flow": {"status": "unavailable", "value": None, "reason_codes": ["source_status_unknown"]},
-        },
+        "evidence_sections_v1": build_evidence_sections_v1(
+            suite_payload, quote=quote if has_quote else None, historical=historical if is_historical else None,
+        ),
         "analysis": suite_payload,
         "history": dict(historical) if is_historical else None,
         "status_code": status_code,
