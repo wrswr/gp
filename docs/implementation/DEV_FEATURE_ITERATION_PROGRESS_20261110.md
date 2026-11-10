@@ -503,3 +503,17 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 - `analysis/research/paired_feature_assembler.py`: `D36305F6B47AA4A4F408C338F5BE61847407641BCB0965E7A11B5AA13D1CF1BC`
 - `tests/test_paired_feature_assembler.py`: `4AFA3E0E97767353D1D3CE72FEAEFF4693B4BCF8E4A23905281986CD75F6C107`
 - `docs/implementation/PAIRED_FEATURE_ASSEMBLER_TASK_20261111.md`: `B5D4E65D7D2F729465C8443F209B0056ABD1739FC56C6E3A8ACC65F02BF830A1`
+
+## 2026-11-11 W5 研究 raw-score 候选快照合同
+
+新增 `analysis/research/raw_score_snapshot.py`：用现有 `forecast_snapshot` 合同承载 M0/M1 研究原始分数，强制 `abstain + direction=unknown + probability=null + uncalibrated`，绑定输入/特征/检索/代码 manifest 和 candidate model snapshot 哈希；同一请求和输入生成确定性 snapshot id，不改正式 forecast route。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_raw_score_snapshot.py --basetemp D:\电子书\服务器\lab_tmp\snapshot_test_tmp2 --disable-warnings --maxfail=1` → `3 passed / 0 failed`，`0.57s`。未联网、未启动服务、未调用真实模型；校准、成熟标签、效果和发布门禁仍未确认。
+
+当前 W5 只完成研究快照合同，尚未从真实 KG Store 批量写入或运行 evaluator。下一顺序缺口是对 M0/M1 快照与成熟标签计算保分母的配对描述性指标，确保哈希/roster/标签不一致时 `not_evaluable`。
+
+本轮新增文件 SHA-256：
+
+- `analysis/research/raw_score_snapshot.py`: `6DD517226CAEC460D0473829B5A5EA5B5F8D267194D7F7D5452E87FB8CA17C39`
+- `tests/test_raw_score_snapshot.py`: `B1F2196B458C0DD142F102291A8ADF3C6E9D632950BA1001B165A83FDF65377D`
+- `docs/implementation/RAW_SCORE_SNAPSHOT_TASK_20261111.md`: `待更新`
