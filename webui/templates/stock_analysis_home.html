@@ -3304,6 +3304,18 @@
                 panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">未生成</span></div><p>统一日线预览未返回完整三日结果（${escapeHtml(reasons)}）；不在浏览器回退计算另一套中线。</p>`;
                 return;
             }
+            const historyWindowLabels = {available_history: '可见历史', recent_year: '最近一年', recent_20: '最近20根'};
+            const historyWindows = Array.isArray(serverForecast.horizon_window_diagnostics?.windows)
+                ? serverForecast.horizon_window_diagnostics.windows : [];
+            const historyWindowHtml = historyWindows.length
+                ? `<div class="three-day-scenario-basis"><b>历史窗口覆盖：</b>${historyWindows.map((item) => {
+                    const label = historyWindowLabels[item?.name] || item?.name || '未知窗口';
+                    const count = Number.isInteger(item?.bar_count) ? `${item.bar_count} 根` : '数量未知';
+                    const dates = item?.available_from && item?.available_through
+                        ? ` · ${item.available_from} 至 ${item.available_through}` : ' · 日期范围未知';
+                    return `${escapeHtml(label)}：${escapeHtml(item?.status || 'unknown')} / ${escapeHtml(count)}${escapeHtml(dates)}`;
+                }).join('；')}。上市覆盖仍为 unknown，不把输入最早日期当上市日。</div>`
+                : '<div class="three-day-scenario-basis"><b>历史窗口覆盖：</b>服务端未返回，保持 unknown。</div>';
             const returns = closes.slice(1).map((close, index) => Math.log(close / closes[index])).filter(Number.isFinite);
             const forwardThreeDay = [];
             // Use disjoint three-bar intervals. Align the final interval to
@@ -3466,6 +3478,7 @@
                 ${sourceCountHtml}
                 ${directionReviewHtml}
                 ${pathRiskHtml}
+                ${historyWindowHtml}
                 ${probabilityCards}
                 <p class="quick-result-note"><b>规则回测：</b>${escapeHtml(replayNote)} 当前未用新闻情绪历史快照参与回测。</p>
                 <div class="three-day-scenario-basis"><b>量价形态判断：</b><strong>${escapeHtml(pattern.label)}</strong>${pattern.score == null ? '' : ` · 规则证据匹配度 ${pattern.score}/100（不是概率）`}${patternConflicts}<ul style="margin:5px 0 0;padding-left:20px">${patternEvidence}</ul><span>蜡烛图形态只提出待核实的线索，必须放在趋势和支撑/压力位置中看，并结合量能、收盘确认。匹配分不是概率；“出货、诱多、洗盘”不能仅凭 K 线证明主力真实意图，证据不足或相互冲突时应按未确认处理。</span></div>

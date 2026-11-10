@@ -87,7 +87,7 @@
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 - `webui/templates/stock_analysis_home.html`：
-  `C9CB27DC9F6A037D2B3D43AE257DB15945352E23E563684D821E8DBD041EE9F9`
+  `6519E749B4B864E55A55EDEF88B833716516E50774AD28792D73C8E54CAFCA68`
 - `tests/review_home_regression.cjs`：
   `BA75E4DF6F8D0FE2C360B937680AFF61935326872310A51E765D41FC4177A7E2`
 
@@ -178,3 +178,6 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 同轮将研究知识网页面文案从“隔离研究台”校正为“主目录研究知识网”：明确代码已由主站挂载、
 数据落运行时研究卷，但仍不覆盖正式评分/推荐/交易链路。旧 `research_isolated` 状态值和兼容错误码保留，
 仅作为现有客户端合同，不代表代码仍在隔离项目目录。
+
+快速研判页也展示同一服务端返回的长期/近一年/近20根窗口状态、条数和日期范围；
+窗口不足或上市覆盖未知时原样展示 `partial/unknown`，不在前端补造历史。
