@@ -516,4 +516,18 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 
 - `analysis/research/raw_score_snapshot.py`: `6DD517226CAEC460D0473829B5A5EA5B5F8D267194D7F7D5452E87FB8CA17C39`
 - `tests/test_raw_score_snapshot.py`: `B1F2196B458C0DD142F102291A8ADF3C6E9D632950BA1001B165A83FDF65377D`
-- `docs/implementation/RAW_SCORE_SNAPSHOT_TASK_20261111.md`: `待更新`
+- `docs/implementation/RAW_SCORE_SNAPSHOT_TASK_20261111.md`: `77DC2C0CAA3487D1CFD1DF81A38537C076D5EB04D4F35C1451B3C45B661C6538`
+
+## 2026-11-11 W5 配对概率研究 evaluator
+
+新增 `analysis/research/paired_probability_evaluator.py`：从两侧 `forecast_snapshot` ledger 行、共同 roster hash 和成熟标签构建保分母的配对描述报告；raw score 只在报告内通过固定 sigmoid 计算 `p_eval`，不写回 snapshot 的 probability/direction。主指标为非平盘成熟标签上的 Brier 差，并附 LogLoss、方向命中/反向和按锚点 rowset 哈希；损坏 ledger、roster 不一致、未成熟/平盘行均显式计数。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_probability_evaluator.py --basetemp D:\电子书\服务器\lab_tmp\evaluator_test_tmp3 --disable-warnings --maxfail=1` → `3 passed / 0 failed`，`0.57s`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_eval` 下 `py_compile` 通过。未联网、未启动服务、未调用真实模型；无成熟真实确认集时不作效果结论。
+
+当前 evaluator 仍是研究纯函数，尚未接入 `/api/research/knowledge/evaluate/paired-probability` 或真实 KG Store；下一顺序缺口是把方法版本、完整分母和独立统计门禁封装为 date-block bootstrap 报告，禁止在确认集调参。
+
+本轮新增文件 SHA-256：
+
+- `analysis/research/paired_probability_evaluator.py`: `C8F6AE7FF1C062FC8E07121D2088D05C85CC2A4D32FDEEABED6F10DAC39855C7`
+- `tests/test_paired_probability_evaluator.py`: `B453327907301346B6C125EED22C72F4527E1628BDC27F7A7AF440621DB2814F`
+- `docs/implementation/PAIRED_PROBABILITY_EVALUATOR_TASK_20261111.md`: `F717AE83FFE3EA583920A13C416AA4A4053889D38B7F2025AC796F7FFAA492D4`
