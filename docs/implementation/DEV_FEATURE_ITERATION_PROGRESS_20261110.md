@@ -352,3 +352,23 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 - 命令：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_knowledge_graph_*.py --tb=short`（由 PowerShell 展开为明确文件列表）
 - 结果：`432 passed / 0 failed`，`38.17s`，stderr 为空；只使用本地合成输入和临时存储。
 - 这次回归覆盖主目录注册、研究授权、T1–T7合同、页面渲染、快照/标签/统计边界；不等同于真实数据授权、成熟标签或预测效果验收。
+
+## 2026-11-10 研判/三日预测合同回归收口
+
+定向回归初次发现 5 个失败，复核后确认均为历史测试合同未跟随已落地门禁：
+
+- 日历缺失时主目录接口已经固定返回 `503/unavailable`，测试仍期待旧 `409`；
+- 证据夹具使用未识别来源和 `example.com`，不符合当前官方来源准入；
+- 推荐候选夹具缺少现行 `score_validation_status=validated_oos`，不能绕过独立样本外验证门。
+
+本轮只更新测试夹具/断言，没有放宽生产准入，也没有修改评分、推荐或预测公式：
+
+- `tests/test_review_evidence.py`：`37C062DA0DB3FB33EA24FCDB6A29761AF1F34D517E7C305DA6A826A985635F77`
+- `tests/test_main_review_routes.py`：`0DF8100DD323D2D89C9713836AAEB7FE849B77DFAF2E97C8AE774547014B4E25`
+
+复测：
+
+- `.venv-intraday/Scripts/python.exe -m pytest -q tests/test_review_evidence.py tests/test_main_review_routes.py --tb=short` → `12 passed`、`5 subtests passed`；
+- 18 个研判/三日预测/C6 定向文件 → `313 passed`、`27 subtests passed`、`0 failed`、`32.27s`。
+
+`git diff --check` 通过；无网络、真实供应商/模型或部署操作。

@@ -13,7 +13,10 @@ from webui.services.stock_push_service import StockPushService
 class ReviewEvidenceTests(unittest.TestCase):
     def news(self):
         titles = ['签订重大合同建设产线', '回购方案正式启动', '获政策支持并收到补贴', '产品中标轨道交通系统', '利润增长并超预期']
-        return [dict(title=f'600460 {title}', source='单元测试来源', url=f'https://example.com/article/{index}',
+        # Synthetic fixtures model an eligible official disclosure source so
+        # they exercise the current source-verification contract rather than
+        # the production fail-closed branch for an unidentified source.
+        return [dict(title=f'600460 {title}', source='交易所公告', url=f'https://www.cninfo.com.cn/article/{index}',
                      date=date.today().isoformat()) for index, title in enumerate(titles)]
 
     def bundle(self, news=None):
@@ -48,8 +51,8 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.assertTrue(result['items'][0]['exclusion_reasons'])
 
     def test_negative_facts_are_visible_but_cannot_fill_positive_quota(self):
-        news = self.news()[:4] + [dict(title='600460收到行政处罚', source='单元测试监管机构',
-                                      url='https://example.com/penalty', date=date.today().isoformat())]
+        news = self.news()[:4] + [dict(title='600460收到行政处罚', source='监管公告',
+                                      url='https://www.cninfo.com.cn/penalty', date=date.today().isoformat())]
         result = self.bundle(news)
         self.assertEqual(result['valid_count'], 5)
         self.assertEqual(result['oppose_count'], 1)
@@ -98,7 +101,8 @@ class ReviewEvidenceTests(unittest.TestCase):
             root = Path(directory)
             service = StockPushService(root / 'config.json', root / 'state.json')
             candidate = {'code': '600460', 'score': 95, 'risk': 10, 'coverage_pct': 95,
-                         'status': 'complete', 'original_filter_passed': True}
+                         'status': 'complete', 'original_filter_passed': True,
+                         'score_validation_status': 'validated_oos'}
             missing = service.promote_assessed([candidate], force=True)
             self.assertEqual(missing['slot_count'], 0)
             valid = service.promote_assessed([{**candidate, 'evidence': self.bundle()}], force=True)

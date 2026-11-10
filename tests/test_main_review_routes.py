@@ -30,7 +30,7 @@ def test_review_routes_execute_main_service_under_verified_account(tmp_path, mon
             assert calls == []
             response = client.post("/api/daily-forecast", json_data=request,
                                    headers={"Authorization": "Bearer " + "A" * 54})
-            assert response.status_code == 409
+            assert response.status_code == 503
             data = response.json()["data"]
             assert data["daily_forecast"] is None
             assert data["reason_codes"] == ["kline_fetch_failed"]
