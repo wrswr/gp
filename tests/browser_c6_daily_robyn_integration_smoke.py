@@ -108,7 +108,7 @@ class BrowserSmokeAuth:
 robyn_app._C6_AUTH_SERVICE = BrowserSmokeAuth()
 robyn_app._C6_DAILY_EVIDENCE_RESOLVER = False  # force safe fail-closed route; no DB init
 robyn_app._model_runtime_context = lambda: {}
-robyn_app.load_model_payload = lambda *_args, **_kwargs: (
+robyn_app.load_c6_pinned_model_payload = lambda *_args, **_kwargs: (
     {"success": True, "daily_archive_ready": True,
      "model_info": {"artifact_sha256": "synthetic-model-sha256"}}, 200
 )

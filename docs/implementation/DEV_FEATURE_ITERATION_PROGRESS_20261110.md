@@ -414,3 +414,18 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 正式链路。验证：临时占位 token 下 `docker compose config --no-interpolate` 退出码 0，并确认研究变量与
 `E:\lumo-trade\runtime` 映射存在；`git diff --check` 通过。文件 SHA-256：
 `67CA69FDF0E35A6BEECB0B49DD95B114CA5681AD69D5A6D7A1DC7D367F85657C`。
+
+## 2026-11-10 离线浏览器回归收口
+
+首次运行发现测试环境 `.venv-intraday` 未安装 Playwright，改用已有 `.venv-webui` 和本机 Chrome
+（`C:\Program Files\Google\Chrome\Application\chrome.exe`），未下载浏览器。Robyn 浏览器夹具原先
+mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `load_c6_pinned_model_payload`；仅修正
+测试绑定点，保持生产模型资产门禁不变：
+
+- `tests/browser_c6_daily_robyn_integration_smoke.py` SHA-256：`5F281B4B11884702760253105A1CF0B59A8526FE08C50396F3A8260732FA7A73`
+- `tests/browser_c6_daily_smoke.py`：`CHROMIUM_C6_DAILY_SMOKE_PASSED scenarios=14`
+- `tests/browser_c6_daily_robyn_integration_smoke.py`：`C6_DAILY_ROBYN_BROWSER_INTEGRATION_PASSED routes=15 python_socket_attempts=0`
+- 结果文件 `lab_tmp/c6_daily_robyn_browser_e2e_20261103/run-233454/result.json` SHA-256：
+  `614aaeb7eaa3fc92313fd2e7526b4a1db53980f76b95f8afa4e1353ef3a57608`
+
+该回归只使用合成行情/认证并拦截外部 socket；不代表真实来源授权、成熟标签或预测效果通过。
