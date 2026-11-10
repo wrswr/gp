@@ -17,6 +17,7 @@ function extract(name, nextName) {
   return source.slice(start, end);
 }
 const host = {hidden: true, dataset: {}, innerHTML: '', querySelectorAll: () => []};
+const previewRequests = [];
 const context = vm.createContext({
   escapeHtml: (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char])),
   formatPrice: (value) => Number(value).toFixed(2),
@@ -24,14 +25,17 @@ const context = vm.createContext({
   normalizeKlineRecords: (records) => records,
   clamp: (value, min, max) => Math.max(min, Math.min(max, value)),
   classifyThreeDayPattern: () => ({label: 'test-only pattern', evidence: [], conflicts: []}),
-  requestJson: async () => ({success: true, forecast: {
+  requestJson: async (_url, options) => {
+    previewRequests.push(JSON.parse(options.body));
+    return {success: true, forecast: {
     horizon_results: [
       {horizon_sessions: 1, point_price: 32.1, upper_scenario: 33.1, lower_scenario: 31.1},
       {horizon_sessions: 2, point_price: 32.2, upper_scenario: 33.2, lower_scenario: 31.2},
       {horizon_sessions: 3, point_price: 32.3, upper_scenario: 33.3, lower_scenario: 31.3},
     ],
     reason_codes: [],
-  }}),
+  }};
+  },
   chartStock: {code: '000001'},
   selectedKline: null,
   selectedStock: {code: '600460', price_adjustment: 'raw', source_counts: [{platform: '旧全局来源', count: 99}], evidence: {items: []}},
@@ -77,6 +81,18 @@ assert.ok(panel.innerHTML.includes('data-history-count="3" data-future-count="3"
 assert.ok(panel.innerHTML.includes('本次股票来源：<b>2 条</b>'));
 assert.ok(!panel.innerHTML.includes('旧全局来源'));
 assert.ok(!/NaN|Infinity/.test(panel.innerHTML));
+assert.equal(previewRequests.length, 1);
+assert.equal(previewRequests[0].kline_payload.data_stale, false);
+assert.equal(previewRequests[0].kline_payload.price_adjustment, 'raw');
+context.selectedKline = {source: 'sina:stale-cache', data_stale: true,
+  data_received_at: '2026-10-16T08:00:00+08:00', cache_status: 'stale_fallback',
+  cache_source: 'sina', price_adjustment: 'raw'};
+await context.renderThreeDayScenario(records, 'fixture-source', panel, null, stockContext);
+assert.equal(previewRequests.length, 2);
+assert.equal(previewRequests[1].kline_payload.data_stale, true);
+assert.equal(previewRequests[1].kline_payload.source, 'sina:stale-cache');
+assert.equal(previewRequests[1].kline_payload.cache_status, 'stale_fallback');
+context.selectedKline = null;
 const unknownAdjustmentContext = {...stockContext};
 delete unknownAdjustmentContext.price_adjustment;
 await context.renderThreeDayScenario(records, 'fixture-source', panel, null, unknownAdjustmentContext);

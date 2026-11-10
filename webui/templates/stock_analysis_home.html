@@ -3274,6 +3274,13 @@
                 panel.innerHTML = `<div class="three-day-scenario-head"><h3>近三根实际日线</h3><span class="pill warn">复权口径未知</span></div><p>当前行情没有返回可核验的复权口径；保持 unknown，不把原始价格默认当作 raw，也不生成三日预测。</p><div class="six-day-table-wrap"><table class="six-day-table"><thead><tr><th>交易日</th><th>实际收盘</th><th>实际高低</th></tr></thead><tbody>${actualOnlyRows}</tbody></table></div>`;
                 return;
             }
+            const previewSource = String(selectedKline?.source || scenarioStock?.source || source || '').trim();
+            const previewDataStale = selectedKline?.data_stale === true || scenarioStock?.data_stale === true;
+            const previewReceivedAt = selectedKline?.data_received_at || scenarioStock?.data_received_at || null;
+            const previewProviderLastBar = selectedKline?.provider_last_bar || scenarioStock?.provider_last_bar || null;
+            const previewCacheStatus = selectedKline?.cache_status || scenarioStock?.cache_status || null;
+            const previewCacheSource = selectedKline?.cache_source || scenarioStock?.cache_source || null;
+            const previewProvenanceStatus = selectedKline?.provenance_status || scenarioStock?.provenance_status || 'caller_supplied_unverified';
             let preview;
             try {
                 preview = await requestJson('/api/daily-forecast/preview', {
@@ -3284,9 +3291,13 @@
                         kline_payload: {
                             period: 'daily',
                             records: modelRecords,
-                            source,
-                            data_stale: false,
-                            provenance_status: 'caller_supplied_unverified',
+                            source: previewSource,
+                            data_received_at: previewReceivedAt,
+                            provider_last_bar: previewProviderLastBar,
+                            cache_status: previewCacheStatus,
+                            cache_source: previewCacheSource,
+                            data_stale: previewDataStale,
+                            provenance_status: previewProvenanceStatus,
                             price_adjustment: previewAdjustment,
                         },
                     }),

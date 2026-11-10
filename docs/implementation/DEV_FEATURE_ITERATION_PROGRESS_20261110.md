@@ -34,6 +34,7 @@
 | 复权口径 fail-closed | `stock-kline` 明确返回 `price_adjustment`；Sina/本地未知保持 unknown，efinance 按既有 qfq 合同；快速研判未知口径不请求预测 | 本轮 `dev` | Node 回归覆盖已知 raw 与未知口径分支；K 线服务 AST 通过 |
 | 回放诊断命名收敛 | `estimateThreeSessionReplayDiagnostic()` 仅用于历史回放诊断；正式三日中线仍唯一来自 `/api/daily-forecast/preview` | 本轮 `dev` | 静态引用仅剩回放调用点与测试夹具，不再保留易误解的正式预测函数名 |
 | 预测不可用时保留实际日线 | 复权口径未知时不请求预测，但仍展示最近三根真实日线及高低范围；不把“预测不可用”渲染成“没有行情” | 本轮 `dev` | Node 回归覆盖 unknown 分支的状态、日期和实际行情表 |
+| 预测请求透传行情时点元数据 | 快速研判 → `/api/daily-forecast/preview` 透传来源、接收时间、供应商最后一根、缓存状态/来源、`data_stale` 与 `provenance_status`；陈旧缓存不能被重新标成新鲜 | 本轮 `dev` | Node 回归分别核验 fresh 与 stale 请求载荷；仍由服务端唯一生成正式预测 |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -92,9 +93,9 @@
 - `webui/static/lumo_c6_daily_forecast.js`：
   `122BB03C06E0BEFFA211D33AB58451C268C5A3F4DB6D2B9D3602DFBB293D9081`
 - `webui/templates/stock_analysis_home.html`：
-  `3382DAEBF8CEF7890E49481AD6E738FDABEB318A5899764905CEF12D63636711`
+  `738950F3EF75297D2BB8A58EB105A2E440B2EED7535E62800CAE8CB928062A1F`
 - `tests/review_home_regression.cjs`：
-  `482BFE14FAC26E8D37605BD238A201EAC36741CF4B8D5A9AF0DA403931FC4A0E`
+  `BB59B9B8528ECC3CA24D3308B10F4E2D70BB5D6B82903C3F732CE2E939844E72`
 
 ## 尚未签收
 
@@ -189,5 +190,6 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 
 本轮受控回归：`node tests/review_home_regression.cjs` 通过。夹具验证六根日线窗口、
 历史不重叠三根日线频率、统一预览服务契约、来源计数缺失边界、正式推荐低分拒绝与
-同一任务重渲染；另验证复权口径缺失时页面显示 unknown 且不发起预测请求。测试只使用
-合成输入和内存 VM，不联网、不调用真实供应商或模型。
+同一任务重渲染；另验证复权口径缺失时页面显示 unknown 且不发起预测请求，并分别核验
+新鲜与陈旧缓存的来源/时点/缓存元数据会原样透传到预览服务。测试只使用合成输入和内存 VM，
+不联网、不调用真实供应商或模型。
