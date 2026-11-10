@@ -31,7 +31,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `06e7d10`（5 分钟、因子关系诊断及 W7 主目录边界校正后）：
+截至 `6e735bd`（5 分钟、因子关系诊断、W7 边界及 H05 因子登记校正后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -51,6 +51,8 @@
   `517A69A3E6DADDEB2B1A4457E66238CC17F3E50795345CB5B38C329EEB7CCFED`
 - `analysis/industry_breadth_diagnostics.py`：
   `1593BF311ED2846323E400221180101BA7DD33FE3BB08E608540E22250A24675`
+- `analysis/factor_inventory.py`：
+  `247422FFB1DCB5FAB694FA155C0A9EA6D0CBF939F23F29AD278DAF42FDDBB59A`
 - `analysis/daily_direction_diagnostics.py`：
   `3711F872DFF95655E5392BF90387627241F1A65808CFCCD4EC2F54AB613A165E`
 - `webui/services/daily_forecast_evaluation_service.py`：
