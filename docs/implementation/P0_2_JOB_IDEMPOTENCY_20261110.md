@@ -13,11 +13,20 @@
   重启、清理和临时验收目录回收。
 - `data_ensure_jobs.submit_data_ensure()` 已优先调用该接口；同键请求哈希不一致仍
   返回 `idempotency_conflict`。
+- `webui_jobs` 增加 `scope_id/owner/fence/lease_until`；worker 领取任务时在
+  `BEGIN IMMEDIATE` 中递增 fence 并写入租约。只有仍持有相同 owner+fence 且租约未过期
+  的 worker 才能发布进度、日志和结果；已过期任务可被新 worker 接管，旧 worker 的迟到
+  更新被拒绝。带账户 scope 的请求只复用同一 scope；历史 NULL scope 仅按
+  `anonymous` 兼容，不跨账户复用。
+- 租约时长由 `LUMO_JOB_LEASE_SECONDS` 控制（60 秒至 24 小时，默认 1 小时），当前实现
+  不自动续租；长任务需要后续补充心跳/续租验收，不能把租约机制表述为完整崩溃恢复。
 - 兼容适配器未提供该接口时保留旧 `start()` 路径，不能把轻量测试替身冒称跨进程保证。
 
 ## 边界
 
 - 这是本地任务登记/幂等保证，不代表供应商请求“恰好一次”；worker 在远端已发出但
   未收到响应时仍须按原对账/不确定状态规则处理。
+- 账户 scope、owner、fence 和租约只保护本地任务状态发布，不授予任何供应商或真实
+  数据权限；远端授权、计费与请求去重仍保持 `pending/unknown`。
 - 真实多进程、崩溃恢复、账户权限和供应商计费仍需统一回归与环境验收，当前不宣称
   P0.2 整包通过。

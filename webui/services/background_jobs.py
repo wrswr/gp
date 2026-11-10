@@ -8,6 +8,7 @@ async implementation without changing every route.
 from __future__ import annotations
 
 import datetime
+import os
 import threading
 import uuid
 from collections.abc import Callable
@@ -29,6 +30,18 @@ class BackgroundJobService:
     def __init__(self, store: JobStore, sanitizer: Sanitizer | None = None):
         self.store = store
         self.sanitize = sanitizer or _identity
+        self._lease_local = threading.local()
+
+    @staticmethod
+    def _scope_id() -> str:
+        return str(current_user_id() or "anonymous")
+
+    @staticmethod
+    def _lease_seconds() -> int:
+        try:
+            return max(60, min(int(os.environ.get("LUMO_JOB_LEASE_SECONDS", "3600")), 24 * 60 * 60))
+        except (TypeError, ValueError):
+            return 3600
 
     @staticmethod
     def _now() -> str:
@@ -62,13 +75,35 @@ class BackgroundJobService:
             'logs': ['任务已进入队列'],
             'result': None,
             'error': None,
+            'scope_id': self._scope_id(),
         }
 
     def update(self, job_id: str, **updates: Any) -> dict[str, Any] | None:
+        lease = getattr(self._lease_local, "claim", None)
+        if isinstance(lease, dict) and lease.get("job_id") == job_id:
+            return self.store.update_owned(
+                job_id,
+                owner=str(lease["owner"]),
+                fence=int(lease["fence"]),
+                **self.sanitize(updates),
+            )
         return self.store.update(job_id, **self.sanitize(updates))
 
     def append_log(self, job_id: str, message: str) -> dict[str, Any] | None:
         entry = f"{self._format_datetime()} {str(message).strip()}"
+        lease = getattr(self._lease_local, "claim", None)
+        if isinstance(lease, dict) and lease.get("job_id") == job_id:
+            current = self.store.get(job_id)
+            if not current:
+                return None
+            logs = list(current.get("logs") or [])
+            logs.append(entry)
+            return self.store.update_owned(
+                job_id,
+                owner=str(lease["owner"]),
+                fence=int(lease["fence"]),
+                logs=logs,
+            )
         return self.store.append_log(job_id, entry)
 
     def get(self, job_id: str) -> dict[str, Any] | None:
@@ -112,12 +147,44 @@ class BackgroundJobService:
         job, created = self.store.create_or_get_idempotent(
             candidate, key_name=key_name, key_value=key_value,
         )
-        if created:
+        if created or self._job_can_be_reclaimed(job):
             self._launch_worker(job, params, worker)
         return job, created
 
+    @staticmethod
+    def _job_can_be_reclaimed(job: dict[str, Any]) -> bool:
+        status = str(job.get("status") or "")
+        if status == "queued":
+            return True
+        if status != "running":
+            return False
+        lease_until = job.get("lease_until")
+        if not isinstance(lease_until, str) or not lease_until.strip():
+            return False
+        try:
+            expiry = datetime.datetime.fromisoformat(lease_until.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if expiry.tzinfo is None:
+            return False
+        return expiry <= datetime.datetime.now(datetime.timezone.utc)
+
     def _launch_worker(self, job: dict[str, Any], params: dict[str, Any],
                        worker: JobWorker) -> None:
+
+        owner = uuid.uuid4().hex
+        claimed = self.store.claim(
+            job["id"], owner=owner,
+            lease_seconds=self._lease_seconds(),
+            scope_id=job.get("scope_id") or self._scope_id(),
+        )
+        if not claimed:
+            return
+        claim = {
+            "job_id": claimed["id"],
+            "owner": owner,
+            "fence": claimed["fence"],
+        }
 
         # Python threads do not inherit ContextVars. Keep every async result and
         # DB write inside the account that launched the job.
@@ -125,7 +192,11 @@ class BackgroundJobService:
 
         def run() -> None:
             with user_scope(user_id):
-                worker(job['id'], params)
+                self._lease_local.claim = claim
+                try:
+                    worker(job['id'], params)
+                finally:
+                    self._lease_local.claim = None
 
         thread = threading.Thread(
             target=run,

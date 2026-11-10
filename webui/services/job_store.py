@@ -61,6 +61,16 @@ class JobStore:
                 )
                 """
             )
+            for column, ddl in (
+                ("owner", "owner TEXT"),
+                ("fence", "fence INTEGER NOT NULL DEFAULT 0"),
+                ("lease_until", "lease_until TEXT"),
+                ("scope_id", "scope_id TEXT"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE webui_jobs ADD COLUMN {ddl}")
+                except sqlite3.OperationalError:
+                    pass
             try:
                 conn.execute("ALTER TABLE webui_jobs ADD COLUMN progress_json TEXT")
             except sqlite3.OperationalError:
@@ -87,6 +97,18 @@ class JobStore:
     def _now() -> str:
         return datetime.datetime.now().isoformat()
 
+    @staticmethod
+    def _now_utc() -> str:
+        return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+    @classmethod
+    def _lease_until(cls, lease_seconds: int) -> str:
+        seconds = max(1, min(int(lease_seconds), 24 * 60 * 60))
+        return (
+            datetime.datetime.now(datetime.timezone.utc)
+            + datetime.timedelta(seconds=seconds)
+        ).isoformat(timespec="seconds")
+
     def create(self, job: dict[str, Any]) -> dict[str, Any]:
         row = dict(job)
         row.setdefault("created_at", self._now())
@@ -98,14 +120,19 @@ class JobStore:
         row.setdefault("result", None)
         row.setdefault("error", None)
         row.setdefault("progress", None)
+        row.setdefault("owner", None)
+        row.setdefault("fence", 0)
+        row.setdefault("lease_until", None)
+        row.setdefault("scope_id", None)
 
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO webui_jobs (
                     id, type, status, created_at, started_at, finished_at,
-                    params_json, logs_json, result_json, error, progress_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    params_json, logs_json, result_json, error, progress_json,
+                    owner, fence, lease_until, scope_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"],
@@ -119,6 +146,7 @@ class JobStore:
                     self._json_dumps(row["result"]) if row["result"] is not None else None,
                     row["error"],
                     self._json_dumps(row["progress"]) if row["progress"] is not None else None,
+                    row["owner"], row["fence"], row["lease_until"], row["scope_id"],
                     self._now(),
                 ),
             )
@@ -147,12 +175,21 @@ class JobStore:
         row.setdefault("result", None)
         row.setdefault("error", None)
         row.setdefault("progress", None)
+        row.setdefault("owner", None)
+        row.setdefault("fence", 0)
+        row.setdefault("lease_until", None)
+        row.setdefault("scope_id", None)
 
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            scope_clause = "" if row["scope_id"] is None else (
+                " AND (scope_id = ? OR (scope_id IS NULL AND ? = 'anonymous'))"
+            )
+            scope_params = [] if row["scope_id"] is None else [row["scope_id"], row["scope_id"]]
             existing_rows = conn.execute(
-                "SELECT * FROM webui_jobs WHERE type = ? ORDER BY created_at DESC",
-                (row["type"],),
+                "SELECT * FROM webui_jobs WHERE type = ?" + scope_clause
+                + " ORDER BY created_at DESC",
+                [row["type"], *scope_params],
             ).fetchall()
             for existing_row in existing_rows:
                 existing = self._row_to_job(existing_row)
@@ -163,8 +200,9 @@ class JobStore:
                 """
                 INSERT INTO webui_jobs (
                     id, type, status, created_at, started_at, finished_at,
-                    params_json, logs_json, result_json, error, progress_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    params_json, logs_json, result_json, error, progress_json,
+                    owner, fence, lease_until, scope_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"], row["type"], row["status"], row["created_at"],
@@ -173,10 +211,81 @@ class JobStore:
                     self._json_dumps(row["result"]) if row["result"] is not None else None,
                     row["error"],
                     self._json_dumps(row["progress"]) if row["progress"] is not None else None,
+                    row["owner"], row["fence"], row["lease_until"], row["scope_id"],
                     self._now(),
                 ),
             )
         return row, True
+
+    def claim(self, job_id: str, *, owner: str, lease_seconds: int = 3600,
+              scope_id: str | None = None) -> dict[str, Any] | None:
+        """Claim a queued or expired-running job and increment its fence."""
+        if not owner:
+            raise ValueError("owner is required")
+        now = self._now_utc()
+        lease_until = self._lease_until(lease_seconds)
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            where_scope = "" if scope_id is None else " AND (scope_id = ? OR (scope_id IS NULL AND ? = 'anonymous'))"
+            sql = (
+                "UPDATE webui_jobs "
+                "SET status='running', owner=?, fence=fence+1, "
+                "lease_until=?, started_at=COALESCE(started_at, ?), updated_at=? "
+                "WHERE id=?"
+                + where_scope
+                + " AND (status='queued' OR (status='running' "
+                  "AND lease_until IS NOT NULL AND lease_until <= ?))"
+            )
+            cursor = conn.execute(
+                sql,
+                [owner, lease_until, now, now, job_id,
+                 *([scope_id, scope_id] if scope_id is not None else []), now],
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = conn.execute("SELECT * FROM webui_jobs WHERE id=?", (job_id,)).fetchone()
+        return self._row_to_job(row) if row else None
+
+    def update_owned(self, job_id: str, *, owner: str, fence: int,
+                     **updates: Any) -> dict[str, Any] | None:
+        """Publish only while the caller still owns a live lease/fence."""
+        allowed_fields = {"status", "started_at", "finished_at", "params", "logs",
+                          "result", "error", "progress"}
+        updates = {key: value for key, value in updates.items() if key in allowed_fields}
+        if not updates:
+            return self.get(job_id)
+        columns: list[str] = []
+        values: list[Any] = []
+        for key, value in updates.items():
+            if key == "params":
+                columns.append("params_json = ?")
+                values.append(self._json_dumps(value))
+            elif key == "logs":
+                columns.append("logs_json = ?")
+                values.append(self._json_dumps(value))
+            elif key == "result":
+                columns.append("result_json = ?")
+                values.append(self._json_dumps(value) if value is not None else None)
+            elif key == "progress":
+                columns.append("progress_json = ?")
+                values.append(self._json_dumps(value) if value is not None else None)
+            else:
+                columns.append(f"{key} = ?")
+                values.append(value)
+        if updates.get("status") in {"completed", "failed"}:
+            columns.append("lease_until = NULL")
+        columns.append("updated_at = ?")
+        values.extend([self._now(), job_id, owner, int(fence), self._now_utc()])
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                f"UPDATE webui_jobs SET {', '.join(columns)} "
+                "WHERE id=? AND status='running' AND owner=? AND fence=? "
+                "AND lease_until IS NOT NULL AND lease_until > ?",
+                values,
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get(job_id)
 
     def update(self, job_id: str, **updates: Any) -> dict[str, Any] | None:
         allowed_fields = {"status", "started_at", "finished_at", "params", "logs", "result", "error", "progress"}
@@ -269,6 +378,10 @@ class JobStore:
             "logs": self._json_loads(row["logs_json"], []),
             "result": self._json_loads(row["result_json"], None),
             "error": row["error"],
+            "owner": row["owner"] if "owner" in row.keys() else None,
+            "fence": int(row["fence"] or 0) if "fence" in row.keys() else 0,
+            "lease_until": row["lease_until"] if "lease_until" in row.keys() else None,
+            "scope_id": row["scope_id"] if "scope_id" in row.keys() else None,
             "progress": self._json_loads(
                 row["progress_json"] if "progress_json" in row.keys() else None, None
             ),
