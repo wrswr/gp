@@ -19,8 +19,9 @@
   的 worker 才能发布进度、日志和结果；已过期任务可被新 worker 接管，旧 worker 的迟到
   更新被拒绝。带账户 scope 的请求只复用同一 scope；历史 NULL scope 仅按
   `anonymous` 兼容，不跨账户复用。
-- 租约时长由 `LUMO_JOB_LEASE_SECONDS` 控制（60 秒至 24 小时，默认 1 小时），当前实现
-  不自动续租；长任务需要后续补充心跳/续租验收，不能把租约机制表述为完整崩溃恢复。
+- 租约时长由 `LUMO_JOB_LEASE_SECONDS` 控制（60 秒至 24 小时，默认 1 小时）；worker
+  生命周期内按 owner+fence 自动心跳续租，worker 退出后停止续租。心跳失败不会改写
+  终态，旧 worker 仍不能绕过 fence 发布。
 - 兼容适配器未提供该接口时保留旧 `start()` 路径，不能把轻量测试替身冒称跨进程保证。
 
 ## 边界

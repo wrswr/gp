@@ -287,6 +287,20 @@ class JobStore:
                 return None
         return self.get(job_id)
 
+    def renew(self, job_id: str, *, owner: str, fence: int,
+              lease_seconds: int = 3600) -> bool:
+        """Extend a live lease without changing the published job state."""
+        now = self._now_utc()
+        lease_until = self._lease_until(lease_seconds)
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                "UPDATE webui_jobs SET lease_until=?, updated_at=? "
+                "WHERE id=? AND status='running' AND owner=? AND fence=? "
+                "AND lease_until IS NOT NULL AND lease_until > ?",
+                (lease_until, self._now(), job_id, owner, int(fence), now),
+            )
+            return cursor.rowcount == 1
+
     def update(self, job_id: str, **updates: Any) -> dict[str, Any] | None:
         allowed_fields = {"status", "started_at", "finished_at", "params", "logs", "result", "error", "progress"}
         updates = {key: value for key, value in updates.items() if key in allowed_fields}

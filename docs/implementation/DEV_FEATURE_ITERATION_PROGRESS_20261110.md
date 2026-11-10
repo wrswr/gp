@@ -16,6 +16,7 @@
 | auto 历史降级 | 实时报价失败且请求给出显式历史范围时复用本地读取；无范围仍 `data_insufficient` | `921ccdf` / `dev-p0-1-auto-fallback-20261110` | 纯函数分支冒烟通过 |
 | P0.2 幂等登记 | `submit_data_ensure` → `BackgroundJobService.start_idempotent` → SQLite `BEGIN IMMEDIATE`；仅新建任务启动 worker | `8349976` / `ad8b52e` / `dev-p0-2-idempotency-20261110` | 临时 SQLite 原子幂等合成核验通过；连接提交/回滚后关闭 |
 | P0.2 租约/fence | `start_idempotent` → `claim(owner, fence, lease_until)` → worker 线程；过期任务可接管，旧 owner 的迟到进度/日志/结果拒绝；scope 仅同账户复用 | `fc1edf1` / `dev-p0-2-lease-fence-20261110` | AST、后台 worker 合成完成、过期接管与旧发布拒绝、跨 scope 幂等隔离均通过；未做多进程/崩溃回归 |
+| P0.2 租约心跳 | worker 生命周期内按 owner+fence 自动 `renew`，退出后停止续租；不改变任务终态与远端请求语义 | 工作区待提交 | AST、短 worker + renew 合成核验通过；长任务、多进程和进程崩溃仍待验 |
 | 补数 scope 快速查找 | `submit_data_ensure` 的近期任务预查 → 当前 `user_scope`；账户任务不跨 scope 复用，匿名旧记录仅匿名兼容 | `9a8a3de` | 纯合成三账户场景通过；不改变远端请求、额度或正式研判结果 |
 | 补数任务读取授权 | `/api/data/ensure`、`/api/data/jobs/:id` → C6 Bearer `user_scope` → JobStore scope 过滤；跨账户详情按不存在处理 | `0d8f040` | AST、两账户任务详情/列表读取合成核验通过；真实 HTTP/C6 服务回归待验 |
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
@@ -34,9 +35,9 @@
 - `data_store/connection.py`：
   `DDDDB0D2ED5DFB8B3BEC30D079E8BC3C6C05779221CCBCC33B72C21DEC07EAF3`
 - `webui/services/job_store.py`：
-  `25553FA80101F31C36C126A5406DE04B46323FB86A8EF7C9F41EAEBF4689D2CA`
+  `5D24107AFF1E9327A6A650CDDDF3DA551D94819E5181112444E84ED7E74C6714`
 - `webui/services/background_jobs.py`：
-  `86CC3617C2FFCF2589261F32B2701BAB3F3E9811F1AB99A8C956A9AE9DCEB0B5`
+  `2069FF199B2CF4D7269AAB3907D21ECD7425F46372030221B0D6E63338A5A947`
 - `webui/services/data_ensure_jobs.py`：
   `E4FB670552EAE4777E864F26CBA318C920D28A07283D5AD560CA121FC734DAE0`
 - `webui/robyn_app.py`：
@@ -49,7 +50,7 @@
 ## 尚未签收
 
 1. P0.1 三模式真实消费者回归、出站阻断和原路径回归尚未运行；当前只完成代码接线与合成核验。
-2. P0.2 多进程、崩溃恢复、租约续期、账户权限及供应商未知计费仍未验收；本地 fence 拒绝迟到发布不等于远端恰好一次。
+2. P0.2 多进程、崩溃恢复、账户权限及供应商未知计费仍未验收；本地 fence/心跳拒绝迟到发布不等于远端恰好一次。
 3. 日历、来源权限、点时可得性、复权口径和完整覆盖仍按 `unknown/pending` 处理。
 4. C/D/E 只读诊断、H05 行业广度候选尚未进入正式评分/推荐；A 已接入诊断字段，但没有成熟
    `next_3_valid_stock_bars_v1` 标签和独立日期块，不能宣称方向准确率或收益提升。

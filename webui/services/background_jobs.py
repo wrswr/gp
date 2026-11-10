@@ -173,9 +173,10 @@ class BackgroundJobService:
                        worker: JobWorker) -> None:
 
         owner = uuid.uuid4().hex
+        lease_seconds = self._lease_seconds()
         claimed = self.store.claim(
             job["id"], owner=owner,
-            lease_seconds=self._lease_seconds(),
+            lease_seconds=lease_seconds,
             scope_id=job.get("scope_id") or self._scope_id(),
         )
         if not claimed:
@@ -185,6 +186,16 @@ class BackgroundJobService:
             "owner": owner,
             "fence": claimed["fence"],
         }
+        stop_heartbeat = threading.Event()
+        heartbeat_interval = max(1, min(60, lease_seconds // 3))
+
+        def heartbeat() -> None:
+            while not stop_heartbeat.wait(heartbeat_interval):
+                if not self.store.renew(
+                    claimed["id"], owner=owner, fence=int(claimed["fence"]),
+                    lease_seconds=lease_seconds,
+                ):
+                    return
 
         # Python threads do not inherit ContextVars. Keep every async result and
         # DB write inside the account that launched the job.
@@ -196,8 +207,10 @@ class BackgroundJobService:
                 try:
                     worker(job['id'], params)
                 finally:
+                    stop_heartbeat.set()
                     self._lease_local.claim = None
 
+        threading.Thread(target=heartbeat, daemon=True).start()
         thread = threading.Thread(
             target=run,
             daemon=True,
