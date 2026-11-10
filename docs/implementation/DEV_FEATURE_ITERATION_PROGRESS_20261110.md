@@ -321,3 +321,17 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 - `.venv-intraday/Scripts/python.exe -m pytest -q tests/test_review_orchestration_service.py tests/test_daily_forecast_application_service.py tests/test_robyn_app.py -k "daily_forecast or review_orchestration or formal_daily_forecast" --tb=short`：`35 passed, 35 deselected`
 
 边界仍保持：生产兼容 `/api/daily-forecast` 未配置权威目标交易日日历时 fail-closed（`target_calendar_unavailable`）；当前只在测试注入合成日历，未把工作日近似或旧缓存提升为官方日历。B1、Kronos、5 分钟模型、70/20/10、评分/推荐和量化交易链路未改。完整 pytest、真实供应商/模型、成熟标签和效果回测仍不是本轮结论。
+
+## 2026-11-10 实施计划当前状态校正
+
+复核发现 `docs/implementation/LUMO_KG_MULTIFACTOR_EXECUTION_PLAN_20261108.md` 顶部和末尾仍保留
+2026-11-09 的历史描述（“隔离副本唯一写入”“没有执行开发版合并”），容易把已进入 `dev` 主目录的研究代码
+误判为仍停留在隔离目录。本轮只做文档状态校正，不改研究代码、正式评分/推荐/预测或量化链路：
+
+- 当前事实：`dev` 主目录的主站调用链已接入研究知识网，研究运行数据继续写独立 runtime 研究卷；
+- 历史证据：原隔离验收记录保留不删，明确标注为历史时点，避免篡改证据链；
+- 未解除门禁：来源授权、真实点时覆盖、成熟标签（N=0）、统计方法独立审查和预测效果仍保持
+  `pending` / `not_confirmed`，不因目录迁移而提前宣称通过。
+
+计划文档当前 SHA-256：`D5D6DE3FA911C6C3CAFBC22CB0BEA2B70F1C8868DDF3F3E0A030D5998F520576`。
+`git diff --check` 通过；本轮未运行服务、联网请求、模型请求或回测。
