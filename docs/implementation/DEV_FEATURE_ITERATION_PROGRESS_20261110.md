@@ -29,12 +29,12 @@
 | 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson/Spearman、配对/未知分母；只读不改权重 | `0696bb2` | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
 | W7 状态边界 | `/api/implementation-status` 将研究接口标记为 dev 主目录 shadow candidate；不声称正式发布 | `06e7d10` | 静态状态对象核验；正式评分/推荐/量化链路保持不变 |
 | A 日线完整槽位审计 | `evaluate_account_archive()` → `build_direction_audit()`；保留成熟真值、预测弃权/不可用和全槽位 unknown 分母 | `bcb2b74`（含 `e995cd6`） | AST + 合成成熟/未成熟/弃权/零收益/畸形槽位分支；只读诊断，`effect_status=not_confirmed` |
-| 知识网运行数据边界 | 主站 `/api/research/knowledge` → `<USER_ROOT>/research/knowledge_graph`（Compose 为 `/data/user`→`runtime`）；状态返回 main-directory/runtime-volume；源码目录不写 SQLite/索引 | 待提交 | AST + 静态路径核验；需保留 runtime 数据卷，未自动迁移旧数据 |
+| 知识网运行数据边界 | 主站 `/api/research/knowledge` → `<USER_ROOT>/research/knowledge_graph`（Compose 为 `/data/user`→`runtime`）；状态返回 main-directory/runtime-volume；源码目录不写 SQLite/索引 | `7303a33`（含 `80ee47c`） | AST + 静态路径核验；需保留 runtime 数据卷，未自动迁移旧数据 |
 | B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `80ee47c`（A 日线完整槽位审计、B 分项证据适配、知识网运行数据边界及主目录状态面同步后；本轮修正 USER_ROOT 映射待提交）：
+截至 `7303a33`（A 日线完整槽位审计、B 分项证据适配、知识网运行数据边界及主目录状态面同步后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
