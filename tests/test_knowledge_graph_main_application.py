@@ -23,6 +23,9 @@ def test_primary_app_serves_knowledge_workflow_on_its_own_routes(tmp_path, monke
             response = client.get("/api/research/knowledge/status", headers={"Authorization": "Basic " + credential})
             assert response.status_code == 200
             assert response.json()["formal_chain_touched"] is False
+            assert response.json()["integration_scope"] == "main_directory"
+            assert response.json()["source_code_scope"] == "main_repository"
+            assert response.json()["data_persistence_scope"] == "runtime_research_volume"
             page = client.get("/api/research/knowledge", headers={"Authorization": "Basic " + credential})
             assert page.status_code == 200
             invalid = client.post("/api/research/knowledge/calendar/import", headers={"Authorization": "Basic " + credential}, json_data={})
