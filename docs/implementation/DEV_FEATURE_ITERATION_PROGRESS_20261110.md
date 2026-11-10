@@ -24,15 +24,16 @@
 | 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
 | A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
 | D/H05 行业广度探针 | 冻结点时成员 + `next_3_valid_stock_bars_v1` → 目标股排除、有效/未知分母、可行范围和 `up_minus_down_breadth`；不进正式评分 | `6895b04` | AST + 合成 ready/unknown 分支通过；无历史点时成员或成熟样本时保持 `unknown` |
-| H05 因子登记 | 因子清单 runtime_entry 指向 `build_industry_breadth_diagnostic`；因子仍受来源权利/PIT/成熟标签门禁 | 工作区待提交 | 盘点显示已实现 shadow probe，但因权限/覆盖未知仍不进入正式评分 |
-| 5 分钟方向诊断 | `/api/intraday-forecast/review/:trade_date` → 已持久化评估 → 反向侧别/成熟分母/覆盖率；只读不改模型和正式评分 | `a171fd3` + `1aefde9` | AST + 合成 `up_to_down` / `down_to_up` / unknown 分支通过；无真实成熟标签时保持 `not_confirmed` |
-| 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson、配对/未知分母；只读不改权重 | `dba4740` | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
-| W7 状态边界 | `/api/implementation-status` 将研究接口标记为 dev 主目录 shadow candidate；不声称正式发布 | 工作区待提交 | 静态状态对象核验；正式评分/推荐/量化链路保持不变 |
-| B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | 工作区待提交 | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
+| H05 因子登记 | 因子清单 runtime_entry 指向 `build_industry_breadth_diagnostic`；因子仍受来源权利/PIT/成熟标签门禁 | `6e735bd` | 盘点显示已实现 shadow probe，但因权限/覆盖未知仍不进入正式评分 |
+| 5 分钟方向诊断 | `/api/intraday-forecast/review/:trade_date` → 已持久化评估 → 反向侧别/成熟分母/覆盖率；只读不改模型和正式评分 | `0a3ca2c`（含 `a171fd3`、`1aefde9`） | AST + 合成 `up_to_down` / `down_to_up` / unknown 分支通过；无真实成熟标签时保持 `not_confirmed` |
+| 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson/Spearman、配对/未知分母；只读不改权重 | `0696bb2` | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
+| W7 状态边界 | `/api/implementation-status` 将研究接口标记为 dev 主目录 shadow candidate；不声称正式发布 | `06e7d10` | 静态状态对象核验；正式评分/推荐/量化链路保持不变 |
+| A 日线完整槽位审计 | `evaluate_account_archive()` → `build_direction_audit()`；保留成熟真值、预测弃权/不可用和全槽位 unknown 分母 | `e995cd6` | AST + 合成成熟/未成熟/弃权/零收益分支；只读诊断，`effect_status=not_confirmed` |
+| B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `0a3ca2c`（5 分钟、因子关系诊断、W7 边界及 H05 因子登记校正后）：
+截至 `e995cd6`（A 日线完整槽位审计及 B 分项证据适配后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -66,6 +67,10 @@
   `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
 - `analysis/factor_diagnostics.py`：待本轮提交后记录
   `310CA693E8DD748D887161347D59B9755399380C4B8C5E5A7A55286F1B4E8CF9`
+- `analysis/daily_direction_audit.py`：
+  `A408FEAF68341116B2D9931BD15EFEF9B0F64BA4CBFDD978B563F575FFC79B85`
+- `webui/services/daily_forecast_evaluation_service.py`：
+  `7FEBB9EE531074C254226EDD686121895E270765131EDC9CEBE5BC4EAA890B40`
 
 ## 尚未签收
 
@@ -91,6 +96,16 @@
 ## 2026-11-10 因子关系诊断补充
 
 `diagnose_factors()` 新增 `factor_relationships_by_horizon`：对每个 horizon 的六个已注册因子做 pairwise Pearson 与 Spearman 描述，保留 `requested_slots`、`paired_slots`、`unknown_slots` 和 `coverage`；缺失/未成熟记录不填零，常量或样本不足返回 `status=unknown`。结果仍是研究诊断，不更新因子权重、不进入正式评分/推荐。
+
+## 2026-11-10 A 日线完整槽位审计补充
+
+新增 `analysis/daily_direction_audit.py`，由 `evaluate_account_archive()` 对每个预测
+horizon 输出 `direction_audit`。与原有已评分配对诊断并列保留请求槽位分母，分别统计
+`mature_truth_slots`、`mature_truth_unusable_slots`、`paired_direction_slots`、
+`forecast_abstain`、`forecast_unavailable`、`label_unmatured` 和 `label_missing`；零收益保留
+为 `flat`，不进入双侧反向率分母。实现不改变原 MAE/方向准确率/正式评分/推荐/交易链路，
+`effect_status` 固定为 `not_confirmed`。本轮仅做 AST 与内存合成分支核验，统一回归和成熟标签
+仍待冻结验收。
 
 ## 2026-11-10 D/H05 台账校正
 
