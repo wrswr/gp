@@ -280,3 +280,20 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 
 验证：定向 `unittest tests.test_daily_forecast_application_service -q` 通过 10 项，Node/py_compile/diff
 检查通过；Robyn pytest 与全量回测仍待统一测试环境和成熟标签，不宣称效果通过。
+
+## 2026-11-10 兼容研判缺交易日历时 fail-closed
+
+主目录 `/api/daily-forecast` 旧编排在 `calendar_supplier` 未提供时仍会调用模型并可能归档无目标日期
+结果。本轮将该分支改为 `validation_status=unavailable`、`gate_state=target_calendar_unavailable`、
+`reason_codes=[target_calendar_unconfirmed]`，不调用预测、不持久化；已提供且通过结构校验的权威日历
+仍走同一 B0/B1/Kronos 核心服务。生产未配置日历时页面会显示不可用，不再伪造三日目标。
+
+哈希：
+
+- `webui/services/review_orchestration_service.py`：
+  `DD8DC9DC15B6CBE5072502E6CA78CF0789151457D597A39A1AF80AEA0B52184E`
+- `tests/test_review_orchestration_service.py`：
+  `71E56BB4FA25DCEA0BBF5308DF3876C3008E2C2E725C2D4FC46FE606C27586D0`
+
+静态证据：Python `py_compile` 和 `git diff --check` 通过；新增合成日历/缺日历断言，pytest 待统一
+环境补齐后运行。

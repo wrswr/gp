@@ -78,6 +78,26 @@ def _payload(records=None, *, purpose="current_review", available=True,
     return payload
 
 
+def _calendar_supplier(*, exchange, anchor_date, generated_at, **_kwargs):
+    anchor = date.fromisoformat(anchor_date)
+    sessions = []
+    cursor = anchor
+    while len(sessions) < 8:
+        cursor += timedelta(days=1)
+        if cursor.weekday() < 5:
+            sessions.append(cursor.isoformat())
+    return {
+        "exchange": exchange,
+        "source": "synthetic_test_calendar",
+        "version": "fixture-v1",
+        "as_of": generated_at.isoformat(),
+        "covered_from": anchor.isoformat(),
+        "covered_through": sessions[-1],
+        "open_dates": [anchor.isoformat(), *sessions],
+        "complete": True,
+    }
+
+
 class _Repo:
     def __init__(self):
         self.created = []
@@ -131,10 +151,30 @@ def _service(fetcher, *, forecast=None, repo=None, factors=None):
         daily_forecast_service=forecast or _Forecast(),
         repository=repo or _Repo(),
         clock=lambda: NOW,
+        calendar_supplier=_calendar_supplier,
         factor_calculator=factors or (lambda records, input_contract: {
             "record_count": len(records), "input_hash": input_contract["input_hash"],
         }),
     )
+
+
+def test_missing_calendar_is_unavailable_and_does_not_persist():
+    repo = _Repo()
+    service = ReviewOrchestrationService(
+        kline_fetcher=lambda *_args, **_kwargs: (_payload(), None),
+        daily_forecast_service=_Forecast(), repository=repo, clock=lambda: NOW,
+        calendar_supplier=None,
+    )
+
+    result = service.analyze(_request())
+
+    assert result["success"] is False
+    assert result["validation_status"] == "unavailable"
+    assert result["gate_state"] == "target_calendar_unavailable"
+    assert result["daily_forecast"] is None
+    assert result["persistence"]["status"] == "not_attempted"
+    assert result["reason_codes"] == ["target_calendar_unconfirmed"]
+    assert repo.created == []
 
 
 def _request(**overrides):

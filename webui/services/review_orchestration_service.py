@@ -446,34 +446,40 @@ class ReviewOrchestrationService:
             calendar_ref = self._calendar(
                 code, input_snapshot["exchange"], anchor_date, generated_dt
             )
-            try:
-                snapshot = self.daily_forecast_service.predict(
-                    input_snapshot,
-                    parsed["model_id"],
-                    generated_at=generated_at,
-                    request_id=parsed["request_id"],
-                    calendar_ref=calendar_ref,
-                )
-            except Exception:
+            if calendar_ref is None:
                 validation_status = "unavailable"
-                # Keep provider/runtime details out of the public contract.
-                # The caller can distinguish this from a normal admission or
-                # evidence block without learning implementation internals.
-                reasons.add("forecast_generation_failed")
+                reasons.add("target_calendar_unconfirmed")
             else:
-                reasons.update(item for item in snapshot.get("reason_codes", []) if isinstance(item, str))
-                if snapshot.get("data_status") == "unavailable":
-                    validation_status = "unavailable"
                 try:
-                    snapshot = self.repository.create_forecast(snapshot)
-                    persistence = {"status": "saved"}
+                    snapshot = self.daily_forecast_service.predict(
+                        input_snapshot,
+                        parsed["model_id"],
+                        generated_at=generated_at,
+                        request_id=parsed["request_id"],
+                        calendar_ref=calendar_ref,
+                    )
                 except Exception:
-                    persistence = {"status": "persistence_failed", "reason_code": "forecast_persistence_failed"}
-                    validation_status = "persistence_failed"
-                    reasons.add("forecast_persistence_failed")
+                    validation_status = "unavailable"
+                    # Keep provider/runtime details out of the public contract.
+                    # The caller can distinguish this from a normal admission or
+                    # evidence block without learning implementation internals.
+                    reasons.add("forecast_generation_failed")
+                else:
+                    reasons.update(item for item in snapshot.get("reason_codes", []) if isinstance(item, str))
+                    if snapshot.get("data_status") == "unavailable":
+                        validation_status = "unavailable"
+                    try:
+                        snapshot = self.repository.create_forecast(snapshot)
+                        persistence = {"status": "saved"}
+                    except Exception:
+                        persistence = {"status": "persistence_failed", "reason_code": "forecast_persistence_failed"}
+                        validation_status = "persistence_failed"
+                        reasons.add("forecast_persistence_failed")
 
         if persistence.get("status") == "persistence_failed":
             gate_state = "persistence_failed"
+        elif "target_calendar_unconfirmed" in reasons:
+            gate_state = "target_calendar_unavailable"
         elif factor_calculation_failed:
             gate_state = "factor_calculation_failed"
         elif p1_current_blocked:
