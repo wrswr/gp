@@ -43,18 +43,17 @@ def build_intraday_direction_diagnostics(
         if maturity_state in {"scored", "matured", "direction_unconfirmed"}:
             matured += 1
 
-        predicted = str(
-            (row.get("predictions") or {}).get(str(horizon), {}).get("direction")
-            or row.get("direction")
-            or "unknown"
-        ).strip().lower()
+        predictions = row.get("predictions")
+        prediction = predictions.get(str(horizon)) if isinstance(predictions, dict) else None
+        prediction = prediction if isinstance(prediction, dict) else {}
+        predicted = str(prediction.get("direction") or row.get("direction") or "unknown").strip().lower()
         actual_change = horizon_eval.get("actual_change_pct")
         if evaluation_status != "scored" or actual_change is None:
             unknown += 1
             continue
         try:
             actual = float(actual_change)
-            band = abs(float((row.get("predictions") or {}).get(str(horizon), {}).get("neutral_band_pct") or 0.0))
+            band = abs(float(prediction.get("neutral_band_pct") or 0.0))
         except (TypeError, ValueError):
             unknown += 1
             continue
