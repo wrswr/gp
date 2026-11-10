@@ -8,6 +8,8 @@ import re
 from collections import Counter
 from typing import Any, Mapping
 
+from analysis.daily_direction_diagnostics import build_direction_diagnostics
+
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -181,6 +183,11 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                 "rmse_pp": rmse,
                 "directional_accuracy_nonzero_only": directional_accuracy,
                 "directional_denominator": len(direction),
+                "direction_diagnostics": build_direction_diagnostics(
+                    scored,
+                    requested_denominator=requested,
+                    label_state_counts=states,
+                ),
             }
         models.append({
             "model_id": group["model_id"],
