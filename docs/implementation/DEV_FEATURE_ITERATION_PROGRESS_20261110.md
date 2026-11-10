@@ -25,6 +25,7 @@
 | A 日线方向诊断 | `/api/daily-forecast/evaluation` 附加三分类混淆、双侧反向、成熟/缺失分母；只读不改评分 | `3b984dc` | 纯输入冒烟通过；效果仍 `not_confirmed` |
 | D/H05 行业广度探针 | 冻结点时成员 + `next_3_valid_stock_bars_v1` → 目标股排除、有效/未知分母、可行范围和 `up_minus_down_breadth`；不进正式评分 | `6895b04` | AST + 合成 ready/unknown 分支通过；无历史点时成员或成熟样本时保持 `unknown` |
 | 5 分钟方向诊断 | `/api/intraday-forecast/review/:trade_date` → 已持久化评估 → 反向侧别/成熟分母/覆盖率；只读不改模型和正式评分 | 工作区待提交 | AST + 合成 `up_to_down` / `down_to_up` / unknown 分支通过；无真实成熟标签时保持 `not_confirmed` |
+| 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson、配对/未知分母；只读不改权重 | 工作区待提交 | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
 
 ## 关键源码哈希（当前 HEAD）
 
@@ -56,6 +57,8 @@
   `9CAD071EC1696C4AA4734EB37B3C1CCB70F8E8799FBBC433D4DACF3C65D70977`
 - `webui/services/intraday_forecast_journal.py`：
   `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
+- `analysis/factor_diagnostics.py`：待本轮提交后记录
+  `19393731A53EB5E03C2E421E8EA4773F2A9B46E276742CE9FA49F725F3CCDEB4`
 
 ## 尚未签收
 
@@ -77,6 +80,10 @@
 - `webui/services/intraday_forecast_journal.py`: `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
 
 仅完成 AST 与合成诊断分支核验，正式 5 分钟模型、阈值、评分和交易链路未改；统一回归及真实成熟标签仍待后续冻结验收。
+
+## 2026-11-10 因子关系诊断补充
+
+`diagnose_factors()` 新增 `factor_relationships_by_horizon`：对每个 horizon 的六个已注册因子做 pairwise Pearson 描述，保留 `requested_slots`、`paired_slots`、`unknown_slots` 和 `coverage`；缺失/未成熟记录不填零，常量或样本不足返回 `status=unknown`。结果仍是研究诊断，不更新因子权重、不进入正式评分/推荐。
 
 ## 2026-11-10 D/H05 台账校正
 

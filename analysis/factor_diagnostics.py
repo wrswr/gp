@@ -625,6 +625,44 @@ def _apply_turnover(
             previous_date = date
 
 
+def _build_factor_relationships(
+    slots: list[dict[str, Any]],
+    record_map: dict[tuple[str, str, str, str, int], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Describe pairwise factor dependence without changing factor weights."""
+    relationships: list[dict[str, Any]] = []
+    for horizon in sorted({int(slot["horizon_sessions"]) for slot in slots}):
+        horizon_slots = [slot for slot in slots if int(slot["horizon_sessions"]) == horizon]
+        requested = len(horizon_slots)
+        for left_index, left in enumerate(FACTOR_KEYS):
+            for right in FACTOR_KEYS[left_index + 1:]:
+                paired: list[tuple[float, float]] = []
+                for slot in horizon_slots:
+                    row = record_map.get(slot["key"])
+                    factors = (row or {}).get("factor_values") if row else None
+                    left_value = (factors or {}).get(left) if isinstance(factors, dict) else None
+                    right_value = (factors or {}).get(right) if isinstance(factors, dict) else None
+                    if left_value is None or right_value is None:
+                        continue
+                    paired.append((float(left_value), float(right_value)))
+                xs = [item[0] for item in paired]
+                ys = [item[1] for item in paired]
+                correlation = _pearson(xs, ys)
+                relationships.append({
+                    "horizon_sessions": horizon,
+                    "factor_a": left,
+                    "factor_b": right,
+                    "requested_slots": requested,
+                    "paired_slots": len(paired),
+                    "unknown_slots": requested - len(paired),
+                    "coverage": len(paired) / requested if requested else None,
+                    "pearson_correlation": correlation,
+                    "status": "available" if correlation is not None else "unknown",
+                    "metric_scope": "descriptive_only",
+                })
+    return relationships
+
+
 def diagnose_factors(manifest: Any, records: Any) -> dict[str, Any]:
     """Return deterministic IC, quintile-return, coverage, and turnover results.
 
@@ -722,6 +760,7 @@ def diagnose_factors(manifest: Any, records: Any) -> dict[str, Any]:
         "record_row_count": len(record_map),
         "missing_record_count": len(slots) - len(record_map),
         "label_counts_by_horizon": by_horizon,
+        "factor_relationships_by_horizon": _build_factor_relationships(slots, record_map),
         "groups": groups,
         "effect_status": "not_confirmed",
         "effect_status_reason": "factor diagnostics are descriptive; independent pre-registered confirmation is required",
