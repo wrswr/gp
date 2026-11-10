@@ -30,7 +30,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `dba4740`（5 分钟方向与因子关系诊断接入后）：
+截至 `06e7d10`（5 分钟、因子关系诊断及 W7 主目录边界校正后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -47,7 +47,7 @@
 - `webui/robyn_app.py`：
   `9A7B803CC0B43A9829CADF045F5C8247632CD9A717DB06BAC9D831B935835938`
 - `webui/services/implementation_status.py`：
-  `7A7D355D775F5B8B16CAFAABB0621E4636878416B054F45F2C437DEF2EE0F7C8`
+  `517A69A3E6DADDEB2B1A4457E66238CC17F3E50795345CB5B38C329EEB7CCFED`
 - `analysis/industry_breadth_diagnostics.py`：
   `1593BF311ED2846323E400221180101BA7DD33FE3BB08E608540E22250A24675`
 - `analysis/daily_direction_diagnostics.py`：
