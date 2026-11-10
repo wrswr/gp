@@ -37,6 +37,53 @@ def _clock_values(*values: str):
 
 
 class DailyForecastApplicationServiceTests(unittest.TestCase):
+    def test_evidence_resolver_failure_is_explicitly_unavailable(self):
+        def resolver(**_kwargs):
+            raise RuntimeError("fixture resolver outage")
+
+        with user_scope("test-user"):
+            result = run_formal_daily_forecast(
+                code="600000.SH", requested_start="2026-10-01", requested_end="2026-10-30",
+                model="B1", evidence_resolver=resolver,
+                connection_factory=lambda: (_ for _ in ()).throw(
+                    AssertionError("database must stay closed")),
+                user_data_root=Path("unused"),
+            )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertFalse(result["persisted"])
+        self.assertEqual(result["reasons"], ["trusted_daily_evidence_resolution_failed"])
+
+    def test_storage_open_failure_is_explicitly_unavailable(self):
+        with user_scope("test-user"):
+            result = run_formal_daily_forecast(
+                code="600000.SH", requested_start="2026-10-01", requested_end="2026-10-30",
+                model="B1", evidence_resolver=lambda **_kwargs: {
+                    "identity_context_verified": True,
+                },
+                connection_factory=lambda: (_ for _ in ()).throw(
+                    OSError("fixture database outage")),
+                user_data_root=Path("unused"),
+            )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertFalse(result["persisted"])
+        self.assertEqual(result["reasons"], ["daily_storage_open_failed"])
+
+    def test_input_reader_failure_is_explicitly_unavailable(self):
+        with user_scope("test-user"):
+            result = run_formal_daily_forecast(
+                code="600000.SH", requested_start="2026-10-01", requested_end="2026-10-30",
+                model="B1", evidence_resolver=lambda **_kwargs: {
+                    "identity_context_verified": True,
+                },
+                connection_factory=lambda: object(),
+                input_reader=lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    sqlite3.OperationalError("fixture input outage")),
+                user_data_root=Path("unused"),
+            )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertFalse(result["persisted"])
+        self.assertEqual(result["reasons"], ["daily_input_read_failed"])
+
     def test_missing_evidence_resolver_fails_before_opening_database(self):
         def unexpected_connection():
             raise AssertionError("must not open account database without resolver")

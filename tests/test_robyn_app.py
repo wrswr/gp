@@ -521,6 +521,40 @@ def test_formal_daily_forecast_uses_server_resolver_and_account_scope(robyn_modu
     assert response.json()["reasons"] == ["exact_persisted_range_missing"]
 
 
+def test_formal_daily_forecast_maps_runtime_unavailable_to_503(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    class FakeC6Auth:
+        def user_for_token(self, token):
+            return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
+
+    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
+    monkeypatch.setattr(robyn_module, "_C6_DAILY_EVIDENCE_RESOLVER",
+                        lambda **_kwargs: {"identity_context_verified": True})
+    monkeypatch.setattr(
+        robyn_module,
+        "run_formal_daily_forecast",
+        lambda **_kwargs: {
+            "success": False,
+            "status": "unavailable",
+            "persisted": False,
+            "forecast": None,
+            "reasons": ["daily_storage_open_failed"],
+        },
+    )
+    with TestClient(robyn_module.app) as client:
+        response = client.post(
+            "/api/daily-forecast/run",
+            json_data={"code": "600000.SH", "requested_start": "2026-10-01",
+                       "requested_end": "2026-10-30", "model": "B1"},
+            headers={"Authorization": f"Bearer {'A' * 54}"},
+        )
+
+    assert response.status_code == 503
+    assert response.json()["status"] == "unavailable"
+    assert response.json()["reasons"] == ["daily_storage_open_failed"]
+
+
 def test_formal_kronos_route_uses_only_loaded_server_model_identity(robyn_module, monkeypatch):
     from types import SimpleNamespace
     from robyn.testing import TestClient

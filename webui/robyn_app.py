@@ -1131,7 +1131,9 @@ def run_daily_forecast(request: Request) -> Response:
     except C6AuthenticationError as exc:
         return _c6_auth_error(exc)
     status_code = 201 if result.get("success") is True else (
-        503 if "trusted_daily_evidence_resolver_not_configured" in result.get("reasons", []) else 409)
+        503 if result.get("status") == "unavailable"
+        or "trusted_daily_evidence_resolver_not_configured" in result.get("reasons", [])
+        else 409)
     return _json_response(result, status_code=status_code)
 
 

@@ -200,3 +200,27 @@ P1 日线输入上生成 `horizon_window_diagnostics`。这不是第二套预测
 新鲜、陈旧缓存及缺失 `data_stale` 的来源/时点/缓存元数据会原样透传到预览服务，缺失值保持 `null`。
 同时核验服务返回 `not_confirmed` 时页面明确显示“研究状态 未确认”。测试只使用合成输入和内存 VM，
 不联网、不调用真实供应商或模型。
+
+## 2026-11-10 正式三日预测运行异常边界
+
+正式 `/api/daily-forecast/run` 仍只有一条服务端预测链路；本轮没有新增第二套模型或页面回退。
+对证据解析、账户存储打开、输入读取、Kronos/B0/B1 生成和快照落盘分别增加固定错误码，基础设施或
+运行时失败统一返回 `status=unavailable`、`persisted=false`、不携带内部异常文本；研究准入不足仍保持
+`status=not_confirmed`，避免把“系统不可用”误报成“证据未确认”。Robyn 路由将 `unavailable` 映射为
+HTTP 503，其余准入拒绝继续使用 409，未改变认证、点时、P1 合同、B1、Kronos、5 分钟模型、70/20/10
+或量化交易链路。
+
+源码与测试哈希（提交前工作树）：
+
+- `webui/services/daily_forecast_application_service.py`：
+  `D2DFDCDBBC95D8E7956550751BE7A56845D0BCCC3650C9C68765F9026684AC63`
+- `webui/robyn_app.py`：
+  `6AAE9510BAEF2919B02A500CD6EAB4E7D2416997038638BC258E097429F542DC`
+- `tests/test_daily_forecast_application_service.py`：
+  `DEBF1A38739A747302AB68A20728F4ADFD3D4C84B85AE6DDFC68274B7FE601C4`
+- `tests/test_robyn_app.py`：
+  `91F2818FE2256F2DF8B6BC643B06FC2945F8A75DC583913BCC9A5BAC881ABDE5`
+
+定向证据：`.venv-webui/Scripts/python.exe -m unittest tests.test_daily_forecast_application_service -q`
+通过 10 项；两份 Python 源码 `py_compile` 与 `git diff --check` 通过。Robyn pytest 路由回归未运行，
+因为当前项目解释器与 `.venv-webui` 均未安装 `pytest`；不以未运行冒充通过，待统一测试环境补齐后复测。

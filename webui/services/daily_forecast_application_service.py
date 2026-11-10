@@ -36,6 +36,19 @@ def _blocked(reason: str, *, admission: Mapping[str, Any] | None = None) -> dict
     }
 
 
+def _unavailable(reason: str, *, admission: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Report an infrastructure/runtime failure without downgrading it to research uncertainty."""
+    return {
+        "success": False,
+        "status": "unavailable",
+        "persisted": False,
+        "forecast": None,
+        "target_contract_compatibility": None,
+        "admission": dict(admission) if isinstance(admission, Mapping) else None,
+        "reasons": [reason],
+    }
+
+
 def _refresh_content_hash(snapshot: dict[str, Any]) -> None:
     """Rebind the persisted content digest after adding C6 evidence metadata."""
     snapshot.pop("content_hash", None)
@@ -140,21 +153,32 @@ def run_formal_daily_forecast(
     user_id = current_user_id()
     if not user_id:
         return _blocked("request_identity_context_unverified")
-    evidence = evidence_resolver(code=normalized_code, start=start_day, end=end_day,
-                                 user_id=user_id)
+    try:
+        evidence = evidence_resolver(code=normalized_code, start=start_day, end=end_day,
+                                     user_id=user_id)
+    except Exception:
+        return _unavailable("trusted_daily_evidence_resolution_failed")
     if not isinstance(evidence, Mapping):
         return _blocked("trusted_daily_evidence_unavailable")
     if evidence.get("identity_context_verified") is not True:
         return _blocked("request_identity_context_unverified")
 
-    conn = connection_factory()
-    read_result = input_reader(
-        conn,
-        code=normalized_code,
-        requested_start=start_day,
-        requested_end=end_day,
-        evidence=evidence,
-    )
+    try:
+        conn = connection_factory()
+    except Exception:
+        return _unavailable("daily_storage_open_failed")
+    try:
+        read_result = input_reader(
+            conn,
+            code=normalized_code,
+            requested_start=start_day,
+            requested_end=end_day,
+            evidence=evidence,
+        )
+    except Exception:
+        return _unavailable("daily_input_read_failed")
+    if not isinstance(read_result, Mapping):
+        return _unavailable("daily_input_read_failed")
     admission = read_result.get("admission")
     if not isinstance(admission, Mapping) or admission.get("admitted") is not True:
         reasons = list(admission.get("reasons", [])) if isinstance(admission, Mapping) else []
@@ -273,18 +297,20 @@ def run_formal_daily_forecast(
                 calendar_ref=calendar_ref,
                 generated_at=generation_started_at,
             )
-        except (TypeError, ValueError) as exc:
-            return _blocked(str(exc) or "kronos_daily_inference_unavailable",
-                            admission=admission)
+        except Exception:
+            return _unavailable("kronos_daily_inference_unavailable", admission=admission)
     else:
-        model_ref = _baseline_model_ref(model)
-        forecast = DailyForecastService().predict(
-            input_snapshot,
-            model_ref,
-            generated_at=generation_started_at.isoformat(),
-            request_id=forecast_request_id,
-            calendar_ref=calendar_ref,
-        )
+        try:
+            model_ref = _baseline_model_ref(model)
+            forecast = DailyForecastService().predict(
+                input_snapshot,
+                model_ref,
+                generated_at=generation_started_at.isoformat(),
+                request_id=forecast_request_id,
+                calendar_ref=calendar_ref,
+            )
+        except Exception:
+            return _unavailable("daily_forecast_generation_failed", admission=admission)
     if (forecast.get("data_status") != "available"
             or forecast.get("target_contract", {}).get("target_resolution") != "confirmed"
             or forecast.get("target_contract", {}).get("target_dates") != target_dates):
@@ -325,8 +351,11 @@ def run_formal_daily_forecast(
         "p1_input_contract_sha256": input_contract["input_hash"],
     }
     _refresh_content_hash(forecast)
-    repository = DailyForecastRepository(Path(user_data_root) / "data")
-    persisted = repository.create_snapshot(forecast, require_model_input_snapshot=True)
+    try:
+        repository = DailyForecastRepository(Path(user_data_root) / "data")
+        persisted = repository.create_snapshot(forecast, require_model_input_snapshot=True)
+    except Exception:
+        return _unavailable("daily_snapshot_persist_failed", admission=admission)
     return {
         "success": True,
         "status": "forecast_generated_not_accuracy_confirmed",
