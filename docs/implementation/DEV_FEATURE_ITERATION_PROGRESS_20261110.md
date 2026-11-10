@@ -28,13 +28,13 @@
 | 5 分钟方向诊断 | `/api/intraday-forecast/review/:trade_date` → 已持久化评估 → 反向侧别/成熟分母/覆盖率；只读不改模型和正式评分 | `0a3ca2c`（含 `a171fd3`、`1aefde9`） | AST + 合成 `up_to_down` / `down_to_up` / unknown 分支通过；无真实成熟标签时保持 `not_confirmed` |
 | 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson/Spearman、配对/未知分母；只读不改权重 | `0696bb2` | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
 | W7 状态边界 | `/api/implementation-status` 将研究接口标记为 dev 主目录 shadow candidate；不声称正式发布 | `06e7d10` | 静态状态对象核验；正式评分/推荐/量化链路保持不变 |
-| A 日线完整槽位审计 | `evaluate_account_archive()` → `build_direction_audit()`；保留成熟真值、预测弃权/不可用和全槽位 unknown 分母 | `e995cd6` | AST + 合成成熟/未成熟/弃权/零收益分支；只读诊断，`effect_status=not_confirmed` |
+| A 日线完整槽位审计 | `evaluate_account_archive()` → `build_direction_audit()`；保留成熟真值、预测弃权/不可用和全槽位 unknown 分母 | `bcb2b74`（含 `e995cd6`） | AST + 合成成熟/未成熟/弃权/零收益/畸形槽位分支；只读诊断，`effect_status=not_confirmed` |
 | 知识网运行数据边界 | 主站 `/api/research/knowledge` → `runtime/research/knowledge_graph`；源码目录不写 SQLite/索引 | 待提交 | AST + 静态路径核验；需保留 runtime 数据卷，未自动迁移旧数据 |
 | B 分项证据适配 | `contract=2` → `build_evidence_sections_v1()`；技术/资金/基本面/市场周期/方向分别标状态、时点、来源、原因和证据 ID | `7cca81a` | AST + 合成 ready/unavailable/not_qualified 分支；不改旧字段和排序 |
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `689a7fd`（A 日线完整槽位审计、B 分项证据适配及知识网运行数据边界后）：
+截至 `bcb2b74`（A 日线完整槽位审计、B 分项证据适配及知识网运行数据边界后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
@@ -69,7 +69,7 @@
 - `analysis/factor_diagnostics.py`：待本轮提交后记录
   `310CA693E8DD748D887161347D59B9755399380C4B8C5E5A7A55286F1B4E8CF9`
 - `analysis/daily_direction_audit.py`：
-  `A408FEAF68341116B2D9931BD15EFEF9B0F64BA4CBFDD978B563F575FFC79B85`
+  `DA9C340F786404A1D11507C54AF07D7EAD8032A73076F72A384367DCBAB0952E`
 - `webui/services/daily_forecast_evaluation_service.py`：
   `7FEBB9EE531074C254226EDD686121895E270765131EDC9CEBE5BC4EAA890B40`
 - `webui/services/knowledge_graph_application_service.py`：
@@ -107,7 +107,7 @@ horizon 输出 `direction_audit`。与原有已评分配对诊断并列保留请
 `mature_truth_slots`、`mature_truth_unusable_slots`、`paired_direction_slots`、
 `forecast_abstain`、`forecast_unavailable`、`label_unmatured` 和 `label_missing`；零收益保留
 为 `flat`，不进入双侧反向率分母。实现不改变原 MAE/方向准确率/正式评分/推荐/交易链路，
-`effect_status` 固定为 `not_confirmed`。本轮仅做 AST 与内存合成分支核验，统一回归和成熟标签
+`effect_status` 固定为 `not_confirmed`。畸形槽位保留在请求分母并计入 `invalid_slot`。本轮仅做 AST 与内存合成分支核验，统一回归和成熟标签
 仍待冻结验收。
 
 ## 2026-11-10 知识网运行数据边界补充
