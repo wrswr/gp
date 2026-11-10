@@ -26,6 +26,7 @@
 | D/H05 行业广度探针 | 冻结点时成员 + `next_3_valid_stock_bars_v1` → 目标股排除、有效/未知分母、可行范围和 `up_minus_down_breadth`；不进正式评分 | `6895b04` | AST + 合成 ready/unknown 分支通过；无历史点时成员或成熟样本时保持 `unknown` |
 | 5 分钟方向诊断 | `/api/intraday-forecast/review/:trade_date` → 已持久化评估 → 反向侧别/成熟分母/覆盖率；只读不改模型和正式评分 | `a171fd3` + `1aefde9` | AST + 合成 `up_to_down` / `down_to_up` / unknown 分支通过；无真实成熟标签时保持 `not_confirmed` |
 | 因子关系诊断 | `research_daily_forecast.py` → `diagnose_factors()` → 按 horizon 的 pairwise Pearson、配对/未知分母；只读不改权重 | `dba4740` | AST + 合成常量/缺失分支通过；仅描述性，不能据此宣称因子有效或权重更新 |
+| W7 状态边界 | `/api/implementation-status` 将研究接口标记为 dev 主目录 shadow candidate；不声称正式发布 | 工作区待提交 | 静态状态对象核验；正式评分/推荐/量化链路保持不变 |
 
 ## 关键源码哈希（当前 HEAD）
 

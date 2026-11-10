@@ -62,8 +62,8 @@ def implementation_status() -> dict:
              "state": "fact_id_selection", "reason": "模型只返回快照事实 ID，程序本地渲染；不改变分数、资格或交易动作。"},
             {"id": "W6", "engineering": "implemented_paper_ledger", "operational": "research_only",
              "state": "local_observation_exit_hold_comparator_api", "reason": "FIFO成本写入、挂单冻结/释放、事务内库存复核及成本迁移的10项离线检查已通过；只读行情对照仍须W0放行、来源合同和完整水位。真实库存、实际订单/fill与完整成本链未接入，不代表退出策略有效。"},
-            {"id": "W7", "engineering": "implemented_in_isolated_copy", "operational": "not_released",
-             "state": "isolated_candidate", "reason": "未合并生产；统一测试、迁移演练、正式构建和发布仍未执行。"},
+            {"id": "W7", "engineering": "implemented_in_dev_research_surface", "operational": "research_only",
+             "state": "main_directory_shadow_candidate", "reason": "研究接口和诊断已进入 dev 主目录，但不替换正式评分/推荐；统一测试、迁移演练、正式构建和发布仍未执行。"},
         ],
         "hard_gates": [
             "source_rights_approved_per_source_frequency_purpose",
