@@ -39,7 +39,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `1a07329`（快速研判统一服务路径、复权口径 fail-closed、未知口径展示、行情时点元数据透传及浏览器旧回放移除同步后）：
+截至 `1d75314`（快速研判统一服务路径、复权口径 fail-closed、未知口径展示、行情时点元数据透传、旧回放移除及新鲜度三态同步后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
