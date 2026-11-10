@@ -13,6 +13,8 @@ import threading
 from datetime import date
 from typing import Any, Callable
 
+from webui.services.user_context import current_user_id
+
 _IDEMPOTENCY_LOCK = threading.RLock()
 _CODE_RE = re.compile(r"^\d{6}$")
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -87,9 +89,16 @@ def _find_idempotent_job(job_service, key: str) -> dict[str, Any] | None:
     # Fast path for recent jobs. BackgroundJobService also performs an atomic
     # unbounded SQLite lookup/create before starting a worker, covering old jobs
     # and requests racing across service processes.
+    scope_id = str(current_user_id() or "anonymous")
     for job in job_service.list_recent(limit=5000):
         params = job.get("params") or {}
-        if job.get("type") == "data_ensure" and params.get("idempotency_key") == key:
+        job_scope = job.get("scope_id")
+        same_scope = job_scope == scope_id or (not job_scope and scope_id == "anonymous")
+        if (
+            job.get("type") == "data_ensure"
+            and same_scope
+            and params.get("idempotency_key") == key
+        ):
             return job
     return None
 

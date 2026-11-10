@@ -12,7 +12,8 @@
 - `JobStore` 的每次 SQLite 连接在提交/回滚后显式关闭，避免 WAL 文件句柄泄漏阻塞
   重启、清理和临时验收目录回收。
 - `data_ensure_jobs.submit_data_ensure()` 已优先调用该接口；同键请求哈希不一致仍
-  返回 `idempotency_conflict`。
+  返回 `idempotency_conflict`。入口的快速查找也按当前账户 scope 过滤，避免在进入
+  SQLite 原子路径前跨账户复用近期任务；匿名旧记录仅在匿名请求下兼容。
 - `webui_jobs` 增加 `scope_id/owner/fence/lease_until`；worker 领取任务时在
   `BEGIN IMMEDIATE` 中递增 fence 并写入租约。只有仍持有相同 owner+fence 且租约未过期
   的 worker 才能发布进度、日志和结果；已过期任务可被新 worker 接管，旧 worker 的迟到
