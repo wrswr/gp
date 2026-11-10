@@ -346,3 +346,9 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 - SHA-256：`96FD8F615C75ED13F611B10816D27E6AE03AB066E734284FDF88975C30BBA657`
 - 验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_knowledge_graph_main_application.py tests/test_knowledge_graph_lab_server.py tests/test_knowledge_graph_t7_research_ui.py --tb=short` → `7 passed`
 - `git diff --check` 通过；测试仅使用本地合成输入，无网络、真实供应商/模型、服务或部署操作。
+
+随后执行知识网主目录全套回归（29 个 `test_knowledge_graph_*.py` 文件）：
+
+- 命令：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_knowledge_graph_*.py --tb=short`（由 PowerShell 展开为明确文件列表）
+- 结果：`432 passed / 0 failed`，`38.17s`，stderr 为空；只使用本地合成输入和临时存储。
+- 这次回归覆盖主目录注册、研究授权、T1–T7合同、页面渲染、快照/标签/统计边界；不等同于真实数据授权、成熟标签或预测效果验收。
