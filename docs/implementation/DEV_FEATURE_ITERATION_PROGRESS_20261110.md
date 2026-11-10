@@ -1,0 +1,45 @@
+# dev 主目录功能迭代台账（2026-11-10）
+
+范围：研判、三日预测首屏与研究支撑；量化交易链路、B1、5 分钟模型、70/20/10
+不在本轮改写。所有接口默认不调用真实供应商/模型。
+
+## 已落地增量
+
+| 增量 | 调用链/边界 | 提交或标签 | 当前证据 |
+|---|---|---|---|
+| 因子来源盘点 | `GET /api/diagnostics/factor-inventory` → 纯函数盘点；不进评分 | `5594067` / `dev-factor-inventory-api-20261110` | CLI 合成输出 9 项；8 unknown、1 not_started；内容哈希已记录在命令输出 |
+| 首屏 V2 合同 | `stock-analysis-suite` + `contract=2`；旧请求保持原语义 | `29a2f7f` / `dev-first-screen-contract-20261110` | 支持 auto/historical/realtime 状态分支；unknown 不补默认价 |
+| 本地历史读取 | V2 historical → 精确 `1d` 持久范围；不拼接区间、不联网 | `d8a51e5` / `dev-first-screen-history-20261110` | 合成 ready / missing 分支；历史 `as_of` 显式必需 |
+| 未验证来源边界 | 历史观察可展示；`formal_usable_for_prediction=false` 时不得入正式预测 | `dfd0faa` | 合成 `not_confirmed` 分支通过 |
+| 只读存储边界 | historical reader → `readonly_conn(mode=ro, query_only)`；不懒迁移、不写库 | `d98dca3` / `dev-p0-1-readonly-storage-20261110` | AST；临时 SQLite 只读核验通过 |
+| V2 缓存边界 | V2 JSON 统一 `Cache-Control: private, no-store` | `a593176` / `dev-first-screen-v2-20261110` | AST + diff 检查 |
+| P0.2 幂等登记 | `submit_data_ensure` → `BackgroundJobService.start_idempotent` → SQLite `BEGIN IMMEDIATE`；仅新建任务启动 worker | `8349976` / `ad8b52e` / `dev-p0-2-idempotency-20261110` | 临时 SQLite 原子幂等合成核验通过；连接提交/回滚后关闭 |
+| 日历观察 | 历史读取附带 `calendar_sha256`；无来源合同仍 `observed_unverified` | `c0ad9e0` / `dev-p1-calendar-observation-20261110` | 内存 SQLite 日历合成核验通过；不把缺行猜成休市 |
+
+## 关键源码哈希（当前 HEAD）
+
+截至 `c0ad9e0`：
+
+- `webui/services/first_screen_history_reader.py`：
+  `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
+- `webui/services/first_screen_contract.py`：
+  `8E653BD885D545D05212CAB4A73F63FB1DDDA8700BD00923748B16559DA04C69`
+- `webui/robyn_app.py`：
+  `C00B8AE40C4845904E40C3311FFF1B1B0DD9C8F533F94C7AA66F8FF59345D265`
+- `data_store/connection.py`：
+  `DDDDB0D2ED5DFB8B3BEC30D079E8BC3C6C05779221CCBCC33B72C21DEC07EAF3`
+- `webui/services/job_store.py`：
+  `D25975BCB1E047B298CD09B281C350948EBFD9112F0365FE17D2A03D2823493B`
+- `webui/services/background_jobs.py`：
+  `9506FF3379C1C77DB59B023E8BB4923624A3D77BD907A8F2A301E842645A1D3F`
+
+## 尚未签收
+
+1. P0.1 三模式真实消费者回归、出站阻断和原路径回归尚未运行；当前只完成代码接线与合成核验。
+2. P0.2 多进程、崩溃恢复、账户权限及供应商未知计费仍未验收；幂等登记不等于远端恰好一次。
+3. 日历、来源权限、点时可得性、复权口径和完整覆盖仍按 `unknown/pending` 处理。
+4. A/C/D/E 只读诊断、H05 行业广度候选尚未进入正式评分/推荐；没有成熟 `next_3_valid_stock_bars_v1`
+   标签和独立日期块，不能宣称方向准确率或收益提升。
+5. 全量 pytest/回测/真实数据验证按用户约定留到本地代码冻结后统一执行。
+
+未跟踪的隔离保留清单 JSON 是历史生成物，本轮没有加入 dev 源码提交。
