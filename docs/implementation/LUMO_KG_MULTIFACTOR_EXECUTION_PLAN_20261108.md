@@ -25,6 +25,21 @@
 
 > 当前状态（2026-11-09更新）：T1–T7隔离工程整合回归此前为410 passed/0 failed/0 skipped；本次新增T6统计候选实现及门禁约束后，该旧结果不覆盖新哈希，需以本次补充测试和更新后的整合回归为准。统计方法独立审查签名、真实历史来源/运行库覆盖、成熟方向标签、正式产品页面接入均未通过或未证实；没有成熟真实方向标签时效果结论保持`not_confirmed`。既有正式评分、推荐、预测、交易链路仍未接入候选研究实现。
 
+## 2026-11-10 dev 主目录接入校正（研究面，不改变正式链路）
+
+当前 `dev` 主目录已把研究能力收口到主站调用链：
+
+`webui.robyn_app` → `webui.services.knowledge_graph_application_service.dispatch()` →
+`research.knowledge_graph.run_lab_server.create_research_http_app()`。主站状态接口保留
+兼容的 `status=research_isolated`（表示 research-only 授权边界），同时返回
+`integration_scope=main_directory`、`source_code_scope=main_repository` 和
+`data_persistence_scope=runtime_research_volume`。研究记录根为 `<USER_ROOT>/research/knowledge_graph`；
+Compose 的 `<USER_ROOT>` 是 `/data/user`，宿主机映射到项目 `runtime/`，源码目录不写 SQLite/索引。
+
+这条接入仅表示工程代码已进入 `dev` 主目录并可由主站路由访问，不表示候选因子、真实数据权限、
+点时覆盖、成熟标签、统计方法或预测效果通过；正式评分、推荐、5分钟模型、B1、70/20/10 和量化
+交易链路保持不变。本次仅做 AST/静态路径核验与合成分支核验，未启动真实服务或外部请求。
+
 ## 执行纪律
 
 1. 一次只推进当前顺序的任务；先冻结基线、路径、接口、失败语义与静态用例，再改该包代码。

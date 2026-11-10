@@ -122,6 +122,13 @@ horizon 输出 `direction_audit`。与原有已评分配对诊断并列保留请
 数据仍需按文件哈希人工核对迁移，本轮不自动复制/删除。仅完成 AST 与静态路径核验，未启动
 服务或真实数据库。
 
+## 2026-11-10 T7 主目录调用链校正
+
+`webui.robyn_app` 已在主目录注册 `/api/research/knowledge`，由
+`knowledge_graph_application_service` 调用 research-only Flask 应用；状态保留旧
+`research_isolated` 兼容值，并新增 `integration_scope=main_directory`。这里的“主目录接入”
+只描述工程部署位置，不解除研究授权、成熟标签、统计方法或正式评分门禁。
+
 ## 2026-11-10 D/H05 台账校正
 
 行业广度探针已提交到 dev：`6895b04`。本轮只做静态 AST 与合成分支核验：目标股排除、点时成员日期、来源合同、日历哈希、成熟标签版本、有效/未知分母和可行区间均按 fail-closed 逻辑保留；`ready` 仅表示诊断输入齐全，不表示统计方法或预测效果通过。当前主目录工作树无该项未提交代码，后续统一回归仍待代码冻结门。
