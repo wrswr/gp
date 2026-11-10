@@ -9,9 +9,18 @@ from collections import Counter
 from typing import Any, Mapping
 
 from analysis.daily_direction_diagnostics import build_direction_diagnostics
+from analysis.daily_direction_audit import build_direction_audit
 
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
+    """Read an archived field without treating numeric zero as missing."""
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return None
 
 
 def _model_identity(model_ref: Any) -> tuple[str, str, dict[str, Any]]:
@@ -134,6 +143,7 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
             states: Counter[str] = Counter()
             scored: list[tuple[float, float]] = []
             direction: list[tuple[int, int]] = []
+            audit_rows: list[dict[str, Any]] = []
             for entry in group["snapshots"]:
                 snapshot = entry["snapshot"]
                 forecast_row = next(
@@ -145,6 +155,20 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                      if row.get("horizon_sessions") == horizon), None,
                 )
                 state = str((label or {}).get("label_state") or "missing_label_state")
+                audit_rows.append({
+                    "slot_id": entry.get("forecast_id") or entry.get("id"),
+                    "label_state": state,
+                    "forecast_state": _first_present(
+                        forecast_row or {}, "status", "forecast_state"
+                    ) or "unknown",
+                    "predicted_pp": _first_present(
+                        forecast_row or {}, "predicted_return_pp", "predicted_pp"
+                    ),
+                    "prediction_direction": (forecast_row or {}).get("direction"),
+                    "actual_pp": _first_present(
+                        label or {}, "return_pp", "actual_return_pp"
+                    ),
+                })
                 if state != "mature":
                     states[state] += 1
                     continue
@@ -187,6 +211,10 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                     scored,
                     requested_denominator=requested,
                     label_state_counts=states,
+                ),
+                "direction_audit": build_direction_audit(
+                    audit_rows,
+                    requested_slots=requested,
                 ),
             }
         models.append({
