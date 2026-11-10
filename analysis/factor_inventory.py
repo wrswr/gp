@@ -177,13 +177,13 @@ DEFAULT_FACTOR_BINDINGS: tuple[dict[str, Any], ...] = (
         role="research_candidate_shadow_only",
         target="three_day_direction_increment_over_b1",
         horizon="3 valid stock bars",
-        runtime_entry="not_started_candidate_probe",
+        runtime_entry="analysis.industry_breadth_diagnostics.build_industry_breadth_diagnostic",
         raw_fields=("point_in_time_membership", "member_close", "member_trade_date", "member_adjustment_basis"),
         transform="exclude target; compute comparable member up/flat/down breadth and fit one preregistered coefficient",
         dataset="industry_membership_and_ohlcv",
         overlap=("review_market_cycle_10", "sector score"),
         prerequisites=("PIT membership", "full member set", "comparable quotes", "calendar", "mature labels", "preregistered trial"),
-        status="not_started",
+        status="implemented_shadow_probe",
     ),
 )
 
