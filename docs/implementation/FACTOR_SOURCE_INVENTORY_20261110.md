@@ -1,0 +1,33 @@
+# 因子与来源盘点（dev 主目录）
+
+本次先把方案阶段 A 落成主目录代码：
+
+- 纯函数：`analysis/factor_inventory.py`
+- 只读 CLI：`scripts/build_factor_inventory.py`
+- 输出不是评分输入，不会修改 B1、5 分钟模型或 70/20/10 权重。
+
+## 当前代码入口
+
+| 盘点项 | 实际入口 | 当前状态 |
+|---|---|---|
+| 日线 P0 六因子 | `analysis.factors.daily.compute_daily_factors` | `unknown`：代码有定义，但来源权限、逐行可得时间和完整历史未由本地证据闭合 |
+| 三日 B1 基线 | `analysis.daily_forecast_service` | `unknown`：保留现有公式，成熟标签、复权和日历点时证据另审 |
+| 五分钟输入 | `analysis.intraday_calibrated_model` | `unknown`：保留现有链路，需同日资格、收据截止和成熟分钟标签 |
+| 资金 v25 | `analysis.factor_history.load_moneyflow_factors` | `unknown`：本地 SQLite 路径存在代码，但供应商首次可见时间和历史权限未闭合 |
+| 期指 v25 | `analysis.factor_history.load_futures_regime` | `unknown`：品种/发布时钟/覆盖和权限未闭合 |
+| 70% 信息与情绪 | `analysis.decision_framework.build_decision_assessment` | `unknown`：依赖事件、情绪、板块、基本面证据的来源和首次可用时点 |
+| 20% 技术 | `analysis.decision_framework.build_decision_assessment` | `unknown`：依赖 OHLCV、特征版本和复权口径 |
+| 10% 市场周期 | `analysis.decision_framework.build_decision_assessment` | `unknown`：指数、交易日历和同月历史的点时证据 |
+| H05 行业广度候选 | 仅登记，未接入正式链路 | `not_started`：必须先有点时行业成员、同锚点行情、日历和成熟标签 |
+
+## 使用方式
+
+```powershell
+python scripts/build_factor_inventory.py --output reports/factor_inventory_20261110.json
+```
+
+如果另有经过审计的证据，可用 `--evidence` 传入按 `factor_id` 分组的 JSON；未提供或字段不完整时，CLI 保留 `unknown`，不填默认值、不假设供应商授权。
+
+## 本轮边界
+
+这一步只完成“代码实际读取什么”的可复核盘点，不宣称真实数据齐全，也不把 H05 行业广度或任何新候选加入研判/预测。下一步在同一 `dev` 主目录补 P0.1 首屏合同/来源状态的只读适配，并为盘点结果增加针对性契约断言。
