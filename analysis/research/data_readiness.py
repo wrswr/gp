@@ -16,7 +16,7 @@ from research.knowledge_graph.contracts import sha256_json
 
 SCHEMA_VERSION = "industry-breadth-data-readiness-v1"
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_DATASETS = ("industry_membership", "historical_prices", "trading_calendar", "adjustment_policy")
+_DATASETS = ("industry_membership", "instrument_status", "historical_prices", "trading_calendar", "adjustment_policy")
 _RIGHTS = {"allowed", "denied", "unconfirmed"}
 
 
@@ -40,6 +40,7 @@ def build_data_readiness(
     source_id: str,
     source_contract_version: str,
     rights_status: str,
+    rights_evidence: Mapping[str, Any] | None,
     datasets: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Return ``ready`` only when all W1 PIT and rights evidence is present."""
@@ -55,6 +56,15 @@ def build_data_readiness(
         reasons.append("rights_status_invalid")
     elif rights_status != "allowed":
         reasons.append(f"rights_{rights_status}")
+    evidence = dict(rights_evidence) if isinstance(rights_evidence, Mapping) else {}
+    for field in ("evidence_ref", "verified_by"):
+        if not isinstance(evidence.get(field), str) or not evidence[field].strip():
+            reasons.append(f"rights_{field}_missing")
+    for field in ("evidence_sha256", "terms_document_sha256"):
+        if not _hash(evidence.get(field)):
+            reasons.append(f"rights_{field}_missing")
+    if _clock(evidence.get("verified_at")) is None:
+        reasons.append("rights_verified_at_missing")
     raw = datasets if isinstance(datasets, Mapping) else {}
     normalized: dict[str, dict[str, Any]] = {}
     for dataset in _DATASETS:
@@ -94,6 +104,13 @@ def build_data_readiness(
         "source_id": source_id,
         "source_contract_version": source_contract_version,
         "rights_status": rights_status,
+        "rights_evidence": {
+            "evidence_ref": evidence.get("evidence_ref"),
+            "evidence_sha256": evidence.get("evidence_sha256"),
+            "terms_document_sha256": evidence.get("terms_document_sha256"),
+            "verified_by": evidence.get("verified_by"),
+            "verified_at": evidence.get("verified_at"),
+        },
         "dataset_denominator": len(_DATASETS),
         "dataset_available_n": sum(item["available"] for item in normalized.values()),
         "dataset_pit_confirmed_n": sum(item["point_in_time"] for item in normalized.values()),

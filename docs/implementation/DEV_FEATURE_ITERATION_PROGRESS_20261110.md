@@ -459,15 +459,15 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 
 ## 2026-11-11 W1 行业广度数据就绪合同
 
-新增 `analysis/research/data_readiness.py`：在 `industry_breadth_3d` 计算前逐项核验行业成分、历史价格、交易日历和复权口径的来源权限、点时可得时间和 artifact hash。任何 `rights_status` unknown/denied、资料缺失、PIT 未确认、晚于 cutoff 或无哈希均返回 `blocked_permission`/`blocked_data`，`calculation_allowed=false`；不联网、不猜测、不回填。
+新增 `analysis/research/data_readiness.py`：在 `industry_breadth_3d` 计算前逐项核验行业成分、证券交易状态、历史价格、交易日历和复权口径的来源权限、点时可得时间和 artifact hash；`allowed` 也必须绑定 evidence_ref、证据/条款 hash、核验人和核验时间。任何 rights unknown/denied、证据缺失、资料缺失、PIT 未确认、晚于 cutoff 或无哈希均返回 `blocked_permission`/`blocked_data`，`calculation_allowed=false`；不联网、不猜测、不回填。
 
 验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_data_readiness.py --basetemp D:\电子书\服务器\lab_tmp\data_readiness_test_tmp --disable-warnings --maxfail=1` → `3 passed / 0 failed`；使用 `PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_readiness` 做 `py_compile`。未联网、未启动服务、未调用真实供应商/模型。当前真实来源权限和 PIT 完整性仍保持 `unknown/pending`。
 
 本轮新增文件 SHA-256（提交前冻结）：
 
-- `analysis/research/data_readiness.py`: `AEDAFED3A7D46B1950CDA0FEFCB147F6E3B4FC83D692B4A27D23C00B5916CB65`
-- `tests/test_data_readiness.py`: `B2E92A70D13D10946675685610F60D264F0CC9A7EE1A68B975E5AD8ACBE792A9`
-- `docs/implementation/DATA_READINESS_TASK_20261111.md`: `9EB57C3F5AB9499A70A1E1912A7A845B2B1A8668CBC783AF3D4A297F2E488D9E`
+- `analysis/research/data_readiness.py`: `47312D8DC3B1A0CE43A872CC93733ADB345FCE54646B952B9F8BC391328E8B81`
+- `tests/test_data_readiness.py`: `9F0B3E74FDD5F59CF1CC533EE6A78CE6C34D27C220236621B07E9BC52BDE59CF`
+- `docs/implementation/DATA_READINESS_TASK_20261111.md`: `3D182994C5C37B0A1D5D8FDD18FECE1A718F0825094C0A7E1E1EA3C52022B510`
 
 ## 2026-11-11 W2 PIT 行业广度因子合同适配
 
