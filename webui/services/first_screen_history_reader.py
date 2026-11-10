@@ -160,8 +160,9 @@ def read_local_history(*, code: str, as_of: str | None = None,
         "source_contract": contract,
         "formal_usable_for_prediction": eligible,
         "reason_codes": [] if eligible else [str(contract.get("reason") or "source_contract_unverified")],
-        # Do not expose unverified rows as formal prediction inputs.
-        "records": rows if eligible else None,
+        # Historical price observation remains visible for diagnosis, but the
+        # explicit flag keeps unverified rows out of formal prediction inputs.
+        "records": rows,
     }
 
 
