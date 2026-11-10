@@ -335,3 +335,14 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 
 计划文档当前 SHA-256：`D5D6DE3FA911C6C3CAFBC22CB0BEA2B70F1C8868DDF3F3E0A030D5998F520576`。
 `git diff --check` 通过；本轮未运行服务、联网请求、模型请求或回测。
+
+## 2026-11-10 T7 主目录研究页面合同回归
+
+主目录研究页面已经使用“主目录研究链路/研究知识网”文案，但 `tests/test_knowledge_graph_t7_research_ui.py`
+仍断言早期“隔离研究台/隔离研究”文字，导致真实主目录回归出现 2 个旧合同失败。按当前调用链更新了两条断言，
+没有恢复旧文案，也没有改变研究授权边界或正式评分链路。
+
+- 文件：`tests/test_knowledge_graph_t7_research_ui.py`
+- SHA-256：`96FD8F615C75ED13F611B10816D27E6AE03AB066E734284FDF88975C30BBA657`
+- 验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_knowledge_graph_main_application.py tests/test_knowledge_graph_lab_server.py tests/test_knowledge_graph_t7_research_ui.py --tb=short` → `7 passed`
+- `git diff --check` 通过；测试仅使用本地合成输入，无网络、真实供应商/模型、服务或部署操作。

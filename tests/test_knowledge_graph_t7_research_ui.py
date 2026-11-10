@@ -56,7 +56,7 @@ def test_isolated_app_auth_status_and_index_are_wired_to_lab_store(monkeypatch):
         assert status.get_json()["formal_chain_touched"] is False
         assert all(count == 0 for count in status.get_json()["records"].values())
         assert index.status_code == 200
-        assert "Lumo 隔离研究台" in index.get_data(as_text=True)
+        assert "Lumo 研究知识网" in index.get_data(as_text=True)
         assert "暂无研究快照" in index.get_data(as_text=True)
         assert app.extensions["lumo_knowledge_graph_service"].store.root == root.resolve()
     finally:
@@ -120,7 +120,7 @@ def test_unknown_forecast_flows_to_isolated_snapshot_index_and_report(monkeypatc
         assert "数据或运行条件不可用" in report_html
         assert "synthetic_data_unavailable" in report_html
         assert "unknown=数据无法证实" in report_html
-        assert "方向输出只用于隔离研究" in report_html
+        assert "方向输出属于主目录研究链路" in report_html
     finally:
         root.resolve().relative_to(ALLOWED_ROOT.resolve())
         if root.exists():
