@@ -30,7 +30,9 @@ python scripts/build_factor_inventory.py --output reports/factor_inventory_20261
 可选 `as_of=2026-11-10T00:00:00+08:00` 只用于固定报告元数据；浏览器不能注入来源、数据库路径或权限证据。
 
 首屏合同的第一步也已进入 `dev`：`GET /api/stock-analysis-suite/{code}?contract=2&mode=auto|historical|realtime`。
-旧请求不带 `contract=2` 时保持原语义；新合同不会把实时失败伪装为历史收盘，历史本地读取器尚未配置时明确返回 `historical_local_reader_not_configured`。
+旧请求不带 `contract=2` 时保持原语义；新合同不会把实时失败伪装为历史收盘。历史模式要求
+`as_of=YYYY-MM-DD`（或精确 `start`/`end`），只读取已持久化的单一区间；缺区间返回
+`historical_local_range_missing`，来源契约未验证则返回 `not_confirmed`，不进入正式预测输入。
 
 如果另有经过审计的证据，可用 `--evidence` 传入按 `factor_id` 分组的 JSON；未提供或字段不完整时，CLI 保留 `unknown`，不填默认值、不假设供应商授权。
 
