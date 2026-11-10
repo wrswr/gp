@@ -474,7 +474,7 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 - `analysis/research/industry_breadth_observation.py`: `3F9DE66CE7CC8F1925F4E0299B409989BCA8929ABEBDD650CE881711D5FECE66`
 - `research/knowledge_graph/factor_observation.py`: `72F7416730BB02069FDF25F74563000BDEA6121919C65CD25714C33F67B8BB18`
 - `tests/test_industry_breadth_pit.py`: `FBC37996A2D03BD88C525B1468948148D2FA5D70EE8810640E28D5E72F9A1494`
-- `docs/implementation/INDUSTRY_BREADTH_PIT_TASK_20261111.md`: `E9BCB9FA14C965D2DF3A69FD64A04CBC99F22B5D29B2AB0C019D4903E1556B3D`
+- `docs/implementation/INDUSTRY_BREADTH_PIT_TASK_20261111.md`: `B9A5B49E7017D29DD911B19081DAF50C61E316F7D1ED6B3D2E74A00587E9EF19`
 
 ## 2026-11-11 W3 M0/M1 配对样本清单
 
@@ -488,4 +488,18 @@ mock 了旧的通用 `load_model_payload`，而当前 C6 路由实际调用 `loa
 
 - `analysis/research/paired_trial_manifest.py`: `B238C20A54BF345195EF7DCA9576C33ED414B7FDDF27EE45FA2E93EDD054576B`
 - `tests/test_paired_trial_manifest.py`: `42F7A46CFB3A4E3F55387C9DD40992E23E118B967F90C6D05092A888887FF6D8`
-- `docs/implementation/PAIRED_TRIAL_MANIFEST_TASK_20261111.md`: `9B6CBB4390D6BDF0A783F19D6A24A9CE8717E9FBFD7946C3C2CBA9E7E907D581`
+- `docs/implementation/PAIRED_TRIAL_MANIFEST_TASK_20261111.md`: `4331E149148A41BE29D11747F5EC1CCDA7F5E12912D1FB28972FF3EA2A4B980E`
+
+## 2026-11-11 W4 研究特征接线
+
+新增 `analysis/research/paired_feature_assembler.py`，以 W3 manifest 的共同行集为唯一入口读取 M0/M1 的精确 `factor_observation` ledger revision；逐行校验身份、哈希、创建时钟、factor/transform version、PIT availability 和完整 feature_ids。任一 M1 `industry_breadth_3d` 缺失/unknown 时该行被拒绝并保留原因，不回退 M0、不填零。输出只带研究样本与完整分母，固定 `formal_chain_touched=false`、`raw_score_eligible=false`。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_paired_feature_assembler.py --basetemp D:\电子书\服务器\lab_tmp\assembler_test_tmp2 --disable-warnings --maxfail=1` → `3 passed / 0 failed`，`0.66s`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_w4` 下 `py_compile` 通过。未联网、未启动服务、未拟合模型。
+
+当前 W4 仍未把该研究 assembler 替换正式 assembler，也未生成 raw score/forecast snapshot；下一顺序缺口是研究侧 raw-score candidate snapshot 的不可变、未校准输出合同。
+
+本轮新增文件 SHA-256：
+
+- `analysis/research/paired_feature_assembler.py`: `D36305F6B47AA4A4F408C338F5BE61847407641BCB0965E7A11B5AA13D1CF1BC`
+- `tests/test_paired_feature_assembler.py`: `4AFA3E0E97767353D1D3CE72FEAEFF4693B4BCF8E4A23905281986CD75F6C107`
+- `docs/implementation/PAIRED_FEATURE_ASSEMBLER_TASK_20261111.md`: `B5D4E65D7D2F729465C8443F209B0056ABD1739FC56C6E3A8ACC65F02BF830A1`
