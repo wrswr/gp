@@ -6349,8 +6349,11 @@ def build_review_orchestration_service(
 
     def application_kline_fetcher(code, *, period, limit, force_refresh=False, purpose=None):
         from copy import deepcopy
-        payload, error = STOCK_KLINE_SERVICE.get_payload(
+        result = STOCK_KLINE_SERVICE.get_payload(
             code, period=period, limit=limit, force_refresh=force_refresh, purpose=purpose)
+        if not isinstance(result, tuple) or len(result) != 2:
+            return None, "kline_fetcher_return_contract_invalid"
+        payload, error = result
         if isinstance(payload, dict):
             payload = deepcopy(payload)
             payload["purpose"] = purpose

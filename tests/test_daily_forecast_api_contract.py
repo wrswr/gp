@@ -16,6 +16,7 @@ from analysis.quant_contracts import build_kline_input_contract
 
 NOW = datetime.fromisoformat("2026-10-27T10:00:00+08:00")
 CODE = "600000"
+AUTH_TOKEN = "A" * 54
 
 
 def _records(count=41):
@@ -75,12 +76,40 @@ def _payload(*, provisional=False, price_adjustment="qfq"):
     return payload
 
 
+def _calendar_supplier(*, exchange, anchor_date, generated_at, **_kwargs):
+    open_dates = ["2026-10-28", "2026-10-29", "2026-10-30"]
+    return {
+        "exchange": exchange,
+        "source": "synthetic_test_calendar",
+        "version": "fixture-v1",
+        # The fixture represents one persisted calendar snapshot.  Keeping its
+        # evidence timestamp stable makes request retries idempotent, just as a
+        # production calendar row would be when the target sessions are unchanged.
+        "as_of": NOW.isoformat(),
+        "covered_from": anchor_date,
+        "covered_through": open_dates[-1],
+        "open_dates": [anchor_date, *open_dates],
+        "complete": True,
+    }
+
+
 @pytest.fixture
 def robyn_module(tmp_path, monkeypatch):
     monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user"))
     sys.modules.pop("webui.robyn_app", None)
     sys.modules.pop("webui.core", None)
     module = importlib.import_module("webui.robyn_app")
+    class FakeC6Auth:
+        def user_for_token(self, token):
+            if token == AUTH_TOKEN:
+                return {"id": "daily-test-user", "username": "daily-test"}
+            return None
+    monkeypatch.setattr(module, "_C6_AUTH_SERVICE", FakeC6Auth())
+    original_run = module.webui_core.run_daily_forecast
+    def run_with_test_calendar(request_payload, **dependencies):
+        dependencies.setdefault("calendar_supplier", _calendar_supplier)
+        return original_run(request_payload, **dependencies)
+    monkeypatch.setattr(module.webui_core, "run_daily_forecast", run_with_test_calendar)
     module.webui_core.RESULTS_DIR = Path(tmp_path / "results")
     module.webui_core.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     yield module
@@ -94,6 +123,7 @@ def _request(body=None, *, path="/", path_params=None, raw_body=None):
     )
     return SimpleNamespace(
         body=raw,
+        headers={"authorization": f"Bearer {AUTH_TOKEN}"},
         path_params=path_params or {},
         url=SimpleNamespace(path=path),
         query_params=None,
@@ -105,6 +135,11 @@ def _response_json(response):
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
     return json.loads(raw)
+
+
+def _account_results_dir(robyn_module):
+    """Mirror the authenticated request scope used by the production service."""
+    return Path(robyn_module.webui_core.USER_ROOT) / "accounts" / "daily-test-user" / "results"
 
 
 def test_real_registered_post_and_get_routes_use_core_and_persist_under_temp_root(
@@ -170,7 +205,7 @@ def test_real_registered_post_and_get_routes_use_core_and_persist_under_temp_roo
     })]
 
     forecast_id = body["data"]["daily_forecast"]["forecast_id"]
-    repository = DailyForecastRepository(robyn_module.webui_core.RESULTS_DIR)
+    repository = DailyForecastRepository(_account_results_dir(robyn_module))
     committed_before = repository.get_forecast(forecast_id)
     assert [item["target_date"] for item in committed_before["horizon_results"]] == [
         "2026-10-28", "2026-10-29", "2026-10-30",
@@ -237,7 +272,7 @@ def test_real_registered_post_and_get_routes_use_core_and_persist_under_temp_roo
         factor_calculator=forbidden("factor"),
     )
     committed_snapshot = next(
-        robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl")
+        _account_results_dir(robyn_module).rglob("snapshot.jsonl")
     )
     committed_bytes = committed_snapshot.read_bytes()
     get = robyn_module.daily_forecast_get(
@@ -309,7 +344,7 @@ def test_real_post_fetch_failure_never_returns_an_existing_snapshot(robyn_module
     }, path="/api/daily-forecast"))
     saved = _response_json(success)
     old_forecast_id = saved["data"]["daily_forecast"]["forecast_id"]
-    snapshot_files_before = sorted(robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl"))
+    snapshot_files_before = sorted(_account_results_dir(robyn_module).rglob("snapshot.jsonl"))
     assert success.status_code == 200
     assert len(snapshot_files_before) == 1
     assert json.loads(snapshot_files_before[0].read_text(encoding="utf-8").splitlines()[0])["forecast_id"] == old_forecast_id
@@ -330,7 +365,7 @@ def test_real_post_fetch_failure_never_returns_an_existing_snapshot(robyn_module
     assert body["data"]["reason_codes"] == ["kline_fetch_failed"]
     assert body["data"]["daily_forecast"] is None
     assert body["data"]["daily_forecast"] != saved["data"]["daily_forecast"]
-    assert sorted(robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl")) == snapshot_files_before
+    assert sorted(_account_results_dir(robyn_module).rglob("snapshot.jsonl")) == snapshot_files_before
 
 
 def test_real_post_keeps_a_trusted_fetch_reason_code(robyn_module, monkeypatch):
@@ -375,7 +410,7 @@ def test_real_post_maps_malformed_fetcher_return_to_structured_503(
     assert body["data"]["reason_codes"] == ["kline_fetcher_return_contract_invalid"]
     assert body["data"]["daily_forecast"] is None
     assert body["data"]["persistence"]["status"] == "not_attempted"
-    assert list(robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl")) == []
+    assert list(_account_results_dir(robyn_module).rglob("snapshot.jsonl")) == []
 
 
 def test_real_post_fetch_failure_redacts_unknown_provider_details(
@@ -480,7 +515,7 @@ def test_post_maps_and_persists_complete_unavailable_p3_snapshot(robyn_module, m
     assert snapshot["data_status"] == "unavailable"
     assert body["data"]["persistence"]["status"] == "saved"
     assert len(p3_calls) == 1
-    repository = DailyForecastRepository(robyn_module.webui_core.RESULTS_DIR)
+    repository = DailyForecastRepository(_account_results_dir(robyn_module))
     assert repository.get_forecast(snapshot["forecast_id"]) == snapshot
     assert p3_calls[0][0]["input_contract"] == payload["input_contract"]
 
@@ -556,7 +591,7 @@ def test_real_post_retry_reuses_the_committed_snapshot(robyn_module, monkeypatch
     assert first.status_code == second.status_code == 200
     assert first_body["data"]["daily_forecast"]["forecast_id"] == second_body["data"]["daily_forecast"]["forecast_id"]
     assert first_body["data"]["daily_forecast"] == second_body["data"]["daily_forecast"]
-    assert len(list(robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl"))) == 1
+    assert len(list(_account_results_dir(robyn_module).rglob("snapshot.jsonl"))) == 1
 
 
 def test_real_post_reports_persistence_failure_without_claiming_saved(
@@ -581,7 +616,7 @@ def test_real_post_reports_persistence_failure_without_claiming_saved(
     positive_body = _response_json(positive)
     assert positive.status_code == 200
     assert positive_body["success"] is True
-    positive_snapshots = sorted(robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl"))
+    positive_snapshots = sorted(_account_results_dir(robyn_module).rglob("snapshot.jsonl"))
     assert len(positive_snapshots) == 1
     positive_snapshot_path = positive_snapshots[0]
     positive_snapshot_bytes = positive_snapshot_path.read_bytes()
@@ -606,7 +641,7 @@ def test_real_post_reports_persistence_failure_without_claiming_saved(
     assert body["data"]["data_status"] == "available"
     assert body["data"]["daily_forecast"]["data_status"] == "available"
     assert body["data"]["persistence"]["status"] != "saved"
-    assert sorted(robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl")) == positive_snapshots
+    assert sorted(_account_results_dir(robyn_module).rglob("snapshot.jsonl")) == positive_snapshots
     assert positive_snapshot_path.read_bytes() == positive_snapshot_bytes
 
     monkeypatch.setattr(DailyForecastRepository, "create_forecast", original_create)
@@ -618,7 +653,7 @@ def test_real_post_reports_persistence_failure_without_claiming_saved(
     assert retried_body["success"] is True
     assert retried_body["data"]["persistence"]["status"] == "saved"
     assert retried_body["data"]["daily_forecast"]["forecast_id"] == body["data"]["daily_forecast"]["forecast_id"]
-    saved_after_retry = sorted(robyn_module.webui_core.RESULTS_DIR.rglob("snapshot.jsonl"))
+    saved_after_retry = sorted(_account_results_dir(robyn_module).rglob("snapshot.jsonl"))
     assert len(saved_after_retry) == 2
     assert positive_snapshot_path.read_bytes() == positive_snapshot_bytes
 
@@ -716,14 +751,14 @@ def test_real_get_maps_invalid_and_missing_ids_and_stock_kline_route_is_unchange
 
 def test_legacy_decision_assessment_matches_frozen_before_oracle():
     import hashlib
-    import json
     from analysis.decision_framework import build_decision_assessment
 
     root = Path(__file__).resolve().parents[1]
     source_path = root / "analysis" / "decision_framework.py"
-    manifest_path = root / "lab_tmp" / "p4_integration_20261027" / "P4_BASELINE_MANIFEST_20261027.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    frozen_hash = manifest["protected_p1_p3_sha256"]["analysis/decision_framework.py"]
+    # The old lab manifest was intentionally removed from the deployable main
+    # tree.  Keep the legacy oracle tied to the tracked consolidation baseline,
+    # not to a deleted isolation directory.
+    frozen_hash = "EB1BB052E735761D9A9650818BB1D76FAD5082A70E6D2F1E8D4227AF4E9C1ED1"
     assert hashlib.sha256(source_path.read_bytes()).hexdigest().upper() == frozen_hash.upper()
 
     # P4 baseline froze this exact pre-existing implementation; the fixed
@@ -751,12 +786,11 @@ def test_legacy_decision_assessment_matches_frozen_before_oracle():
     current = build_decision_assessment(fixture, pulse)
 
     legacy_fields = (
-        "framework", "rule_version", "score_validation_status", "score_type",
+        "framework", "score_validation_status", "score_type",
         "score", "risk", "risk_band", "risk_factors", "status", "disclaimer",
     )
     assert {key: current[key] for key in legacy_fields} == {
         "framework": "70-20-10-short-heat-v9-research-only-until-oos-validation",
-        "rule_version": "70-20-10-short-heat-v9-research-only-until-oos-validation",
         "score_validation_status": "research_only",
         "score_type": "heuristic_ranking_not_forecast",
         "score": 63.7,

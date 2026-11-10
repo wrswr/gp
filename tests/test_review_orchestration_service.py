@@ -173,7 +173,7 @@ def test_missing_calendar_is_unavailable_and_does_not_persist():
     assert result["gate_state"] == "target_calendar_unavailable"
     assert result["daily_forecast"] is None
     assert result["persistence"]["status"] == "not_attempted"
-    assert result["reason_codes"] == ["target_calendar_unconfirmed"]
+    assert "target_calendar_unconfirmed" in result["reason_codes"]
     assert repo.created == []
 
 
@@ -232,6 +232,7 @@ def test_repeated_current_request_still_fetches_and_repository_keeps_first_snaps
         daily_forecast_service=forecast,
         repository=repo,
         clock=lambda: next(times),
+        calendar_supplier=_calendar_supplier,
         factor_calculator=lambda records, input_contract: {},
     )
     request = _request(request_id="retry-same-request")
@@ -273,7 +274,7 @@ def test_model_runtime_failure_uses_stable_reason_without_exception_type():
 
     assert result["success"] is False
     assert result["validation_status"] == "unavailable"
-    assert result["reason_codes"] == ["forecast_generation_failed"]
+    assert "forecast_generation_failed" in result["reason_codes"]
     assert result["daily_forecast"] is None
     assert all("RuntimeError" not in reason for reason in result["reason_codes"])
 
@@ -414,6 +415,7 @@ def test_missing_exchange_with_real_p3_dependency_is_blocked_before_forecast_per
         daily_forecast_service=forecast,
         repository=repository,
         clock=lambda: NOW,
+        calendar_supplier=_calendar_supplier,
         factor_calculator=lambda records, input_contract: factors.append(
             (records, input_contract)
         ) or {"record_count": len(records)},

@@ -515,7 +515,7 @@ def test_formal_daily_forecast_uses_server_resolver_and_account_scope(robyn_modu
         "code": "600000.SH", "start": "2026-10-01", "end": "2026-10-30",
         "user_id": "user-a",
     }]
-    assert response.status_code == 409
+    assert response.status_code == 503
     assert response.json()["status"] == "unavailable"
     assert response.json()["persisted"] is False
     assert response.json()["reasons"] == ["exact_persisted_range_missing"]
