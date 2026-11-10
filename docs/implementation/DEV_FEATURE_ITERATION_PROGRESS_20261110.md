@@ -283,6 +283,8 @@ pytest 回归待统一测试环境补齐后执行，当前不以未运行冒充�
 
 ## 2026-11-10 兼容研判缺交易日历时 fail-closed
 
+实现提交：`ddae485`（`fix(dev): fail closed without target calendar`）。
+
 主目录 `/api/daily-forecast` 旧编排在 `calendar_supplier` 未提供时仍会调用模型并可能归档无目标日期
 结果。本轮将该分支改为 `validation_status=unavailable`、`gate_state=target_calendar_unavailable`、
 `reason_codes=[target_calendar_unconfirmed]`，不调用预测、不持久化；已提供且通过结构校验的权威日历
