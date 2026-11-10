@@ -648,6 +648,7 @@ def _build_factor_relationships(
                 xs = [item[0] for item in paired]
                 ys = [item[1] for item in paired]
                 correlation = _pearson(xs, ys)
+                rank_correlation = _pearson(_average_ranks(xs), _average_ranks(ys))
                 relationships.append({
                     "horizon_sessions": horizon,
                     "factor_a": left,
@@ -657,7 +658,8 @@ def _build_factor_relationships(
                     "unknown_slots": requested - len(paired),
                     "coverage": len(paired) / requested if requested else None,
                     "pearson_correlation": correlation,
-                    "status": "available" if correlation is not None else "unknown",
+                    "spearman_rank_correlation": rank_correlation,
+                    "status": "available" if correlation is not None and rank_correlation is not None else "unknown",
                     "metric_scope": "descriptive_only",
                 })
     return relationships

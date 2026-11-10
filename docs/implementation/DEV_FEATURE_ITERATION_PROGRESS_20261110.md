@@ -62,7 +62,7 @@
 - `webui/services/intraday_forecast_journal.py`：
   `35132795EE18A13A6562895C59D41935AAAD0247BDE895488A6D050DA02816DF`
 - `analysis/factor_diagnostics.py`：待本轮提交后记录
-  `19393731A53EB5E03C2E421E8EA4773F2A9B46E276742CE9FA49F725F3CCDEB4`
+  `310CA693E8DD748D887161347D59B9755399380C4B8C5E5A7A55286F1B4E8CF9`
 
 ## 尚未签收
 
@@ -87,7 +87,7 @@
 
 ## 2026-11-10 因子关系诊断补充
 
-`diagnose_factors()` 新增 `factor_relationships_by_horizon`：对每个 horizon 的六个已注册因子做 pairwise Pearson 描述，保留 `requested_slots`、`paired_slots`、`unknown_slots` 和 `coverage`；缺失/未成熟记录不填零，常量或样本不足返回 `status=unknown`。结果仍是研究诊断，不更新因子权重、不进入正式评分/推荐。
+`diagnose_factors()` 新增 `factor_relationships_by_horizon`：对每个 horizon 的六个已注册因子做 pairwise Pearson 与 Spearman 描述，保留 `requested_slots`、`paired_slots`、`unknown_slots` 和 `coverage`；缺失/未成熟记录不填零，常量或样本不足返回 `status=unknown`。结果仍是研究诊断，不更新因子权重、不进入正式评分/推荐。
 
 ## 2026-11-10 D/H05 台账校正
 
