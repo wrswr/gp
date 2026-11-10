@@ -24,7 +24,7 @@
 
 ## 关键源码哈希（当前 HEAD）
 
-截至 `0d8f040`（P0.2 任务读取 scope 接入后）：
+截至 `e78cfdb`（P0.2 租约心跳接入后）：
 
 - `webui/services/first_screen_history_reader.py`：
   `9C7B53E03D80375839FAFEF5F367A6EE8A43A5D88E066040016CA7A120E3EB1C`
