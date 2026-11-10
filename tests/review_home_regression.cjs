@@ -41,6 +41,7 @@ const context = vm.createContext({
 vm.runInContext(
   extract('estimateOhlcRangeVol', 'summarizeDailyPath') +
   extract('summarizeDailyPath', 'classifyThreeDayPattern') +
+  extract('estimateThreeSessionLogDrift', 'renderThreeDayScenario') +
   extract('buildSixDayComparison', 'renderThreeDayScenario') +
   extract('renderThreeDayScenario', 'clamp') +
   extract('renderSourceCounts', 'renderFundamentalsSources'),
@@ -62,7 +63,7 @@ const six = context.buildSixDayComparison(records.slice(-3), [32, 33, 34, 35], [
 assert.equal(six.length, 6);
 assert.equal(six.filter((day) => day.type === 'actual').length, 3);
 assert.equal(six.filter((day) => day.type === 'scenario').length, 3);
-assert.equal(six[3].label, '预测第1个交易日'); // Do not fabricate future trading-calendar dates.
+assert.equal(six[3].label, '预测第1根有效日线'); // Do not fabricate future trading-calendar dates.
 assert.equal(six[2].label, '2026-10-16');
 assert.equal(six[3].close, 33); // Forecast anchor must not become an extra seventh day.
 const panel = {hidden: true, innerHTML: ''};
@@ -71,7 +72,7 @@ await context.renderThreeDayScenario(records, 'fixture-source', panel, null, sto
 assert.equal((panel.innerHTML.match(/data-six-day-type="actual"/g) || []).length, 3);
 assert.equal((panel.innerHTML.match(/data-six-day-type="scenario"/g) || []).length, 3);
 assert.ok(panel.innerHTML.includes('预测只使用起点及之前日 K'));
-assert.ok(panel.innerHTML.includes('按 39 个历史三交易日窗口统计'));
+assert.ok(panel.innerHTML.includes('按 39 个历史不重叠三根日线窗口统计'));
 assert.ok(panel.innerHTML.includes('data-history-count="3" data-future-count="3"'));
 assert.ok(panel.innerHTML.includes('本次股票来源：<b>2 条</b>'));
 assert.ok(!panel.innerHTML.includes('旧全局来源'));
