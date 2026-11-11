@@ -371,3 +371,39 @@ def read_manifest(path: str | Path) -> dict[str, Any]:
         raise EODSnapshotError(f"invalid manifest guard: {target}")
     return manifest
 
+
+def read_snapshot_rows(
+    manifest_path: str | Path,
+    *,
+    require_status: str = "ready",
+) -> dict[str, Any]:
+    """只读指定 manifest 的原始行，并校验路径边界与响应哈希。
+
+    研判/研究调用方可显式绑定这个 manifest；该函数绝不回退到别的日期、
+    供应商或数据库，也不执行网络补数。``require_status`` 默认 ready，
+    需要审计 partial 时必须显式传入，避免把不完整批次误当正式输入。
+    """
+    manifest_file = Path(manifest_path).resolve()
+    manifest = read_manifest(manifest_file)
+    if require_status and manifest.get("status") != require_status:
+        raise EODSnapshotError(
+            f"snapshot status {manifest.get('status')!r} is not admitted as {require_status!r}"
+        )
+    raw_paths = manifest.get("raw_paths")
+    if not isinstance(raw_paths, list) or len(raw_paths) != 1:
+        raise EODSnapshotError("snapshot raw path is missing or ambiguous")
+    raw_file = Path(str(raw_paths[0])).resolve()
+    snapshot_dir = manifest_file.parent.resolve()
+    try:
+        raw_file.relative_to(snapshot_dir)
+    except ValueError as exc:
+        raise EODSnapshotError("snapshot raw path escapes manifest directory") from exc
+    if not raw_file.is_file():
+        raise EODSnapshotError("snapshot raw file is missing")
+    rows = json.loads(raw_file.read_text(encoding="utf-8"))
+    if not isinstance(rows, list):
+        raise EODSnapshotError("snapshot raw payload must be a list")
+    if sha256_json(rows) != manifest.get("input_sha256"):
+        raise EODSnapshotError("snapshot raw input hash mismatch")
+    return {"manifest": manifest, "rows": rows, "manifest_path": str(manifest_file), "raw_path": str(raw_file), "read_only": True}
+

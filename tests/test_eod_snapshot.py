@@ -12,6 +12,7 @@ from data_store.eod_snapshot import (
     build_eod_manifest,
     build_request_record,
     read_manifest,
+    read_snapshot_rows,
     validate_expected_roster,
     write_immutable_manifest,
 )
@@ -116,4 +117,6 @@ def test_collector_writes_raw_manifest_and_ledger(tmp_path):
     assert read_manifest(result["manifest_path"])["formal_chain_touched"] is False
     assert (tmp_path / "ledger" / "requests.jsonl").read_text(encoding="utf-8").count("\n") == 1
     assert json.loads((tmp_path / "snapshots" / "20261110" / result["manifest"]["snapshot_id"] / "raw" / "daily.json").read_text(encoding="utf-8"))[0]["ts_code"] == "000001.SZ"
+    loaded = read_snapshot_rows(result["manifest_path"])
+    assert loaded["read_only"] is True and loaded["rows"][0]["ts_code"] == "000001.SZ"
 
