@@ -35,6 +35,10 @@ docker compose --profile eod-collector run --rm eod-collector python scripts/eod
 
 `EOD_COLLECTOR_ENABLED`、`EOD_TUSHARE_ENABLED`、`EOD_PERMISSION_STATUS` 默认关闭/unknown；未设置时任务只记录 disabled，不会访问供应商。`EOD_PERSIST_NORMALIZED=1` 仅在 manifest 已为 `ready` 时才回写现有 `market_daily`，不创建第二套行情数据库。
 
+Compose 中 `LUMO_PAGE_AUTO_FETCH` 默认值为 `0`：页面个股研判在容器内不主动补网，
+只使用本地缓存/EOD 快照；要临时保留旧的页面补偿行为可在本地 `.env` 显式设为 `1`，
+但正式部署建议保持 `0` 并启用独立 `eod-collector` profile。
+
 ## 本地验证
 
 ```text
@@ -52,5 +56,8 @@ compose.yaml: parsed by PyYAML
 - `data_store/eod_collector.py`: `5E9E2A27CE7BF77DC94282DD7547D9DF94F0AB18985F270B9F2F21454802646B`
 - `scripts/eod_collector_scheduler.py`: `5395F0519A9AE741FABC4AA66CF8A27A3F5961530901005DBF3BE64A4ED2CEB7`
 - `tests/test_eod_snapshot.py`: `02B361CBA9E210EEEC55B9C64758B0D263177F93E9D18C8CA32DF7891C6A1DE3`
-- `compose.yaml`: `1DFB523AF68CB42F5C865773CC20B20FDC90C815ACEFED9A836014D24A5D9B08`
+- `webui/services/stock_suite_service.py`: `D0C01355C31713597D72EBC92BBA4F1EC718F2FB48B972C7D9CF02F3FB500E98`
+- `tests/test_stock_suite_service.py`: `8FEBF0813AFF4DD46FEF1D66C230CBECE5C832D9F79590BB57AA732F083AC96D`
+- `.env.example`: `6716F6E134AE9E2E792E922864ECC211D52781676D22B41F442DFD8A9F3D7CBF`
+- `compose.yaml`: `D352A185AB431516B9F3F4433859FAF366F73C5064D6994A9C4F70B451C294A4`
 

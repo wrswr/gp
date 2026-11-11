@@ -62,6 +62,21 @@ def test_get_suite_returns_jsonable_dict(monkeypatch):
     assert "capital_rankings" in out
 
 
+def test_page_auto_fetch_environment_switches_to_local_only(monkeypatch):
+    captured = {}
+
+    class _ConstructedSuite:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setenv("LUMO_PAGE_AUTO_FETCH", "0")
+    monkeypatch.setattr("webui.services.stock_suite_service.StockAnalysisSuite", _ConstructedSuite)
+    monkeypatch.setattr("webui.services.stock_suite_service._build_institutional_providers", lambda: {})
+    svc = StockSuiteService()
+    assert captured["auto_fetch"] is False
+    assert svc._page_auto_fetch is False
+
+
 def test_get_suite_recomputes_risk_control_with_realtime_price():
     class _PriceAwareSuite(_FakeSuite):
         def compute_risk_control(self, code, current_price=None):

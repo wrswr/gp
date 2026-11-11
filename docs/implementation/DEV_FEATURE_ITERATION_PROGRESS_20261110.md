@@ -608,7 +608,9 @@ W8 决策合同已在后续提交完成；本段 W7 仍只描述 shadow 边界�
 把零星行情当作完整。请求 ledger 追加写入并对同 key 冲突拒绝覆盖，原始响应
 写入 `runtime/research/eod_snapshots/<trade_date>/<snapshot_id>/raw/`，manifest
 不可变且固定 `formal_chain_touched=false`。页面正式研判仍只读本地输入，不由
-页面请求线程触发网络补数。
+页面请求线程触发网络补数。Compose 主服务同时设置 `LUMO_PAGE_AUTO_FETCH=0`
+（可由本地 `.env` 显式覆盖），`StockSuiteService` 在该模式下只读本地行情/EOD
+快照并把 `data_fetch_policy` 返回给页面；补数职责归 `eod-collector` 后台 profile。
 
 验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_eod_snapshot.py`
 → `7 passed / 0 failed`；新脚本 `py_compile` 通过，Compose YAML 用 PyYAML
@@ -622,4 +624,7 @@ W8 决策合同已在后续提交完成；本段 W7 仍只描述 shadow 边界�
 - `scripts/eod_collector_scheduler.py`: `5395F0519A9AE741FABC4AA66CF8A27A3F5961530901005DBF3BE64A4ED2CEB7`
 - `tests/test_eod_snapshot.py`: `02B361CBA9E210EEEC55B9C64758B0D263177F93E9D18C8CA32DF7891C6A1DE3`
 - `docs/implementation/EOD_SNAPSHOT_COLLECTOR_TASK_20261111.md`: 本轮任务说明
-- `compose.yaml`: `1DFB523AF68CB42F5C865773CC20B20FDC90C815ACEFED9A836014D24A5D9B08`
+- `webui/services/stock_suite_service.py`: `D0C01355C31713597D72EBC92BBA4F1EC718F2FB48B972C7D9CF02F3FB500E98`
+- `tests/test_stock_suite_service.py`: `8FEBF0813AFF4DD46FEF1D66C230CBECE5C832D9F79590BB57AA732F083AC96D`
+- `.env.example`: `6716F6E134AE9E2E792E922864ECC211D52781676D22B41F442DFD8A9F3D7CBF`
+- `compose.yaml`: `D352A185AB431516B9F3F4433859FAF366F73C5064D6994A9C4F70B451C294A4`

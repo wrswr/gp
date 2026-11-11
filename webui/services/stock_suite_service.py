@@ -10,6 +10,7 @@ Responsibilities:
 from __future__ import annotations
 
 import datetime as _dt
+import os
 import re
 import threading
 from functools import lru_cache
@@ -105,9 +106,13 @@ class StockSuiteService:
     def __init__(self, orchestrator: Optional[StockAnalysisSuite] = None) -> None:
         if orchestrator:
             self._suite = orchestrator
+            self._page_auto_fetch = None
         else:
+            raw_auto_fetch = os.getenv("LUMO_PAGE_AUTO_FETCH", "1").strip().lower()
+            self._page_auto_fetch = raw_auto_fetch in {"1", "true", "yes", "on"}
             self._suite = StockAnalysisSuite(
-                institutional_providers=_build_institutional_providers()
+                institutional_providers=_build_institutional_providers(),
+                auto_fetch=self._page_auto_fetch,
             )
         # AI 解读异步任务表（按代码）。DeepSeek 推理模型单次耗时可达 ~100s，远超 WKWebView
         # 对单个 fetch 的 ~60s 强制超时，因此改为「后台线程跑 + 前端轮询」。不复用 JOB_SERVICE：
@@ -169,6 +174,12 @@ class StockSuiteService:
                 **payload,
                 "capital_rankings": self._safe_capital_rankings(code),
             }
+            if self._page_auto_fetch is not None:
+                payload["data_fetch_policy"] = {
+                    "mode": "page_auto_fetch" if self._page_auto_fetch else "local_eod_snapshot_only",
+                    "page_network_fetch_enabled": self._page_auto_fetch,
+                    "backend_collector_profile": "eod-collector",
+                }
         except Exception as exc:  # noqa: BLE001
             return {
                 "success": False,
