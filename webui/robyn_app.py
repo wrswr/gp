@@ -13,7 +13,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Mapping
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -183,6 +183,36 @@ def _path_param(request: Request, name: str, fallback: Any = None) -> str:
         return unquote(raw)
     except Exception:
         return raw
+
+
+def _stock_suite_history_selector_error(request: Request) -> str | None:
+    """Validate explicit historical selectors before any live quote access.
+
+    ``date`` and ``as_of`` used to be silently ignored by the v1 route, which
+    made a historical request look like a current review.  Keep validation at
+    the HTTP boundary so malformed or ambiguous selectors cannot reach either
+    the quote provider or the suite cache.  A syntactically valid selector is
+    handled by the explicit v2 historical contract; the caller decides whether
+    that contract is enabled.
+    """
+    raw_date = str(_query_value(request, "date", "") or "").strip()
+    raw_as_of = str(_query_value(request, "as_of", "") or "").strip()
+    if raw_date and raw_as_of:
+        return "conflicting_date_parameters"
+    if raw_date:
+        try:
+            date.fromisoformat(raw_date)
+        except ValueError:
+            return "invalid_date"
+    if raw_as_of:
+        try:
+            # ``as_of`` is a calendar selector for this endpoint.  Accept the
+            # same ISO date form as ``date`` and reject timestamps that would
+            # otherwise create an implicit timezone/cutoff policy.
+            date.fromisoformat(raw_as_of)
+        except ValueError:
+            return "invalid_as_of"
+    return None
 
 
 def _request_json(request: Request) -> dict[str, Any]:
@@ -1283,10 +1313,23 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
     if contract_version not in {"", "2"}:
         return _json_response({"success": False, "error": "unsupported contract version"}, status_code=400)
     contract_mode = str(_query_value(request, "mode", "auto") or "auto").strip().lower()
+    selector_error = _stock_suite_history_selector_error(request)
+    if selector_error:
+        return _json_response({"success": False, "reason": selector_error}, status_code=400)
+    requested_date = str(_query_value(request, "date", "") or "").strip() or None
+    requested_as_of = str(_query_value(request, "as_of", "") or "").strip() or None
+    if (requested_date or requested_as_of) and not (
+        contract_version == "2" and contract_mode == "historical"
+    ):
+        return _json_response({
+            "success": False,
+            "status": "not_evaluable",
+            "reason": "historical_snapshot_unsupported",
+        }, status_code=422)
     if contract_version == "2" and contract_mode == "historical":
         from webui.services.first_screen_contract import build_contract_v2_response
         from webui.services.first_screen_history_reader import read_local_history
-        as_of = (_query_value(request, "as_of") or "").strip() or None
+        as_of = requested_as_of or requested_date
         requested_start = (_query_value(request, "start") or "").strip() or None
         requested_end = (_query_value(request, "end") or "").strip() or None
         lookback_raw = (_query_value(request, "lookback_days") or "").strip()

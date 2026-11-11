@@ -22,6 +22,7 @@ import unicodedata
 project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 from analysis.news_verification import classify_news_evidence
+from data_store.source_rights_gate import check_source_rights
 
 
 class EventAnalyzer:
@@ -39,6 +40,7 @@ class EventAnalyzer:
         self.news_data = news_data
         self.ambiguous_events = []
         self.company_name = None  # 用于提升新闻关联性判断
+        self.company_name_lookup_status = "not_attempted"
         self.related_keywords = []  # 关联实体关键词，如合作方/子公司/品牌等
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -120,6 +122,15 @@ class EventAnalyzer:
         """加载公司名称用于新闻强关联判断(东财push2接口)"""
         if self.company_name:
             return
+        rights = check_source_rights(
+            source_id="eastmoney",
+            dataset="quote",
+            purpose="current_review",
+            frequency="snapshot",
+        )
+        if not rights.allowed:
+            self.company_name_lookup_status = "blocked"
+            return
         try:
             exchange_flag = '1' if self._market_prefix() == 'sh' else '0'
             # 使用 ulist.np 替代 stock/get
@@ -138,9 +149,12 @@ class EventAnalyzer:
                 
             if isinstance(name, str) and name.strip():
                 self.company_name = name.strip()
+                self.company_name_lookup_status = "available"
+            else:
+                self.company_name_lookup_status = "unavailable"
         except Exception:
             # 保持company_name为None, 仅使用代码匹配
-            pass
+            self.company_name_lookup_status = "unavailable"
 
     def _load_related_keywords(self):
         """从配置文件加载关联实体关键词，用于扩展强关联判断"""
@@ -581,6 +595,34 @@ class EventAnalyzer:
 
         # Analyzer 实例有时会被重复使用；每次调用都从空的冲突列表开始。
         self.ambiguous_events = []
+
+        news_rights = check_source_rights(
+            source_id="eastmoney",
+            dataset="news",
+            purpose="current_review",
+            frequency="snapshot",
+        )
+        if not news_rights.allowed:
+            return {
+                "stock_code": self.stock_code,
+                "availability": "blocked",
+                "reason_code": "NEWS_PROVENANCE_OR_RIGHTS_UNVERIFIED",
+                "blocked_inputs": ["news", "announcements"],
+                "summary": {
+                    "total_positive_events": 0,
+                    "total_negative_events": 0,
+                    "comprehensive_score": 0,
+                    "risk_level": "未知（来源权限未确认）",
+                    "opportunity_level": "未知（来源权限未确认）",
+                    "rating": "材料不足，暂无法判断",
+                    "confidence_label": "unknown",
+                },
+                "policy_events": {"positive": [], "negative": [], "score": 0},
+                "corporate_events": {"positive": [], "negative": [], "score": 0},
+                "industry_events": {"positive": [], "negative": [], "score": 0},
+                "market_events": {"positive": [], "negative": [], "score": 0},
+                "ambiguous_events": [],
+            }
 
         # 如果没有提供news_data,则内部获取
         if not self.news_data:

@@ -39,9 +39,45 @@ import numpy as np
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
+from data_store.source_rights_gate import check_source_rights
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+
+class _RightsGatedSession:
+    """Fail closed before a provider request when source rights are unknown."""
+
+    _HOST_SOURCES = {
+        "eastmoney": "eastmoney",
+        "10jqka": "tonghuashun",
+        "sina": "sina",
+        "xueqiu": "xueqiu",
+        "163.com": "netease",
+    }
+
+    def __init__(self, session: requests.Session):
+        self._session = session
+
+    @property
+    def headers(self):
+        return self._session.headers
+
+    def get(self, url, *args, **kwargs):
+        url_text = str(url or "").lower()
+        source_id = next(
+            (source for host, source in self._HOST_SOURCES.items() if host in url_text),
+            "unknown",
+        )
+        decision = check_source_rights(
+            source_id=source_id,
+            dataset="news",
+            purpose="current_review",
+            frequency="snapshot",
+        )
+        if not decision.allowed:
+            raise PermissionError(decision.reason_code)
+        return self._session.get(url, *args, **kwargs)
 
 
 class OptimizedOpportunityDiscovery:
@@ -190,7 +226,7 @@ class OptimizedOpportunityDiscovery:
             'Connection': 'keep-alive',
             'Cache-Control': 'max-age=0'
         })
-        return session
+        return _RightsGatedSession(session)
 
     def discover_opportunities(
         self,
@@ -210,6 +246,29 @@ class OptimizedOpportunityDiscovery:
             发现结果字典
         """
         start_time = time.time()
+
+        rights = check_source_rights(
+            source_id="eastmoney",
+            dataset="news",
+            purpose="current_review",
+            frequency="snapshot",
+        )
+        if not rights.allowed:
+            return {
+                'availability': 'blocked',
+                'reason_code': rights.reason_code,
+                'opportunities': [],
+                'stats': {
+                    **self.stats,
+                    'total_opportunities': 0,
+                    'filtered_opportunities': 0,
+                    'processing_time_seconds': 0.0,
+                },
+                'config': {
+                    'keyword_limit': keyword_limit,
+                    'min_confidence': min_confidence,
+                },
+            }
 
         logger.info("=" * 80)
         logger.info("🚀 优化版投资机会发现系统启动")

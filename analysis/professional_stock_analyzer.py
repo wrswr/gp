@@ -27,6 +27,7 @@ import random
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
+from data_store.source_rights_gate import check_source_rights
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -196,6 +197,28 @@ class ProfessionalStockAnalyzer:
     
     def fetch_real_financial_data(self, stock_code: str) -> Dict:
         """获取真实财务数据"""
+        rights = check_source_rights(
+            source_id="eastmoney",
+            dataset="fundamental",
+            purpose="current_review",
+            frequency="snapshot",
+        )
+        if not rights.allowed:
+            return {
+                'availability': 'blocked',
+                'reason_code': rights.reason_code,
+                'current_price': None,
+                'change_percent': None,
+                'pe_ttm': None,
+                'pb': None,
+                'market_cap': None,
+                'turnover_rate': None,
+                'volume': None,
+                'amount': None,
+                'high_52w': None,
+                'low_52w': None,
+                'data_source': None,
+            }
         try:
             time.sleep(random.uniform(0.5, 1.0))
             
@@ -384,6 +407,26 @@ class ProfessionalStockAnalyzer:
     def generate_professional_analysis(self, stock_code: str, news_title: str, 
                                        news_content: str, sample_posts: List[Dict]) -> Dict:
         """生成专业分析报告"""
+        rights = check_source_rights(
+            source_id="eastmoney",
+            dataset="news",
+            purpose="current_review",
+            frequency="snapshot",
+        )
+        if not rights.allowed:
+            return {
+                'stock_code': stock_code,
+                'availability': 'blocked',
+                'reason_code': 'SOURCE_RIGHTS_PENDING',
+                'blocked_inputs': ['news', 'fundamental', 'capital_flow', 'technical'],
+                'recommendation': {
+                    'action': '不可分析',
+                    'rating': 'unknown',
+                    'confidence': None,
+                    'reason': '来源授权或数据证据未确认',
+                    'position_advice': '不生成方向性建议',
+                },
+            }
         stock_name = self.get_stock_name(stock_code)
         industry = self.get_stock_industry(stock_code)
         

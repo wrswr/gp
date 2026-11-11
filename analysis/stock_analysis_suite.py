@@ -1449,10 +1449,47 @@ class StockAnalysisSuite:
         # 该指标实为 90% 成本分布宽度((p95-p5)/mid)，可 >100%，越小越集中。
         # 旧标签「筹码集中度」会让 >100% 被误读成「极度分散=出货」。
         result.append({"label": "筹码分布宽度", "value": chip_label, "tone": "neutral"})
+        # 数据覆盖/时效必须独立于情绪或模型投票输出；缺失、partial、stale
+        # 不能因为某个派生标签很高就伪装成高置信度。
+        coverage_sources = {
+            key: self._coverage_source_status(key, inputs.get(key))
+            for key in ("chip", "capital_flow", "models", "fundamental", "main_force_deep")
+        }
+        complete_count = sum(1 for item in coverage_sources.values() if item["complete"])
+        coverage_value = "高" if complete_count == len(coverage_sources) else (
+            "中" if complete_count >= 3 else ("低" if complete_count > 0 else "数据不足")
+        )
+        result.append({
+            "label": "数据覆盖/时效",
+            "value": coverage_value,
+            "tone": "info" if coverage_value in {"高", "中"} else "warn",
+            "sources": coverage_sources,
+        })
         tech = self._build_technical_trend_signal(inputs)
         if tech:
             result.append(tech)
         return result
+
+    @staticmethod
+    def _coverage_source_status(key: str, section: Any) -> dict[str, Any]:
+        """Return a conservative status/complete pair for one source section."""
+        if not isinstance(section, dict):
+            return {"status": "unavailable", "complete": False}
+        status = str(section.get("data_status") or "unavailable")
+        complete = status == "fresh"
+        if key == "chip":
+            details = section.get("details") or {}
+            complete = complete and details.get("concentration_90") is not None
+        elif key == "capital_flow":
+            complete = complete and bool(section.get("details"))
+        elif key == "models":
+            try:
+                complete = complete and int(section.get("total") or 0) > 0
+            except (TypeError, ValueError):
+                complete = False
+        elif key == "fundamental":
+            complete = complete and bool(section.get("pe") is not None or section.get("roe") is not None)
+        return {"status": status, "complete": bool(complete)}
 
     @staticmethod
     def _data_confidence_label(inputs: Dict[str, Any]) -> str:
