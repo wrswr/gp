@@ -1,0 +1,373 @@
+"""收盘后 EOD 快照、完整性校验与不可变审计契约。
+
+这个模块只负责本地契约和文件落盘，不在页面请求线程发起网络请求，也不
+替换 ``market_daily`` 的历史兼容逻辑。采集器通过注入 fetcher 使用它，因而
+可以用合成数据验证完整性，同时把真实供应商、授权和 PIT 状态明确记录下来。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import hashlib
+import json
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+
+EOD_SNAPSHOT_SCHEMA_VERSION = "eod-snapshot-v1"
+REQUEST_LEDGER_SCHEMA_VERSION = "eod-request-ledger-v1"
+KNOWN_ROSTER_STATUSES = frozenset({"active", "tradable", "normal", "suspended", "delisted", "not_listed", "unknown"})
+KNOWN_EXCLUDED_STATUSES = frozenset({"suspended", "delisted", "not_listed"})
+ACTIVE_STATUSES = frozenset({"active", "tradable", "normal"})
+VALID_COVERAGE_STATUSES = frozenset({"ready", "partial", "not_ready", "blocked_data"})
+
+
+class EODSnapshotError(ValueError):
+    """EOD 输入、台账或快照违反不可变契约。"""
+
+
+class EODSnapshotConflict(EODSnapshotError):
+    """同一个不可变对象被尝试用不同内容覆盖。"""
+
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, (_dt.datetime, _dt.date)):
+        return value.isoformat()
+    if hasattr(value, "item"):
+        return value.item()
+    raise TypeError(f"unsupported json value: {type(value)!r}")
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=_json_default)
+
+
+def sha256_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def sha256_json(value: Any) -> str:
+    return sha256_text(canonical_json(value))
+
+
+def _compact_date(value: Any) -> str:
+    text = str(value or "").strip().replace("-", "")
+    if len(text) != 8 or not text.isdigit():
+        raise EODSnapshotError(f"invalid trade date: {value!r}")
+    try:
+        _dt.date(int(text[:4]), int(text[4:6]), int(text[6:]))
+    except ValueError as exc:
+        raise EODSnapshotError(f"invalid trade date: {value!r}") from exc
+    return text
+
+
+def _iso_utc(value: Any) -> str:
+    if isinstance(value, _dt.datetime):
+        parsed = value
+    else:
+        text = str(value or "").strip()
+        if not text:
+            raise EODSnapshotError("batch_cutoff_at/created_at is required")
+        parsed = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise EODSnapshotError("timestamp must include timezone offset")
+    return parsed.astimezone(_dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def normalize_code(value: Any) -> str:
+    code = str(value or "").strip().upper()
+    if not code:
+        raise EODSnapshotError("empty stock code")
+    return code
+
+
+def _field(record: Mapping[str, Any], *names: str) -> Any:
+    for name in names:
+        if name in record:
+            return record[name]
+    return None
+
+
+def _normalize_expected(record: Any) -> dict[str, Any]:
+    if isinstance(record, str):
+        record = {"ts_code": record}
+    if not isinstance(record, Mapping):
+        raise EODSnapshotError(f"invalid expected roster row: {record!r}")
+    code = normalize_code(_field(record, "ts_code", "code", "symbol"))
+    status = str(_field(record, "status", "list_status", "security_status") or "unknown").strip().lower()
+    if status not in KNOWN_ROSTER_STATUSES:
+        status = "unknown"
+    status_at = _field(record, "status_available_at", "status_asof", "asof")
+    return {"ts_code": code, "status": status, "status_available_at": str(status_at or "")}
+
+
+def _normalize_observed(record: Any, anchor_date: str) -> dict[str, Any]:
+    if not isinstance(record, Mapping):
+        raise EODSnapshotError(f"invalid observed row: {record!r}")
+    code = normalize_code(_field(record, "ts_code", "code", "symbol"))
+    trade_date = _compact_date(_field(record, "trade_date", "date") or anchor_date)
+    return {
+        "ts_code": code,
+        "trade_date": trade_date,
+        "source_id": str(_field(record, "source_id", "source") or ""),
+        "row_sha256": str(_field(record, "row_sha256", "input_row_sha256") or ""),
+    }
+
+
+def roster_hash(expected_roster: Sequence[Any]) -> str:
+    normalized = sorted((_normalize_expected(row) for row in expected_roster), key=lambda row: row["ts_code"])
+    return sha256_json(normalized)
+
+
+def validate_expected_roster(
+    expected_roster: Sequence[Any],
+    observed_rows: Iterable[Mapping[str, Any]],
+    *,
+    anchor_date: str,
+    batch_cutoff_at: Any,
+) -> dict[str, Any]:
+    """按点时股票池和证券状态验证 EOD 批次，不使用固定行数阈值。
+
+    ``active/tradable/normal`` 必须有当日行情；停牌、退市和未上市会作为已知
+    排除计入分母；状态未知、重复、意外股票或日期错位都会阻止 ``ready``。
+    """
+    day = _compact_date(anchor_date)
+    cutoff = _iso_utc(batch_cutoff_at)
+    expected = [_normalize_expected(row) for row in expected_roster]
+    expected_by_code: dict[str, dict[str, Any]] = {}
+    duplicate_expected: list[str] = []
+    for row in expected:
+        if row["ts_code"] in expected_by_code:
+            duplicate_expected.append(row["ts_code"])
+        expected_by_code[row["ts_code"]] = row
+
+    observed = [_normalize_observed(row, day) for row in observed_rows]
+    observed_by_code: dict[str, list[dict[str, Any]]] = {}
+    invalid_date: list[str] = []
+    for row in observed:
+        observed_by_code.setdefault(row["ts_code"], []).append(row)
+        if row["trade_date"] != day:
+            invalid_date.append(row["ts_code"])
+
+    active_codes = {code for code, row in expected_by_code.items() if row["status"] in ACTIVE_STATUSES}
+    excluded_codes = {code for code, row in expected_by_code.items() if row["status"] in KNOWN_EXCLUDED_STATUSES}
+    unknown_codes = {code for code, row in expected_by_code.items() if row["status"] == "unknown" or not row["status_available_at"]}
+    missing_active = sorted(code for code in active_codes if code not in observed_by_code)
+    duplicate_observed = sorted(code for code, rows in observed_by_code.items() if len(rows) > 1)
+    unexpected = sorted(code for code in observed_by_code if code not in expected_by_code)
+    unexpected_excluded = sorted(code for code in observed_by_code if code in excluded_codes)
+    observed_active = sorted(code for code in active_codes if code in observed_by_code and code not in duplicate_observed)
+
+    errors: list[str] = []
+    if duplicate_expected:
+        errors.append("duplicate_expected_roster")
+    if invalid_date:
+        errors.append("observed_trade_date_mismatch")
+    if duplicate_observed:
+        errors.append("duplicate_observed_code")
+    if unexpected:
+        errors.append("unexpected_code")
+    if unexpected_excluded:
+        errors.append("observed_known_excluded_code")
+    if unknown_codes:
+        errors.append("unknown_or_undated_status")
+
+    if errors and any(item in errors for item in ("duplicate_expected_roster", "observed_trade_date_mismatch", "duplicate_observed_code", "unknown_or_undated_status")):
+        status = "blocked_data"
+    elif missing_active or unexpected:
+        status = "partial"
+    elif not expected or not observed_active and active_codes:
+        status = "not_ready"
+    else:
+        status = "ready"
+
+    return {
+        "schema_version": "eod-roster-coverage-v1",
+        "anchor_date": day,
+        "batch_cutoff_at": cutoff,
+        "status": status,
+        "expected_n": len(expected_by_code),
+        "eligible_n": len(active_codes),
+        "observed_n": len(observed_by_code),
+        "observed_active_n": len(observed_active),
+        "missing_active_n": len(missing_active),
+        "known_excluded_n": len(excluded_codes),
+        "unknown_status_n": len(unknown_codes),
+        "duplicate_expected_n": len(duplicate_expected),
+        "duplicate_observed_n": len(duplicate_observed),
+        "unexpected_n": len(unexpected),
+        "missing_active_codes": missing_active,
+        "unknown_status_codes": sorted(unknown_codes),
+        "duplicate_observed_codes": duplicate_observed,
+        "unexpected_codes": unexpected,
+        "errors": errors,
+        "expected_roster_sha256": roster_hash(expected),
+    }
+
+
+def build_request_record(
+    provider: str,
+    endpoint: str,
+    params: Mapping[str, Any],
+    *,
+    started_at: Any,
+    finished_at: Any,
+    status: str,
+    request_count: int = 1,
+    returned_rows: int = 0,
+    error_code: str = "",
+    response_sha256: str = "",
+    raw_path: str = "",
+    source_contract_id: str = "",
+) -> dict[str, Any]:
+    if not provider or not endpoint:
+        raise EODSnapshotError("provider and endpoint are required")
+    if int(request_count) < 1 or int(returned_rows) < 0:
+        raise EODSnapshotError("invalid request counters")
+    canonical_params = json.loads(canonical_json(dict(params)))
+    record = {
+        "schema_version": REQUEST_LEDGER_SCHEMA_VERSION,
+        "provider": str(provider),
+        "endpoint": str(endpoint),
+        "params": canonical_params,
+        "params_sha256": sha256_json(canonical_params),
+        "started_at": _iso_utc(started_at),
+        "finished_at": _iso_utc(finished_at),
+        "status": str(status),
+        "request_count": int(request_count),
+        "returned_rows": int(returned_rows),
+        "error_code": str(error_code or ""),
+        "response_sha256": str(response_sha256 or ""),
+        "raw_path": str(raw_path or ""),
+        "source_contract_id": str(source_contract_id or ""),
+    }
+    record["request_key"] = sha256_json({key: record[key] for key in ("provider", "endpoint", "params_sha256", "source_contract_id")})
+    return record
+
+
+def append_request_record(path: str | Path, record: Mapping[str, Any]) -> bool:
+    """追加请求台账；同 request_key 同内容幂等，不同内容拒绝覆盖。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    key = str(record.get("request_key") or "")
+    if not key:
+        raise EODSnapshotError("request_key is required")
+    canonical = canonical_json(dict(record))
+    if target.exists():
+        for line in target.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            previous = json.loads(line)
+            if previous.get("request_key") != key:
+                continue
+            if canonical_json(previous) != canonical:
+                raise EODSnapshotConflict(f"request ledger conflict: {key}")
+            return False
+    with target.open("a", encoding="utf-8", newline="\n") as handle:
+        handle.write(canonical + "\n")
+    return True
+
+
+def build_eod_manifest(
+    anchor_date: str,
+    batch_cutoff_at: Any,
+    *,
+    source_id: str,
+    source_contract_id: str,
+    source_revision: str,
+    adjustment_version: str,
+    calendar_sha256: str,
+    expected_roster_sha256: str,
+    input_sha256: str,
+    coverage: Mapping[str, Any],
+    request_keys: Sequence[str],
+    code_version: str,
+    permission_status: str = "unknown",
+    required_fields_status: str = "unknown",
+    raw_paths: Sequence[str] = (),
+    failures: Sequence[str] = (),
+    created_at: Any | None = None,
+) -> dict[str, Any]:
+    day = _compact_date(anchor_date)
+    cutoff = _iso_utc(batch_cutoff_at)
+    if not source_id or not source_contract_id or not source_revision or not adjustment_version or not code_version:
+        raise EODSnapshotError("source, contract, revision, adjustment and code_version are required")
+    for name, digest in (("calendar_sha256", calendar_sha256), ("expected_roster_sha256", expected_roster_sha256), ("input_sha256", input_sha256)):
+        if digest and (len(str(digest)) != 64 or any(ch not in "0123456789abcdef" for ch in str(digest).lower())):
+            raise EODSnapshotError(f"invalid {name}")
+    coverage_status = str(coverage.get("status") or "not_ready")
+    if coverage_status not in VALID_COVERAGE_STATUSES:
+        raise EODSnapshotError(f"invalid coverage status: {coverage_status}")
+    permission = str(permission_status or "unknown")
+    if permission != "verified":
+        status = "blocked_permission"
+    elif required_fields_status != "ready":
+        status = "blocked_data"
+    elif coverage_status != "ready":
+        status = coverage_status
+    else:
+        status = "ready"
+    core = {
+        "anchor_date": day,
+        "batch_cutoff_at": cutoff,
+        "source_id": source_id,
+        "source_contract_id": source_contract_id,
+        "source_revision": source_revision,
+        "adjustment_version": adjustment_version,
+        "calendar_sha256": calendar_sha256,
+        "expected_roster_sha256": expected_roster_sha256,
+        "input_sha256": input_sha256,
+        "request_keys": sorted(set(str(item) for item in request_keys)),
+        "code_version": code_version,
+    }
+    snapshot_id = sha256_json(core)
+    manifest = {
+        "schema_version": EOD_SNAPSHOT_SCHEMA_VERSION,
+        "snapshot_id": snapshot_id,
+        "immutable": True,
+        "anchor_date": day,
+        "batch_cutoff_at": cutoff,
+        "created_at": _iso_utc(created_at or _dt.datetime.now(_dt.timezone.utc)),
+        "source_id": source_id,
+        "source_contract_id": source_contract_id,
+        "source_revision": source_revision,
+        "adjustment_version": adjustment_version,
+        "calendar_sha256": calendar_sha256,
+        "expected_roster_sha256": expected_roster_sha256,
+        "input_sha256": input_sha256,
+        "request_keys": core["request_keys"],
+        "code_version": code_version,
+        "permission_status": permission,
+        "required_fields_status": required_fields_status,
+        "coverage": dict(coverage),
+        "status": status,
+        "raw_paths": sorted(set(str(item) for item in raw_paths)),
+        "failures": sorted(set(str(item) for item in failures)),
+        "news_pit_status": "not_backfilled",
+        "formal_chain_touched": False,
+    }
+    return manifest
+
+
+def write_immutable_manifest(root: str | Path, manifest: Mapping[str, Any]) -> Path:
+    if not manifest.get("immutable") or not manifest.get("snapshot_id"):
+        raise EODSnapshotError("manifest must be immutable and contain snapshot_id")
+    target = Path(root) / str(manifest["anchor_date"]) / str(manifest["snapshot_id"]) / "manifest.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = canonical_json(dict(manifest)) + "\n"
+    if target.exists():
+        if target.read_text(encoding="utf-8") != payload:
+            raise EODSnapshotConflict(f"manifest conflict: {target}")
+        return target
+    target.write_text(payload, encoding="utf-8", newline="\n")
+    return target
+
+
+def read_manifest(path: str | Path) -> dict[str, Any]:
+    target = Path(path)
+    manifest = json.loads(target.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != EOD_SNAPSHOT_SCHEMA_VERSION or not manifest.get("immutable"):
+        raise EODSnapshotError(f"unsupported or mutable manifest: {target}")
+    if not manifest.get("snapshot_id") or manifest.get("formal_chain_touched"):
+        raise EODSnapshotError(f"invalid manifest guard: {target}")
+    return manifest
+

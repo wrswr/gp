@@ -598,3 +598,28 @@ W8 决策合同已在后续提交完成；本段 W7 仍只描述 shadow 边界�
 - `analysis/research/paired_daily_brier_block_bootstrap.py`: `EDD69DD10CD6634F29D68AC2EFE6597CDF3AB2BF57E28B7ED9F7C67B927BBA7A`
 - `tests/test_paired_daily_brier_block_bootstrap.py`: `1C59768ADC9AE0D71B4A4C27D2E291D45BF1EDC57B53D6A408A39D2FA980394F`
 - `docs/implementation/PAIRED_DAILY_BRIER_BOOTSTRAP_TASK_20261111.md`: `A182452138846ED08352BF700A62B9252D94043260B9101088638BAB5CF395D9`
+
+## 2026-11-11 收盘后 EOD 采集与不可变快照
+
+新增 `data_store/eod_snapshot.py`、`data_store/eod_collector.py` 和
+`scripts/eod_collector_scheduler.py`，并在 `compose.yaml` 增加默认关闭的
+`eod-collector` profile。收盘后批次按点时股票池逐代码核验：活动股票缺失、
+重复/意外行、日期错位、证券状态未知分别计入完整分母；不再用固定行数阈值
+把零星行情当作完整。请求 ledger 追加写入并对同 key 冲突拒绝覆盖，原始响应
+写入 `runtime/research/eod_snapshots/<trade_date>/<snapshot_id>/raw/`，manifest
+不可变且固定 `formal_chain_touched=false`。页面正式研判仍只读本地输入，不由
+页面请求线程触发网络补数。
+
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_eod_snapshot.py`
+→ `7 passed / 0 failed`；新脚本 `py_compile` 通过，Compose YAML 用 PyYAML
+解析通过。默认运行脚本只输出 disabled，不访问真实供应商。真实 Tushare 权限、
+点时股票池、日历/新闻 PIT 覆盖与真实效果仍为 `pending/unknown`。
+
+本轮新增文件 SHA-256：
+
+- `data_store/eod_snapshot.py`: `090F5912762D81DF3BFD9F0AACBDF5FAEF2CD0A4A7658F70E988C095CF5C76CE`
+- `data_store/eod_collector.py`: `5E9E2A27CE7BF77DC94282DD7547D9DF94F0AB18985F270B9F2F21454802646B`
+- `scripts/eod_collector_scheduler.py`: `5395F0519A9AE741FABC4AA66CF8A27A3F5961530901005DBF3BE64A4ED2CEB7`
+- `tests/test_eod_snapshot.py`: `02B361CBA9E210EEEC55B9C64758B0D263177F93E9D18C8CA32DF7891C6A1DE3`
+- `docs/implementation/EOD_SNAPSHOT_COLLECTOR_TASK_20261111.md`: 本轮任务说明
+- `compose.yaml`: `1DFB523AF68CB42F5C865773CC20B20FDC90C815ACEFED9A836014D24A5D9B08`

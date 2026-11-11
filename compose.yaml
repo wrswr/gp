@@ -88,3 +88,41 @@ services:
       options:
         max-size: 5m
         max-file: "3"
+
+  # 收盘后批次采集是独立后台任务，不从页面请求线程补数。默认不启动，
+  # 需要明确准备 EOD_ROSTER_PATH、Tushare 权限和来源契约后再启用 profile。
+  eod-collector:
+    image: lumo-trade:local
+    container_name: lumo-trade-eod-collector
+    profiles: ["eod-collector"]
+    restart: unless-stopped
+    environment:
+      EOD_COLLECTOR_ENABLED: ${EOD_COLLECTOR_ENABLED:-0}
+      EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
+      EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
+      EOD_REQUEST_LEDGER_PATH: ${EOD_REQUEST_LEDGER_PATH:-/data/user/research/eod_request_log.jsonl}
+      EOD_RUN_AT: ${EOD_RUN_AT:-16:30}
+      EOD_TIMEZONE: ${EOD_TIMEZONE:-Asia/Shanghai}
+      EOD_PERMISSION_STATUS: ${EOD_PERMISSION_STATUS:-unknown}
+      EOD_SOURCE_ID: ${EOD_SOURCE_ID:-tushare}
+      EOD_SOURCE_CONTRACT_ID: ${EOD_SOURCE_CONTRACT_ID:-tushare-daily-v1}
+      EOD_SOURCE_REVISION: ${EOD_SOURCE_REVISION:-unrecorded}
+      EOD_ADJUSTMENT_VERSION: ${EOD_ADJUSTMENT_VERSION:-none}
+      EOD_CODE_VERSION: ${EOD_CODE_VERSION:-dev}
+      EOD_REQUIRED_FIELDS_STATUS: ${EOD_REQUIRED_FIELDS_STATUS:-unknown}
+      EOD_PERSIST_NORMALIZED: ${EOD_PERSIST_NORMALIZED:-0}
+      TUSHARE_ENABLED: ${EOD_TUSHARE_ENABLED:-0}
+      TUSHARE_TOKEN: ${TUSHARE_TOKEN:-}
+      KRONOS_SQLITE_PATH: /data/user/data/lumo_data.sqlite
+      TZ: Asia/Shanghai
+    volumes:
+      - ./runtime:/data/user
+    command: ["python", "scripts/eod_collector_scheduler.py"]
+    init: true
+    healthcheck:
+      disable: true
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"
