@@ -47,6 +47,7 @@ if utils_path.exists():
     sys.path.insert(0, str(utils_path))
 
 from analysis.dynamic_crawler import DynamicCrawler
+from analysis.news_data_cleaner import clean_news_rows, normalize_record_date
 from utils.retry_utils import (
     exponential_backoff_with_jitter,
     retry_with_fallback,
@@ -80,6 +81,14 @@ class NewsSentimentCollector:
         self.related_keywords = []
         # 直连 HTTP 快讯兜底，懒加载（见 _get_http_fallback）
         self._http_fallback = None
+        # 无损清洗报告：异常记录保留在返回行中，不会被静默丢弃。
+        self.last_cleaning_report = {}
+
+    def _clean_rows(self, rows, *, kind: str, limit: int):
+        """统一清洗采集结果并保留每条原始记录。"""
+        report = clean_news_rows(rows, kind=kind, limit=limit)
+        self.last_cleaning_report[kind] = report
+        return report["rows"]
 
 
 
@@ -110,6 +119,7 @@ class NewsSentimentCollector:
             for ann in announcements:
                 # 规范日期字段并归一化
                 raw_date = ann.get('date') or ann.get('publish_time') or ann.get('notice_date') or ''
+                ann['raw_date'] = raw_date
                 ann['date'] = self._normalize_date_str(raw_date)
                 # 规范链接字段，确保为绝对URL
                 url = ann.get('url') or ''
@@ -124,7 +134,7 @@ class NewsSentimentCollector:
                 normalized.append(ann)
 
             print(f"   ✅ Playwright成功获取{len(normalized)}条公告")
-            return normalized
+            return self._clean_rows(normalized, kind="announcements", limit=limit)
 
         try:
             # 东方财富公告API
@@ -166,18 +176,18 @@ class NewsSentimentCollector:
                         }
                         announcements.append(announcement)
                     # 成功获取到数据，静默返回
-                    return announcements[:limit]
+                    return self._clean_rows(announcements, kind="announcements", limit=limit)
 
             # 如果API返回空数据,尝试网页爬取（静默尝试）
             if not announcements:
                 announcements = self._scrape_announcements(limit)
 
-            return announcements[:limit]
+            return self._clean_rows(announcements, kind="announcements", limit=limit)
 
         except Exception as e:
             # 【优化】减少错误日志输出
             ann = self._scrape_announcements(limit)
-            return ann
+            return self._clean_rows(ann, kind="announcements", limit=limit)
 
     def _scrape_announcements(self, limit=10):
         """网页爬取公告数据"""
@@ -237,6 +247,7 @@ class NewsSentimentCollector:
 
                 announcements.append({
                     'title': title,
+                    'raw_date': date_text,
                     'date': self._normalize_date_str(date_text),
                     'type': '公告',
                     'url': href if href.startswith('http') else f"http://data.eastmoney.com{href}",
@@ -271,6 +282,7 @@ class NewsSentimentCollector:
             # 归一化日期字段，并添加情感分析
             for news in news_list:
                 raw_date = news.get('date') or news.get('publish_time') or ''
+                news['raw_date'] = raw_date
                 normalized = self._normalize_date_str(raw_date)
                 news['date'] = normalized
                 news['publish_time'] = normalized
@@ -279,7 +291,7 @@ class NewsSentimentCollector:
                     news['sentiment'] = self._analyze_sentiment(text)
 
             print(f"   ✅ Playwright成功获取{len(news_list)}条新闻")
-            return news_list
+            return self._clean_rows(news_list, kind="news", limit=limit)
 
         try:
             # 现阶段新闻API不稳定，先回退至网页爬取
@@ -295,7 +307,7 @@ class NewsSentimentCollector:
             if not news_list:
                 news_list = self._fallback_flash_news(limit)
 
-            return news_list[:limit]
+            return self._clean_rows(news_list, kind="news", limit=limit)
 
         except Exception as e:
             print(f"⚠️ 获取新闻失败: {str(e)},尝试网页爬取与备用源")
@@ -304,7 +316,7 @@ class NewsSentimentCollector:
                 news_list = self._fallback_news_tonghuashun(limit)
             if not news_list:
                 news_list = self._fallback_flash_news(limit)
-            return news_list[:limit]
+            return self._clean_rows(news_list, kind="news", limit=limit)
 
     def _scrape_sina_news(self, limit=20):
         """爬取新浪财经个股资讯（高相关性）"""
@@ -349,6 +361,7 @@ class NewsSentimentCollector:
 
                 news_list.append({
                     'title': title,
+                    'raw_date': date_text,
                     'date': self._normalize_date_str(date_text),
                     'source': '新浪财经',
                     'url': href,
@@ -441,6 +454,7 @@ class NewsSentimentCollector:
 
                     items.append({
                         'title': title,
+                        'raw_date': date_text,
                         'date': self._normalize_date_str(date_text),
                         'source': source,
                         'url': href if href.startswith('http') else f"https://so.eastmoney.com{href}",
@@ -580,6 +594,7 @@ class NewsSentimentCollector:
                     continue
                 news_list.append({
                     'title': title,
+                    'raw_date': str(date),
                     'date': self._normalize_date_str(str(date)),
                     'source': source,
                     'url': url_item,
@@ -609,6 +624,7 @@ class NewsSentimentCollector:
                     continue
                 news_list.append({
                     'title': title,
+                    'raw_date': str(it.get('time') or ''),
                     'date': self._normalize_date_str(str(it.get('time') or '')),
                     'source': it.get('source') or '市场快讯',
                     'url': it.get('url') or '',
@@ -896,42 +912,8 @@ class NewsSentimentCollector:
 
     def _normalize_date_str(self, s: str) -> str:
         """将各种日期文本归一化为YYYY-MM-DD，支持相对时间关键词与不同分隔符"""
-        try:
-            text = (s or '').strip()
-            if text == '':
-                return ''
-            # 统一中文相对时间
-            now = datetime.now()
-            if any(k in text for k in ['刚刚', '秒前', '分钟前', '小时', '今天']):
-                return now.strftime('%Y-%m-%d')
-            if '昨天' in text:
-                return (now - timedelta(days=1)).strftime('%Y-%m-%d')
-            # 提取完整日期
-            m = re.search(r'(\d{4})[\-/\.年](\d{1,2})[\-/\.月](\d{1,2})[日]?', text)
-            if m:
-                y, mo, d = m.groups()
-                return f"{int(y):04d}-{int(mo):02d}-{int(d):02d}"
-            # 提取 MM-DD 或 M/D
-            m2 = re.search(r'(\d{1,2})[\-/\.](\d{1,2})', text)
-            if m2:
-                year = now.year
-                mo, d = m2.groups()
-                return f"{year:04d}-{int(mo):02d}-{int(d):02d}"
-            # 时间戳（10位或13位）
-            if text.isdigit() and len(text) in (10, 13):
-                ts = int(text[:10])
-                return datetime.fromtimestamp(ts).strftime('%Y-%m-%d')
-            # ISO日期或可解析格式
-            for fmt in ['%Y-%m-%d', '%Y/%m/%d', '%Y.%m.%d', '%Y-%m-%d %H:%M', '%Y/%m/%d %H:%M']:
-                try:
-                    dt = datetime.strptime(text, fmt)
-                    return dt.strftime('%Y-%m-%d')
-                except Exception:
-                    pass
-            # 不可识别则返回空
-            return ''
-        except Exception:
-            return ''
+        normalized, _status, _error = normalize_record_date(s)
+        return normalized
 
 
 if __name__ == "__main__":
