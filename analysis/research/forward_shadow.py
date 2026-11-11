@@ -8,12 +8,29 @@ evidence.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
+import re
 from typing import Any
 
 from research.knowledge_graph.contracts import ContractError, sha256_json, validate_record
 
 
 SCHEMA_VERSION = "forward-shadow-slot-v1"
+_HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _valid_hash(value: Any) -> bool:
+    return isinstance(value, str) and bool(_HASH_RE.fullmatch(value.strip()))
+
+
+def _clock(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def _pending(slot: dict[str, Any], reason: str) -> dict[str, Any]:
@@ -44,6 +61,14 @@ def create_forward_shadow_slot(
         return {"schema_version": SCHEMA_VERSION, "status": "unavailable", "reason": "snapshot_ledger_hash_mismatch", "slot_sha256": None}
     if snapshot["anchor_at"] != anchor_at or snapshot["target_version"] != target_version:
         return {"schema_version": SCHEMA_VERSION, "status": "unavailable", "reason": "snapshot_anchor_or_target_mismatch", "slot_sha256": None}
+    anchor_time = _clock(anchor_at)
+    captured_time = _clock(captured_at)
+    if anchor_time is None or captured_time is None:
+        return {"schema_version": SCHEMA_VERSION, "status": "unavailable", "reason": "shadow_clock_invalid", "slot_sha256": None}
+    if captured_time < anchor_time:
+        return {"schema_version": SCHEMA_VERSION, "status": "unavailable", "reason": "captured_at_before_anchor", "slot_sha256": None}
+    if not isinstance(source_contract_id, str) or not source_contract_id.strip():
+        return {"schema_version": SCHEMA_VERSION, "status": "unavailable", "reason": "source_contract_id_missing", "slot_sha256": None}
     if snapshot.get("metadata", {}).get("formal_chain_touched") is not False:
         return {"schema_version": SCHEMA_VERSION, "status": "unavailable", "reason": "formal_chain_touched", "slot_sha256": None}
     if authorization_status not in {"unknown", "pending", "verified"}:
@@ -72,6 +97,9 @@ def attach_forward_shadow_label(slot: Mapping[str, Any], label_ledger: Mapping[s
     current = dict(slot)
     if current.get("status") not in {"pending_label", "complete"}:
         return {**current, "status": "unavailable", "reason": "shadow_slot_not_pending", "slot_sha256": None}
+    slot_hash = current.get("slot_sha256")
+    if not _valid_hash(slot_hash) or sha256_json({key: value for key, value in current.items() if key != "slot_sha256"}) != slot_hash:
+        return {**current, "status": "unavailable", "reason": "shadow_slot_hash_mismatch", "slot_sha256": None}
     try:
         ledger = dict(label_ledger)
         label = validate_record("label_event", dict(ledger["payload"]))

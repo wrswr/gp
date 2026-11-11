@@ -54,3 +54,16 @@ def test_mismatched_label_or_corrupt_snapshot_does_not_complete_slot():
     rejected = create_forward_shadow_slot(snapshot_ledger=corrupt, target_version="next_3_valid_stock_bars_v1", anchor_at=ANCHOR, captured_at=ANCHOR, source_contract_id="synthetic")
     assert rejected["status"] == "unavailable"
     assert rejected["reason"] == "snapshot_ledger_hash_mismatch"
+
+
+def test_shadow_slot_clock_source_and_immutable_hash_are_required():
+    before_anchor = create_forward_shadow_slot(
+        snapshot_ledger=_snapshot("m0", -0.4), target_version="next_3_valid_stock_bars_v1",
+        anchor_at=ANCHOR, captured_at="2026-10-01T14:59:00+08:00", source_contract_id="synthetic",
+    )
+    assert before_anchor["reason"] == "captured_at_before_anchor"
+    slot = _slot()
+    slot["source_contract_id"] = "tampered"
+    rejected = attach_forward_shadow_label(slot, _label(slot["snapshot_id"]))
+    assert rejected["status"] == "unavailable"
+    assert rejected["reason"] == "shadow_slot_hash_mismatch"

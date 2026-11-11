@@ -561,15 +561,15 @@ evaluator 仍不接真实 KG Store 的自动批处理，但已通过独立研究
 
 新增 `analysis/research/forward_shadow.py`：在候选 `forecast_snapshot` 锚点时创建只追加 shadow 槽位，保留来源合同、授权状态、快照 revision/payload hash 和完整 pending 状态；未来只接受同一快照、同一目标版本的 `label_event` ledger。未成熟标签保持 `pending_label`，成熟后才转为 `complete`；错配、损坏、正式链路触碰均 fail closed。该模块不生成概率、不写正式 forecast、不接推荐或交易链路。
 
-验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_forward_shadow.py --basetemp D:\电子书\服务器\lab_tmp\forward_shadow_test_tmp --disable-warnings --maxfail=1` → `2 passed / 0 failed`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_shadow` 下 `py_compile` 通过。未联网、未启动服务、未调用真实供应商/模型；来源授权、成熟标签、效果与发布资格仍为 `unknown/pending`。
+验证：`.venv-intraday/Scripts/python.exe -m pytest -q tests/test_forward_shadow.py` → `3 passed / 0 failed`；`PYTHONPYCACHEPREFIX=D:\电子书\服务器\lab_tmp\compile_cache_shadow` 下 `py_compile` 通过。新增采集时钟不早于锚点、来源合同非空、槽位哈希不可变校验；未联网、未启动服务、未调用真实供应商/模型；来源授权、成熟标签、效果与发布资格仍为 `unknown/pending`。
 
 W8 决策合同已在后续提交完成；本段 W7 仍只描述 shadow 边界。不得把 shadow 槽位误接入生产评分。
 
 本轮新增文件 SHA-256（提交前冻结）：
 
-- `analysis/research/forward_shadow.py`: `CA7398B8AE7B61A43FF58B9939BBBF0C2A6AABBD79D7041C76C933D577C6D95D`
-- `tests/test_forward_shadow.py`: `542A50F4E85A5FDD8C4EA2522B3D262A80C354915AC054A1A0C50E69A2ECC42A`
-- `docs/implementation/FORWARD_SHADOW_TASK_20261111.md`: `9C7FAB78FC5C3B627FFEC3352602E33A8FC5C7551C0D2B01149AE2983CA9F9E0`
+- `analysis/research/forward_shadow.py`: `3228ACC8C8B5675AA3C5ABD55156794E4D95123C38A2E088ACB98CA17DD65E09`
+- `tests/test_forward_shadow.py`: `721029BA884AFBC45B3CF6A43A66A46D7CCE1F73BF51E8811FD5CDA925F5E168`
+- `docs/implementation/FORWARD_SHADOW_TASK_20261111.md`: `28ECBB0776400C88F16D4D4D1E1C9CFE48FCF02C628F730CB164D4ECF0561BC2`
 
 ## 2026-11-11 W8 配对研究决策评审
 

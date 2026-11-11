@@ -14,8 +14,8 @@
 
 ## 验收
 
-- `tests/test_forward_shadow.py`：2 passed / 0 failed。
-- 覆盖 pending→immature pending→mature complete，以及错配标签/损坏快照拒绝。
+- `tests/test_forward_shadow.py`：3 passed / 0 failed。
+- 覆盖 pending→immature pending→mature complete、错配标签/损坏快照拒绝，以及采集时钟、来源合同和槽位不可变哈希边界。
 - 仅使用合成 snapshot/label ledger；未联网、未启动服务、未调用真实供应商/模型。
 
 ## 文件所有权
@@ -27,6 +27,6 @@
 
 ## 文件 SHA-256
 
-- `analysis/research/forward_shadow.py`: `CA7398B8AE7B61A43FF58B9939BBBF0C2A6AABBD79D7041C76C933D577C6D95D`
-- `tests/test_forward_shadow.py`: `542A50F4E85A5FDD8C4EA2522B3D262A80C354915AC054A1A0C50E69A2ECC42A`
+- `analysis/research/forward_shadow.py`: `3228ACC8C8B5675AA3C5ABD55156794E4D95123C38A2E088ACB98CA17DD65E09`
+- `tests/test_forward_shadow.py`: `721029BA884AFBC45B3CF6A43A66A46D7CCE1F73BF51E8811FD5CDA925F5E168`
 - 本任务卡自身不在自身内容中嵌入哈希；由进度台账记录其 SHA-256。
