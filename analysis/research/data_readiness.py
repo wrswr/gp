@@ -14,7 +14,7 @@ from typing import Any
 from research.knowledge_graph.contracts import sha256_json
 
 
-SCHEMA_VERSION = "industry-breadth-data-readiness-v1"
+SCHEMA_VERSION = "industry-breadth-data-readiness-v2"
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DATASETS = ("industry_membership", "instrument_status", "historical_prices", "trading_calendar", "adjustment_policy")
 _RIGHTS = {"allowed", "denied", "unconfirmed"}
@@ -67,6 +67,8 @@ def build_data_readiness(
         reasons.append("rights_verified_at_missing")
     raw = datasets if isinstance(datasets, Mapping) else {}
     normalized: dict[str, dict[str, Any]] = {}
+    raw_ingested_n = 0
+    feature_computable_n = 0
     for dataset in _DATASETS:
         entry = dict(raw.get(dataset, {})) if isinstance(raw.get(dataset, {}), Mapping) else {}
         available_at = _clock(entry.get("available_at"))
@@ -77,7 +79,14 @@ def build_data_readiness(
             "point_in_time": pit,
             "available_at": entry.get("available_at"),
             "artifact_sha256": entry.get("artifact_sha256"),
+            "feature_computable": entry.get("feature_computable") is True,
         }
+        artifact_valid = _hash(entry.get("artifact_sha256"))
+        if available:
+            raw_ingested_n += 1
+        if (available and artifact_valid and entry.get("feature_computable") is True
+                and cutoff is not None and available_at is not None and available_at <= cutoff):
+            feature_computable_n += 1
         if not available:
             reasons.append(f"{dataset}_unavailable")
         if not pit:
@@ -90,6 +99,8 @@ def build_data_readiness(
             reasons.append(f"{dataset}_artifact_hash_missing")
     permission_blocked = rights_status != "allowed" or any(reason.startswith("rights_") for reason in reasons)
     data_blocked = any(not reason.startswith("rights_") for reason in reasons)
+    raw_ingested = raw_ingested_n == len(_DATASETS)
+    feature_computable = feature_computable_n == len(_DATASETS)
     if permission_blocked:
         status = "blocked_permission"
     elif data_blocked:
@@ -100,6 +111,15 @@ def build_data_readiness(
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "calculation_allowed": status == "ready",
+        "raw_ingested_status": "complete" if raw_ingested else "partial_or_unknown",
+        "raw_ingested_n": raw_ingested_n,
+        "raw_ingested_denominator": len(_DATASETS),
+        "feature_computability_status": "computable" if feature_computable else "blocked_or_unknown",
+        "feature_computable_n": feature_computable_n,
+        "feature_computable_denominator": len(_DATASETS),
+        "development_calculation_allowed": feature_computable,
+        "confirmatory_eligibility_status": status,
+        "confirmatory_eligible": status == "ready",
         "as_of": as_of,
         "source_id": source_id,
         "source_contract_version": source_contract_version,

@@ -25,6 +25,11 @@ from research.knowledge_graph.factor_model import _observation_transform_matches
 SCHEMA_VERSION = "paired-feature-assembler-v1"
 _HASH_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ALLOWED_FACTOR_STATUSES = {"research", "trial", "approved"}
+_H05_FACTOR_ID = "industry_breadth_3d"
+_H05_OUTCOME_ONLY_KEYS = {
+    "return_pct", "future_return_pct", "realized_return_pct",
+    "outcome_return_pct", "next_3_valid_stock_bars_v1",
+}
 
 
 def _text(value: Any) -> str:
@@ -74,6 +79,29 @@ def _created_before_anchor(row: Mapping[str, Any], anchor_at: str) -> bool:
     except (TypeError, ValueError):
         return False
     return created.tzinfo is not None and anchor.tzinfo is not None and created <= anchor
+
+
+def _h05_artifact_error(observation: Mapping[str, Any], definition: Mapping[str, Any]) -> str | None:
+    """Require a PIT feature artifact; never accept realized-outcome diagnostics as inputs."""
+    definition_metadata = definition.get("metadata") if isinstance(definition.get("metadata"), Mapping) else {}
+    metadata = observation.get("metadata") if isinstance(observation.get("metadata"), Mapping) else {}
+    if definition_metadata.get("artifact_role") != "pit_feature_definition":
+        return "h05_feature_definition_role_invalid"
+    if metadata.get("artifact_role") != "pit_feature_observation":
+        return "h05_feature_observation_role_invalid"
+    if metadata.get("feature_role") != "candidate_predictor":
+        return "h05_feature_observation_not_predictor"
+    if metadata.get("production_role") != "research_candidate_shadow_only":
+        return "h05_production_boundary_invalid"
+    if metadata.get("pit_status") != "ready":
+        return "h05_pit_observation_not_ready"
+    if metadata.get("pit_unknown_member_n") != 0 or metadata.get("pit_coverage") != 1.0:
+        return "h05_member_coverage_incomplete"
+    if _H05_OUTCOME_ONLY_KEYS.intersection(metadata):
+        return "h05_outcome_diagnostic_artifact_rejected"
+    if metadata.get("artifact_role") == "outcome_diagnostic":
+        return "h05_outcome_diagnostic_artifact_rejected"
+    return None
 
 
 def assemble_research_feature_rows(
@@ -163,6 +191,11 @@ def assemble_research_feature_rows(
                         or not pit_availability("factor_observation", observation, row_key[0])[0]):
                     row_reasons.append(f"observation_identity_version_or_availability_invalid:{factor_id}")
                     continue
+                if factor_id == _H05_FACTOR_ID:
+                    h05_error = _h05_artifact_error(observation, definition)
+                    if h05_error:
+                        row_reasons.append(f"{h05_error}:{factor_id}")
+                        continue
                 selected.append(ledger)
             if not row_reasons:
                 samples.append({

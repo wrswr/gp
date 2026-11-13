@@ -7,13 +7,16 @@ ranking aid, not a probability forecast or a validated trading signal.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from analysis.risk_opportunity_engine import score_stock_risk
 from analysis.review_evidence import build_review_evidence
 from analysis.short_heat_assessment import assess_short_heat
 
-FRAMEWORK_VERSION = "70-20-10-short-heat-v9-research-only-until-oos-validation"
+FRAMEWORK_VERSION = "70-20-10-short-heat-v10-coverage-contract-research-only"
+SCORE_CONTRACT_VERSION = "decision-score-coverage-cohort-v1"
 # This composite has not passed a point-in-time, net-of-cost, out-of-sample
 # return test. Keep this status explicit so downstream recommendation gates
 # cannot mistake a rule score for a validated prediction.
@@ -79,11 +82,18 @@ def _group(scores: dict, details: dict, weights: dict) -> dict:
     denominator = sum(weight for _, _, weight in present)
     value = (sum(score * weight for _, score, weight in present) / denominator
              if denominator >= 0.40 else None)
+    effective_weights = {
+        key: round(weight / denominator, 6)
+        for key, _, weight in present
+    } if denominator > 0 else {}
     return {
         "score": round(value, 1) if value is not None else None,
         "coverage_pct": coverage,
         "dimensions": {key: round(score, 1) for key, score, _ in present},
         "missing": missing,
+        "configured_weights": {key: round(weight, 6) for key, weight in weights.items()},
+        "effective_weights": effective_weights,
+        "score_status": "full" if coverage >= 100.0 else "partial" if value is not None else "unavailable",
     }
 
 
@@ -161,14 +171,30 @@ def build_decision_assessment(score_data: dict, market_pulse: dict | None = None
     cycle_summary = str(calendar_effect.get("summary") or "")
     event_window = str(calendar_effect.get("event_window") or "")
     cycle_notes = [note for note in (cycle_summary, event_window) if note]
+    cycle_coverage = (
+        100.0 if cycle_score is not None and seasonal_score is not None
+        else 75.0 if cycle_score is not None else 0.0
+    )
+    cycle_missing = ([] if cycle_coverage >= 100.0 else
+                     ["seasonality"] if cycle_score is not None else ["market_regime", "seasonality"])
+    cycle_effective_weights = (
+        {"regime": 0.75, "seasonality": 0.25} if cycle_coverage >= 100.0
+        else {"regime": 1.0} if cycle_score is not None else {}
+    )
+    cycle_component = {"score": cycle_score, "regime": regime,
+                       "label": REGIME_LABEL.get(regime, "未知"),
+                       "regime_score": regime_score,
+                       "seasonality": calendar_effect,
+                       "coverage_pct": cycle_coverage,
+                       "missing": cycle_missing,
+                       "configured_weights": {"regime": 0.75, "seasonality": 0.25},
+                       "effective_weights": cycle_effective_weights,
+                       "score_status": "full" if cycle_coverage >= 100.0 else "partial" if cycle_score is not None else "unavailable",
+                       "summary": "；".join(cycle_notes) or "多年度季节性样本不足；当前分项仅按指数趋势描述。",
+                       "as_of": (pulse.get("as_of") or {}).get("index")
+                       if isinstance(pulse.get("as_of"), dict) else pulse.get("as_of")}
     components = {"information_sentiment": info, "technical": technical,
-                  "market_cycle": {"score": cycle_score, "regime": regime,
-                                   "label": REGIME_LABEL.get(regime, "未知"),
-                                   "regime_score": regime_score,
-                                   "seasonality": calendar_effect,
-                                   "summary": "；".join(cycle_notes) or "多年度季节性样本不足；当前分项仅按指数趋势描述。",
-                                   "as_of": (pulse.get("as_of") or {}).get("index")
-                                   if isinstance(pulse.get("as_of"), dict) else pulse.get("as_of")}}
+                  "market_cycle": cycle_component}
 
     final = None
     if info["score"] is not None and technical["score"] is not None and cycle_score is not None:
@@ -188,6 +214,67 @@ def build_decision_assessment(score_data: dict, market_pulse: dict | None = None
         round(sum(value * weight for value, weight in available_groups) / partial_weight, 1)
         if final is None and partial_weight > 0 else None
     )
+
+    top_configured_weights = {
+        "information_sentiment": 0.70,
+        "technical": 0.20,
+        "market_cycle": 0.10,
+    }
+    effective_top_weights = (
+        {key: weight for key, weight in top_configured_weights.items()}
+        if final is not None else
+        {key: round(weight / partial_weight, 6) for key, value, weight in (
+            ("information_sentiment", info["score"], 0.70),
+            ("technical", technical["score"], 0.20),
+            ("market_cycle", cycle_score, 0.10),
+        ) if value is not None and partial_weight > 0}
+    )
+    coverage_pct = {
+        "information_sentiment": info["coverage_pct"],
+        "technical": technical["coverage_pct"],
+        "market_cycle": cycle_coverage,
+    }
+    coverage_pct["overall"] = round(
+        info["coverage_pct"] * 0.70
+        + technical["coverage_pct"] * 0.20
+        + cycle_coverage * 0.10,
+        1,
+    )
+    missing_dimensions = [
+        *(f"information_sentiment.{key}" for key in info["missing"]),
+        *(f"technical.{key}" for key in technical["missing"]),
+        *(f"market_cycle.{key}" for key in cycle_missing),
+    ]
+    missing_groups = [key for key, value in (
+        ("information_sentiment", info["score"]),
+        ("technical", technical["score"]),
+        ("market_cycle", cycle_score),
+    ) if value is None]
+    missing_dimensions.extend(f"top_level.{key}" for key in missing_groups)
+    score_status = (
+        "unavailable" if final is None and partial_score is None
+        else "full" if final is not None and not missing_dimensions
+        else "partial"
+    )
+    cohort_payload = {
+        "score_contract_version": SCORE_CONTRACT_VERSION,
+        "score_status": score_status,
+        "available_groups": sorted(key for key, value in (
+            ("information_sentiment", info["score"]),
+            ("technical", technical["score"]),
+            ("market_cycle", cycle_score),
+        ) if value is not None),
+        "missing_dimensions": sorted(missing_dimensions),
+        "effective_weights": {
+            "top_level": effective_top_weights,
+            "information_sentiment": info["effective_weights"],
+            "technical": technical["effective_weights"],
+            "market_cycle": cycle_effective_weights,
+        },
+    }
+    comparable_cohort_id = hashlib.sha256(
+        json.dumps(cohort_payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
     stock_risk = score_stock_risk(_risk_signals(scores, details))
     short_heat = assess_short_heat(score_data)
@@ -243,16 +330,26 @@ def build_decision_assessment(score_data: dict, market_pulse: dict | None = None
         "score_validation_status": SCORE_VALIDATION_STATUS,
         "score_validation_note": SCORE_VALIDATION_NOTE,
         "score_type": "heuristic_ranking_not_forecast",
+        "score_contract_version": SCORE_CONTRACT_VERSION,
         "evidence": evidence,
         "score": final,
+        "score_status": score_status,
         "partial_score": partial_score,
         "partial_score_weight_pct": round(partial_weight * 100, 1),
         "components": components,
-        "coverage_pct": {
-            "information_sentiment": info["coverage_pct"],
-            "technical": technical["coverage_pct"],
-            "market_cycle": (100.0 if seasonal_score is not None else 75.0) if cycle_score is not None else 0.0,
+        "coverage_pct": coverage_pct,
+        "missing_dimensions": missing_dimensions,
+        "effective_weights": {
+            "configured": {"top_level": top_configured_weights,
+                           "information_sentiment": info["configured_weights"],
+                           "technical": technical["configured_weights"],
+                           "market_cycle": cycle_component["configured_weights"]},
+            "effective": {"top_level": effective_top_weights,
+                          "information_sentiment": info["effective_weights"],
+                          "technical": technical["effective_weights"],
+                          "market_cycle": cycle_effective_weights},
         },
+        "comparable_cohort_id": comparable_cohort_id,
         "risk": risk,
         "risk_band": ("高" if risk is not None and risk >= 65 else
                       "中" if risk is not None and risk >= 40 else

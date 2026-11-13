@@ -76,6 +76,11 @@ def build_industry_breadth_definition(
         "code_sha256": code_sha256,
         "knowledge_at": knowledge_at,
         "time_precision": "instant",
+        "metadata": {
+            "artifact_role": "pit_feature_definition",
+            "target_version": "next_3_valid_stock_bars_v1",
+            "production_role": "research_candidate_shadow_only",
+        },
     }
     return validate_record("factor_definition", definition)
 
@@ -131,6 +136,8 @@ def build_industry_breadth_observation(
     metadata = dict(observation.get("metadata") or {})
     metadata.update({
         "research_only": True,
+        "artifact_role": "pit_feature_observation",
+        "feature_role": "candidate_predictor",
         "pit_status": pit.get("status", "unknown"),
         "pit_reason_codes": list(pit.get("reason_codes") or []),
         "pit_member_roster_n": pit.get("member_roster_n"),

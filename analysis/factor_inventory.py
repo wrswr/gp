@@ -20,7 +20,7 @@ import json
 from typing import Any, Iterable, Mapping
 
 
-INVENTORY_SCHEMA_VERSION = "lumo-factor-source-inventory-v2"
+INVENTORY_SCHEMA_VERSION = "lumo-factor-source-inventory-v3"
 
 
 def _binding(
@@ -33,6 +33,7 @@ def _binding(
     runtime_entry: str,
     raw_fields: Iterable[str],
     transform: str,
+    artifact_role: str = "candidate_feature_input",
     source_id: str = "unknown",
     dataset: str = "unknown",
     overlap: Iterable[str] = (),
@@ -46,6 +47,7 @@ def _binding(
         "target": target,
         "horizon": horizon,
         "runtime_entry": runtime_entry,
+        "artifact_role": artifact_role,
         "raw_fields": list(raw_fields),
         "transform": transform,
         "source_id": source_id,
@@ -179,17 +181,21 @@ DEFAULT_FACTOR_BINDINGS: tuple[dict[str, Any], ...] = (
         "h05_industry_breadth_3d",
         family="industry_participation",
         role="research_candidate_shadow_only",
-        target="three_day_direction_increment_over_b1",
+        target="next_3_valid_stock_bars_v1_nonflat_condition_direction_increment_over_return_3d_only",
         horizon="3 valid stock bars",
-        runtime_entry="analysis.industry_breadth_diagnostics.build_industry_breadth_diagnostic",
+        runtime_entry="analysis.research.industry_breadth_observation.build_industry_breadth_observation",
+        artifact_role="pit_feature_observation",
         raw_fields=("point_in_time_membership", "member_close", "member_trade_date", "member_adjustment_basis"),
-        transform="exclude target; compute comparable member up/flat/down breadth and fit one preregistered coefficient",
+        transform="exclude target; compute comparable member past-return up/flat/down breadth as an immutable PIT feature observation",
         dataset="industry_membership_and_ohlcv",
         overlap=("review_market_cycle_10", "sector score"),
         prerequisites=("PIT membership", "full member set", "comparable quotes", "calendar", "mature labels", "preregistered trial"),
         status="implemented_shadow_probe",
     ),
 )
+
+_H05_BINDING = next(row for row in DEFAULT_FACTOR_BINDINGS if row["factor_id"] == "h05_industry_breadth_3d")
+_H05_BINDING["outcome_diagnostic_entry"] = "analysis.industry_breadth_diagnostics.build_industry_breadth_diagnostic"
 
 _EVIDENCE_FIELDS = {
     "source_id", "dataset", "event_time_semantics", "provider_first_seen_at",
@@ -264,6 +270,14 @@ def build_factor_inventory(
                 row["status"] = "unknown"
         row["status"] = _derive_status(row)
         row["development_use_status"] = "usable_when_present"
+        row["raw_ingested_status"] = (
+            "observed" if isinstance(row.get("coverage_rows"), int) and row["coverage_rows"] > 0
+            else "unknown"
+        )
+        row["feature_computability_status"] = (
+            "computable" if row.get("coverage_status") == "verified" else "unknown"
+        )
+        row["confirmatory_eligibility_status"] = row["status"]
         row["historical_replay_status"] = (
             "verified" if row.get("pit_status") == "verified" else "history_asof_pending"
         )

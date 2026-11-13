@@ -17,6 +17,8 @@ DEFAULT_CONFIG = {
     "replacement_mode": "manual",
 }
 MAX_SLOTS = 10
+EVIDENCE_POLICY_V1 = "recommendation-evidence-count-v1"
+EVIDENCE_POLICY_V2 = "recommendation-no-positive-count-shadow-v2"
 
 
 def _in_sh_sz_universe(code: str) -> bool:
@@ -55,8 +57,11 @@ def _finite(value):
         return None
 
 
-def assess_review_admission(item: dict, config: dict | None = None) -> dict:
-    """Single admission policy shared by result labels and recommendation writes."""
+def assess_review_admission(item: dict, config: dict | None = None, *,
+                            policy_version: str = EVIDENCE_POLICY_V1) -> dict:
+    """Versioned admission policy; v1 remains the only active/default policy."""
+    if policy_version not in {EVIDENCE_POLICY_V1, EVIDENCE_POLICY_V2}:
+        raise ValueError("unknown_recommendation_policy_version")
     config = normalize_config(config)
     score, risk, coverage = (_finite(item.get(key)) for key in ('score', 'risk', 'coverage_pct'))
     evidence = item.get('evidence') or {}
@@ -81,25 +86,114 @@ def assess_review_admission(item: dict, config: dict | None = None) -> dict:
              or '短线热度退潮高风险：过热后出现多组转弱线索，暂缓进入推荐')),
         ('coverage', coverage is not None and 60 <= coverage <= 100,
          '研判覆盖率缺失或无效' if coverage is None or not 0 <= coverage <= 100 else f'加权覆盖率 {coverage:g}% < 60%'),
-          ('evidence', evidence_passed,
-         f'支持依据 {support_count}/5，至少需要5条' if support_count < 5 else '支持依据缺失或已过期，需重新核验'),
     ]
+    if policy_version == EVIDENCE_POLICY_V1:
+        checks.append(('evidence', evidence_passed,
+                       f'支持依据 {support_count}/5，至少需要5条'
+                       if support_count < 5 else '支持依据缺失或已过期，需重新核验'))
     reasons = [reason for _, passed, reason in checks if not passed]
-    evidence_insufficient = not checks[-1][1]
+    evidence_insufficient = not evidence_passed
     non_evidence_failed = any(not passed for name, passed, _ in checks if name not in {'evidence', 'score_validation'})
-    only_validation_blocked = bool(reasons) and not validation_passed and not non_evidence_failed and evidence_passed
+    only_validation_blocked = bool(reasons) and not validation_passed and not non_evidence_failed and (
+        evidence_passed or policy_version == EVIDENCE_POLICY_V2
+    )
     label = ('研判达标' if not reasons else
              '研究观察，评分逻辑未完成收益验证' if only_validation_blocked else
              '未达到推荐门槛' if non_evidence_failed else
              '证据不足，暂不推荐' if evidence_insufficient else '待核验')
     return {'eligible': not reasons, 'label': label,
+              'policy_version': policy_version,
               'evidence_status': '充分' if evidence_passed else '不足',
             'score_validation_status': item.get('score_validation_status') or 'research_only',
             'direction_status': '未由门槛判定方向',
             'reasons': reasons, 'checks': {name: bool(passed) for name, passed, _ in checks},
             'thresholds': {'min_score': config['min_decision_score'], 'max_risk': config['max_risk'],
-                           'min_coverage_pct': 60, 'min_support': 5},
+                           'min_coverage_pct': 60,
+                           'min_support': 5 if policy_version == EVIDENCE_POLICY_V1 else 0},
             'coverage_pct': coverage, 'basis': '按当前推荐门槛核对，原筛选结果另行保留'}
+
+
+def build_evidence_gate_shadow(item: dict, config: dict | None = None, *,
+                               outcome_rows: list[dict] | None = None) -> dict:
+    """Compare v1 and proposed v2 without changing the active qualification result."""
+    stock = item if isinstance(item, dict) else {}
+    evidence = stock.get('evidence') if isinstance(stock.get('evidence'), dict) else {}
+    evidence_items = [row for row in evidence.get('items', []) if isinstance(row, dict)]
+
+    def reason_matches(row: dict, marker: str) -> bool:
+        return any(marker in str(reason).lower() for reason in (row.get('exclusion_reasons') or []))
+
+    duplicate_reference_n = sum(
+        max(0, len(row.get('references')) - 1)
+        for row in evidence_items if isinstance(row.get('references'), list)
+    )
+    counts = {
+        'requested_evidence_items': len(evidence_items),
+        'counted_support': sum(bool(row.get('counted')) and row.get('direction') == 'support' for row in evidence_items),
+        'counted_oppose': sum(bool(row.get('counted')) and row.get('direction') == 'oppose' for row in evidence_items),
+        'neutral_or_conflict': sum(row.get('direction') in {'neutral', 'conflict'} for row in evidence_items),
+        'duplicate_references': duplicate_reference_n,
+        'undated_or_invalid_date': sum(
+            not str(row.get('date') or '').strip() or reason_matches(row, '日期')
+            for row in evidence_items
+        ),
+        'unrelated_or_unverified_relation': sum(
+            not str(row.get('relation') or '').strip() or reason_matches(row, '关联')
+            for row in evidence_items
+        ),
+        'excluded_or_unverified': sum(not bool(row.get('counted')) for row in evidence_items),
+    }
+    labels = [row for row in (outcome_rows or []) if isinstance(row, dict)]
+    matured = [row for row in labels if row.get('status') == 'matured'
+               and row.get('direction') in {'up', 'down', 'flat'}]
+    label_distribution = {
+        'requested_slots': len(labels),
+        'matured': len(matured),
+        'immature_or_unknown': len(labels) - len(matured),
+        'up': sum(row.get('direction') == 'up' for row in matured),
+        'down': sum(row.get('direction') == 'down' for row in matured),
+        'flat': sum(row.get('direction') == 'flat' for row in matured),
+        'status': 'available' if labels else 'not_attached',
+    }
+    old = assess_result_row(stock, config)
+    proposed = assess_review_admission(
+        _admission_input_from_stock(stock), config, policy_version=EVIDENCE_POLICY_V2
+    )
+    return {
+        'schema_version': 'recommendation-admission-shadow-v1',
+        'active_policy_version': EVIDENCE_POLICY_V1,
+        'proposed_policy_version': EVIDENCE_POLICY_V2,
+        'active_qualification_unchanged': True,
+        'active_eligible': old['eligible'],
+        'proposed_shadow_eligible': proposed['eligible'],
+        'would_change_eligibility': proposed['eligible'] and not old['eligible'],
+        'active_blockers': list(old['reasons']),
+        'proposed_shadow_blockers': list(proposed['reasons']),
+        'evidence_counts': counts,
+        'same_sample_outcome_distribution': label_distribution,
+        'direction_score_affected': False,
+        'score_or_rank_affected': False,
+        'status': 'shadow_only',
+    }
+
+
+def _admission_input_from_stock(stock: dict) -> dict:
+    coverage = _finite(stock.get('total_coverage_pct'))
+    if coverage is None:
+        parts = [re.search(label + r'\s*(\d+(?:\.\d+)?)\s*%', str(stock.get('coverage') or ''))
+                 for label in ('信息', '技术', '周期')]
+        if all(parts):
+            coverage = round(sum(float(match.group(1)) * weight for match, weight in zip(parts, (.7, .2, .1))), 2)
+    return {
+        'code': stock.get('code'), 'score': stock.get('decision_score'), 'risk': stock.get('risk'),
+        'coverage_pct': coverage, 'evidence': stock.get('evidence'),
+        'score_validation_status': stock.get('score_validation_status'),
+        'score_validation_note': stock.get('score_validation_note'),
+        'short_heat': stock.get('short_heat'),
+        'status': 'complete' if _finite(stock.get('decision_score')) is not None else 'incomplete',
+        'original_filter_passed': stock.get('filter_status') == '通过',
+        'original_score_status': stock.get('score_status'),
+    }
 
 
 def assess_result_row(stock: dict, config: dict | None = None) -> dict:
@@ -139,6 +233,9 @@ class StockPushService:
 
     def admission_for_result(self, stock: dict, config: dict | None = None) -> dict:
         return assess_result_row(stock, self.config() if config is None else config)
+
+    def admission_policy_shadow_for_result(self, stock: dict, config: dict | None = None) -> dict:
+        return build_evidence_gate_shadow(stock, self.config() if config is None else config)
 
     def save_config(self, payload: dict | None) -> dict:
         config = normalize_config(payload)

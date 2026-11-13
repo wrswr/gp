@@ -1,4 +1,4 @@
-"""Per-stock human review feedback and bounded score correction.
+"""Per-stock human review feedback kept separate from market scoring.
 
 The three labels are a user's assessment of the usefulness of one completed
 review, not a market outcome.  They therefore stay in a per-stock feedback
@@ -182,10 +182,10 @@ class StockFeedbackService:
         }
 
     def decorate_stock(self, stock: dict) -> dict:
-        """Return a copy with bounded per-stock correction fields."""
+        """Attach experience feedback without changing scores or admission inputs."""
         result = dict(stock or {})
         code = str(result.get("code") or result.get("stock_code") or "").strip()
-        base = result.get("decision_score")
+        base = result.get("base_decision_score", result.get("decision_score"))
         try:
             base_score = float(base) if base is not None else None
         except (TypeError, ValueError):
@@ -195,10 +195,12 @@ class StockFeedbackService:
         meta = self.snapshot(code)
         result["base_decision_score"] = base_score
         result.update(meta)
-        result["decision_score"] = (
-            round(_clamp(base_score + float(meta["feedback_bias"]), 0.0, 100.0), 2)
-            if base_score is not None else None
-        )
+        # Backward compatibility: historical rows may have persisted a feedback-
+        # adjusted decision_score. Prefer their immutable base score and restore
+        # the actual model score; feedback remains an adjacent UX annotation.
+        result["decision_score"] = base_score
+        result["feedback_experience_signal"] = meta.get("feedback_bias", 0.0)
+        result["feedback_adjustment_applied_to_score"] = False
         return result
 
     def decorate_history(self, items: list[dict]) -> list[dict]:

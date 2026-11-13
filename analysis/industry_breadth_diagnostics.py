@@ -10,8 +10,9 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 
-SCHEMA_VERSION = "h05-industry-breadth-diagnostic-v1"
+SCHEMA_VERSION = "h05-industry-breadth-outcome-diagnostic-v2"
 PRODUCTION_ROLE = "research_candidate_shadow_only"
+ARTIFACT_ROLE = "outcome_diagnostic"
 
 
 def _text(value: Any) -> str:
@@ -46,6 +47,7 @@ def _empty_result(*, target_code: str, anchor_date: str,
     return {
         "schema_version": SCHEMA_VERSION,
         "production_role": PRODUCTION_ROLE,
+        "artifact_role": ARTIFACT_ROLE,
         "status": "unknown",
         "formal_usable_for_prediction": False,
         "target_code": target_code,
@@ -172,6 +174,7 @@ def build_industry_breadth_diagnostic(
     return {
         "schema_version": SCHEMA_VERSION,
         "production_role": PRODUCTION_ROLE,
+        "artifact_role": ARTIFACT_ROLE,
         "status": "ready" if not reason_codes else "unknown",
         "formal_usable_for_prediction": False,
         "target_code": target,

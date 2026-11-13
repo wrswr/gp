@@ -4741,11 +4741,21 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
         decision_score = _safe_float(srow.get('研判分(未校准)'), None)
         partial_decision_score = _safe_float(srow.get('部分研判分(可用分项)'), None)
         partial_score_weight_pct = _safe_float(srow.get('部分研判有效权重(%)'), None)
+        stored_decision_status = clean_text(srow.get('70/20/10评分状态'))
+        decision_coverage_map = parse_json_map(srow.get('70/20/10分项覆盖'))
+        decision_missing_dimensions = parse_json_list(srow.get('70/20/10缺失分项'))
         information_score = _safe_float(srow.get('信息情绪分'), None)
         raw_processing_status = clean_text(srow.get('研判处理状态') or srow.get('过滤状态') or '状态未知')
         if decision_score is not None:
-            processing_status = '70/20/10 研判分已生成（未校准）'
-            decision_score_status_note = '规则排序分，非上涨概率'
+            if stored_decision_status == 'partial':
+                processing_status = '70/20/10 研判分已生成，但分项覆盖不完整'
+                missing_note = '、'.join(decision_missing_dimensions) or '分项覆盖低于完整口径'
+                decision_score_status_note = (
+                    f'部分覆盖；缺项：{missing_note}；这是规则排序分，非上涨概率'
+                )
+            else:
+                processing_status = '70/20/10 研判分已生成（未校准）'
+                decision_score_status_note = '规则排序分，非上涨概率'
         elif partial_decision_score is not None:
             processing_status = '完整 70/20/10 分缺项；已显示可用分项部分参考分'
             weight_label = f'{partial_score_weight_pct:.0f}%' if partial_score_weight_pct is not None else '未知'
@@ -4777,12 +4787,17 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
             } if srow.get('证券交易状态') else None,
             'score': legacy_score,
             'legacy_score_status': 'complete' if legacy_score is not None else 'incomplete',
-            'decision_score_status': (
-                'complete' if decision_score is not None
+            'decision_score_status': stored_decision_status or (
+                'full' if decision_score is not None
                 else 'partial' if partial_decision_score is not None
-                else 'incomplete'
+                else 'unavailable'
             ),
             'decision_score_status_note': decision_score_status_note,
+            'decision_score_contract_version': clean_text(srow.get('70/20/10评分合同版本')) or None,
+            'decision_score_coverage_pct': decision_coverage_map,
+            'decision_score_missing_dimensions': decision_missing_dimensions,
+            'decision_score_effective_weights': parse_json_map(srow.get('70/20/10有效权重')),
+            'comparable_cohort_id': clean_text(srow.get('70/20/10可比组ID')) or None,
             'rating': rating or None,
             'decision_score': decision_score,
             'partial_score': partial_decision_score,
@@ -4907,9 +4922,8 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'data_quality_warnings': parse_json_list(srow.get('健康数据质量提示')),
             },
         })
-        # Human labels are a bounded, per-stock correction only.  They do not
-        # modify global factor weights and are kept auditable beside the base
-        # score so later mature market outcomes can be evaluated separately.
+        # Human labels assess review usefulness, not market direction. Keep the
+        # feedback beside the immutable model score; it never changes admission.
         stocks[-1] = STOCK_FEEDBACK_SERVICE.decorate_stock(stocks[-1])
         fundamental_details = ((score_detail.get('details') or {}).get('fundamental') or {})
         financial_quality = fundamental_details.get('financial_quality') or {}
@@ -4922,6 +4936,9 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
             report_date=(financial_quality.get('report_date') or report_data.get('report_date')),
         )
         stocks[-1]['admission'] = STOCK_PUSH_SERVICE.admission_for_result(stocks[-1], review_config)
+        stocks[-1]['recommendation_policy_shadow'] = STOCK_PUSH_SERVICE.admission_policy_shadow_for_result(
+            stocks[-1], review_config
+        )
     return stocks, passed_count
 
 
@@ -5354,6 +5371,19 @@ def _run_batch_analysis_job(job_id, params):
                 cycle = components.get('market_cycle') or {}
                 coverage = assessment.get('coverage_pct') or {}
                 result_df.at[row_index, '研判分(未校准)'] = assessment.get('score')
+                result_df.at[row_index, '70/20/10评分状态'] = assessment.get('score_status', 'unavailable')
+                result_df.at[row_index, '70/20/10评分合同版本'] = assessment.get('score_contract_version', '')
+                result_df.at[row_index, '70/20/10分项覆盖'] = json.dumps(
+                    assessment.get('coverage_pct') or {}, ensure_ascii=False, sort_keys=True
+                )
+                result_df.at[row_index, '70/20/10缺失分项'] = json.dumps(
+                    assessment.get('missing_dimensions') or [], ensure_ascii=False
+                )
+                result_df.at[row_index, '70/20/10有效权重'] = json.dumps(
+                    (assessment.get('effective_weights') or {}).get('effective') or {},
+                    ensure_ascii=False, sort_keys=True,
+                )
+                result_df.at[row_index, '70/20/10可比组ID'] = assessment.get('comparable_cohort_id', '')
                 result_df.at[row_index, '部分研判分(可用分项)'] = assessment.get('partial_score')
                 result_df.at[row_index, '部分研判有效权重(%)'] = (
                     assessment.get('partial_score_weight_pct')
