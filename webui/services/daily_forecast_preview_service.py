@@ -126,7 +126,7 @@ def build_preview(
     if not source or source.lower() == "unknown":
         raise ValueError("daily_forecast_preview_source_unknown")
     adjustment = str(kline_payload.get("price_adjustment") or "").strip().lower()
-    if adjustment not in {"raw", "qfq", "hfq"}:
+    if adjustment not in {"raw", "qfq", "hfq", "unknown"}:
         raise ValueError("daily_forecast_preview_price_adjustment_unknown")
     exchange, exchange_reason = _preview_exchange(normalized_code)
     if exchange is None:
@@ -189,6 +189,7 @@ def build_preview(
         generated_at=as_of.isoformat(),
         request_id=request_id,
         calendar_ref=None,
+        allow_unverified_adjustment=adjustment == "unknown",
     )
     evidence_reasons = [
         "browser_supplied_rows_are_not_authenticated",
@@ -198,6 +199,8 @@ def build_preview(
         "forecast_quality_not_validated",
         exchange_reason,
     ]
+    if adjustment == "unknown":
+        evidence_reasons.append("price_adjustment_basis_unknown")
     if kline_payload.get("data_stale") is True:
         evidence_reasons.append("input_data_stale")
     crosswalk = assess_p3_f2_crosswalk(forecast, {}, evidence={})

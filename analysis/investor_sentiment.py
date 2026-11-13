@@ -32,6 +32,7 @@ from analysis.sector_api import (
 )
 from analysis.sentiment_cache_manager import get_sentiment_cache
 import threading
+import math
 
 # 【优化】全局请求锁字典，避免并发重复查询同一股票
 _request_locks = {}
@@ -891,7 +892,7 @@ class InvestorSentimentAnalyzer:
             try:
                 # 使用多数据源API获取真实数据(自动切换)
                 sector_info = get_stock_sector_info_multi_source(self.stock_code)
-                sector_sentiment = get_sector_sentiment_multi_source(self.stock_code)
+                sector_sentiment = get_sector_sentiment_multi_source(self.stock_code, sector_info=sector_info)
 
                 if sector_info.get('success'):
                     # 先尝试从全局缓存获取板块情绪(按板块名称缓存,多只股票可共享)
@@ -904,6 +905,8 @@ class InvestorSentimentAnalyzer:
                     else:
                         # 无缓存,使用API获取的情绪数据并缓存
                         sentiment_data = {
+                            'available': sector_sentiment.get('available', sector_sentiment.get('data_source') not in (None, '', 'default')),
+                            'data_scope': sector_sentiment.get('data_scope', 'sector'),
                             'sector_name': sector_sentiment.get('sector_name', '未知'),
                             'sentiment_score': sector_sentiment.get('sentiment_score', 50),
                             'overall': sector_sentiment.get('overall', '市场情绪中性'),
@@ -915,7 +918,10 @@ class InvestorSentimentAnalyzer:
                         
                         # 检查数据有效性：如果涨跌幅和换手率都为0，且来源不是mock，可能是无效数据
                         # 只有数据有效才缓存，避免缓存无效的0值数据
-                        is_valid = (sentiment_data['change_pct'] != 0 or sentiment_data['turnover_rate'] != 0)
+                        change = sentiment_data.get('change_pct')
+                        is_valid = (sentiment_data['available'] is True
+                                    and sentiment_data['data_scope'] == 'sector'
+                                    and isinstance(change, (int, float)) and math.isfinite(change))
                         
                         if is_valid:
                             # 使用set_sector方法缓存板块情绪（按板块名称缓存，多只股票可共享）
@@ -2175,9 +2181,9 @@ class InvestorSentimentAnalyzer:
             },
         }
         observed_components = sum(
-            component.get('data_status') in ('available', 'fresh', 'partial')
+            bool(component.get('data_status') in ('available', 'fresh', 'partial')
             or (component.get('data_status') == 'unknown'
-                and (component.get('data_source') or component.get('as_of')))
+                and (component.get('data_source') or component.get('as_of'))))
             for component in components.values()
         )
         data['sentiment_proxy'] = {

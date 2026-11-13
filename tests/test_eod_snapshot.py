@@ -6,6 +6,7 @@ import json
 import pytest
 
 from data_store.eod_collector import collect_eod_snapshot
+from data_store.eod_history_reader import read_daily_snapshot_history
 from data_store.eod_snapshot import (
     EODSnapshotConflict,
     append_request_record,
@@ -119,4 +120,47 @@ def test_collector_writes_raw_manifest_and_ledger(tmp_path):
     assert json.loads((tmp_path / "snapshots" / "20261110" / result["manifest"]["snapshot_id"] / "raw" / "daily.json").read_text(encoding="utf-8"))[0]["ts_code"] == "000001.SZ"
     loaded = read_snapshot_rows(result["manifest_path"])
     assert loaded["read_only"] is True and loaded["rows"][0]["ts_code"] == "000001.SZ"
+
+
+def test_daily_history_reader_prefers_immutable_snapshot_and_keeps_unverified_status(tmp_path):
+    root = tmp_path / "snapshots"
+    result = collect_eod_snapshot(
+        anchor_date="20261110", batch_cutoff_at="2026-11-10T08:00:00Z",
+        expected_roster=_expected(("000001.SZ", "active", "2026-11-10T07:00:00Z")),
+        fetch_daily=lambda day: [{"ts_code": "000001.SZ", "trade_date": day,
+                                  "open": 10, "high": 11, "low": 9, "close": 10.5}],
+        output_root=root, source_id="synthetic", source_contract_id="synthetic-daily-v1",
+        source_revision="test-1", adjustment_version="none", code_version="test",
+        permission_status="unknown",
+    )
+    assert result["status"] == "blocked_permission"
+    loaded = read_daily_snapshot_history("000001.SZ", root=root)
+    assert loaded is not None
+    assert loaded["records"][0]["close"] == 10.5
+    assert loaded["records"][0]["volume"] is None
+    assert loaded["records"][0]["amount"] is None
+    assert loaded["records"][0]["pct_chg"] is None
+    assert loaded["source"] == "eod_snapshot"
+    assert loaded["formal_usable_for_prediction"] is False
+    assert loaded["provenance_status"] == "daily_snapshot_unverified"
+
+
+def test_daily_history_reader_applies_as_of_and_deduplicates_days(tmp_path):
+    root = tmp_path / "snapshots"
+    for day, close in (("20261109", 9.5), ("20261110", 10.5)):
+        collect_eod_snapshot(
+            anchor_date=day, batch_cutoff_at=f"{day[:4]}-{day[4:6]}-{day[6:]}T08:00:00Z",
+            expected_roster=_expected(("000001.SZ", "active", "2026-11-01T07:00:00Z")),
+            fetch_daily=lambda anchor, close=close: [{
+                "ts_code": "000001.SZ", "trade_date": anchor, "open": close,
+                "high": close + 1, "low": close - 1, "close": close,
+            }],
+            output_root=root, source_id="synthetic", source_contract_id="synthetic-daily-v1",
+            source_revision="test-1", adjustment_version="none", code_version="test",
+            permission_status="verified",
+        )
+    loaded = read_daily_snapshot_history("000001.SZ", root=root, as_of="2026-11-09")
+    assert loaded is not None
+    assert [row["date"] for row in loaded["records"]] == ["2026-11-09"]
+    assert loaded["formal_usable_for_prediction"] is True
 

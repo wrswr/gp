@@ -175,30 +175,30 @@
       const scope = data.scope || {};
       const bars = scope.bar_artifacts || {};
       const snapshot = scope.latest_snapshot || {};
-      setText('c6F3RunnerStatus', '离线 Qlib ' + runner.qlib_version + ' runner 执行验证通过：' + Number(runner.forecast_verified).toLocaleString() + '/' + Number(runner.forecast_expected).toLocaleString() + ' 条预测输出；这不代表数据准入或预测效果通过。');
+      setText('c6F3RunnerStatus', '离线 Qlib ' + runner.qlib_version + ' runner 执行验证通过：' + Number(runner.forecast_verified).toLocaleString() + '/' + Number(runner.forecast_expected).toLocaleString() + ' 条预测输出；本地开发可使用已取得的数据，历史回放和预测效果仍需分别核验。');
       setText('c6F3RunnerHash', runner.result_sha256);
-      setText('c6F3EvidenceStatus', `数据完整性审计已读；正式来源准入：${data.formal_f3_acceptance}；预测效果：${data.effect_status}`);
+      setText('c6F3EvidenceStatus', `开发使用：可用于本地研究；来源链与历史回放核验：${data.formal_f3_acceptance === 'not_accepted' ? '证据待补' : '已核验'}；预测效果：${data.effect_status === 'not_confirmed' ? '待成熟样本确认' : data.effect_status}`);
       setText('c6F3EvidenceScope', `R05 探索性样本：条形文件 ${bars.completed}/${bars.expected}；${scope.sampled_securities} 只 × ${scope.sessions} 期；覆盖 ${Number(scope.coverage_rows || 0).toLocaleString()} 个证券-日期格，观察到 ${Number(scope.observed_bar_rows || 0).toLocaleString()} 根条形；${Number(scope.missing_member_bars || 0)} 个股票池成员缺失。最近股票池快照 ${snapshot.date} 共 ${Number(snapshot.rows || 0).toLocaleString()} 条。`);
       const gates = data.gates || {};
       const facts = [
         `复权因子 ${data.adjustments_and_events?.factor_artifacts} 份 / ${data.adjustments_and_events?.factor_rows} 行；抽样股息明细 ${data.adjustments_and_events?.dividend_artifacts} 份 / ${data.adjustments_and_events?.dividend_rows} 行。`,
         `7 个因子日期差异已分类为现金分红 ${data.adjustments_and_events?.reconciled_factor_date_categories?.cash_dividend_ex_dates} 项、重组/转增复牌 ${data.adjustments_and_events?.reconciled_factor_date_categories?.restructuring_or_capital_conversion_resumptions} 项、首次上市 ${data.adjustments_and_events?.reconciled_factor_date_categories?.initial_listings} 项。`,
-        `权利：${gates.provider_data_use_rights}；历史点时完整性：${gates.historical_point_in_time_completeness}；供应商可用/知晓时间：${gates.provider_publication_or_knowledge_time}；完整公司行动与修订台账：${gates.complete_corporate_action_and_revision_ledger}。`,
+        `开发环境：按项目约定可使用已取得的数据；历史来源链与可用时点：${gates.historical_point_in_time_completeness === 'verified' ? '已核验' : '待核验'}；发布时间/首次获取时间和公司行动修订链仍需补充历史证据。`,
       ];
       const list = document.getElementById('c6F3EvidenceFacts');
       list.replaceChildren();
       facts.forEach(text => { const li = document.createElement('li'); li.textContent = text; list.appendChild(li); });
-      setText('c6F3EvidenceGates', '以上仅证明 R05 所选范围内的文件与分母审计；不构成正式数据源准入，也不证明真实前瞻预测效果。');
+      setText('c6F3EvidenceGates', '以上证明 R05 所选范围内的文件与分母审计。PIT 只表示历史锚点当时能否取得数据；未核验只限制历史回放结论，不代表数据被拒绝。预测效果仍需成熟样本确认。');
       setText('c6F3EvidenceHash', data.summary_sha256 || '由 API 返回');
     })
     .catch(() => {
-      setText('c6F3EvidenceStatus', 'F3 只读证据摘要暂不可用；正式来源准入仍未确认。');
+      setText('c6F3EvidenceStatus', 'F3 只读摘要暂不可用；开发环境仍可使用本地已取得的数据，历史回放证据待补。');
       setText('c6F3EvidenceScope', '摘要缺失或完整性校验失败，未展示未经核验的数据。');
       setText('c6F3RawIntakeScope', 'R05 原始采集包审计不可用；未展示未经核验的数据。');
       setText('c6F3RawIntakeHash', '—');
       const list = document.getElementById('c6F3EvidenceFacts');
       if (list) list.replaceChildren();
-      setText('c6F3EvidenceGates', 'F3 保持 not_accepted；预测效果保持 not_confirmed。');
+      setText('c6F3EvidenceGates', '开发使用状态：可用；历史时点回放：待核验；预测效果：待成熟样本确认。');
       setText('c6F3RunnerStatus', '离线 Qlib runner 执行证据不可用或格式无效。');
       setText('c6F3RunnerHash', '—');
       setText('c6F3EvidenceHash', '—');

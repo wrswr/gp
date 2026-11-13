@@ -8,6 +8,7 @@
 
 import requests
 import time
+import threading
 import re
 import os
 import json
@@ -27,6 +28,8 @@ def _load_tushare_token() -> str:
 
 
 def _get_tushare_pro():
+    if os.environ.get('TUSHARE_ENABLED', '1').strip().lower() in {'0', 'false', 'off', 'no'}:
+        return None
     try:
         import tushare as ts
     except Exception:
@@ -789,8 +792,25 @@ def get_stock_boards(stock_code: str, limit: int = 8) -> list:
 _SECTOR_LIST_CACHE = None
 _SECTOR_LIST_CACHE_TIME = 0
 _SECTOR_LIST_CACHE_TTL = 3600  # 1小时缓存
+_SECTOR_LIST_LOCK = threading.Lock()
+_SECTOR_LIST_FAILURE_TIME = None
+_SECTOR_LIST_FAILURE_TTL = 30  # 失败后等待一个重试窗口，防止同批每只股票重复重试
 
 def _get_all_sectors() -> list:
+    global _SECTOR_LIST_FAILURE_TIME
+    with _SECTOR_LIST_LOCK:
+        now = time.time()
+        if _SECTOR_LIST_CACHE and now - _SECTOR_LIST_CACHE_TIME < _SECTOR_LIST_CACHE_TTL:
+            return _SECTOR_LIST_CACHE
+        if (_SECTOR_LIST_FAILURE_TIME is not None
+                and now - _SECTOR_LIST_FAILURE_TIME < _SECTOR_LIST_FAILURE_TTL):
+            return []
+        result = _load_all_sectors()
+        _SECTOR_LIST_FAILURE_TIME = None if result else time.time()
+        return result
+
+
+def _load_all_sectors() -> list:
     """
     获取所有行业板块列表（带缓存和重试）
     """
@@ -836,7 +856,7 @@ def _get_all_sectors() -> list:
     return []
 
 
-def get_sector_sentiment(stock_code: str) -> Dict:
+def get_sector_sentiment(stock_code: str, *, sector_info: Optional[Dict] = None) -> Dict:
     """
     获取板块情绪数据
 
@@ -854,7 +874,8 @@ def get_sector_sentiment(stock_code: str) -> Dict:
     }
 
     try:
-        sector_info = get_stock_sector_info(stock_code)
+        if sector_info is None:
+            sector_info = get_stock_sector_info(stock_code)
         if not isinstance(sector_info, dict):
             sector_info = {}
         sector_name = sector_info.get('sector_name', '未知')
@@ -1641,7 +1662,7 @@ def get_stock_sector_info_multi_source(stock_code: str) -> Dict:
     }
 
 
-def get_sector_sentiment_multi_source(stock_code: str) -> Dict:
+def get_sector_sentiment_multi_source(stock_code: str, *, sector_info: Optional[Dict] = None) -> Dict:
     """
     多数据源获取板块情绪(自动切换)
     策略: 如果无法获取个股所属行业，使用全市场行业平均情绪
@@ -1667,7 +1688,8 @@ def get_sector_sentiment_multi_source(stock_code: str) -> Dict:
             pass
         return result
 
-    result = get_sector_sentiment(stock_code)
+    result = (get_sector_sentiment(stock_code, sector_info=sector_info)
+              if sector_info is not None else get_sector_sentiment(stock_code))
     if result.get('data_source') != 'default':
         try:
             cache_manager.set('sector', result, stock_code)
@@ -1677,6 +1699,8 @@ def get_sector_sentiment_multi_source(stock_code: str) -> Dict:
 
     print(f"   ⚠️  无法获取个股板块情绪，使用市场整体情绪")
     result = _get_market_average_sector_sentiment()
+    result = dict(result or {})
+    result.update(data_scope='market', available=False)
     try:
         cache_manager.set('sector', result, stock_code)
     except Exception:

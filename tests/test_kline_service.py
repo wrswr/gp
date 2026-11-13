@@ -6,6 +6,7 @@ import pytest
 
 from data_store import kline_cache_repo
 from webui.services.kline_service import StockKlineService
+from webui.services.capture_kline_service import StockKlineService as CaptureKlineService
 
 
 @pytest.fixture(autouse=True)
@@ -103,6 +104,19 @@ def test_parse_sina_klines_calculates_pct_change():
 
     assert records[0]["pct_chg"] == 0.0
     assert records[1]["pct_chg"] == 10.0
+
+
+def test_local_frame_does_not_treat_open_to_close_as_daily_pct_or_missing_volume_as_zero():
+    import pandas as pd
+
+    records = CaptureKlineService.frame_to_kline_records(pd.DataFrame([{
+        "date": "2026-11-10", "open": 10.0, "high": 12.0,
+        "low": 9.5, "close": 11.0,
+    }]), 10)
+
+    assert records[0]["pct_chg"] is None
+    assert records[0]["volume"] is None
+    assert records[0]["amount"] is None
 
 
 def test_get_payload_validates_code_without_network():

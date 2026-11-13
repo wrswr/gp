@@ -1,13 +1,15 @@
-"""Read-only inventory for production research and forecast inputs.
+"""Read-only inventory for development research and forecast inputs.
 
 The inventory is deliberately separate from scoring and prediction.  It makes
 the first implementation step in the multifactor plan executable: enumerate
 what the current code reads, where the value is expected to come from, and
 which point-in-time/permission/coverage facts are still unknown.
 
-No provider, database, clock, or model is accessed here.  Callers may attach
-audited evidence from a separate source, but missing evidence never turns into
-a default value or a verified status.
+No provider, database, clock, or model is accessed here. Development use of
+locally available data is separate from historical point-in-time verification:
+an unknown PIT field is not a permission denial and does not block development
+research. Callers may attach audited evidence from a separate source, but
+missing evidence never turns into a fabricated value or verified replay status.
 """
 from __future__ import annotations
 
@@ -18,7 +20,7 @@ import json
 from typing import Any, Iterable, Mapping
 
 
-INVENTORY_SCHEMA_VERSION = "lumo-factor-source-inventory-v1"
+INVENTORY_SCHEMA_VERSION = "lumo-factor-source-inventory-v2"
 
 
 def _binding(
@@ -58,6 +60,8 @@ def _binding(
         "coverage_status": "unknown",
         "permission_status": "unknown",
         "pit_status": "unknown",
+        "development_use_status": "usable_when_present",
+        "historical_replay_status": "history_asof_pending",
         "status": status,
         "missing_reasons": list(prerequisites),
         "overlap": list(overlap),
@@ -225,13 +229,14 @@ def build_factor_inventory(
     evidence: Mapping[str, Mapping[str, Any]] | None = None,
     inventory_as_of: str | None = None,
 ) -> dict[str, Any]:
-    """Build a deterministic, read-only inventory with explicit unknowns.
+    """Build a deterministic, read-only inventory with separate use and replay states.
 
     ``evidence`` is intentionally an optional external input.  It may contain
     audited source/coverage/PIT fields for a factor, but cannot add arbitrary
     factor rows or silently fill missing values.  The default result therefore
-    describes code-declared inputs and leaves source rights and history as
-    unknown.
+    describes code-declared inputs. Locally available data are usable for
+    development research by project policy; source-contract and historical
+    point-in-time evidence remain separate fields and are never fabricated.
     """
     if inventory_as_of is not None:
         try:
@@ -258,6 +263,10 @@ def build_factor_inventory(
             ):
                 row["status"] = "unknown"
         row["status"] = _derive_status(row)
+        row["development_use_status"] = "usable_when_present"
+        row["historical_replay_status"] = (
+            "verified" if row.get("pit_status") == "verified" else "history_asof_pending"
+        )
         if row["status"] == "data_verified":
             row["missing_reasons"] = []
         elif not isinstance(row.get("missing_reasons"), list):
@@ -268,6 +277,8 @@ def build_factor_inventory(
     rows.sort(key=lambda item: item["factor_id"])
     summary = {
         "total": len(rows),
+        "development_usable_when_present": len(rows),
+        "historical_replay_verified": sum(row["historical_replay_status"] == "verified" for row in rows),
         "data_verified": sum(row["status"] == "data_verified" for row in rows),
         "data_unverified": sum(row["status"] == "data_unverified" for row in rows),
         "unknown": sum(row["status"] == "unknown" for row in rows),
@@ -279,11 +290,23 @@ def build_factor_inventory(
         "schema_version": INVENTORY_SCHEMA_VERSION,
         "inventory_as_of": inventory_as_of,
         "scope": "read_only_code_and_attached_evidence; no_scoring_change",
+        "development_data_policy": {
+            "status": "usable_when_present",
+            "basis": "project_owner_development_policy",
+            "meaning": "本地已有的真实数据可用于开发环境研判与研究；未购买证券接口本身不会把数据判为不可用。",
+            "pit_is_authorization": False,
+            "historical_replay_meaning": "PIT 只表示历史锚点当时是否已能取得该数据；未核验只限制历史回放结论，不代表数据被拒绝。",
+        },
         "status_semantics": {
-            "data_verified": "source permission, PIT semantics and declared coverage are all verified",
-            "data_unverified": "code path exists but at least one evidence dimension is not verified",
-            "unknown": "source permission or point-in-time usability is unknown; do not use for history claims",
+            "data_verified": "source and historical replay evidence are verified for the declared scope",
+            "data_unverified": "code path exists but declared coverage or evidence is incomplete",
+            "unknown": "verification evidence is incomplete; this is not a denial of development use. Do not claim historical point-in-time replay.",
             "not_started": "candidate is only registered and has no implementation/evidence",
+        },
+        "field_semantics": {
+            "permission_status": "第三方使用范围核验字段；与项目负责人确认的本地开发使用分开。",
+            "pit_status": "历史锚点可用时间核验字段；不是授权状态。",
+            "development_use_status": "本地已取得的数据在开发环境中的使用状态。",
         },
         "factors": rows,
         "summary": summary,

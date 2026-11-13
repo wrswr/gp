@@ -16,9 +16,11 @@ from uuid import uuid4
 VERSION = "source-access-settings-v1"
 FILENAME = "source_access_settings.json"
 SOURCE_NAMES = {
+    "jvquant": "jvQuant",
     "eastmoney": "东方财富", "tencent": "腾讯财经", "sina": "新浪财经",
     "baostock": "BaoStock", "tushare_pro": "TuShare Pro",
     "jin10": "金十数据", "10jqka": "同花顺",
+    "pingan_terminal": "平安证券金融终端（本地导出）",
 }
 OWNER_PURPOSES = ("display_history", "current_review", "historical_research")
 OWNER_OPERATIONS = frozenset({"data_access", "local_storage", "current_review", "derived_output_display", "offline_research"})

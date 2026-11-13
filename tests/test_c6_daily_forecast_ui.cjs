@@ -234,8 +234,9 @@ async function run() {
   assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /B1@daily-v1 · 1日：已评分 0\/2，覆盖 0.0%/);
   assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /2日：已评分 1\/2，覆盖 50.0%/);
   assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /3日：已评分 2\/2，覆盖 100.0%/);
-  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /not_confirmed \/ not_accepted/);
-  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /不证明来源真实性、252日确认期或真实预测效果/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /本地归档可用于开发研究/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /预测效果：待成熟样本确认/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /不等于历史时点完整或预测效果已验证/);
   evaluationPayload.archive_scope = {
     selection: "newest_generated_at_then_forecast_id", selection_limit: 1000,
     total_validated_forecasts: 1005, evaluated_forecasts: 2,

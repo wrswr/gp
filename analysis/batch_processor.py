@@ -36,6 +36,9 @@ class ProcessingStats:
     failed_stocks: int = 0
     collection_success: int = 0
     collection_failed: int = 0
+    collection_complete_success: int = 0
+    collection_partial: int = 0
+    collection_no_data: int = 0
     scoring_passed: int = 0
     scoring_failed: int = 0
     scoring_errors: int = 0
@@ -80,13 +83,15 @@ class ProcessingStats:
 ║         批处理执行统计                      ║
 ╚════════════════════════════════════════════╝
   总处理股票数:     {self.total_stocks}
-  已评分:          {self.completed_stocks}
+  原模型评分完成:  {self.completed_stocks}
   处理异常:        {self.failed_stocks}
   
   数据采集:
-    ✅ 成功:       {self.collection_success}
-    ❌ 失败:       {self.collection_failed}
-    成功率:       {success_rate:.1f}%
+    至少一种数据类型成功: {self.collection_success}/{self.total_stocks} ({success_rate:.1f}%)
+    全部请求类型成功:     {self.collection_complete_success}
+    部分成功:             {self.collection_partial}
+    完全无可用数据:       {self.collection_no_data}
+    至少一种类型失败:     {self.collection_failed}
     
   评分过滤:
     ✅ 通过:       {self.scoring_passed}
@@ -181,19 +186,23 @@ class BatchProcessor:
         )
 
         self.stats.collection_success = len(collected_data)
+        self._collected_for_scoring = collected_data
         self.stats.collection_failed = len(collection_failed)
 
         if not collected_data:
-            self._log("❌ 没有成功采集任何数据，中止处理")
-            self.stats.end_time = datetime.now()
-            self.stats.calculate_elapsed()
-            return pd.DataFrame(), {}, self.stats
+            self._log("⚠️ 预采集未返回可用数据；仍对全部输入股票运行研判评分器，缺失字段保持未知")
 
         # 阶段2：评分过滤（可选）
         if not skip_scoring:
             self._log("\n【阶段2】评分和过滤中...")
-            passed_stocks, failed_stocks, scoring_errors = await self._scoring_phase(
-                list(collected_data.keys()), market_data, filter_strategy
+            (
+                passed_stocks,
+                failed_stocks,
+                scoring_errors,
+                scoring_error_details,
+            ) = await self._scoring_phase(
+                list(dict.fromkeys(str(code).strip() for code in stock_codes if str(code).strip())),
+                market_data, filter_strategy
             )
 
             self.stats.scoring_passed = len(passed_stocks)
@@ -204,16 +213,22 @@ class BatchProcessor:
             passed_stocks = {code: {} for code in collected_data.keys()}
             failed_stocks = {}
             scoring_errors = []
+            scoring_error_details = []
 
         # 阶段3：结果整合和排序
         self._log("\n【阶段3】结果整合...")
         result_df, detailed_results = self._aggregate_results(
-            collected_data, passed_stocks, failed_stocks
+            collected_data, passed_stocks, failed_stocks, scoring_error_details,
+            requested_codes=stock_codes, collection_failed=collection_failed,
         )
 
-        # 被筛选器拒绝仍属于成功完成的评分；只有采集或评分异常才算处理异常。
+        # Collection and scoring failures can refer to the same stock; count unique codes.
         self.stats.completed_stocks = len(passed_stocks) + len(failed_stocks)
-        self.stats.failed_stocks = self.stats.collection_failed + len(scoring_errors)
+        requested_codes = {str(code).strip() for code in stock_codes if str(code).strip()}
+        no_data_codes = requested_codes - {str(code).strip() for code in collected_data}
+        self.stats.failed_stocks = len(
+            no_data_codes | {str(code).strip() for code in scoring_errors}
+        )
         self.stats.end_time = datetime.now()
         self.stats.calculate_elapsed()
         # _aggregate_results initially stores a statistics snapshot; refresh it after
@@ -309,6 +324,7 @@ class BatchProcessor:
         """阶段1：并发采集数据"""
         collected_all = {}
         failed_all = set()
+        success_by_type = []
 
         async with AsyncDataCollector(
             max_concurrent=self.max_concurrent,
@@ -330,6 +346,13 @@ class BatchProcessor:
                         stock_codes, show_progress=False
                     )
 
+                success_codes = {str(code).strip() for code in success if str(code).strip()}
+                success_by_type.append(success_codes)
+                self._log(
+                    f"  {data_type} 采集结果: 成功 {len(success_codes)}/{len(stock_codes)}，"
+                    f"失败 {len(failed)}/{len(stock_codes)}"
+                )
+
                 # 合并数据
                 for code in success:
                     if code not in collected_all:
@@ -338,24 +361,40 @@ class BatchProcessor:
 
                 failed_all.update(failed)
 
-        success_count = len(collected_all)
-        failed_count = len(failed_all)
+        requested_codes = {str(code).strip() for code in stock_codes if str(code).strip()}
+        available_codes = set(collected_all) & requested_codes
+        complete_codes = (
+            set.intersection(*success_by_type) & requested_codes
+            if success_by_type else set()
+        )
+        partial_codes = available_codes - complete_codes
+        no_data_codes = requested_codes - available_codes
+        self.stats.collection_complete_success = len(complete_codes)
+        self.stats.collection_partial = len(partial_codes)
+        self.stats.collection_no_data = len(no_data_codes)
 
         self._log(
-            f"  ✅ 采集完成: {success_count} 成功, {failed_count} 失败"
+            "  采集汇总（按股票）: "
+            f"任一类型成功 {len(available_codes)}/{len(requested_codes)}；"
+            f"全部请求类型成功 {len(complete_codes)}；部分成功 {len(partial_codes)}；"
+            f"完全无可用数据 {len(no_data_codes)}；至少一种类型失败 {len(failed_all & requested_codes)}"
         )
 
         return collected_all, list(failed_all)
 
     async def _scoring_phase(
         self, stock_codes: List[str], market_data: Optional[Dict], filter_strategy: str
-    ) -> Tuple[Dict[str, Dict], Dict[str, Dict], List[str]]:
+    ) -> Tuple[Dict[str, Dict], Dict[str, Dict], List[str], List[Dict[str, str]]]:
         """阶段2：并发评分和过滤"""
         scorer = AsyncOpportunityScorer(
             max_concurrent=self.max_concurrent,
             timeout_per_stock=self.scoring_timeout,
             use_v4_1=market_data is not None,
         )
+        scorer.collected_data = {
+            code: {'comprehensive': {}} for code in stock_codes
+        }
+        scorer.collected_data.update(getattr(self, '_collected_for_scoring', {}))
 
         try:
             passed, failed, errors = await scorer.score_batch_stocks(
@@ -364,12 +403,21 @@ class BatchProcessor:
                 show_progress=False,
                 filter_strategy=filter_strategy,
             )
-
+            error_details = scorer.get_scoring_error_details(stock_codes)
             self._log(
                 f"  ✅ 评分完成: {len(passed)} 通过, {len(failed)} 未通过, {len(errors)} 异常"
             )
+            for detail in error_details[:25]:
+                self._log(
+                    f"  ❌ {detail['stock_code']} 评分异常 "
+                    f"[{detail['phase']}/{detail['error_type']}]: {detail['message']}"
+                )
+            if len(error_details) > 25:
+                self._log(
+                    f"  … 另有 {len(error_details) - 25} 条逐股异常已写入详情文件"
+                )
 
-            return passed, failed, errors
+            return passed, failed, errors, error_details
         finally:
             scorer.shutdown()
 
@@ -378,11 +426,17 @@ class BatchProcessor:
         collected_data: Dict,
         passed_stocks: Dict,
         failed_stocks: Dict,
+        scoring_errors: Optional[List[Dict[str, str]]] = None,
+        requested_codes: Optional[List[str]] = None,
+        collection_failed: Optional[List[str]] = None,
     ) -> Tuple[pd.DataFrame, Dict]:
         """阶段3：整合结果"""
         rows = []
 
-        def make_row(stock_code: str, score_data: Dict, filter_status: str, reason: str = ""):
+        def make_row(
+            stock_code: str, score_data: Dict, filter_status: str, reason: str = "",
+            processing_status: str = "已生成评分",
+        ):
             scores = score_data.get("scores", {}) if isinstance(score_data, dict) else {}
             from analysis.stock_health import extract_health_metrics
             from analysis.review_evidence import build_review_evidence
@@ -398,17 +452,26 @@ class BatchProcessor:
                 pass
             health = extract_health_metrics(stock_collected)
             evidence = build_review_evidence(stock_code, score_data, stock_collected)
+            try:
+                from data_store.daily_market_data_service import get_latest_security_status
+                security_status = get_latest_security_status(stock_code) or {}
+            except Exception:  # status evidence is optional and read-only
+                security_status = {}
             score_data['review_evidence'] = evidence
             if not evidence['recommendation_eligible']:
                 score_data.setdefault('legacy_recommendation', score_data.get('recommendation', ''))
                 score_data['recommendation'] = f"支持依据不足，还缺{evidence['support_gap']}条；待补充，不形成推荐"
             return {
                 "股票代码": stock_code,
-                "综合评分": score_data.get("total_score", 0),
+                "综合评分": score_data.get("total_score"),
+                "研判处理状态": processing_status,
                 "评级": score_data.get("rating", "?"),
                 "建议": score_data.get("recommendation", ""),
                 "过滤状态": filter_status,
                 "未通过原因": reason,
+                "证券交易状态": security_status.get('status'),
+                "证券状态交易日": security_status.get('trade_date'),
+                "证券状态来源": security_status.get('source'),
                 "有效独立依据数": evidence['valid_count'],
                 "支持依据数": evidence['support_count'],
                 "反驳依据数": evidence['oppose_count'],
@@ -451,6 +514,7 @@ class BatchProcessor:
                 "指标日期": health.get("data_as_of"),
                 "指标新鲜度状态": health.get("data_freshness_status"),
                 "指标接收时间": health.get("data_received_at"),
+                "健康数据质量提示": json.dumps(health.get("data_quality_warnings") or [], ensure_ascii=False),
                 "data_as_of_status": health.get("data_as_of_status"),
                 "data_as_of_raw": health.get("data_as_of_raw"),
                 "data_as_of_selected_from": health.get("data_as_of_selected_from"),
@@ -464,13 +528,56 @@ class BatchProcessor:
             score_data = fail_info.get("full_result") if isinstance(fail_info, dict) else None
             if not isinstance(score_data, dict):
                 score_data = {
-                    "total_score": fail_info.get("score", 0) if isinstance(fail_info, dict) else 0,
-                    "rating": fail_info.get("rating", "?") if isinstance(fail_info, dict) else "?",
+                    "total_score": fail_info.get("score") if isinstance(fail_info, dict) else None,
+                    "rating": fail_info.get("rating") if isinstance(fail_info, dict) else None,
                 }
                 if isinstance(fail_info, dict):
                     fail_info['full_result'] = score_data
             reason = fail_info.get("reason", "") if isinstance(fail_info, dict) else ""
-            rows.append(make_row(stock_code, score_data, "未通过", reason))
+            rows.append(make_row(stock_code, score_data, "未通过", reason, "已生成评分，未通过原筛选"))
+
+        represented = {str(row.get("股票代码") or "").strip() for row in rows}
+        scoring_error_by_code = {
+            str(item.get("stock_code") or "").strip(): item
+            for item in (scoring_errors or [])
+            if isinstance(item, dict) and str(item.get("stock_code") or "").strip()
+        }
+        collection_failed_codes = {
+            str(item.get("stock_code") if isinstance(item, dict) else item or "").strip()
+            for item in (collection_failed or [])
+            if str(item.get("stock_code") if isinstance(item, dict) else item or "").strip()
+        }
+        all_requested = list(requested_codes or [])
+        for raw_code in all_requested:
+            code = str(raw_code or "").strip()
+            if not code or code in represented:
+                continue
+            error = scoring_error_by_code.get(code)
+            if error:
+                phase = str(error.get("phase") or "评分")
+                error_type = str(error.get("error_type") or "异常")
+                status = "评分异常"
+                message = str(error.get("message") or "").strip()
+                if error_type == "DailyRangeUnavailableError" and "日线缺口未补齐:" in message:
+                    raw_dates = message.split("日线缺口未补齐:", 1)[1]
+                    missing_dates = [item.strip() for item in raw_dates.split(",") if item.strip()]
+                    examples = "、".join(missing_dates[:3])
+                    suffix = "…" if len(missing_dates) > 3 else ""
+                    detail = (
+                        f"日线缺口未补齐，共 {len(missing_dates)} 个交易日"
+                        + (f"（{examples}{suffix}）" if examples else "")
+                    )
+                else:
+                    detail = message[:180] or "详情请查看本次任务日志"
+                reason = f"{phase}阶段发生{error_type}；{detail}"
+            elif code in collection_failed_codes:
+                status = "数据采集未返回"
+                reason = "基础面/资讯预采集未返回可用数据；评分已按输入代码继续尝试，缺失字段保持未知。"
+            else:
+                status = "未返回评分"
+                reason = "本次评分器未返回结果；日线走势仍可单独读取，详情请查看任务日志。"
+            rows.append(make_row(code, {}, status, reason, status))
+            represented.add(code)
 
         if rows:
             df = pd.DataFrame(rows)
@@ -481,6 +588,8 @@ class BatchProcessor:
         detailed = {
             "passed": passed_stocks,
             "failed": failed_stocks,
+            "scoring_errors": scoring_errors or [],
+            "collection_failed": list(collection_failed or []),
             "statistics": self.stats.to_dict(),
         }
 
@@ -569,6 +678,7 @@ class BatchProcessor:
 
         json_safe_details = {
             "processing_errors": detailed_results.get("processing_errors", []),
+            "scoring_errors": detailed_results.get("scoring_errors", []),
             "run_audit": run_audit,
             "statistics": detailed_results.get("statistics", {}),
             "passed_count": len(detailed_results.get("passed", {})),

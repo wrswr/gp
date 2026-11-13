@@ -1641,6 +1641,14 @@
         .prediction-history-feedback select, .prediction-history-feedback textarea { min-height:36px; border:1px solid #cbd5e1; border-radius:7px; padding:7px 9px; color:#334155; background:white; }
         .prediction-history-feedback textarea { min-height:54px; resize:vertical; }
         .prediction-history-rating { color:#475569; font-size:12px; }
+        .stock-feedback { display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-top:6px; }
+        .stock-feedback-label { color:#64748b; font-size:11px; }
+        .stock-feedback button { min-width:38px; padding:4px 8px; border:1px solid #cbd5e1; border-radius:999px; background:#fff; color:#334155; font-size:11px; cursor:pointer; }
+        .stock-feedback button:hover, .stock-feedback button.active { border-color:#2563eb; background:#eff6ff; color:#1d4ed8; }
+        .stock-feedback button[data-feedback-label="poor"].active { border-color:#dc2626; background:#fef2f2; color:#b91c1c; }
+        .stock-feedback button[data-feedback-label="excellent"].active { border-color:#059669; background:#ecfdf5; color:#047857; }
+        .stock-feedback button:disabled { cursor:wait; opacity:.6; }
+        .stock-feedback-status { color:#64748b; font-size:11px; }
         .logic-support-detail-row > td { padding:0 12px 12px !important; background:#f8fafc; }
         .logic-support-panel { margin:10px 0 0; padding:14px; border:1px solid #dbe4f0; border-radius:10px; background:white; }
         .logic-support-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
@@ -1688,6 +1696,11 @@
         .review-passed-summary h4 { margin: 0 0 6px; color: #166534; }
         .review-passed-summary.is-empty { background:#fff7ed; border-color:#fed7aa; }
         .review-passed-summary.is-empty h4 { color:#9a3412; }
+        .review-score-summary-list { display:grid; gap:6px; margin-top:9px; }
+        .review-score-summary-item { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; padding:8px 10px; border:1px solid #fed7aa; border-radius:8px; background:#fff; }
+        .review-score-summary-item strong { color:#1e293b; }
+        .review-score-primary { color:#1d4ed8; font-size:15px; font-weight:800; }
+        .review-score-summary-item small { flex-basis:100%; color:#9a3412; }
         .review-rejection { color:#9a3412 !important; }
         .six-day-table-wrap { overflow-x:auto; margin-top:10px; }
         .six-day-table { width:100%; border-collapse:collapse; font-size:12px; }
@@ -1705,6 +1718,9 @@
         .source-count-summary { margin:8px 0; padding:9px 11px; border:1px solid #bfdbfe; border-radius:8px; background:#eff6ff; color:#1e3a8a; font-size:12px; }
         .fundamentals-source-tag { display:inline-block; margin:2px 5px 2px 0; padding:3px 8px; border:1px solid #dbeafe; border-radius:999px; background:#fff; color:#1e40af; font-size:11px; }
         .stock-push-settings { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 14px; margin-top: 12px; padding: 11px 12px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 9px; font-size: 12px; color: #475569; }
+        .eod-roster-editor { display:grid; flex:1 1 100%; gap:6px; margin-top:4px; }
+        .eod-roster-editor textarea { width:100%; min-height:96px; box-sizing:border-box; padding:9px 10px; border:1px solid #cbd5e1; border-radius:7px; color:#334155; background:#fff; font:12px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; resize:vertical; }
+        .eod-roster-editor small { color:#64748b; line-height:1.45; }
         .stock-push-settings label { display: inline-flex; align-items: center; gap: 6px; }
         .stock-push-settings input[type="number"] { width: 68px; min-height: 30px; padding: 4px 6px; border: 1px solid #cbd5e1; border-radius: 6px; }
         .stock-push-settings select, .stock-push-actions select { min-height: 32px; padding: 4px 8px; border: 1px solid #cbd5e1; border-radius: 6px; background: white; color: #334155; }
@@ -1928,6 +1944,35 @@
                     <label>替换方式 <select id="stockPushReplacementMode"><option value="manual">手动确认</option><option value="auto">自动替换</option></select></label>
                     <button id="saveStockPushSettings" class="button secondary compact" type="button">保存设置</button>
                     <span id="stockPushStatus">完整研判达标后才推荐；定时研判会先分析候选。</span>
+                </div>
+            </details>
+
+            <details class="quick-extra-details">
+                <summary><span>盘后行情自动采集</span><small id="eodCollectorSummary">读取后台任务状态…</small></summary>
+                <div class="stock-push-settings" aria-label="盘后行情采集控制">
+                    <label><input id="eodCollectorEnabled" type="checkbox" disabled> 启用后台盘后采集</label>
+                    <span id="eodCollectorStatus" aria-live="polite">正在读取状态…</span>
+                    <small id="eodCollectorSchedule">计划：工作日 16:30（上海时区）</small>
+                    <small id="eodCollectorLastRun">最近运行：尚无记录</small>
+                    <small id="eodCollectorNextRun">下次运行：读取中…</small>
+                    <small id="eodCollectorError"></small>
+                    <small id="eodCollectorBlockers"></small>
+                    <small>工作日收盘后由统一适配器尝试免费公开来源及平安终端本地导出；清洗后的有效原始日线写入本地库。默认跟随当日研判候选池（研究观察池不等于正式推荐）；手工名单优先。候选池尚未生成时后台等待，不会反复拦截或提前请求行情。缺字段保留为空，不能确认复权口径的记录只留在审计快照。</small>
+                    <div class="eod-roster-editor">
+                        <label for="eodCollectorStockCodes">手工覆盖名单（每行一个，也可用逗号分隔；清空后自动跟随当日候选池）</label>
+                        <textarea id="eodCollectorStockCodes" spellcheck="false" placeholder="例如：600460、000001.SZ；输入后自动保存"></textarea>
+                        <small id="eodCollectorRosterCount">正在读取已保存名单…</small>
+                        <small id="eodCollectorRosterStatus" aria-live="polite">此处只保存手工覆盖名单；留空时使用当日研判候选池。行情由后台统一适配器按计划获取，页面不会发起行情请求。</small>
+                    </div>
+                </div>
+            </details>
+
+            <details class="quick-extra-details">
+                <summary><span>平安终端本地影子采集</span><small>需在 Windows 项目目录启动；原始快照不进入评分</small></summary>
+                <div class="stock-push-settings" aria-label="平安证券金融终端影子采集说明">
+                    <p>容器是 Linux，不能直接打开 Windows 桌面软件。使用宿主机启动器可依次启动已有容器、平安终端和可见页面采集器：</p>
+                    <pre><code>powershell -ExecutionPolicy Bypass -File .\scripts\start_lumo_with_pingan_shadow_capture.ps1</code></pre>
+                    <small>在终端内由你本人登录并打开公开行情/资讯页。采集器仅在工作日 15:05 后读取前台白名单页面，不抓包、不操作交易；快照写入 runtime\research\pingan_terminal_snapshots，暂不进入数据库或评分。</small>
                 </div>
             </details>
 
@@ -2279,6 +2324,7 @@
         <p class="footer-note">本软件仅为数据工具，不构成投资建议，股市有风险，投资需谨慎。</p>
     </main>
 
+    <script src="/static/lumo_eod_collector_control.js?v={{ asset_v('lumo_eod_collector_control.js') }}"></script>
     <script src="/static/lumo_jvquant_settings.js?v={{ asset_v('lumo_jvquant_settings.js') }}"></script>
     <script>
         const $ = (selector) => document.querySelector(selector);
@@ -2713,7 +2759,7 @@
             drawKline(selectedKline.records || []);
             renderChartStats(selectedKline);
             if (period === 'daily') {
-                await renderThreeDayScenario(selectedKline.records || [], selectedKline.source || '未知', $('#threeDayScenario'), null, requestStockContext);
+                await renderThreeDayScenario(selectedKline.records || [], selectedKline.source || '未知', $('#threeDayScenario'), null, requestStockContext, selectedKline);
                 $('#intradayReview').hidden = true;
             } else {
                 $('#threeDayScenario').hidden = true;
@@ -3195,13 +3241,41 @@
             return { start, end, label: `${start} 至 ${end}` };
         }
 
-        async function renderThreeDayScenario(rawRecords, source, targetPanel = $('#threeDayScenario'), rangeOverride = null, stockContext = null) {
+        async function renderThreeDayScenario(rawRecords, source, targetPanel = $('#threeDayScenario'), rangeOverride = null, stockContext = null, klineMetadata = null) {
             const panel = targetPanel;
             const scenarioStock = stockContext && typeof stockContext === 'object' ? stockContext : null;
             panel.hidden = false;
             if ($('#klinePeriod').value !== 'daily') {
                 panel.innerHTML = '<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3></div><p>请切换到日线，才能根据日线历史波动估算情景范围。</p>';
                 return;
+            }
+            const forecastCode = String(scenarioStock?.code || chartStock?.code || selectedStock?.code || '').trim();
+            let forecastKline = klineMetadata && typeof klineMetadata === 'object'
+                ? klineMetadata : (scenarioStock || selectedKline || {});
+            const adjustmentOf = (payload) => String(
+                payload?.price_adjustment || payload?.adjustment_method || payload?.adjustment || ''
+            ).trim().toLowerCase();
+            let previewAdjustment = adjustmentOf(forecastKline);
+            let adjustmentFallbackStatus = 'not_needed';
+            let adjustmentFallbackDetail = '';
+            if (!['raw', 'qfq', 'hfq'].includes(previewAdjustment) && forecastCode) {
+                adjustmentFallbackStatus = 'unavailable';
+                try {
+                    const response = await requestJson(`/api/stock-kline/${encodeURIComponent(forecastCode)}?period=daily&limit=500&purpose=three_day_forecast&prefer_adjusted=1`);
+                    const candidate = response?.data || {};
+                    adjustmentFallbackDetail = String(candidate.message || '');
+                    if (candidate.available && Array.isArray(candidate.records) && candidate.records.length) {
+                        forecastKline = candidate;
+                        rawRecords = candidate.records;
+                        source = candidate.source || source;
+                        previewAdjustment = adjustmentOf(candidate);
+                        adjustmentFallbackStatus = ['raw', 'qfq', 'hfq'].includes(previewAdjustment)
+                            ? 'available' : 'unknown';
+                    }
+                } catch (_) {
+                    adjustmentFallbackStatus = 'request_failed';
+                    adjustmentFallbackDetail = '前复权备用行情请求失败。';
+                }
             }
             const range = quickHistoryDateRange(rangeOverride);
             const allRecords = normalizeKlineRecords(rawRecords)
@@ -3223,6 +3297,13 @@
                 return;
             }
             const anchorDate = String(actualRecords[2].date || '').slice(0, 10);
+            const persistedSecurityStatus = forecastKline?.security_status || scenarioStock?.security_status || null;
+            const statusDate = String(persistedSecurityStatus?.trade_date || '').slice(0, 10);
+            if (!range.start && persistedSecurityStatus?.status === 'suspended'
+                && statusDate && statusDate >= anchorDate) {
+                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">已确认停牌</span></div><p>${escapeHtml(statusDate)} 交易状态由 ${escapeHtml(persistedSecurityStatus.source || '来源未记录')} 确认为停牌。页面行情截至 ${escapeHtml(anchorDate)}，早于停牌状态，因此不使用旧行情外推当前情景。选择历史回看日期可查看停牌前的历史情景。</p>`;
+                return;
+            }
             // Only the next three bars in a selected historical range may validate
             // the frozen forecast. They are kept separate from all model inputs.
             const actualFutureRecords = allRecords
@@ -3240,24 +3321,16 @@
                 panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">20日收益历史不足</span></div><div class="three-day-probability-grid"><div class="three-day-probability-card up"><h4>历史上涨频率</h4><strong class="three-day-probability-value">暂无估算</strong><p>有效日线不足，无法统计三日历史区间。</p></div><div class="three-day-probability-card down"><h4>历史下跌频率</h4><strong class="three-day-probability-value">暂无估算</strong><p>有效日线不足，无法统计三日历史区间。</p></div></div><p>至少需要 21 个有效收盘价，才能计算 20 个完整日收益；当前只展示实际行情，不生成预测中线。</p><div class="three-day-scenario-basis"><b>形态研判：</b>${escapeHtml(pattern.label)}。${pattern.evidence.map(escapeHtml).join('；')}</div>`;
                 return;
             }
-            const forecastCode = String(scenarioStock?.code || chartStock?.code || selectedStock?.code || '').trim();
-            const previewAdjustment = String(
-                scenarioStock?.price_adjustment || selectedKline?.price_adjustment || ''
-            ).trim().toLowerCase();
-            if (!['raw', 'qfq', 'hfq'].includes(previewAdjustment)) {
-                const actualOnlyRows = actualRecords.map((item) => `<tr><td>${escapeHtml(String(item.date || '').slice(0, 10) || '日期未知')}</td><td>${formatPrice(item.close)}</td><td>${formatPrice(item.low)} – ${formatPrice(item.high)}</td></tr>`).join('');
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>近三根实际日线</h3><span class="pill warn">复权口径未知</span></div><p>当前行情没有返回可核验的复权口径；保持 unknown，不把原始价格默认当作 raw，也不生成三日预测。</p><div class="six-day-table-wrap"><table class="six-day-table"><thead><tr><th>交易日</th><th>实际收盘</th><th>实际高低</th></tr></thead><tbody>${actualOnlyRows}</tbody></table></div>`;
-                return;
-            }
-            const previewSource = String(selectedKline?.source || scenarioStock?.source || source || '').trim();
-            const previewDataStale = (selectedKline?.data_stale === true || scenarioStock?.data_stale === true)
+            const adjustmentKnown = ['raw', 'qfq', 'hfq'].includes(previewAdjustment);
+            const previewSource = String(forecastKline?.source || scenarioStock?.source || source || '').trim();
+            const previewDataStale = (forecastKline?.data_stale === true || scenarioStock?.data_stale === true)
                 ? true
-                : (selectedKline?.data_stale === false || scenarioStock?.data_stale === false) ? false : null;
-            const previewReceivedAt = selectedKline?.data_received_at || scenarioStock?.data_received_at || null;
-            const previewProviderLastBar = selectedKline?.provider_last_bar || scenarioStock?.provider_last_bar || null;
-            const previewCacheStatus = selectedKline?.cache_status || scenarioStock?.cache_status || null;
-            const previewCacheSource = selectedKline?.cache_source || scenarioStock?.cache_source || null;
-            const previewProvenanceStatus = selectedKline?.provenance_status || scenarioStock?.provenance_status || 'caller_supplied_unverified';
+                : (forecastKline?.data_stale === false || scenarioStock?.data_stale === false) ? false : null;
+            const previewReceivedAt = forecastKline?.data_received_at || scenarioStock?.data_received_at || null;
+            const previewProviderLastBar = forecastKline?.provider_last_bar || scenarioStock?.provider_last_bar || null;
+            const previewCacheStatus = forecastKline?.cache_status || scenarioStock?.cache_status || null;
+            const previewCacheSource = forecastKline?.cache_source || scenarioStock?.cache_source || null;
+            const previewProvenanceStatus = forecastKline?.provenance_status || scenarioStock?.provenance_status || 'caller_supplied_unverified';
             let preview;
             try {
                 preview = await requestJson('/api/daily-forecast/preview', {
@@ -3325,6 +3398,9 @@
             const threeDayUpCount = forwardThreeDay.filter((value) => value > 0.5).length;
             const threeDayDownCount = forwardThreeDay.filter((value) => value < -0.5).length;
             const threeDayFlatCount = forwardThreeDay.length - threeDayUpCount - threeDayDownCount;
+            // Public-source bars are usable for a descriptive historical rate as received.
+            // Unknown corporate-action adjustment remains visible metadata; it no longer
+            // suppresses the rate when the disjoint-window sample is large enough.
             const threeDayProbabilityReady = forwardThreeDay.length >= 20;
             const threeDayUpProbability = threeDayProbabilityReady ? threeDayUpCount / forwardThreeDay.length * 100 : null;
             const threeDayDownProbability = threeDayProbabilityReady ? threeDayDownCount / forwardThreeDay.length * 100 : null;
@@ -3442,9 +3518,12 @@
                 return `<li><b>原信息：</b>${escapeHtml(item.original_text || item.title || '未提供原始摘要')}<small>${escapeHtml(categories[item.category] || '资料')} · ${escapeHtml(evidenceDateLabel(item.date))} · ${refs}</small><p><b>总结：</b>${escapeHtml(item.rationale || '暂无文字总结。')} ${item.relation ? `（${escapeHtml(item.relation)}）` : ''}</p></li>`;
             }).join('')}</ol>` : `<p>${escapeHtml(emptyText)}</p>`;
             const probabilityLabel = (value) => value == null ? '暂无可靠估算' : `${value.toFixed(1)}%`;
+            const adjustmentBasisNote = adjustmentKnown
+                ? ''
+                : '复权口径未核验；按行情源返回的收盘价原值统计，分红送转等公司行为可能影响跨期比较。';
             const historicalBase = threeDayProbabilityReady
-                ? `按 ${forwardThreeDay.length} 个历史不重叠三根日线窗口统计（上涨 >0.5%、下跌 <−0.5%、其余视为横盘）；上涨 ${threeDayUpCount} 次、下跌 ${threeDayDownCount} 次、横盘 ${threeDayFlatCount} 次。该统计未按当前高开回落/高振幅形态分组，是全历史参考频率。`
-                : `可用不重叠三根日线窗口仅 ${forwardThreeDay.length} 个，至少需要 20 个样本才展示频率估算；这些窗口也未按当前盘面形态分组。`;
+                ? `按 ${forwardThreeDay.length} 个历史不重叠三根日线窗口统计（上涨 >0.5%、下跌 <−0.5%、其余视为横盘）；上涨 ${threeDayUpCount} 次、下跌 ${threeDayDownCount} 次、横盘 ${threeDayFlatCount} 次。该统计未按当前高开回落/高振幅形态分组，是全历史参考频率。${adjustmentBasisNote}`
+                : `可用不重叠三根日线窗口仅 ${forwardThreeDay.length} 个，至少需要 20 个样本才展示频率估算；这些窗口也未按当前盘面形态分组。${adjustmentBasisNote}`;
             const replayNote = '浏览器不再重复计算旧版 B2 漂移回放；历史方向验证必须走统一服务端评估接口，避免页面出现第二套预测口径。';
             const probabilityCards = `<div class="three-day-probability-grid"><section class="three-day-probability-card up"><h4>历史上涨频率</h4><strong class="three-day-probability-value">${probabilityLabel(threeDayUpProbability)}</strong><p>${escapeHtml(historicalBase)}</p><p><b>总结：</b>${bullishEvidence.length ? `当前有 ${bullishEvidence.length} 条已核验偏多信息，作为定性依据参考；这些消息未直接换算为涨跌概率。` : '暂未取得已核验的偏多新闻、政策、业绩或资金依据；该频率只反映历史区间。'}</p>${directionalEvidenceHtml(bullishEvidence, '暂无已核验的偏多消息或业绩依据。')}</section><section class="three-day-probability-card down"><h4>历史下跌频率</h4><strong class="three-day-probability-value">${probabilityLabel(threeDayDownProbability)}</strong><p>${escapeHtml(historicalBase)}</p><p><b>总结：</b>${bearishEvidence.length ? `当前有 ${bearishEvidence.length} 条已核验偏空信息，作为定性风险参考；这些消息未直接换算为涨跌概率。` : '暂未取得已核验的偏空新闻、政策、业绩或资金依据；该频率只反映历史区间。'}</p>${directionalEvidenceHtml(bearishEvidence, '暂无已核验的偏空消息或业绩风险依据。')}</section></div><p class="quick-result-note">这是同一股票自身历史不重叠的三根有效日线窗口涨跌频率，不是校准后的预测概率，也不能保证未来走势；平盘频率 ${probabilityLabel(threeDayFlatProbability)}。窗口不重叠，但仍可能受相同市场阶段影响。每条消息仅展示可追溯原信息与规则总结，消息没有被换算成价格模型概率。</p>`;
             const quickEvidence = scenarioStock
@@ -3453,9 +3532,11 @@
                     scenarioStock.review_score != null ? `研判排序分 ${scenarioStock.review_score}（未校准）` : '']
                     .filter(Boolean).slice(0, 3).map(escapeHtml).join('；')
                 : '';
+            const adjustmentWarningHtml = adjustmentKnown ? '' : `<p class="quick-result-note" style="color:#b45309"><b>行情口径提示：</b>已按行情源返回的数据计算历史频率并展示三日上下行情景；复权方式尚未核验，分红送转等公司行为可能影响跨期比较。该频率是历史统计，不是已验证预测，不进入正式评分或推荐。${adjustmentFallbackStatus !== 'not_needed' ? `备用源状态：${escapeHtml(adjustmentFallbackStatus)}。` : ''}${adjustmentFallbackDetail ? `<br>${escapeHtml(adjustmentFallbackDetail)}` : ''}</p>`;
             panel.innerHTML = `
                 <div class="three-day-scenario-head"><div><h3>六根有效日线窗口：前三根实际 ＋ 后三根情景</h3><p>所选阶段：${escapeHtml(range.label)}${selectedPeriodReturnPct == null ? '' : ` · 全区间首尾实际涨跌 ${formatChange(selectedPeriodReturnPct)}（${escapeHtml(String(rangeRecords[0].date).slice(0, 10))} 至 ${escapeHtml(String(rangeRecords[rangeRecords.length - 1].date).slice(0, 10))}）`} · 预测起点（第3根实际日线）：${escapeHtml(latestDate)} · 数据源：${escapeHtml(source)} · 预测只使用起点及之前日 K。历史回看只用之后3根可用日线评分，不保证是固定自然日跨度。</p></div><span class="pill ${actualThreeDayChangePct == null ? 'warn' : actualThreeDayChangePct > 0 ? 'ok' : 'warn'}">${escapeHtml(backtestStatus)} · 预测${forecastDirection} ${formatChange(forecastChangePct)} · 研究状态 ${escapeHtml(previewStatusLabel)}</span></div>
                 ${sourceCountHtml}
+                ${adjustmentWarningHtml}
                 ${directionReviewHtml}
                 ${pathRiskHtml}
                 ${historyWindowHtml}
@@ -4407,10 +4488,11 @@
             const originalText = button?.textContent;
             if (button) { button.disabled = true; button.textContent = '生成中…'; }
             const asOf = new Date().toLocaleString('zh-CN', { hour12: false });
-            let records = [], klineSource = '不可用', klineMessage = '';
+            let records = [], klineSource = '不可用', klineMessage = '', klineMetadata = null;
             try {
                 const response = await requestJson(`/api/stock-kline/${encodeURIComponent(stock.code || '')}?period=daily&limit=500`);
                 const kline = response.data || {};
+                klineMetadata = kline;
                 records = kline.available ? (kline.records || []) : [];
                 klineSource = kline.source || '未知来源';
                 klineMessage = kline.message || '';
@@ -4436,7 +4518,7 @@
                 const scenarioStockContext = { ...stock, code: stock.code, name: stock.name || stock.code,
                     review_score: stock.decision_score, technical: stock.technical_summary || stock.technical };
                 const scenarioPanel = document.createElement('div');
-                await renderThreeDayScenario(records, klineSource, scenarioPanel, savedRange, scenarioStockContext);
+                await renderThreeDayScenario(records, klineSource, scenarioPanel, savedRange, scenarioStockContext, klineMetadata);
                 scenarioHtml = scenarioPanel.innerHTML || scenarioHtml;
             } catch (error) {
                 scenarioHtml = `<p>走势情景生成失败：${escapeHtml(error.message || '未知错误')}</p>`;
@@ -4527,17 +4609,40 @@
                 return;
             }
             const result = job.result || {};
+            // Feedback is only enabled for a persisted completed review.  A
+            // normal analysis result without history_id stays read-only.
+            const reviewId = String(result.history_id || '').trim();
             if (quickReviewBoardUpdatedFor !== job.id) {
                 quickReviewBoardUpdatedFor = job.id;
                 loadStockPushBoard().catch(() => {});
             }
             const stocks = result.stocks || [];
+            const stats = result.statistics || {};
+            const legacyScoredCount = Number(stats.scoring_passed || 0) + Number(stats.scoring_failed || 0);
+            const legacyScoringErrorCount = Number(stats.scoring_errors || 0);
+            const collectionTotal = Number(stats.total_stocks ?? result.requested_count ?? stocks.length);
+            const collectionByTypeDetails = (job.logs || [])
+                .flatMap((line) => String(line || '').split(/\r?\n/))
+                .map((line) => line.trim())
+                .filter((line) => /采集结果:\s*成功\s*\d+\/\d+/.test(line));
+            const collectionSummary = collectionTotal > 0
+                ? `<p class="quick-result-note">数据采集汇总（按股票统计；“至少一种成功”不代表所有请求类型都成功）：至少一种数据类型成功 ${Number(stats.collection_success || 0)}/${collectionTotal} · 全部请求类型成功 ${Number(stats.collection_complete_success || 0)} · 部分成功 ${Number(stats.collection_partial || 0)} · 完全无可用数据 ${Number(stats.collection_no_data || 0)} · 至少一种类型失败 ${Number(stats.collection_failed || 0)}${collectionByTypeDetails.length ? `<br><small>分类型结果：${collectionByTypeDetails.map(escapeHtml).join('；')}</small>` : ''}</p>`
+                : '';
             const passedStocks = stocks.filter((stock) => stock.admission?.eligible === true);
             const table = stocks.length ? `<div class="quick-result-table-wrap"><table class="quick-result-table"><thead><tr><th style="width:9%">股票</th><th style="width:14%">当前推荐资格 ${renderInlineHelp('当前推荐资格', '这是当前推荐门槛结果，与下方历史窗口涨跌验证分开。按原模型初筛、资料完整性、研判分、风险、覆盖率和至少5条有效正向依据逐项检查；任一未达到就不推荐。')}</th><th style="width:8%">研判分* ${renderInlineHelp('研判分', '按信息与情绪70%、技术20%、市场周期10%汇总的研判排序分，目前尚未经过概率校准。分数表示规则下的相对研判结果，不是上涨概率。')}</th><th style="width:15%">5日历史样本频率 ${renderInlineHelp('5日历史样本频率', '这是已成熟历史样本的经验频率，不是当前上涨概率，也未经概率校准；只统计查询时点之前、且后续5个交易日已经全部收盘的历史样本；当前股票研判只使用查询时已发生的数据。未来走势是推测，未来实际行情不会进入本次研判。样本不足时显示“样本不足”。')}</th><th style="width:12%">覆盖与依据 ${renderInlineHelp('覆盖与依据', '覆盖率按信息与情绪70%、技术20%、市场周期10%加权。支持依据只计入可追溯、个股相关且通过核验的正向资料；目标至少5条。')}</th><th style="width:11%">风险 / 周期 ${renderInlineHelp('风险与周期', '风险分是规则风险提示，不是亏损概率。市场周期10%内部由宽基指数趋势占75%、历史同月季节统计占25%；同月统计基于上证、沪深300、中证1000至少5年已完成月份数据，最多只把周期分项调整到35至65分。财报季只提示波动窗口，不预设涨跌；实际业绩、加息降息须核对公司预约披露日、交易所和央行正式公告。历史月份样本不足时降低该项覆盖率。')}</th><th style="width:8%">原模型 / 评级 ${renderInlineHelp('原模型评分', '显示原筛选模型的评分与评级，作为补充参考；它与本次70/20/10研判分使用不同口径，单独高分不代表当前研判达标。')}</th><th style="width:7%">三日走势 ${renderInlineHelp('六日走势', '点开后对照最近3个交易日实际行情和未来3个交易日波动情景。未来部分根据历史波动推算，不是目标价或经过验证的预测。')}</th><th style="width:7%">查看基本面</th><th style="width:9%">逻辑支撑 ${renderInlineHelp('逻辑支撑', '综合展示本次可追溯资料、均线与MACD、量价结构和个股资金证据。技术指标仅为价格行为线索，不能单独证明洗盘、出货或主力意图。')}</th></tr></thead><tbody>${stocks.map((stock) => {
                 const admission = stock.admission || {eligible:false, label:'待核对', reasons:['请刷新以读取当前研判门槛']};
+                const stockLabel = stock.name && String(stock.name).trim() !== String(stock.code)
+                    ? `${String(stock.name).trim()}（${stock.code}）`
+                    : `名称待获取（${stock.code || '--'}）`;
                 const admissionLabel = admission.label === '待核对' ? '待核对' : (admission.label || (admission.eligible ? '当前研判通过' : '当前研判未通过'));
                 const reviewReason = admission.reasons?.length ? `当前推荐门槛未通过：${admission.reasons.join('；')}` : '已满足当前研判门槛';
                 const originalFilter = `原模型筛选：${stock.filter_status || '未知'}${stock.filter_status !== '通过' && stock.filter_reason ? `（${stock.filter_reason}）` : ''}`;
+                const decisionScoreDisplay = stock.decision_score != null
+                    ? Number(stock.decision_score).toFixed(1)
+                    : stock.partial_score != null ? `部分 ${Number(stock.partial_score).toFixed(1)}` : '--';
+                const securityStatusNote = stock.security_status?.status === 'suspended'
+                    ? `<small class="review-rejection">已确认停牌 · ${escapeHtml(stock.security_status.trade_date || '日期未记录')} · ${escapeHtml(stock.security_status.source || '来源未记录')}</small>`
+                    : '';
                 const evidenceItems = stock.evidence?.items || [];
                 const supportCount = evidenceItems.filter((item) => item.direction === 'support' && item.counted).length;
                 const requiredEvidence = Math.max(5, Number(stock.evidence?.minimum || 5));
@@ -4545,19 +4650,87 @@
                     ? '历史样本不足'
                     : `上涨样本 ${Number(stock.up_probability_5d).toFixed(1)}% · 下跌样本 ${Number(stock.down_probability_5d).toFixed(1)}% · 平盘样本 ${Number(stock.flat_probability_5d || 0).toFixed(1)}%`;
                 const savedRangeAttrs = savedRange ? `data-history-start="${escapeHtml(savedRange.start || '')}" data-history-end="${escapeHtml(savedRange.end || '')}"` : '';
-                return `<tr><td class="table-code" title="主要风险因子：${escapeHtml(stock.risk_factors || '无')}">${escapeHtml(stock.name || stock.code)}${stock.name && stock.name !== stock.code ? `<small>${escapeHtml(stock.code)}</small>` : ''}</td><td class="summary-cell"><span class="pill ${admission.eligible ? 'ok' : 'warn'}">${escapeHtml(admissionLabel)}</span><small class="${admission.eligible ? '' : 'review-rejection'}">${escapeHtml(reviewReason)}</small><small>${escapeHtml(originalFilter)}</small></td><td><b>${stock.decision_score == null ? '--' : Number(stock.decision_score).toFixed(1)}</b></td><td class="summary-cell">${fiveDay}<small>历史频率 · ${Number(stock.forecast_sample_count || 0)} 个已成熟样本${stock.forecast_health == null ? '' : ` · 主方向样本频率 ${Number(stock.forecast_health).toFixed(1)}%`}</small></td><td class="summary-cell">${escapeHtml(stock.coverage || '--')}<small>支持依据 ${supportCount}/${requiredEvidence}</small></td><td class="summary-cell">${stock.risk == null ? '未知' : `${Number(stock.risk).toFixed(1)} · ${escapeHtml(stock.risk_band || '未知')}`}<small>${escapeHtml(stock.market_regime || '周期未知')} · 短线热度 ${escapeHtml((stock.short_heat || {}).level || '数据不足')}</small><small>${escapeHtml(stock.market_cycle_detail || '季节样本不足时不纳入周期评分；事件方向按正式公告核验。')}</small></td><td class="summary-cell">${stock.score == null ? '--' : Number(stock.score).toFixed(1)}<small>评级 ${escapeHtml(stock.rating || '--')}</small></td><td class="table-actions"><button type="button" class="button secondary compact" data-three-day="${escapeHtml(stock.code)}" ${savedRangeAttrs}>查看</button></td><td class="table-actions"><button type="button" class="button secondary compact" data-fundamentals="${escapeHtml(stock.code)}">查看</button></td><td class="table-actions"><div class="review-row-actions"><button type="button" class="button secondary compact" data-research-chain="${escapeHtml(stock.code)}">研判链</button><button type="button" class="button secondary compact" data-logic-support="${escapeHtml(stock.code)}">查看</button><button type="button" class="button secondary compact" data-stock-report="${escapeHtml(stock.code)}">下载分析</button><button type="button" class="button secondary compact" data-platform-rating="${escapeHtml(stock.code)}">对比平台观点</button></div></td></tr><tr class="research-chain-detail-row" data-research-chain-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="research-chain-panel" data-research-chain-panel="${escapeHtml(stock.code)}"></div></td></tr><tr class="three-day-detail-row" data-three-day-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="three-day-row-panel three-day-scenario" data-three-day-panel="${escapeHtml(stock.code)}"></div></td></tr><tr class="fundamentals-detail-row" data-fundamentals-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="fundamentals-panel"><div class="fundamentals-source-summary" data-fundamentals-sources="${escapeHtml(stock.code)}"></div><div class="fundamentals-grid"><section class="fundamentals-section"><h4>估值、财务与交易指标</h4><div class="health-detail" data-health-panel="${escapeHtml(stock.code)}"></div></section><section class="fundamentals-section"><h4>海外业务、客户与产业链影响</h4><div class="overseas-detail" data-overseas-panel="${escapeHtml(stock.code)}">正在读取公开地区收入和海外客户相关新闻线索…</div></section></div><section class="fundamentals-evidence" data-evidence-panel="${escapeHtml(stock.code)}"></section></div></td></tr><tr class="logic-support-detail-row" data-logic-support-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="logic-support-panel" data-logic-support-panel="${escapeHtml(stock.code)}"><p class="muted">点击“查看”读取本股日线并计算技术和量价依据。</p></div></td></tr><tr class="platform-rating-detail-row" data-platform-rating-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="platform-rating-panel" data-platform-rating-panel="${escapeHtml(stock.code)}"></div></td></tr>`;
+                const feedbackLabel = String(stock.feedback_label || '');
+                const feedbackBias = Number(stock.feedback_bias || 0);
+                const hasDecisionScore = stock.decision_score != null && Number.isFinite(Number(stock.decision_score));
+                const feedbackControls = reviewId && hasDecisionScore ? `<div class="stock-feedback" data-stock-feedback="${escapeHtml(stock.code)}" data-review-id="${escapeHtml(reviewId)}"><span class="stock-feedback-label">本次评价</span><button type="button" data-feedback-label="poor" class="${feedbackLabel === 'poor' ? 'active' : ''}">差</button><button type="button" data-feedback-label="fair" class="${feedbackLabel === 'fair' ? 'active' : ''}">中</button><button type="button" data-feedback-label="excellent" class="${feedbackLabel === 'excellent' ? 'active' : ''}">优秀</button><span class="stock-feedback-status" data-feedback-status>${stock.feedback_status === 'recorded' ? `修正 ${feedbackBias >= 0 ? '+' : ''}${feedbackBias.toFixed(1)} 分` : '未评价'}</span></div>` : '';
+                return `<tr><td class="table-code" title="主要风险因子：${escapeHtml(stock.risk_factors || '无')}">${escapeHtml(stockLabel)}</td><td class="summary-cell"><span class="pill ${admission.eligible ? 'ok' : 'warn'}">${escapeHtml(admissionLabel)}</span><small class="${admission.eligible ? '' : 'review-rejection'}">${escapeHtml(reviewReason)}</small><small>${escapeHtml(originalFilter)}</small><small>本轮处理：${escapeHtml(stock.processing_status || '状态未知')}</small>${securityStatusNote}</td><td data-decision-score-cell="${escapeHtml(stock.code)}"><b>${escapeHtml(decisionScoreDisplay)}</b><small>${escapeHtml(stock.decision_score_status_note || '')}</small>${feedbackControls}</td><td class="summary-cell">${fiveDay}<small>历史频率 · ${Number(stock.forecast_sample_count || 0)} 个已成熟样本${stock.forecast_health == null ? '' : ` · 主方向样本频率 ${Number(stock.forecast_health).toFixed(1)}%`}</small></td><td class="summary-cell">${escapeHtml(stock.coverage || '--')}<small>支持依据 ${supportCount}/${requiredEvidence}</small></td><td class="summary-cell">${stock.risk == null ? '未知' : `${Number(stock.risk).toFixed(1)} · ${escapeHtml(stock.risk_band || '未知')}`}<small>${escapeHtml(stock.market_regime || '周期未知')} · 短线热度 ${escapeHtml((stock.short_heat || {}).level || '数据不足')}</small><small>${escapeHtml(stock.market_cycle_detail || '季节样本不足时不纳入周期评分；事件方向按正式公告核验。')}</small></td><td class="summary-cell">${stock.score == null ? '--' : Number(stock.score).toFixed(1)}<small>评级 ${escapeHtml(stock.rating || '--')}</small></td><td class="table-actions"><button type="button" class="button secondary compact" data-three-day="${escapeHtml(stock.code)}" ${savedRangeAttrs}>查看</button></td><td class="table-actions"><button type="button" class="button secondary compact" data-fundamentals="${escapeHtml(stock.code)}">查看</button></td><td class="table-actions"><div class="review-row-actions"><button type="button" class="button secondary compact" data-research-chain="${escapeHtml(stock.code)}">研判链</button><button type="button" class="button secondary compact" data-logic-support="${escapeHtml(stock.code)}">查看</button><button type="button" class="button secondary compact" data-stock-report="${escapeHtml(stock.code)}">下载分析</button><button type="button" class="button secondary compact" data-platform-rating="${escapeHtml(stock.code)}">对比平台观点</button></div></td></tr><tr class="research-chain-detail-row" data-research-chain-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="research-chain-panel" data-research-chain-panel="${escapeHtml(stock.code)}"></div></td></tr><tr class="three-day-detail-row" data-three-day-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="three-day-row-panel three-day-scenario" data-three-day-panel="${escapeHtml(stock.code)}"></div></td></tr><tr class="fundamentals-detail-row" data-fundamentals-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="fundamentals-panel"><div class="fundamentals-source-summary" data-fundamentals-sources="${escapeHtml(stock.code)}"></div><div class="fundamentals-grid"><section class="fundamentals-section"><h4>估值、财务与交易指标</h4><div class="health-detail" data-health-panel="${escapeHtml(stock.code)}"></div></section><section class="fundamentals-section"><h4>海外业务、客户与产业链影响</h4><div class="overseas-detail" data-overseas-panel="${escapeHtml(stock.code)}">正在读取公开地区收入和海外客户相关新闻线索…</div></section></div><section class="fundamentals-evidence" data-evidence-panel="${escapeHtml(stock.code)}"></section></div></td></tr><tr class="logic-support-detail-row" data-logic-support-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="logic-support-panel" data-logic-support-panel="${escapeHtml(stock.code)}"><p class="muted">点击“查看”读取本股日线并计算技术和量价依据。</p></div></td></tr><tr class="platform-rating-detail-row" data-platform-rating-row="${escapeHtml(stock.code)}" hidden><td colspan="10"><div class="platform-rating-panel" data-platform-rating-panel="${escapeHtml(stock.code)}"></div></td></tr>`;
             }).join('')}</tbody></table></div>` : '<p>本次没有返回可用的评分行。请查看任务日志与详情文件。</p>';
             const downloads = [result.csv_url ? `<a class="button secondary compact" href="${escapeHtml(result.csv_url)}" target="_blank" rel="noreferrer">下载 CSV</a>` : '', result.json_url ? `<a class="button secondary compact" href="${escapeHtml(result.json_url)}" target="_blank" rel="noreferrer">下载详情</a>` : ''].filter(Boolean).join(' ');
+              const scoredStockSummary = stocks.length ? `<div class="review-score-summary-list">${stocks.map((stock) => {
+                const decisionScore = stock.decision_score != null && Number.isFinite(Number(stock.decision_score))
+                    ? Number(stock.decision_score).toFixed(1)
+                    : stock.partial_score != null && Number.isFinite(Number(stock.partial_score))
+                        ? `部分 ${Number(stock.partial_score).toFixed(1)}`
+                        : '未生成';
+                const originalScore = stock.score == null || !Number.isFinite(Number(stock.score)) ? '--' : Number(stock.score).toFixed(1);
+                const originalRating = stock.rating && !['?', 'nan', 'none'].includes(String(stock.rating).trim().toLowerCase()) ? stock.rating : '--';
+                const admission = stock.admission || {};
+                const reasons = Array.isArray(admission.reasons) && admission.reasons.length ? admission.reasons.join('；') : '未记录具体原因';
+                const stockName = stock.name && String(stock.name).trim() !== String(stock.code)
+                    ? String(stock.name).trim()
+                    : '名称待获取';
+                return `<article class="review-score-summary-item"><strong>${escapeHtml(stockName)}（${escapeHtml(stock.code || '--')}）</strong><span class="review-score-primary">研判分 ${decisionScore}</span><span>原模型 ${originalScore} · 评级 ${escapeHtml(originalRating)}</span><small>${admission.eligible === true ? '当前推荐门槛通过' : `未通过原因：${escapeHtml(reasons)}`}</small></article>`;
+              }).join('')}</div>` : '<p>本轮没有生成可用评分行。</p>';
               const passedSummary = passedStocks.length
                   ? `<section class="review-passed-summary"><h4>本次验证逻辑达标 · ${passedStocks.length} 只</h4><p>这些股票已同时达到样本外验证逻辑、当前分数、风险、覆盖率、原筛选及5条支持依据门槛；榜位按排序和替换设置处理：</p><div>${passedStocks.map((stock) => {
                     const hasForecast = stock.up_probability_5d != null && stock.down_probability_5d != null;
                     const estimate = hasForecast ? `5日涨 ${Number(stock.up_probability_5d).toFixed(1)}% / 跌 ${Number(stock.down_probability_5d).toFixed(1)}% / 平 ${Number(stock.flat_probability_5d || 0).toFixed(1)}% · 健康度参考 ${Number(stock.forecast_health || 0).toFixed(1)}%` : `历史样本不足（${Number(stock.forecast_sample_count || 0)}）`;
-                    return `<span class="pill ok">${escapeHtml(stock.name || '')} ${escapeHtml(stock.code)} · ${stock.decision_score == null ? '评分不足' : `${Number(stock.decision_score).toFixed(1)}分`} · ${estimate}</span>`;
+                    const stockName = stock.name && String(stock.name).trim() !== String(stock.code)
+                        ? String(stock.name).trim()
+                        : '名称待获取';
+                    return `<span class="pill ok">${escapeHtml(stockName)}（${escapeHtml(stock.code || '--')}） · ${stock.decision_score == null ? '评分不足' : `${Number(stock.decision_score).toFixed(1)}分`} · ${estimate}</span>`;
                 }).join(' ')}</div></section>`
-                  : '<section class="review-passed-summary is-empty"><h4>本次暂无已验证逻辑通过的正式推荐</h4><p>下表逐股列出当前门槛未通过原因。70/20/10 评分仍是研究假设，不能仅凭分数进入正式推荐；下方历史窗口即使显示涨幅达标，也只表示该历史预测窗口的事后结果。</p></section>';
+                  : `<section class="review-passed-summary is-empty"><h4>本次暂无已验证逻辑通过的正式推荐</h4><p>推荐门槛只决定能否进入正式推荐，不会隐藏输入股票。以下列出本轮全部输入股票；数据或评分未返回时明确标注状态，三日走势仍单独尝试读取。</p>${scoredStockSummary}</section>`;
             const sectorRows = Array.isArray(result.market_sector_triage) ? result.market_sector_triage : [];
             const sectorTriageSummary = sectorRows.length ? `<section class="review-passed-summary"><h4>板块温度初筛 · ${sectorRows.filter((item) => item.active).length}/${sectorRows.length} 个板块进入完整研判</h4><p>每个板块先看3–4只流动性/市值/资金活跃度代表股，并结合板块涨跌广度和资金快照。这里只决定是否继续花资源展开板块候选；板块通过不等于其中个股推荐通过。</p><div class="sector-triage-list">${sectorRows.map((item) => `<div class="sector-triage-item"><b>${escapeHtml(item.industry || '未分类')}</b><span class="pill ${item.active ? 'ok' : 'warn'}">${item.active ? '继续深研' : '暂跳过扩展'}</span><small>上涨家数 ${Number(item.positive_breadth_pct || 0).toFixed(1)}% · 平均涨跌 ${item.avg_change_pct == null ? '--' : `${Number(item.avg_change_pct).toFixed(2)}%`} · 代表股达标 ${Number(item.qualified_proxy_count || 0)}/${(item.representatives || []).length} · ${Number(item.candidate_count || 0)} 只候选</small><small>${(item.representatives || []).map((rep) => `${escapeHtml(rep.code)} ${rep.score == null ? '--' : `${Number(rep.score).toFixed(1)}分`}/技术${rep.technical_score == null ? '--' : Number(rep.technical_score).toFixed(1)}`).join(' · ') || '代表股数据不足'}</small></div>`).join('')}</div></section>` : '';
-              host.innerHTML = `<div class="quick-result-heading"><h3>任务已完成 · 已分析 ${Number(result.rows || 0)} 只 · 已验证逻辑正式推荐 ${passedStocks.length} 只</h3><span class="pill ok">完成</span></div><p class="quick-result-note">当前正式推荐资格要求评分逻辑先通过独立样本外收益验证，再检查原筛选、风险、覆盖率及可追溯依据。70/20/10 尚处研究阶段；因此高分候选只进入研究观察区，不会被当成已验证推荐。点击“研判链”可复核本次实际使用的数据、缺失项和门槛结果。</p>${sectorTriageSummary}${passedSummary}${table}<div style="margin-top:12px">${downloads}</div><p class="quick-result-note">5日涨/跌/平概率来自历史 return_5d 样本统计，不是未来保证；同评级样本不是该股专属。样本不足时不显示概率。70/20/10分数是未校准的规则排序假设，不代表收益预测；风险分是规则提示，不是亏损概率。</p>`;
+              host.innerHTML = `<div class="quick-result-heading"><h3>任务已完成 · 展示 ${Number(result.requested_count ?? result.rows ?? 0)} 只 · 原模型评分完成 ${legacyScoredCount} 只${legacyScoringErrorCount ? `（异常 ${legacyScoringErrorCount} 只）` : ''} · 70/20/10 完整研判分 ${Number(result.scored_count ?? 0)} 只 · 部分参考分 ${Number(result.partial_scored_count ?? 0)} 只 · 已验证逻辑正式推荐 ${passedStocks.length} 只</h3><span class="pill ok">完成</span></div><p class="quick-result-note">原模型评分与 70/20/10 研判分是两套口径。可用分项不足以合成完整分时，会显示按可用分组归一化的部分参考分及原权重覆盖；它不能与完整分直接比较，也不进入推荐。完全无可用分时显示原因，不用 0 分代替。当前正式推荐资格还要求评分逻辑先通过独立样本外收益验证，再检查原筛选、风险、覆盖率及可追溯依据。点击“研判链”可复核本次实际使用的数据、缺失项和门槛结果。</p>${collectionSummary}${sectorTriageSummary}${passedSummary}${table}<div style="margin-top:12px">${downloads}</div><p class="quick-result-note">5日涨/跌/平概率来自历史 return_5d 样本统计，不是未来保证；同评级样本不是该股专属。样本不足时不显示概率。70/20/10分数是未校准的规则排序假设，不代表收益预测；风险分是规则提示，不是亏损概率。</p>`;
+            host.querySelectorAll('.quick-result-table tbody tr').forEach((row) => {
+                if (row.classList.contains('research-chain-detail-row') || row.classList.contains('three-day-detail-row') || row.classList.contains('fundamentals-detail-row') || row.classList.contains('logic-support-detail-row') || row.classList.contains('platform-rating-detail-row')) return;
+                const cells = row.querySelectorAll('td');
+                if (cells.length < 7) return;
+                const rating = cells[6].querySelector('small');
+                if (rating && /^评级\s*\?$/.test(rating.textContent.trim())) rating.textContent = '评级 --';
+                const scoreNote = cells[2].querySelector('small');
+                if (scoreNote?.textContent.trim() === '评分异常或输入数据不足；请查看本轮处理原因') {
+                    scoreNote.textContent = '分数未生成；具体原因见本行筛选状态';
+                }
+            });
+            host.querySelectorAll('[data-feedback-label]').forEach((button) => button.addEventListener('click', async () => {
+                const group = button.closest('[data-stock-feedback]');
+                if (!group) return;
+                const code = group.dataset.stockFeedback;
+                const reviewId = group.dataset.reviewId;
+                const stock = stocks.find((item) => String(item.code) === String(code)) || {};
+                const buttons = [...group.querySelectorAll('[data-feedback-label]')];
+                const status = group.querySelector('[data-feedback-status]');
+                buttons.forEach((item) => { item.disabled = true; });
+                if (status) status.textContent = '正在保存…';
+                try {
+                    const response = await requestJson(`/api/prediction-history/${encodeURIComponent(reviewId)}/stock/${encodeURIComponent(code)}/feedback`, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            label: button.dataset.feedbackLabel,
+                            base_score: stock.base_decision_score ?? stock.decision_score,
+                        }),
+                    });
+                    const feedback = response.feedback || {};
+                    Object.assign(stock, feedback);
+                    buttons.forEach((item) => item.classList.toggle('active', item === button));
+                    const scoreCell = [...host.querySelectorAll('[data-decision-score-cell]')]
+                        .find((cell) => cell.dataset.decisionScoreCell === code);
+                    const score = Number(feedback.decision_score);
+                    if (scoreCell && Number.isFinite(score)) {
+                        const scoreNode = scoreCell.querySelector('b');
+                        if (scoreNode) scoreNode.textContent = score.toFixed(1);
+                    }
+                    if (status) status.textContent = `修正 ${Number(feedback.feedback_bias || 0) >= 0 ? '+' : ''}${Number(feedback.feedback_bias || 0).toFixed(1)} 分`;
+                } catch (error) {
+                    if (status) status.textContent = `保存失败：${error.message || '请重试'}`;
+                } finally {
+                    buttons.forEach((item) => { item.disabled = false; });
+                }
+            }));
             host.querySelectorAll('[data-research-chain]').forEach((button) => button.addEventListener('click', () => {
                 const code = button.dataset.researchChain;
                 const stock = stocks.find((item) => item.code === code) || {};
@@ -4771,7 +4944,7 @@
                         const savedRange = button.hasAttribute('data-history-start')
                             ? { start: button.dataset.historyStart, end: button.dataset.historyEnd, label: `${button.dataset.historyStart || ''} 至 ${button.dataset.historyEnd || button.dataset.historyStart || ''}` }
                             : null;
-                        await renderThreeDayScenario(kline.records, kline.source || '未知', panel, savedRange, scenarioStockContext);
+                        await renderThreeDayScenario(kline.records, kline.source || '未知', panel, savedRange, scenarioStockContext, kline);
                         panel.dataset.loaded = '1';
                     }
                 } catch (error) {
@@ -4780,6 +4953,24 @@
                     button.disabled = false;
                 }
             }));
+            if (result.auto_load_three_day === true) {
+                const forecastQueue = [...host.querySelectorAll('[data-three-day]')];
+                let forecastCursor = 0;
+                const loadForecastWorker = async () => {
+                    while (forecastCursor < forecastQueue.length) {
+                        const button = forecastQueue[forecastCursor++];
+                        if (!button || button.disabled) continue;
+                        button.click();
+                        const deadline = Date.now() + 60000;
+                        while (button.disabled && Date.now() < deadline) {
+                            await new Promise((resolve) => setTimeout(resolve, 50));
+                        }
+                    }
+                };
+                void Promise.all(
+                    Array.from({ length: Math.min(2, forecastQueue.length) }, () => loadForecastWorker())
+                );
+            }
             host.dataset.finishedJob = resultRevision;
         }
 
@@ -4869,7 +5060,7 @@
                     if (!target.hidden && target.dataset.rendered !== '1') {
                         const range = { start: record.start_date || '', end: record.end_date || '',
                             label: record.start_date ? `${record.start_date} 至 ${record.end_date || record.start_date}` : (record.end_date ? `截至 ${record.end_date} 的最近可用日线` : '最近可用历史日线') };
-                        const job = { id: record.id, status: 'finished', result: record.result || {} };
+                        const job = { id: record.id, status: 'finished', result: { ...(record.result || {}), history_id: record.id } };
                         renderQuickReviewJob([job], target, record.id, range);
                         target.dataset.rendered = '1';
                     }
@@ -5120,6 +5311,8 @@
                 ['资产负债率', h.debt_ratio_pct == null ? '--' : `${fmt(h.debt_ratio_pct)}%`],
             ];
             const notes = [];
+            if (Array.isArray(h.data_quality_warnings)) notes.push(...h.data_quality_warnings);
+            if (Array.isArray(h.liquidity_data_quality_warnings)) notes.push(...h.liquidity_data_quality_warnings);
             if (h.pe_basis === 'ttm' && (h.pe_label || '').startsWith('亏损')) notes.push('公司当前为亏损状态，PE(TTM)不适合按正市盈率做横向估值，需结合盈利趋势和现金流核查。');
             else if (h.pe_basis === 'ttm' && h.pe_label) notes.push('PE(TTM)需结合行业、盈利增速和ROE比较，单看绝对数不能判断高估或低估。');
             else if (h.pe_label) notes.push('当前 PE 口径未确认，暂不按 TTM 或预期 PE 解读。');

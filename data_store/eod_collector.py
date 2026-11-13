@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -43,9 +44,36 @@ def collect_eod_snapshot(
     request_finished_at: Any | None = None,
     fetch_status: str = "success",
     fetch_error: str = "",
+    persist_daily: Callable[[list[dict[str, Any]], dict[str, Any]], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """拉取一批合成/真实行，先写原始快照，再写不可变 manifest。"""
-    rows = _rows_to_json(fetch_daily(anchor_date))
+    """拉取一批合成/真实行，先写原始快照，再写不可变 manifest。
+
+    fetch_daily 也可返回带 rows/request_count/status/errors/params 的批次结果，
+    用于逐股票请求时保留请求分母和失败代码；普通 iterable 继续兼容。
+    """
+    fetched = fetch_daily(anchor_date)
+    actual_finished_at = datetime.now(timezone.utc)
+    fetch_meta: Mapping[str, Any] = fetched if isinstance(fetched, Mapping) and "rows" in fetched else {}
+    row_source = fetch_meta.get("rows", []) if fetch_meta else fetched
+    rows = _rows_to_json(row_source)
+    request_count = int(fetch_meta.get("request_count", 1))
+    if request_count < 0:
+        raise ValueError("request_count cannot be negative")
+    request_errors = [str(item) for item in fetch_meta.get("errors", []) if str(item)]
+    request_params = fetch_meta.get("params") or {"trade_date": anchor_date}
+    final_fetch_status = str(fetch_meta.get("status") or fetch_status)
+    effective_permission_status = str(fetch_meta.get("permission_status") or permission_status)
+    effective_required_fields_status = str(
+        fetch_meta.get("required_fields_status") or required_fields_status
+    )
+    field_coverage = fetch_meta.get("field_coverage") or {}
+    # When a permitted alternate source supplies the batch, record the actual
+    # selected source and per-row adjustment basis. Never inherit a configured
+    # primary-provider label for data returned by a different provider.
+    source_id = str(fetch_meta.get("source_id") or source_id)
+    source_contract_id = str(fetch_meta.get("source_contract_id") or source_contract_id)
+    adjustment_version = str(fetch_meta.get("adjustment_version") or adjustment_version)
+    final_error_code = ";".join([item for item in [fetch_error, *request_errors] if item])
     coverage = validate_expected_roster(
         expected_roster,
         rows,
@@ -56,12 +84,13 @@ def collect_eod_snapshot(
     request_record = build_request_record(
         source_id,
         "daily",
-        {"trade_date": coverage["anchor_date"]},
+        request_params,
         started_at=request_started_at or batch_cutoff_at,
-        finished_at=request_finished_at or batch_cutoff_at,
-        status=fetch_status,
+        finished_at=actual_finished_at,
+        status=final_fetch_status,
+        request_count=request_count,
         returned_rows=len(rows),
-        error_code=fetch_error,
+        error_code=final_error_code,
         response_sha256=response_sha256,
         raw_path="",
         source_contract_id=source_contract_id,
@@ -81,10 +110,11 @@ def collect_eod_snapshot(
         coverage=coverage,
         request_keys=[request_record["request_key"]],
         code_version=code_version,
-        permission_status=permission_status,
-        required_fields_status=required_fields_status,
+        permission_status=effective_permission_status,
+        required_fields_status=effective_required_fields_status,
+        field_coverage=field_coverage,
         raw_paths=[],
-        failures=[fetch_error] if fetch_error else [],
+        failures=[item for item in [fetch_error, *request_errors] if item],
     )
     raw_path = Path(output_root) / str(coverage["anchor_date"]) / str(manifest["snapshot_id"]) / "raw" / "daily.json"
     raw_path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,10 +124,18 @@ def collect_eod_snapshot(
     if not raw_path.exists():
         raw_path.write_text(raw_payload, encoding="utf-8", newline="\n")
     request_record["raw_path"] = str(raw_path)
+    manifest["raw_paths"] = [str(raw_path)]
+    persistence: dict[str, Any] = {"status": "not_requested", "written_rows": 0}
+    if persist_daily is not None:
+        try:
+            persistence = dict(persist_daily(rows, manifest) or {})
+        except Exception as exc:  # noqa: BLE001 — the immutable snapshot survives cache-write failures
+            persistence = {"status": "failed", "written_rows": 0, "error_type": type(exc).__name__}
+    manifest["persistence"] = persistence
+    manifest["formal_chain_touched"] = int(persistence.get("written_rows") or 0) > 0
     ledger_added = False
     if request_ledger_path:
         ledger_added = append_request_record(request_ledger_path, request_record)
-    manifest["raw_paths"] = [str(raw_path)]
     manifest_path = write_immutable_manifest(output_root, manifest)
     return {
         "status": manifest["status"],
@@ -106,5 +144,7 @@ def collect_eod_snapshot(
         "raw_path": str(raw_path),
         "request_record": request_record,
         "request_ledger_added": ledger_added,
+        "persistence": persistence,
+        "source_details": dict(fetch_meta.get("source_details") or {}),
     }
 

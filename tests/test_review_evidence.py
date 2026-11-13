@@ -74,6 +74,21 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(result['valid_count'], 1)
         self.assertEqual(result['items'][0]['date_kind'], 'report_period')
 
+    def test_unknown_source_uses_known_link_host_label_for_display(self):
+        record = {
+            'title': '600460 回购公司股份实施公告',
+            'source': 'unknown',
+            'url': 'https://data.eastmoney.com/notices/detail/600460/example.html',
+            'date': date.today().isoformat(),
+        }
+        result = build_review_evidence(
+            '600460', collected={'sentiment': {'announcements': [record]}}
+        )
+        self.assertEqual(result['items'][0]['source'], '东方财富')
+        # Host-derived attribution improves display only; the item still has
+        # to satisfy the usual evidence gates and is not silently upgraded.
+        self.assertEqual(result['items'][0]['verification_status'], '公告原文待核')
+
     def test_high_scores_and_technical_signals_are_not_external_evidence(self):
         scored = {'total_score': 98, 'details': {'technical': {'RSI': 50}, 'volume_health': {'signals': ['主力吸筹', '洗盘']}}}
         result = build_review_evidence('600460', scored)

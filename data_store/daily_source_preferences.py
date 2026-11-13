@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-DAILY_OHLCV_SOURCES = ("eastmoney", "sina", "baostock", "tushare")
+DAILY_OHLCV_SOURCES = ("eastmoney", "sina", "baostock", "tushare", "pingan_terminal")
 DEFAULT_DAILY_OHLCV_PRIORITY = ("eastmoney", "sina", "baostock", "tushare")
 
 

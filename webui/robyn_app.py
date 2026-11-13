@@ -31,6 +31,7 @@ from webui.parent_watchdog import start_parent_watchdog
 from webui.services.model_runtime import load_c6_pinned_model_payload, load_model_payload, loaded_model_info, run_prediction_payload
 from webui.services import futures_service, quant_radar_service, star_orbit_service
 from webui.services import license_service
+from webui.services import eod_collection_control
 from webui.services import stock_screener_service
 from webui.services import intraday_forecast_journal
 from webui.services.watchlist_service import WatchlistStorageError
@@ -957,6 +958,11 @@ def get_stock_kline(request: Request, stock_code=None) -> Response:
         _path_param(request, "stock_code", stock_code),
         period=_query_value(request, "period", "daily"),
         limit=_query_value(request, "limit", 120),
+        purpose=("display_history" if _query_value(request, "purpose", "") == "three_day_forecast" else None),
+        prefer_adjusted=(
+            _query_value(request, "purpose", "") == "three_day_forecast"
+            and _query_value(request, "prefer_adjusted", "") == "1"
+        ),
     )
     if error:
         return _json_response({"error": error}, status_code=400)
@@ -1654,7 +1660,11 @@ def get_quick_review_llm(request: Request, job_id=None) -> Response:
 
 @_native_get("/api/prediction-history")
 def get_prediction_history(request: Request) -> Response:
-    return _json_response({"items": webui_core.PREDICTION_HISTORY_SERVICE.list(100)})
+    items = webui_core.PREDICTION_HISTORY_SERVICE.list(100)
+    # Re-apply the current per-stock feedback correction when an older
+    # snapshot is reopened.  The saved base snapshot remains unchanged.
+    items = webui_core.STOCK_FEEDBACK_SERVICE.decorate_history(items)
+    return _json_response({"items": items})
 
 
 @_native_post("/api/prediction-history/:history_id/score")
@@ -1672,6 +1682,41 @@ def rate_prediction_history(request: Request, history_id=None) -> Response:
     if record is None:
         return _json_response({"success": False, "error": "预测历史记录不存在或已移除"}, status_code=404)
     return _json_response({"success": True, "item": record})
+
+
+@_native_post("/api/prediction-history/:history_id/stock/:stock_code/feedback")
+def rate_prediction_history_stock(request: Request, history_id=None, stock_code=None) -> Response:
+    """Record a per-stock 差/中/优秀 label after a completed review only."""
+    review_id = webui_core._path_param(request, "history_id", history_id)
+    raw_code = webui_core._path_param(request, "stock_code", stock_code)
+    normalized = webui_core.normalize_stock_codes([raw_code])
+    if not normalized:
+        return _json_response({"success": False, "error": "股票代码无效"}, status_code=400)
+    payload = _request_json(request) or {}
+    label = str(payload.get("label") or "").strip().lower()
+    if label not in {"poor", "fair", "excellent"}:
+        return _json_response({"success": False, "error": "反馈必须是差、中或优秀（poor/fair/excellent）"}, status_code=400)
+    note = str(payload.get("note") or "").strip()
+    if len(note) > 500:
+        return _json_response({"success": False, "error": "反馈说明最多 500 个字符"}, status_code=400)
+    base_score = payload.get("base_score")
+    try:
+        base_score = float(base_score) if base_score is not None else None
+    except (TypeError, ValueError):
+        base_score = None
+    history = webui_core.PREDICTION_HISTORY_SERVICE.get(review_id)
+    try:
+        feedback = webui_core.STOCK_FEEDBACK_SERVICE.record(
+            review_id=review_id,
+            stock_code=normalized[0],
+            label=label,
+            history_record=history,
+            base_score=base_score,
+            note=note,
+        )
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=409)
+    return _json_response({"success": True, "feedback": feedback})
 
 
 @_native_post("/api/prediction-history/:history_id/remove")
@@ -3494,6 +3539,35 @@ def stock_financial_statements(request: Request) -> Response:
     force = str(_query_value(request, "force", "") or "").lower() in {"1", "true", "yes"}
     return _json_response(webui_core.stock_financial_statements(code, force_refresh=force))
 
+
+
+@_native_get("/api/settings/eod-collector")
+def get_eod_collector_settings(request: Request) -> Response:
+    return _json_response(eod_collection_control.get_settings())
+
+
+@_native_post("/api/settings/eod-collector")
+def save_eod_collector_settings(request: Request) -> Response:
+    enabled = _request_json(request).get("enabled")
+    if not isinstance(enabled, bool):
+        return _json_response({"success": False, "error": "enabled 必须是布尔值"}, status_code=400)
+    try:
+        return _json_response({"success": True, **eod_collection_control.set_enabled(enabled)})
+    except eod_collection_control.EODCollectorNotReady as exc:
+        return _json_response({"success": False, "error": "collector_not_ready", "blockers": exc.reasons}, status_code=409)
+    except (OSError, ValueError) as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=503)
+
+
+@_native_post("/api/settings/eod-collector/roster")
+def save_eod_collector_roster(request: Request) -> Response:
+    stock_codes = _request_json(request).get("stock_codes")
+    try:
+        return _json_response({"success": True, **eod_collection_control.save_stock_codes(stock_codes)})
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except OSError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=503)
 
 
 @_native_get("/api/settings/stock-push")

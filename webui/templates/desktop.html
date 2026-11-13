@@ -1314,19 +1314,22 @@
                 <span id="dataSourcePriorityMeta" class="panel-meta">按顺序尝试</span>
               </div>
               <form id="dataSourcePriorityForm" class="panel-body">
-                <p class="item-meta">设置个人首选顺序。系统只在来源准入通过后尝试；权限未通过的来源会被跳过。东方财富与 efinance 归为同一来源。</p>
+                <p class="item-meta">设置个人首选顺序。系统只在来源准入通过后尝试；权限未通过的来源会被跳过。东方财富与 efinance 归为同一来源。平安终端需先导出本地批次，建议设为最后兜底。</p>
                 <div class="form-grid">
                   <label>东方财富等级
-                    <select name="eastmoney_rank" data-source-rank="eastmoney"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                    <select name="eastmoney_rank" data-source-rank="eastmoney"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5（最后）</option></select>
                   </label>
                   <label>新浪财经等级
-                    <select name="sina_rank" data-source-rank="sina"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                    <select name="sina_rank" data-source-rank="sina"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5（最后）</option></select>
                   </label>
                   <label>BaoStock 等级
-                    <select name="baostock_rank" data-source-rank="baostock"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                    <select name="baostock_rank" data-source-rank="baostock"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5（最后）</option></select>
                   </label>
                   <label>TuShare Pro 等级
-                    <select name="tushare_rank" data-source-rank="tushare"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4（最后）</option></select>
+                    <select name="tushare_rank" data-source-rank="tushare"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5（最后）</option></select>
+                  </label>
+                  <label>平安证券终端等级
+                    <select name="pingan_terminal_rank" data-source-rank="pingan_terminal"><option value="1">1（优先）</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5（最后）</option></select>
                   </label>
                 </div>
                 <div class="actions"><button class="button" type="submit">保存数据源顺序</button></div>

@@ -103,6 +103,14 @@ def extract_health_metrics(collected: dict | None, *, as_of: dt.date | None = No
 
     total_cap = _first_number(indicators.get("total_market_cap"))
     float_cap = _first_number(indicators.get("circulation_market_cap"))
+    quality_warnings = []
+    # With one price/as-of snapshot, circulating market value cannot exceed
+    # total market value. Keep the raw provider value out of the UI until the
+    # conflicting field or its time/unit contract is corrected upstream.
+    if (total_cap is not None and float_cap is not None and total_cap > 0
+            and float_cap > total_cap * 1.01):
+        quality_warnings.append("流通市值高于总市值；该字段已隐藏，需核对上游单位、字段映射或时点")
+        float_cap = None
     total_shares = _first_number(indicators.get("total_shares"))
     circulating_shares = _first_number(indicators.get("circulating_shares"))
     free_float_shares = _first_number(indicators.get("free_float_shares"))
@@ -178,6 +186,7 @@ def extract_health_metrics(collected: dict | None, *, as_of: dt.date | None = No
             "report": reports.get("report_date"),
             "update": source.get("update_time"),
         },
+        "data_quality_warnings": quality_warnings,
     }
     keys = (
         "pe_value", "pb", "ps_ttm", "turnover_rate", "total_market_cap_yi",

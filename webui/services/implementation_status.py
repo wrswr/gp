@@ -7,24 +7,47 @@ an availability or model-quality claim.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import os
 
 
 CONTRACT_VERSION = "lumo-w0-w7-implementation-contract-v1"
+
+
+def _runtime_mode() -> str:
+    """Return the explicit runtime mode without weakening release gates.
+
+    ``online_advisory`` is the default: the knowledge-graph route may consume
+    the current runtime data while every unverifiable factor remains marked
+    unknown/not-confirmed and cannot silently alter the formal scorer.
+    """
+    value = str(os.environ.get("LUMO_RESEARCH_RUNTIME_MODE", "online_advisory")).strip().lower()
+    return value if value in {"online_advisory", "research_legacy"} else "online_advisory"
 
 
 def implementation_status() -> dict:
     from data_store.source_access_settings import load_access_settings
     access = load_access_settings()
     owner_confirmed = access.get("mode") == "owner_confirmed"
+    runtime_mode = _runtime_mode()
     return {
         "contract_version": CONTRACT_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "scope": "engineering_capability_only",
+        "runtime_mode": runtime_mode,
+        "runtime_mode_semantics": "main_route_uses_runtime_data_unknown_safe" if runtime_mode == "online_advisory" else "legacy_research_boundary",
         "release_ready": False,
+        "release_ready_scope": "production_deployment_only",
         "verification": "main_directory_targeted_and_offline_browser_regression_passed_external_gates_pending",
+        "development_data_policy": {
+            "status": "usable_when_present",
+            "basis": "project_owner_development_policy",
+            "meaning": "本地取得的真实数据可用于开发环境研判与研究；开发阶段不以购买证券接口作为前提。",
+            "pit_is_authorization": False,
+            "historical_replay": "PIT 描述历史锚点当时能否取得数据；未核验只限制历史回放结论，不阻断当前开发使用。",
+        },
         "dev_feature_iteration": {
             "branch": "dev",
-            "state": "main_directory_integrated_research_only",
+            "state": "main_directory_online_advisory",
             "verification": "main_directory_knowledge_graph_and_review_regression_passed_external_gates_pending",
             "verification_evidence": {
                 "knowledge_graph_regression": {
@@ -68,18 +91,19 @@ def implementation_status() -> dict:
             "not_claimed": [
                 "production_environment_http_browser_regression",
                 "multi_process_crash_recovery",
-                "provider_rights_and_live_data",
+                "commercial_provider_contract_or_production_data_rights",
+                "historical_point_in_time_lineage_completeness",
                 "mature_direction_labels_or_accuracy_gain",
                 "h05_confirmatory_effect_or_formal_score_integration",
                 "knowledge_graph_runtime_data_migration_of_legacy_records",
             ],
-            "reason": "本轮代码已进入 dev 主目录；真实供应商、成熟标签和统一回测仍按门槛保持 pending/unknown。",
+            "reason": "本地已有的真实数据可按项目约定用于 dev 研判；PIT 仅表示历史时点可回放性，不是授权状态。历史发布时间/首次获取时间、成熟标签和统一效果回测未核验时，只限制相应历史结论，不把数据标成不可用于开发。",
         },
         "work_packages": [
             {"id": "W0", "engineering": "implemented", "operational": "configured_provider_unverified" if owner_confirmed else "blocked_or_documented",
              "state": "owner_confirmed_read_access" if owner_confirmed else "documented_registry_required",
              "confirmed_sources": access.get("confirmed_sources", []),
-             "reason": ("所选来源及用途按项目负责人确认开放：" + "、".join(access.get("purposes", [])) + "。这不代表供应商合同、账号或连接已核验；模型训练、原始数据转发、对外分享及前向验证仍按书面登记校验；来源合同与数据时间血缘独立检查。") if owner_confirmed else "数据源访问配置使用书面登记模式或尚未配置；准确阻断原因由每次来源准入检查返回。导入 sidecar 只提供血缘，不授予权利。"},
+             "reason": ("所选来源和用途按项目负责人确认用于本地开发：" + "、".join(access.get("purposes", [])) + "。开发研判可使用已取得的数据；历史 PIT 是否完整另行记录，不代表授权问题。模型训练、原始数据转发、对外分享及商业生产用途仍按各自范围处理。") if owner_confirmed else "当前数据可用于本地开发研判；来源配置仅影响自动采集入口，不把已经取得的数据标成未验收。历史 PIT 与发布时间/采集时间单独记录。"},
             {"id": "W1", "engineering": "partial", "operational": "blocked",
              "state": "minute_timeline_and_composite_provenance_unknown", "reason": "日线补齐、观察水位持久化和本地有授权导入路径已接入；分钟线缺股票级可信水位/授权区间 API。OHLCV 日线及 efinance 行情/资金流过程缓存与传输边界按调用用途重新检查 W0，未准入时不读缓存或发请求。旧资金流表和旧复合情绪/资讯数据缺少逐行来源、合同版本、发布时间、接收时间及内容哈希，均不能用于当前研判并保持 unknown；包括异步新闻、独立行业接口、热点资讯、量化雷达、星轨、股指期货、多平台新闻、论坛挖掘、通用热榜、专业个股分析、机会发现和事件名称查询入口在内，HTTP/curl/浏览器/缓存边界均加入 W0 fail-closed 门。"},
             {"id": "W2", "engineering": "implemented_with_prior_offline_evidence", "operational": "unverified",

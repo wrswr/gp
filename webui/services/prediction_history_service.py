@@ -27,6 +27,12 @@ class PredictionHistoryService:
         with self._lock:
             return self._read()[:max(1, min(int(limit), self.limit))]
 
+    def get(self, record_id: str) -> dict | None:
+        """Read one saved completed review without creating or changing it."""
+        with self._lock:
+            return next((item for item in self._read()
+                         if str(item.get("id")) == str(record_id)), None)
+
     def _write(self, rows: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = self.path.with_suffix(self.path.suffix + ".tmp")

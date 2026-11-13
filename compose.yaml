@@ -11,15 +11,30 @@ services:
     environment:
       LUMO_RESEARCH_TOKEN: ${LUMO_RESEARCH_TOKEN:?Set LUMO_RESEARCH_TOKEN in .env}
       LUMO_RESEARCH_ASSET_ROOT: /data/user
+      # 在线运行知识网；缺失/未验证证据仍由代码标记 unknown，不改变正式评分。
+      LUMO_RESEARCH_RUNTIME_MODE: ${LUMO_RESEARCH_RUNTIME_MODE:-online_advisory}
       LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX: ${LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX:-0}
-      # 页面研判默认只读本地 EOD 快照；补数由可选 eod-collector profile 执行。
+      # 后台 worker 与页面共用持久开关；页面关闭不影响 worker。
       LUMO_PAGE_AUTO_FETCH: ${LUMO_PAGE_AUTO_FETCH:-0}
+      EOD_CONTROL_STATE_PATH: /data/user/config/eod_collector_control.json
+      EOD_WORKER_STATUS_PATH: /data/user/config/eod_collector_status.json
+      EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
+      EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
+      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,pingan_terminal}
+      EOD_RUN_AT: ${EOD_RUN_AT:-16:30}
+      EOD_TIMEZONE: ${EOD_TIMEZONE:-Asia/Shanghai}
+      EOD_CANDIDATE_LIMIT: ${EOD_CANDIDATE_LIMIT:-10}
+      TUSHARE_TOKEN: ${TUSHARE_TOKEN:-}
       KRONOS_HOST: 0.0.0.0
       KRONOS_PORT: 7070
       KRONOS_DISABLE_TORCH: "1"
       # Keep the Tushare integration and saved token, but don't call its data
       # APIs until the account has the required permissions.
       TUSHARE_ENABLED: "0"
+      # Docker Desktop's Windows bind mount cannot reliably provide SQLite
+      # WAL sidecars to both the app and EOD worker. Use the compatible rollback
+      # journal in containers; native desktop runs keep the default WAL mode.
+      KRONOS_SQLITE_JOURNAL_MODE: DELETE
       KRONOS_SQLITE_PATH: /data/user/data/lumo_data.sqlite
       KRONOS_USER_DIR: /data/user
       KRONOS_RESULTS_DIR: /data/user/results
@@ -91,30 +106,38 @@ services:
         max-size: 5m
         max-file: "3"
 
-  # 收盘后批次采集是独立后台任务，不从页面请求线程补数。默认不启动，
-  # 需要明确准备 EOD_ROSTER_PATH、Tushare 权限和来源契约后再启用 profile。
+  # 独立后台 worker 默认待命；页面持久开关开启且前置条件齐备后才采集。
   eod-collector:
     image: lumo-trade:local
     container_name: lumo-trade-eod-collector
-    profiles: ["eod-collector"]
     restart: unless-stopped
     environment:
-      EOD_COLLECTOR_ENABLED: ${EOD_COLLECTOR_ENABLED:-0}
+      EOD_CONTROL_STATE_PATH: /data/user/config/eod_collector_control.json
+      EOD_WORKER_STATUS_PATH: /data/user/config/eod_collector_status.json
       EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
       EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
       EOD_REQUEST_LEDGER_PATH: ${EOD_REQUEST_LEDGER_PATH:-/data/user/research/eod_request_log.jsonl}
+      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,pingan_terminal}
       EOD_RUN_AT: ${EOD_RUN_AT:-16:30}
       EOD_TIMEZONE: ${EOD_TIMEZONE:-Asia/Shanghai}
-      EOD_PERMISSION_STATUS: ${EOD_PERMISSION_STATUS:-unknown}
-      EOD_SOURCE_ID: ${EOD_SOURCE_ID:-tushare}
-      EOD_SOURCE_CONTRACT_ID: ${EOD_SOURCE_CONTRACT_ID:-tushare-daily-v1}
+      EOD_CANDIDATE_LIMIT: ${EOD_CANDIDATE_LIMIT:-10}
+      EOD_MAX_ATTEMPTS_PER_DAY: ${EOD_MAX_ATTEMPTS_PER_DAY:-2}
+      EOD_RETRY_DELAY_SECONDS: ${EOD_RETRY_DELAY_SECONDS:-900}
+      EOD_RETRY_POLL_SECONDS: ${EOD_RETRY_POLL_SECONDS:-30}
+      PINGAN_TERMINAL_BATCH_ROOT: /data/user/research/pingan_terminal_batches/eod
+      PINGAN_TERMINAL_INBOX_ROOT: ${PINGAN_TERMINAL_INBOX_ROOT:-/data/user/research/pingan_terminal_inbox}
+      EOD_PINGAN_TERMINAL_ENABLED: ${EOD_PINGAN_TERMINAL_ENABLED:-1}
+      KRONOS_USER_DIR: /data/user
+      KRONOS_CONFIG_DIR: /data/user/config
+      EOD_SOURCE_ID: ${EOD_SOURCE_ID:-multi_source}
+      EOD_SOURCE_CONTRACT_ID: ${EOD_SOURCE_CONTRACT_ID:-free-eod-multisource-v1}
       EOD_SOURCE_REVISION: ${EOD_SOURCE_REVISION:-unrecorded}
       EOD_ADJUSTMENT_VERSION: ${EOD_ADJUSTMENT_VERSION:-none}
       EOD_CODE_VERSION: ${EOD_CODE_VERSION:-dev}
-      EOD_REQUIRED_FIELDS_STATUS: ${EOD_REQUIRED_FIELDS_STATUS:-unknown}
-      EOD_PERSIST_NORMALIZED: ${EOD_PERSIST_NORMALIZED:-0}
-      TUSHARE_ENABLED: ${EOD_TUSHARE_ENABLED:-0}
+      EOD_PERSIST_NORMALIZED: ${EOD_PERSIST_NORMALIZED:-1}
+      TUSHARE_ENABLED: "0"
       TUSHARE_TOKEN: ${TUSHARE_TOKEN:-}
+      KRONOS_SQLITE_JOURNAL_MODE: DELETE
       KRONOS_SQLITE_PATH: /data/user/data/lumo_data.sqlite
       TZ: Asia/Shanghai
     volumes:

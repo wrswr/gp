@@ -12,9 +12,10 @@
 
 默认使用仓库的 lite 依赖集：行情、选股、资讯、分析和 Web 界面可用；容器内 Kronos/PyTorch 预测模型推理被关闭，避免安装庞大的 CUDA 运行库。模型依赖可在需要时另行扩展。
 
-主目录研究能力也随同 Robyn 服务部署：`/api/research/knowledge` 由主站进程挂载，源码来自
-`research/knowledge_graph/`，研究 SQLite/索引/快照只写 `runtime\research\knowledge_graph`，不写源码目录，
-也不替换正式评分、推荐、三日预测或量化交易链路。研究 API 必须配置至少 32 字符的
+主目录知识网能力也随同 Robyn 服务在线部署：`/api/research/knowledge` 由主站进程挂载，源码来自
+`research/knowledge_graph/`，运行时 SQLite/索引/快照写入 `runtime\research\knowledge_graph`，不写源码目录。
+默认 `LUMO_RESEARCH_RUNTIME_MODE=online_advisory`，页面可以在使用中读取当前运行时数据；缺失、来源未核实或标签未成熟的结果继续标记
+`unknown/not_confirmed`，不会被静默当成校准概率或正式评分依据。知识网 API 必须配置至少 32 字符的
 `LUMO_RESEARCH_TOKEN`；Compose 会在缺失时拒绝启动。`LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX=0`
 时仍可使用结构化研究能力，只有明确设置为 `1` 才启用已经安装的本地语义索引，不会联网下载模型。
 

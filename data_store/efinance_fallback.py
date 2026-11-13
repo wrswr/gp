@@ -20,12 +20,14 @@ REQUEST_WAIT_SECONDS = 7.0
 CACHE_TTL_SECONDS = 180.0
 FAILURE_TTL_SECONDS = 30.0
 
-_cache: dict[tuple[str, str, str, int], tuple[float, pd.DataFrame]] = {}
-_failures: dict[tuple[str, str, str, int], float] = {}
+_cache: dict[tuple[str, str, str, int, str], tuple[float, pd.DataFrame]] = {}
+_failures: dict[tuple[str, str, str, int, str], float] = {}
 _cache_lock = threading.Lock()
 _request_lock = threading.Lock()
 _session_lock = threading.Lock()
 _session_is_bounded = False
+_bounded_session: Any | None = None
+_request_context = threading.local()
 _flow_cache: dict[str, tuple[float, pd.DataFrame]] = {}
 _flow_failures: dict[str, float] = {}
 
@@ -47,24 +49,46 @@ def _bound_efinance_http() -> None:
     efinance keeps its own requests.Session. We only bound that session; the
     rest of the application's HTTP clients are untouched.
     """
-    global _session_is_bounded
-    if _session_is_bounded:
+    global _session_is_bounded, _bounded_session
+    from efinance.shared import session as ef_session
+
+    if _session_is_bounded and _bounded_session is ef_session:
         return
     with _session_lock:
-        if _session_is_bounded:
+        from efinance.shared import session as ef_session
+        if _session_is_bounded and _bounded_session is ef_session:
             return
         from requests.adapters import HTTPAdapter
-        from efinance.shared import session as ef_session
 
         original_request = ef_session.request
 
         def request_with_timeout(method, url, *args, **kwargs):
-            kwargs.setdefault("timeout", (3.0, 5.0))
+            # efinance exposes its own Session; keep TLS verification enabled
+            # even if a caller tries to opt out.
+            kwargs["verify"] = True
+            # Do not follow provider-controlled redirects, and never inherit
+            # efinance's very long (180s) per-request default timeout.
+            kwargs["allow_redirects"] = False
+            deadline_at = getattr(_request_context, "deadline_at", None)
+            if deadline_at is None:
+                budget = (3.0, 5.0)
+            else:
+                remaining = float(deadline_at) - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("deadline expired before efinance HTTP call")
+                budget = (min(3.0, remaining), min(5.0, remaining))
+            requested = kwargs.get("timeout")
+            if isinstance(requested, tuple):
+                budget = tuple(min(float(value), budget[index]) for index, value in enumerate(requested[:2]))
+            elif requested is not None:
+                budget = (min(float(requested), budget[0]), min(float(requested), budget[1]))
+            kwargs["timeout"] = budget
             return original_request(method, url, *args, **kwargs)
 
         ef_session.request = request_with_timeout
         ef_session.mount("http://", HTTPAdapter(max_retries=0))
         ef_session.mount("https://", HTTPAdapter(max_retries=0))
+        _bounded_session = ef_session
         _session_is_bounded = True
 
 
@@ -138,6 +162,9 @@ def fetch_efinance_ohlcv(
     start: str,
     end: str,
     klt: int = 101,
+    *,
+    purpose: str = "display_history",
+    deadline_at: float | None = None,
 ) -> pd.DataFrame:
     """Fetch 前复权 bars with a bounded wait; return empty when unavailable.
 
@@ -149,7 +176,14 @@ def fetch_efinance_ohlcv(
     start_bound = _date_bound(start, "19000101")
     end_bound = _date_bound(end, "20500101")
     interval = int(klt)
-    key = (normalized_code, start_bound, end_bound, interval)
+    purpose = str(purpose or "display_history").strip().lower()
+    frequency = "1d" if interval == 101 else f"{interval}m"
+    from data_store.source_rights_gate import require_source_rights
+    require_source_rights("eastmoney", "ohlcv", purpose, frequency=frequency)
+    if deadline_at is not None and time.monotonic() >= float(deadline_at):
+        return _empty_frame()
+
+    key = (normalized_code, start_bound, end_bound, interval, purpose)
     now = time.monotonic()
     with _cache_lock:
         cached = _cache.get(key)
@@ -161,31 +195,51 @@ def fetch_efinance_ohlcv(
 
     if not _request_lock.acquire(blocking=False):
         return _empty_frame()
+    if deadline_at is not None:
+        remaining = float(deadline_at) - time.monotonic()
+        if remaining <= 0:
+            _request_lock.release()
+            return _empty_frame()
+        wait_seconds = min(REQUEST_WAIT_SECONDS, remaining)
+    else:
+        wait_seconds = REQUEST_WAIT_SECONDS
 
     result: dict[str, Any] = {}
 
     def worker() -> None:
+        old_deadline = getattr(_request_context, "deadline_at", None)
+        if deadline_at is not None:
+            _request_context.deadline_at = float(deadline_at)
         try:
             data = _fetch_sync(normalized_code, start_bound, end_bound, interval)
-            result["data"] = data
+            late = deadline_at is not None and time.monotonic() >= float(deadline_at)
+            result["data"] = _empty_frame() if late else data
             with _cache_lock:
-                if not data.empty:
+                if not late and not data.empty:
                     _cache[key] = (time.monotonic(), data.copy())
                     _failures.pop(key, None)
-                else:
+                elif not late:
                     _failures[key] = time.monotonic() + FAILURE_TTL_SECONDS
         except Exception as exc:  # noqa: BLE001 — a fallback must not break callers
             logger.info("efinance fallback unavailable for %s: %s", normalized_code, exc)
+            result["data"] = _empty_frame()
             with _cache_lock:
                 _failures[key] = time.monotonic() + FAILURE_TTL_SECONDS
         finally:
+            if old_deadline is None:
+                try:
+                    del _request_context.deadline_at
+                except AttributeError:
+                    pass
+            else:
+                _request_context.deadline_at = old_deadline
             _request_lock.release()
 
     thread = threading.Thread(target=worker, name="efinance-fallback", daemon=True)
     thread.start()
-    thread.join(REQUEST_WAIT_SECONDS)
+    thread.join(wait_seconds)
     if thread.is_alive():
-        logger.info("efinance fallback exceeded %.1fs for %s", REQUEST_WAIT_SECONDS, normalized_code)
+        logger.info("efinance fallback exceeded %.1fs for %s", wait_seconds, normalized_code)
         return _empty_frame()
     data = result.get("data")
     return data.copy() if isinstance(data, pd.DataFrame) else _empty_frame()
@@ -202,6 +256,11 @@ def fetch_efinance_moneyflow_history(code: str, limit: int = 20) -> pd.DataFrame
     normalized_code = str(code or "").strip().split(".")[0].zfill(6)
     if not normalized_code.isdigit() or len(normalized_code) != 6:
         return pd.DataFrame()
+
+    # Money-flow observations feed the sentiment/fund-flow analysis path.
+    # Check rights before even consulting process-local cached rows.
+    from data_store.source_rights_gate import require_source_rights
+    require_source_rights("eastmoney", "sentiment", "current_review")
 
     now = time.monotonic()
     with _cache_lock:

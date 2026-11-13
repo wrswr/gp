@@ -59,6 +59,19 @@ def test_pragmas_are_set(tmp_db):
     assert c.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
 
+def test_configured_delete_journal_supports_readonly_connections(tmp_db, monkeypatch):
+    monkeypatch.setenv("KRONOS_SQLITE_JOURNAL_MODE", "DELETE")
+    c = conn_mod.get_conn()
+    assert c.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    c.execute("CREATE TABLE IF NOT EXISTS journal_probe (value TEXT NOT NULL)")
+    c.execute("INSERT INTO journal_probe(value) VALUES ('ok')")
+    conn_mod.close_conn()
+
+    with conn_mod.readonly_conn() as read_conn:
+        assert read_conn is not None
+        assert read_conn.execute("SELECT value FROM journal_probe").fetchone()[0] == "ok"
+
+
 def test_db_path_respects_env(tmp_path, monkeypatch):
     target = tmp_path / "alt.sqlite"
     monkeypatch.setenv("KRONOS_SQLITE_PATH", str(target))

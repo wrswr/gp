@@ -32,6 +32,7 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from data_store.efinance_fallback import fetch_efinance_ohlcv
+from data_store.pingan_terminal_source import fetch_daily_pingan_terminal
 from data_store import calendar_repo, ohlcv_repo
 from data_store.kline_range_contract import source_is_allowed, validate_purpose
 from data_store.ohlcv_range_contract import RangeRequest, assess_range
@@ -182,6 +183,10 @@ class FetchDeadlineExceeded(TimeoutError):
     """The cooperative OHLCV request budget expired; no later source is started."""
 
 
+class ProviderTransportError(RuntimeError):
+    """A provider failed to respond; distinguish this from a valid empty series."""
+
+
 def _remaining_seconds(deadline_at: float | None) -> float | None:
     if deadline_at is None:
         return None
@@ -250,6 +255,8 @@ def _http_get_sina_json(
         raw = opener.open(req, timeout=_bounded_timeout(deadline_at, 12.0)).read().decode("utf-8", errors="ignore")
     except Exception as exc:  # noqa: BLE001
         logger.debug("sina kline fetch failed: %s", exc)
+        if purpose == 'current_review':
+            raise ProviderTransportError(f'sina:{type(exc).__name__}') from exc
         return None
     if not raw:
         return None
@@ -294,6 +301,11 @@ def fetch_daily_sina(
     rows_raw = _http_get_sina_json(params, purpose=purpose, deadline_at=deadline_at)
     if not rows_raw:
         return pd.DataFrame(columns=_CANON)
+    observed_dates = sorted(str(item.get('day') or item.get('date') or '').replace('/', '-')
+                            for item in rows_raw if isinstance(item, dict) and (item.get('day') or item.get('date')))
+    observation = {'provider_rows': len(rows_raw),
+                   'observed_start': observed_dates[0] if observed_dates else None,
+                   'observed_end': observed_dates[-1] if observed_dates else None}
     # start/end 可能是 YYYYMMDD 或 YYYY-MM-DD；统一转 ISO 再与新浪的 day 比较
     start_iso = _to_iso_date(start)
     end_iso = _to_iso_date(end)
@@ -338,7 +350,9 @@ def fetch_daily_sina(
             "amount": optional_number(item, "amount"),
         })
     if not rows:
-        return pd.DataFrame(columns=_CANON)
+        empty = pd.DataFrame(columns=_CANON)
+        empty.attrs['provider_observation'] = observation
+        return empty
     df = pd.DataFrame(rows, columns=_CANON)
     df["timestamps"] = pd.to_datetime(df["timestamps"], errors="coerce")
     df = df.dropna(subset=["timestamps"]).sort_values("timestamps").reset_index(drop=True)
@@ -390,6 +404,8 @@ def _http_get_json(
         return json.loads(raw)
     except Exception as exc:  # noqa: BLE001
         logger.debug("eastmoney urllib failed: %s", exc)
+        if purpose == 'current_review':
+            raise ProviderTransportError(f'eastmoney:{type(exc).__name__}') from exc
         return None
 
 
@@ -607,6 +623,10 @@ def _fetch_daily_with_provenance(
     a verifiable reference. A local receipt timestamp is never used as an
     adjustment anchor.
     """
+    from data_store.reserve_daily_sources import fetch_reserve_daily
+    def reserve_frame(source, c, a, b, **kwargs):
+        frame, _meta=fetch_reserve_daily(source,c,a,b,purpose=purpose)
+        return frame
     providers = (
         (
             "eastmoney",
@@ -619,21 +639,21 @@ def _fetch_daily_with_provenance(
         ),
         (
             "tushare",
-            fetch_daily_tushare,
-            "qfq",
-            {"freq": "D", "adj": "qfq"},
-            "unknown",
-            None,
-            "tushare_pro_bar",
+            (lambda c,a,b,**kw: reserve_frame("tushare",c,a,b,**kw)) if purpose=="current_review" else fetch_daily_tushare,
+            "raw" if purpose=="current_review" else "qfq",
+            {'api':'daily','adjustment':'raw'} if purpose=="current_review" else {"freq": "D", "adj": "qfq"},
+            "known" if purpose=="current_review" else "unknown",
+            "unadjusted" if purpose=="current_review" else None,
+            "tushare_daily_raw" if purpose=="current_review" else "tushare_pro_bar",
         ),
         (
             "baostock",
-            fetch_daily_baostock,
-            "qfq",
-            {"frequency": "d", "adjustflag": "2"},
-            "unknown",
-            None,
-            "baostock_query_history_k_data_plus",
+            (lambda c,a,b,**kw: reserve_frame("baostock",c,a,b,**kw)) if purpose=="current_review" else fetch_daily_baostock,
+            "raw" if purpose=="current_review" else "qfq",
+            {'frequency':'d','adjustflag':'3'} if purpose=="current_review" else {"frequency": "d", "adjustflag": "2"},
+            "known" if purpose=="current_review" else "unknown",
+            "unadjusted" if purpose=="current_review" else None,
+            "baostock_daily_raw" if purpose=="current_review" else "baostock_query_history_k_data_plus",
         ),
         (
             "sina",
@@ -643,6 +663,19 @@ def _fetch_daily_with_provenance(
             "known",
             "unadjusted",
             "sina_daily_kline",
+        ),
+        (
+            "pingan_terminal",
+            fetch_daily_pingan_terminal,
+            "raw",
+            {"input": "local_terminal_export", "adjustment": "unadjusted"},
+            "known",
+            "unadjusted",
+            "pingan_terminal_desktop_export",
+        ),
+        (
+            "jvquant", lambda c,a,b,**kw: reserve_frame('jvquant',c,a,b,**kw),
+            'raw', {'fq':'不复权'}, 'known', 'unadjusted', 'jvquant_daily_raw',
         ),
         (
             "efinance",
@@ -664,19 +697,24 @@ def _fetch_daily_with_provenance(
     # efinance is an alternate Eastmoney transport, not an independent market
     # source; keep it immediately after direct Eastmoney within that rank.
     providers = tuple(sorted(
-        providers,
+        (
+            item for item in providers
+            if item[0] in source_rank or (item[0] == "efinance" and "eastmoney" in source_rank)
+        ),
         key=lambda item: (source_rank.get("eastmoney" if item[0] == "efinance" else item[0], len(source_rank)),
                           item[0] == "efinance"),
     ))
     empty = pd.DataFrame(columns=_CANON)
     attempted_sources: list[str] = []
     skipped_sources: list[str] = []
+    source_attempts: list[dict[str, str | int]] = []
     for source, fetcher, mode, params, reference_status, reference, provider in providers:
         _check_deadline(deadline_at)
         if require_policy and not source_is_allowed(
             source_policy, source=source, use="fetch_and_cache", purpose=purpose, dataset="ohlcv:1d"
         ):
             skipped_sources.append(source)
+            source_attempts.append({"source": source, "status": "blocked_by_policy", "row_count": 0})
             continue
         attempted_sources.append(source)
         try:
@@ -698,20 +736,33 @@ def _fetch_daily_with_provenance(
         except Exception as exc:  # noqa: BLE001 — continue the existing source fallback chain
             logger.debug("%s daily fetch failed for %s: %s", source, code, exc)
             df = None
+            source_attempts.append({
+                "source": source, "status": "request_error", "error_type": type(exc).__name__, "row_count": 0,
+            })
         _check_deadline(deadline_at)
         if df is None:
             continue
+        observation = dict(getattr(df, 'attrs', {}).get('provider_observation') or {})
         try:
             df = _canonicalize_daily_frame(df, source=source)
         except Exception as exc:  # noqa: BLE001 — malformed provider schema falls through
             logger.warning("%s daily payload normalization failed for %s: %s", source, code, exc)
+            source_attempts.append({
+                "source": source, "status": "normalization_error", "error_type": type(exc).__name__, "row_count": 0,
+            })
             continue
         if df.empty:
+            source_attempts.append({"source": source, "status": "empty_or_invalid", "row_count": 0,
+                                   **observation})
             continue
         df = df.sort_values("timestamps").reset_index(drop=True)
+        source_attempts.append({"source": source, "status": "returned", "row_count": int(len(df))})
         received_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         provenance = {
             "source": source,
+            "source_attempts": source_attempts,
+            "attempted_sources": attempted_sources,
+            "skipped_sources": skipped_sources,
             "adjustment_contract": {
                 "provider": provider,
                 "adjustment_mode": mode,
@@ -746,6 +797,7 @@ def _fetch_daily_with_provenance(
             "attempted_unavailable" if attempted_sources
             else "unknown_or_denied" if require_policy else "not_checked"
         ),
+        "source_attempts": source_attempts,
         "attempted_sources": attempted_sources,
         "skipped_sources": skipped_sources,
         "adjustment_contract": {

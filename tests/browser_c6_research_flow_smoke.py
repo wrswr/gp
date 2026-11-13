@@ -279,7 +279,8 @@ with sync_playwright() as playwright:
     page.locator("#c6DailyForecastEvaluate").click()
     expect(page.locator("#c6DailyForecastEvaluationStatus")).to_contain_text("本账户归档 1005 条")
     expect(page.locator("#c6DailyForecastEvaluationStatus")).to_contain_text("本次评估最新 5 条，其余 1000 条未纳入本次统计")
-    expect(page.locator("#c6DailyForecastEvaluationStatus")).to_contain_text("not_confirmed / not_accepted")
+    expect(page.locator("#c6DailyForecastEvaluationStatus")).to_contain_text("本地归档可用于开发研究")
+    expect(page.locator("#c6DailyForecastEvaluationStatus")).to_contain_text("预测效果：待成熟样本确认")
     expect(page.locator("#c6DailyForecastEvaluationStatus")).to_contain_text("已评分 2/5，覆盖 40.0%")
 
     evaluation_failure = True

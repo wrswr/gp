@@ -331,6 +331,7 @@ class RuntimeConfigurationService:
                     {"id": "sina", "name": "新浪财经", "default_rank": 2},
                     {"id": "baostock", "name": "BaoStock", "default_rank": 3},
                     {"id": "tushare", "name": "TuShare Pro", "default_rank": 4},
+                    {"id": "pingan_terminal", "name": "平安证券终端（本地批次兜底）", "default_rank": 5},
                 ],
                 "config_path": str(self.user_config_dir / "data_source_preferences.json"),
             },

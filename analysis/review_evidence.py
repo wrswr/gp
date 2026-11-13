@@ -55,6 +55,28 @@ def _url(value):
     return text if parsed.scheme in {'http', 'https'} and parsed.hostname else ''
 
 
+def _display_source(source, url):
+    """Use a recognizable host label when a provider left source blank/unknown.
+
+    This is attribution for display only; it does not upgrade evidence trust.
+    """
+    label = _text(source)
+    if label.lower() not in {'', 'unknown', 'none', 'null'}:
+        return label
+    host = (urlparse(_url(url)).hostname or '').lower()
+    if host == 'eastmoney.com' or host.endswith('.eastmoney.com'):
+        return '东方财富'
+    if host == 'cninfo.com.cn' or host.endswith('.cninfo.com.cn'):
+        return '巨潮资讯'
+    if host == 'sse.com.cn' or host.endswith('.sse.com.cn'):
+        return '上海证券交易所'
+    if host == 'szse.cn' or host.endswith('.szse.cn'):
+        return '深圳证券交易所'
+    if host == 'bse.cn' or host.endswith('.bse.cn'):
+        return '北京证券交易所'
+    return label
+
+
 def _direction(title, sentiment=''):
     positive = [word for word in POSITIVE if word in title]
     negative = [word for word in NEGATIVE if word in title]
@@ -95,7 +117,7 @@ def build_review_evidence(code, score_data=None, collected=None, *, as_of=None):
             return
         verification = verification or classify_news_evidence(title, original_text, source, url)
         items.append({'title': title, 'category': category, 'direction': direction,
-                      'source': _text(source), 'url': _url(url), 'date': _text(published),
+                      'source': _display_source(source, url), 'url': _url(url), 'date': _text(published),
                       'date_kind': date_kind, 'relation': relation, 'rationale': rationale,
                       'original_text': _text(original_text),
                       'metrics': metrics or {}, 'source_kind': source_kind,

@@ -174,6 +174,21 @@ def build_decision_assessment(score_data: dict, market_pulse: dict | None = None
     if info["score"] is not None and technical["score"] is not None and cycle_score is not None:
         final = round(info["score"] * 0.70 + technical["score"] * 0.20 + cycle_score * 0.10, 1)
 
+    # Keep a visible, clearly marked partial reference when a required group is
+    # unavailable. It is never substituted for the full 70/20/10 score or used
+    # by admission; only the available top-level groups are renormalized.
+    available_groups = [
+        (info["score"], 0.70),
+        (technical["score"], 0.20),
+        (cycle_score, 0.10),
+    ]
+    available_groups = [(float(value), weight) for value, weight in available_groups if value is not None]
+    partial_weight = sum(weight for _, weight in available_groups)
+    partial_score = (
+        round(sum(value * weight for value, weight in available_groups) / partial_weight, 1)
+        if final is None and partial_weight > 0 else None
+    )
+
     stock_risk = score_stock_risk(_risk_signals(scores, details))
     short_heat = assess_short_heat(score_data)
     regime_risk = REGIME_RISK.get(regime)
@@ -230,6 +245,8 @@ def build_decision_assessment(score_data: dict, market_pulse: dict | None = None
         "score_type": "heuristic_ranking_not_forecast",
         "evidence": evidence,
         "score": final,
+        "partial_score": partial_score,
+        "partial_score_weight_pct": round(partial_weight * 100, 1),
         "components": components,
         "coverage_pct": {
             "information_sentiment": info["coverage_pct"],

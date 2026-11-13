@@ -198,3 +198,51 @@ def paired_pool_summary(conn: sqlite3.Connection, snapshot_id: str, *,
         "same_pool_mean_max_drawdown_pct": mean(mature, 3),
         "comparison_status": "descriptive_only" if mature else "not_evaluable",
     }
+
+
+def latest_collection_candidates(conn: sqlite3.Connection, trade_date: str, *, limit: int = 10) -> dict:
+    """Return the day's largest recorded research/recommendation pool for EOD hydration.
+
+    A manually configured EOD roster still takes precedence. When no manual roster
+    exists, the collector can follow the current day's persisted decision pool. We
+    choose the pool with the most members, then the newest snapshot, so a later
+    single-stock review does not replace an earlier batch candidate list.
+    """
+    day = str(trade_date or "").strip().replace("-", "")
+    if len(day) != 8 or not day.isdigit():
+        raise ValueError("trade_date must be YYYYMMDD or YYYY-MM-DD")
+    day = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+    limit = max(1, min(int(limit), 10))
+    snapshot = conn.execute(
+        """SELECT snapshot_id, trade_date, decision_cutoff_at, created_at,
+                  pool_type, source_run_id, member_count, lineage_status
+           FROM multi_day_decision_snapshot
+           WHERE trade_date=? AND pool_type IN ('formal_recommendation','research_observation')
+             AND member_count>0
+           ORDER BY member_count DESC, created_at DESC, snapshot_id DESC
+           LIMIT 1""",
+        (day,),
+    ).fetchone()
+    if not snapshot:
+        return {"status": "no_same_day_candidate_snapshot", "trade_date": day, "members": []}
+    snapshot_id = str(snapshot[0])
+    members = conn.execute(
+        """SELECT code, item_rank FROM multi_day_decision_member
+           WHERE snapshot_id=? ORDER BY item_rank, code LIMIT ?""",
+        (snapshot_id, limit),
+    ).fetchall()
+    if not members:
+        return {"status": "empty_candidate_snapshot", "trade_date": day, "members": []}
+    return {
+        "status": "ready",
+        "trade_date": day,
+        "snapshot_id": snapshot_id,
+        "decision_cutoff_at": str(snapshot[2] or ""),
+        "created_at": str(snapshot[3] or ""),
+        "pool_type": str(snapshot[4] or ""),
+        "source_run_id": str(snapshot[5] or ""),
+        "snapshot_member_count": int(snapshot[6] or 0),
+        "lineage_status": str(snapshot[7] or "unknown"),
+        "selection_policy": "largest_same_day_pool_then_newest_snapshot",
+        "members": [{"code": str(row[0]), "item_rank": int(row[1] or 0)} for row in members],
+    }

@@ -63,3 +63,14 @@ def test_health_date_keeps_invalid_raw_value_without_fabricating_a_date():
     assert health["data_as_of_selected_from"] is None
     assert health["data_as_of_selected_raw"] is None
 
+
+def test_inconsistent_float_market_cap_is_hidden_and_reported():
+    collected = _collected("2026-10-22")
+    indicators = collected["comprehensive"]["fundamental_data"]["financial_indicators"]
+    indicators.update({"total_market_cap": 100_000_000_000,
+                       "circulation_market_cap": 120_000_000_000})
+    health = extract_health_metrics(collected, as_of=AS_OF)
+    assert health["total_market_cap_yi"] == 1000.0
+    assert health["float_market_cap_yi"] is None
+    assert any("流通市值高于总市值" in item for item in health["data_quality_warnings"])
+

@@ -227,7 +227,9 @@ def _p1_hash(code: str, frequency: str, source: str, adjustment: str,
     return hashlib.sha256(_canonical_json(content)).hexdigest()
 
 
-def _validated_input(input_snapshot: Any) -> dict[str, Any]:
+def _validated_input(
+    input_snapshot: Any, *, allow_unverified_adjustment: bool = False,
+) -> dict[str, Any]:
     if not isinstance(input_snapshot, dict):
         raise ValueError("input_snapshot_invalid")
     contract = input_snapshot.get("input_contract")
@@ -266,7 +268,10 @@ def _validated_input(input_snapshot: Any) -> dict[str, Any]:
     if not source or source == "unknown":
         raise ValueError("input_source_unknown")
     adjustment = str(contract.get("price_adjustment") or "").strip().lower()
-    if not adjustment or adjustment == "unknown":
+    if (not adjustment or adjustment == "unknown") and not (
+        allow_unverified_adjustment
+        and origin_mode == "retrospective_reconstruction"
+    ):
         raise ValueError("input_price_adjustment_unknown")
 
     raw_anchor = input_snapshot.get("anchor_date")
@@ -645,6 +650,7 @@ class DailyForecastService:
         generated_at: str,
         request_id: str,
         calendar_ref: dict[str, Any] | None = None,
+        allow_unverified_adjustment: bool = False,
     ) -> dict[str, Any]:
         reasons: list[str] = []
         request = request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
@@ -662,7 +668,10 @@ class DailyForecastService:
                 model_ref=model_ref, reasons=["request_id_required"], calendar_ref=calendar_ref,
             )
         try:
-            context = _validated_input(input_snapshot)
+            context = _validated_input(
+                input_snapshot,
+                allow_unverified_adjustment=allow_unverified_adjustment,
+            )
             model_id, model_descriptor = _model_descriptor(model_ref)
         except (ValueError, TypeError, OverflowError) as exc:
             return _unavailable(
@@ -672,6 +681,8 @@ class DailyForecastService:
             )
 
         anchor_date = context["anchor_date"]
+        if context["input_ref"].get("price_adjustment") == "unknown":
+            reasons.append("price_adjustment_basis_unknown")
         if generated_dt.astimezone(_SHANGHAI).date() < date.fromisoformat(anchor_date):
             return _unavailable(
                 request_id=request, generated_at=generated_iso, input_snapshot=input_snapshot,

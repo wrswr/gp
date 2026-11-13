@@ -38,7 +38,9 @@ def _to_native(v):
     return str(v)
 
 
-def _upsert_generic(table: str, fields: tuple, key_cols: tuple, df: pd.DataFrame) -> int:
+def _upsert_generic(
+    table: str, fields: tuple, key_cols: tuple, df: pd.DataFrame, *, preserve_existing_on_null: bool = False,
+) -> int:
     if df is None or df.empty:
         return 0
     work = df.copy()
@@ -49,7 +51,12 @@ def _upsert_generic(table: str, fields: tuple, key_cols: tuple, df: pd.DataFrame
         work[col] = work[col].astype(str)
     rows: Iterable = (tuple(_to_native(getattr(r, c)) for c in fields) for r in work.itertuples(index=False))
     placeholders = ",".join("?" * len(fields))
-    set_clause = ", ".join(f"{c}=excluded.{c}" for c in fields if c not in key_cols)
+    if preserve_existing_on_null:
+        set_clause = ", ".join(
+            f"{c}=COALESCE(excluded.{c},{table}.{c})" for c in fields if c not in key_cols
+        )
+    else:
+        set_clause = ", ".join(f"{c}=excluded.{c}" for c in fields if c not in key_cols)
     conflict_cols = ",".join(key_cols)
     cur = get_conn().executemany(
         f"""
@@ -62,7 +69,12 @@ def _upsert_generic(table: str, fields: tuple, key_cols: tuple, df: pd.DataFrame
 
 
 def upsert_daily_df(df: pd.DataFrame) -> int:
-    return _upsert_generic("market_daily", _DAILY_FIELDS, ("ts_code", "trade_date"), df)
+    # A later fallback source may omit amount/pct_chg. Preserve known local
+    # values instead of replacing them with NULL during the repair upsert.
+    return _upsert_generic(
+        "market_daily", _DAILY_FIELDS, ("ts_code", "trade_date"), df,
+        preserve_existing_on_null=True,
+    )
 
 
 def upsert_flow_df(df: pd.DataFrame) -> int:

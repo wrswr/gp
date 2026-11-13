@@ -59,6 +59,7 @@ from webui.services.configuration_service import RuntimeConfigurationService
 from webui.services.http_client import request_text
 from webui.services.job_store import JobStore
 from webui.services.prediction_history_service import PredictionHistoryService
+from webui.services.stock_feedback_service import StockFeedbackService
 from webui.services.official_policy_service import OfficialPolicyService
 from webui.services.kline_default_adapters import build_default_stock_kline_service
 from webui.services.intraday_review_service import IntradayReviewService
@@ -110,6 +111,7 @@ JOB_STORE = JobStore(USER_ROOT / "data" / "webui_jobs.sqlite")
 ANALYSIS_JOB_PARSER = AnalysisJobRequestParser()
 STOCK_KLINE_SERVICE = build_default_stock_kline_service(USER_ROOT / "data")
 PREDICTION_HISTORY_SERVICE = PredictionHistoryService(USER_ROOT / "data" / "prediction_history.json")
+STOCK_FEEDBACK_SERVICE = StockFeedbackService(USER_ROOT / "data" / "stock_feedback.json")
 OFFICIAL_POLICY_SERVICE = OfficialPolicyService()
 MARKET_INTELLIGENCE_SERVICE = MarketIntelligenceService()
 INTRADAY_REVIEW_SERVICE = IntradayReviewService(PROJECT_ROOT_PATH, OFFICIAL_POLICY_SERVICE, MARKET_INTELLIGENCE_SERVICE)
@@ -1217,7 +1219,8 @@ def _safe_float(value, default=0.0):
     try:
         if value in (None, '', '—', 'N/A'):
             return default
-        return float(value)
+        result = float(value)
+        return result if __import__('math').isfinite(result) else default
     except (TypeError, ValueError):
         return default
 
@@ -4137,16 +4140,18 @@ def _market_cloud_payload(force_refresh=False, limit=5000, trade_date=None):
     }
 
 
-def _get_stock_kline_payload(stock_code, period='daily', limit=120, *, force_refresh=False, purpose=None):
+def _get_stock_kline_payload(stock_code, period='daily', limit=120, *, force_refresh=False, purpose=None, prefer_adjusted=False):
     options = {}
     if force_refresh:
         options['force_refresh'] = True
     if purpose is not None:
         options['purpose'] = purpose
+    if prefer_adjusted:
+        options['prefer_adjusted'] = True
     payload, error = STOCK_KLINE_SERVICE.get_payload(stock_code, period=period, limit=limit, **options)
     from webui.services.jvquant_fallback_service import supplement
     codes = normalize_stock_codes([stock_code])
-    if codes:
+    if codes and not prefer_adjusted:
         payload = supplement(codes[0], period, safe_int(limit, 120, minimum=30, maximum=500) or 120, payload)
         if payload and payload.get('available'):
             error = None
@@ -4661,6 +4666,22 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
             return f'指标日期异常：{text}，可能是接口日期字段错误；请核实原始数据'
         return None
 
+    def resolve_stock_name(srow, code):
+        for key in ('股票名称', '名称', '证券简称', 'stock_name', 'name'):
+            candidate = clean_text(srow.get(key))
+            if candidate and candidate != code and candidate.lower() not in {'unknown', '未知'}:
+                return candidate
+        # 评分异常或原模型筛选失败行经常不带名称。复用现有行情缓存/腾讯兜底
+        # 补名称；只读取 quote.name，不把实时价格等字段混入本次评分结果。
+        try:
+            quote = _latest_stock_quote(code) or {}
+            candidate = clean_text(quote.get('name'))
+            if candidate and candidate != code and candidate.lower() not in {'unknown', '未知'}:
+                return candidate
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f'快速研判股票名称补全失败 {code}: {exc}')
+        return code
+
     for _, srow in result_df.head(limit).iterrows():
         code = str(srow.get('股票代码') or '').strip()
         if not code:
@@ -4699,7 +4720,10 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
         pe_basis = clean_text(srow.get('PE口径')) or '口径未确认'
         sector_context = {
             'available': bool(sector_name and sector_name.lower() not in {'n/a', 'na', 'unknown', '综合', '未知'}
-                              and not sector_error and not sector_detail.get('degraded')),
+                              and not sector_error and not sector_detail.get('degraded')
+                              and sector_detail.get('available') is not False
+                              and sector_detail.get('data_scope') != 'market'
+                              and sector_source not in (None, '', 'default', 'none', 'market_average', 'tushare_moneyflow_mkt_dc')),
             'name': sector_name,
             'score': sector_score,
             'change_pct': _safe_float(sector_detail.get('change_pct'), None),
@@ -4713,16 +4737,56 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'change_pct': _safe_float(leader.get('change_pct'), None),
             },
         }
+        legacy_score = _safe_float(srow.get('综合评分'), None)
+        decision_score = _safe_float(srow.get('研判分(未校准)'), None)
+        partial_decision_score = _safe_float(srow.get('部分研判分(可用分项)'), None)
+        partial_score_weight_pct = _safe_float(srow.get('部分研判有效权重(%)'), None)
+        information_score = _safe_float(srow.get('信息情绪分'), None)
+        raw_processing_status = clean_text(srow.get('研判处理状态') or srow.get('过滤状态') or '状态未知')
+        if decision_score is not None:
+            processing_status = '70/20/10 研判分已生成（未校准）'
+            decision_score_status_note = '规则排序分，非上涨概率'
+        elif partial_decision_score is not None:
+            processing_status = '完整 70/20/10 分缺项；已显示可用分项部分参考分'
+            weight_label = f'{partial_score_weight_pct:.0f}%' if partial_score_weight_pct is not None else '未知'
+            decision_score_status_note = (
+                f'部分参考分；原权重覆盖 {weight_label}，缺项不参与合成；不可与完整分直接比较'
+            )
+        elif legacy_score is not None and information_score is None:
+            processing_status = '原模型已评分；70/20/10 研判分因信息与情绪覆盖不足未合成'
+            decision_score_status_note = '信息与情绪维度有效覆盖不足；原模型分见右侧'
+        elif legacy_score is not None:
+            processing_status = '原模型已评分；70/20/10 研判分因关键分项不足未合成'
+            decision_score_status_note = '关键分项覆盖不足；原模型分见右侧'
+        else:
+            processing_status = raw_processing_status
+            decision_score_status_note = '评分异常或输入数据不足；请查看本轮处理原因'
+
         stocks.append({
             'code': code,
-            'name': clean_text(srow.get('股票名称') or srow.get('名称')) or code,
+            'name': resolve_stock_name(srow, code),
             'evidence': evidence,
             'source_counts': _review_source_counts(score_detail, evidence),
             'filter_status': str(srow.get('过滤状态') or '已分析'),
             'filter_reason': str(srow.get('未通过原因') or ''),
-            'score': _safe_float(srow.get('综合评分'), None),
+            'processing_status': processing_status,
+            'security_status': {
+                'status': str(srow.get('证券交易状态') or 'unknown'),
+                'trade_date': clean_text(srow.get('证券状态交易日')),
+                'source': clean_text(srow.get('证券状态来源')),
+            } if srow.get('证券交易状态') else None,
+            'score': legacy_score,
+            'legacy_score_status': 'complete' if legacy_score is not None else 'incomplete',
+            'decision_score_status': (
+                'complete' if decision_score is not None
+                else 'partial' if partial_decision_score is not None
+                else 'incomplete'
+            ),
+            'decision_score_status_note': decision_score_status_note,
             'rating': rating or None,
-            'decision_score': _safe_float(srow.get('研判分(未校准)'), None),
+            'decision_score': decision_score,
+            'partial_score': partial_decision_score,
+            'partial_score_weight_pct': partial_score_weight_pct,
             'score_validation_status': str(srow.get('评分证据状态') or 'research_only'),
             'score_validation_note': str(srow.get('评分证据说明') or ''),
             'information_score': _safe_float(srow.get('信息情绪分'), None),
@@ -4819,6 +4883,7 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'liquidity_data_source': clean_text(liquidity_detail.get('data_source')),
                 'liquidity_data_as_of': clean_text(liquidity_detail.get('data_as_of')),
                 'liquidity_data_status': clean_text(liquidity_detail.get('data_status')) or 'unknown',
+                'liquidity_data_quality_warnings': liquidity_detail.get('data_quality_warnings') or [],
                 'liquidity_scoring_note': clean_text(liquidity_detail.get('scoring_caveat')),
                 'valuation_rule_status': clean_text(fundamental_detail.get('valuation_rule_status')) or 'research_only_heuristic',
                 'valuation_rule_caveat': clean_text(fundamental_detail.get('valuation_rule_caveat')),
@@ -4839,8 +4904,13 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'data_as_of_selected_from': clean_text(srow.get('data_as_of_selected_from')),
                 'data_as_of_selected_raw': clean_text(srow.get('data_as_of_selected_raw')),
                 'data_quality_warning': date_quality_warning(srow.get('指标日期')),
+                'data_quality_warnings': parse_json_list(srow.get('健康数据质量提示')),
             },
         })
+        # Human labels are a bounded, per-stock correction only.  They do not
+        # modify global factor weights and are kept auditable beside the base
+        # score so later mature market outcomes can be evaluated separately.
+        stocks[-1] = STOCK_FEEDBACK_SERVICE.decorate_stock(stocks[-1])
         fundamental_details = ((score_detail.get('details') or {}).get('fundamental') or {})
         financial_quality = fundamental_details.get('financial_quality') or {}
         report_data = fundamental_details.get('financial_reports') or {}
@@ -5087,7 +5157,8 @@ def _run_batch_analysis_job(job_id, params):
                                     assessments[str(code)] = build_decision_assessment(full_result, market_pulse)
                             if stats and expanded_stats:
                                 for field in ('total_stocks', 'completed_stocks', 'failed_stocks', 'collection_success',
-                                              'collection_failed', 'scoring_passed', 'scoring_failed', 'scoring_errors'):
+                                              'collection_failed', 'collection_complete_success', 'collection_partial',
+                                              'collection_no_data', 'scoring_passed', 'scoring_failed', 'scoring_errors'):
                                     setattr(stats, field, int(getattr(stats, field, 0)) + int(getattr(expanded_stats, field, 0)))
                                 stats.elapsed_seconds = float(stats.elapsed_seconds or 0) + float(expanded_stats.elapsed_seconds or 0)
                                 stats.avg_time_per_stock = (
@@ -5283,6 +5354,11 @@ def _run_batch_analysis_job(job_id, params):
                 cycle = components.get('market_cycle') or {}
                 coverage = assessment.get('coverage_pct') or {}
                 result_df.at[row_index, '研判分(未校准)'] = assessment.get('score')
+                result_df.at[row_index, '部分研判分(可用分项)'] = assessment.get('partial_score')
+                result_df.at[row_index, '部分研判有效权重(%)'] = (
+                    assessment.get('partial_score_weight_pct')
+                    if assessment.get('partial_score') is not None else None
+                )
                 result_df.at[row_index, '评分证据状态'] = assessment.get('score_validation_status', 'research_only')
                 result_df.at[row_index, '评分证据说明'] = assessment.get('score_validation_note', '')
                 result_df.at[row_index, '信息情绪分'] = info.get('score')
@@ -5361,10 +5437,32 @@ def _run_batch_analysis_job(job_id, params):
             )
 
         # 批量完成后抽取「通过」的个股，供前端完成卡直达个股分析（spec 模块 B）。
-        review_rows, passed_count = _stocks_from_result_df(result_df, details=details)
+        review_limit = (
+            int(len(result_df)) if result_df is not None and not params.get('market_expansion_codes')
+            else 50
+        )
+        review_rows, passed_count = _stocks_from_result_df(
+            result_df, limit=review_limit, details=details
+        )
+        scored_values = result_df.get('研判分(未校准)') if result_df is not None else None
+        if scored_values is None and result_df is not None:
+            scored_values = result_df.get('综合评分')
+        scored_count = (
+            int(pd.to_numeric(scored_values, errors='coerce').notna().sum())
+            if scored_values is not None else 0
+        )
+        partial_values = result_df.get('部分研判分(可用分项)') if result_df is not None else None
+        partial_scored_count = (
+            int(pd.to_numeric(partial_values, errors='coerce').notna().sum())
+            if partial_values is not None else 0
+        )
 
         result = {
             'rows': int(len(result_df)) if result_df is not None else 0,
+            'requested_count': int(len(result_df)) if result_df is not None else 0,
+            'scored_count': scored_count,
+            'partial_scored_count': partial_scored_count,
+            'auto_load_three_day': bool(review_rows) and not bool(params.get('market_expansion_codes')),
             'statistics': stats.to_dict() if stats else {},
             'csv_path': str(csv_path) if csv_path else '',
             'json_path': str(json_path) if json_path else '',
@@ -6241,6 +6339,8 @@ def _build_account_service(name, user_id):
         return service
     if name == "PREDICTION_HISTORY_SERVICE":
         return PredictionHistoryService(root / "data" / "prediction_history.json")
+    if name == "STOCK_FEEDBACK_SERVICE":
+        return StockFeedbackService(root / "data" / "stock_feedback.json")
     if name == "PATTERN_SEARCH_SERVICE":
         service = PatternSearchService(root / "data" / "pattern_fingerprints.db")
         service.set_quote_provider(_account_proxy("WATCHLIST_SERVICE").for_user(user_id).quotes)
@@ -6286,6 +6386,7 @@ _ACCOUNT_SERVICE_DEFAULTS = {
     "C6_CANDIDATE_SNAPSHOT_SERVICE": C6_CANDIDATE_SNAPSHOT_SERVICE,
     "STOCK_KLINE_SERVICE": STOCK_KLINE_SERVICE,
     "PREDICTION_HISTORY_SERVICE": PREDICTION_HISTORY_SERVICE,
+    "STOCK_FEEDBACK_SERVICE": STOCK_FEEDBACK_SERVICE,
     "PATTERN_SEARCH_SERVICE": PATTERN_SEARCH_SERVICE,
     "CAPITAL_RANKINGS_SERVICE": CAPITAL_RANKINGS_SERVICE,
     "PAPER_TRADING_SERVICE": PAPER_TRADING_SERVICE,

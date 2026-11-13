@@ -221,7 +221,7 @@ def build_request_record(
 ) -> dict[str, Any]:
     if not provider or not endpoint:
         raise EODSnapshotError("provider and endpoint are required")
-    if int(request_count) < 1 or int(returned_rows) < 0:
+    if int(request_count) < 0 or int(returned_rows) < 0:
         raise EODSnapshotError("invalid request counters")
     canonical_params = json.loads(canonical_json(dict(params)))
     record = {
@@ -283,6 +283,7 @@ def build_eod_manifest(
     code_version: str,
     permission_status: str = "unknown",
     required_fields_status: str = "unknown",
+    field_coverage: Mapping[str, Any] | None = None,
     raw_paths: Sequence[str] = (),
     failures: Sequence[str] = (),
     created_at: Any | None = None,
@@ -338,6 +339,7 @@ def build_eod_manifest(
         "code_version": code_version,
         "permission_status": permission,
         "required_fields_status": required_fields_status,
+        "field_coverage": dict(field_coverage or {}),
         "coverage": dict(coverage),
         "status": status,
         "raw_paths": sorted(set(str(item) for item in raw_paths)),

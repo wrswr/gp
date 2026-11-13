@@ -64,9 +64,11 @@ def assess_review_admission(item: dict, config: dict | None = None) -> dict:
                         for record in evidence.get('items', []) if isinstance(record, dict))
     evidence_passed = has_minimum_support(evidence)
     validation_passed = item.get('score_validation_status') == 'validated_oos'
+    original_incomplete = item.get('original_score_status') == 'incomplete'
     checks = [
         ('universe', _in_sh_sz_universe(item.get('code')), '不在沪深A股推荐范围'),
-        ('original_filter', item.get('original_filter_passed') is True, '原模型筛选未通过'),
+        ('original_filter', item.get('original_filter_passed') is True,
+         '原模型评分未完成，需补齐数据或处理评分错误' if original_incomplete else '原模型筛选未通过'),
         ('complete', item.get('status') == 'complete', '研判数据不完整'),
         ('score', score is not None and 0 <= score <= 100 and score >= config['min_decision_score'],
          '研判分缺失或无效' if score is None or not 0 <= score <= 100 else f"研判分 {score:g} < 门槛 {config['min_decision_score']:g}"),
@@ -116,6 +118,7 @@ def assess_result_row(stock: dict, config: dict | None = None) -> dict:
         'short_heat': stock.get('short_heat'),
         'status': 'complete' if _finite(stock.get('decision_score')) is not None else 'incomplete',
         'original_filter_passed': stock.get('filter_status') == '通过',
+        'original_score_status': stock.get('score_status'),
     }, config)
 
 

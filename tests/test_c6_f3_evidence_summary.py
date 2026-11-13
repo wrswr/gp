@@ -187,8 +187,9 @@ def test_f3_page_renders_data_only_through_text_content_and_fails_closed():
     page = (root / "webui" / "templates" / "c6_research.html").read_text(encoding="utf-8")
     assert "fetch('/api/c6/f3-evidence-summary'" in page
     assert "li.textContent = text" in page
-    assert "F3 只读证据摘要暂不可用；正式来源准入仍未确认。" in page
-    assert "F3 保持 not_accepted；预测效果保持 not_confirmed。" in page
+    assert "F3 只读摘要暂不可用；开发环境仍可使用本地已取得的数据，历史回放证据待补。" in page
+    assert "开发使用状态：可用；历史时点回放：待核验；预测效果：待成熟样本确认。" in page
+    assert "PIT 只表示历史锚点当时能否取得数据；未核验只限制历史回放结论" in page
     assert 'id="c6F3RunnerStatus"' in page
     assert 'id="c6F3RunnerHash"' in page
     assert "setText('c6F3RunnerHash', runner.result_sha256);" in page

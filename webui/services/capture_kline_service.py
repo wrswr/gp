@@ -14,6 +14,7 @@ from analysis.limit_up_patterns import bars_from_records, detect_kline_patterns
 from analysis.operation_models import analyze_operations
 from data_store.efinance_fallback import fetch_efinance_ohlcv
 from data_store import kline_cache_repo
+from data_store.eod_history_reader import read_daily_snapshot_history
 from data_store.kline_range_contract import (
     RangeProviderCapability, TrustedBarTimeline, merge_records_by_timestamp,
     missing_key_runs, normalize_bar_key, source_is_allowed, target_key_runs,
@@ -141,7 +142,7 @@ class StockKlineService:
             work['_timestamp'] = pd.RangeIndex(start=1, stop=len(work) + 1)
             timestamp_col = '_timestamp'
 
-        for col in ['open', 'high', 'low', 'close', 'volume', 'amount']:
+        for col in ['open', 'high', 'low', 'close', 'volume', 'amount', 'pct_chg']:
             if col in work.columns:
                 work[col] = pd.to_numeric(work[col], errors='coerce')
         work = work.dropna(subset=[col for col in ['open', 'high', 'low', 'close'] if col in work.columns])
@@ -155,16 +156,24 @@ class StockKlineService:
                 date_text = str(timestamp)
             open_price = float(row['open'])
             close_price = float(row['close'])
-            pct_chg = ((close_price - open_price) / open_price * 100) if open_price else 0.0
+            if 'pct_chg' in row and pd.notna(row.get('pct_chg')):
+                pct_chg = float(row['pct_chg'])
+            elif preserve_time:
+                # Keep the legacy intraday candle body change for 5-minute
+                # bars.  For a daily bar, open-to-close is not daily change;
+                # without a provider pct_chg/previous-close basis leave null.
+                pct_chg = ((close_price - open_price) / open_price * 100) if open_price else None
+            else:
+                pct_chg = None
             records.append({
                 'date': date_text,
                 'open': open_price,
                 'close': close_price,
                 'high': float(row['high']),
                 'low': float(row['low']),
-                'volume': float(row['volume']) if 'volume' in row and pd.notna(row.get('volume')) else 0.0,
-                'amount': float(row['amount']) if 'amount' in row and pd.notna(row.get('amount')) else 0.0,
-                'pct_chg': round(pct_chg, 2),
+                'volume': float(row['volume']) if 'volume' in row and pd.notna(row.get('volume')) else None,
+                'amount': float(row['amount']) if 'amount' in row and pd.notna(row.get('amount')) else None,
+                'pct_chg': round(pct_chg, 2) if pct_chg is not None else None,
             })
         return records
 
@@ -1356,6 +1365,7 @@ class StockKlineService:
         *,
         force_refresh: bool = False,
         purpose: str = "display_history",
+        prefer_adjusted: bool = False,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Return the legacy K-line payload plus a versioned input contract.
 
@@ -1370,6 +1380,7 @@ class StockKlineService:
             limit=limit,
             force_refresh=force_refresh,
             purpose=purpose,
+            prefer_adjusted=prefer_adjusted,
         )
         if payload is None:
             return None, error
@@ -1388,6 +1399,17 @@ class StockKlineService:
         enriched["input_contract"] = build_kline_input_contract(
             contract_payload, request_at=request_at
         )
+        if self._kline_frequency(str(period or 'daily')) == '1d':
+            # The K-line chart and three-day scenario share the same persisted
+            # status evidence as the EOD collector. This lets callers suppress
+            # a current scenario when the security is confirmed suspended and
+            # the displayed bars end before the suspension date.
+            try:
+                from data_store.daily_market_data_service import get_latest_security_status
+                enriched['security_status'] = get_latest_security_status(stock_code)
+            except Exception as exc:  # status enrichment must not break chart reads
+                enriched['security_status'] = None
+                enriched['security_status_error'] = type(exc).__name__
         return enriched, error
 
     def _get_payload_impl(
@@ -1398,6 +1420,7 @@ class StockKlineService:
         *,
         force_refresh: bool = False,
         purpose: str = "display_history",
+        prefer_adjusted: bool = False,
     ) -> tuple[dict[str, Any] | None, str | None]:
         purpose = validate_purpose(purpose)
         force_refresh = bool(force_refresh or purpose == "current_review")
@@ -1407,6 +1430,100 @@ class StockKlineService:
         code = codes[0]
         normalized_limit = safe_int(limit, 120, minimum=30, maximum=500) or 120
         normalized_period = str(period or 'daily')
+        prefer_adjusted = bool(
+            prefer_adjusted
+            and purpose == "display_history"
+            and self._kline_frequency(normalized_period) == "1d"
+        )
+
+        # The scheduled close-after collector is the primary daily input for
+        # review/replay.  It is checked before any provider/cache path so a
+        # completed local snapshot cannot be silently replaced by a later
+        # online backfill.  Historical display/replay may show an unverified
+        # legacy snapshot; current review still requires a ready snapshot for
+        # today's session and otherwise returns an explicit unavailable state.
+        if (self._kline_frequency(normalized_period) == "1d"
+                and purpose in {"current_review", "historical_research"}):
+            eod = read_daily_snapshot_history(code, limit=normalized_limit)
+            if eod is not None:
+                records = list(eod.get("records") or [])
+                latest = str(eod.get("data_as_of") or "")
+                today = datetime.datetime.now(_TZ).date().isoformat()
+                snapshot_ready = eod.get("formal_usable_for_prediction") is True
+                current_ready = snapshot_ready and latest == today and len(records) >= 30
+                coverage_status = "complete" if snapshot_ready else "unknown"
+                range_coverage = {
+                    "timeline_trusted": snapshot_ready,
+                    "expected_bar_count": len(records),
+                    "observed_bar_count": len(records),
+                    "coverage_status": coverage_status,
+                    "complete": snapshot_ready,
+                    "missing_ranges": [],
+                    "gap_status": None if snapshot_ready else "snapshot_manifest_not_ready",
+                    "timeline_source": "eod_snapshot",
+                    "timeline_version": "eod-snapshot-v1",
+                    "timeline_as_of": latest or None,
+                    "provider_source": "eod_snapshot",
+                    "provider_state": "ready" if snapshot_ready else "unverified",
+                    "persisted": True,
+                    "latest_refreshed": latest == today,
+                    "requested_ranges": [],
+                    "resolved_ranges": [],
+                    "batch_ids": list(eod.get("snapshot_ids") or []),
+                }
+                base = {
+                    "code": code,
+                    "name": "",
+                    "period": normalized_period,
+                    "purpose": purpose,
+                    "source": "eod_snapshot",
+                    "source_id": eod.get("source_id"),
+                    "source_snapshot_ids": list(eod.get("snapshot_ids") or []),
+                    "source_manifest_statuses": list(eod.get("manifest_statuses") or []),
+                    "provenance_status": eod.get("provenance_status"),
+                    "source_reconciliation_statuses": list(
+                        eod.get("source_reconciliation_statuses") or []
+                    ),
+                    "data_field_coverage": {
+                        field: sum(1 for row in records if row.get(field) is not None)
+                        for field in ("volume", "amount", "pct_chg")
+                    },
+                    "cache_status": "daily_snapshot",
+                    "cache_source": "eod_snapshot",
+                    "received_at": None,
+                    "data_received_at": None,
+                    "data_as_of": latest or None,
+                    "data_stale": latest != today,
+                    "price_adjustment": "manifest_declared",
+                    "price_adjustment_evidence": "eod_manifest.adjustment_version",
+                    "bar_timestamp_convention": "end",
+                    "range_coverage": range_coverage,
+                    "range_fill_persisted": True,
+                    "range_latest_refreshed": latest == today,
+                    "available": True,
+                    "records": records,
+                    "patterns": self._pattern_payload(records, code, ""),
+                    "operation": analyze_operations(records, period=normalized_period),
+                    "quote": None,
+                    "quoted": False,
+                    "quote_updated_at": None,
+                    "quote_overlay_applied": False,
+                    "provisional": False,
+                    "read_only": True,
+                    "message": "已优先使用定时收盘快照；该快照只读且按 manifest 追溯。",
+                }
+                if purpose == "current_review" and not current_ready:
+                    base.update({
+                        "available": False,
+                        "data_stale": True,
+                        "records": [],
+                        "message": (
+                            "每日收盘快照尚未达到当前研判准入条件（需要 ready、当日快照和至少30根日K）；"
+                            "未回退到在线行情。"
+                        ),
+                    })
+                return base, None
+
         timeline = self._trusted_bar_timeline(code, normalized_period, normalized_limit)
         cap = self._range_provider_capability
 
@@ -1528,6 +1645,7 @@ class StockKlineService:
         if (
             sina_records
             and not sina_cache_meta.get('data_stale')
+            and not prefer_adjusted
             and (
                 purpose != "current_review"
                 or (
@@ -1617,6 +1735,39 @@ class StockKlineService:
                 'quoted': bool(quote_block),
                 'quote_updated_at': quote_block['updated_at'] if quote_block else None,
                 **range_metadata(efinance_records, efinance_cache_meta),
+                'price_adjustment': 'qfq',
+                'price_adjustment_evidence': 'efinance.stock.get_quote_history(fqt=1)',
+            }, None
+
+        if prefer_adjusted and sina_records and not sina_cache_meta.get('data_stale'):
+            # The authorized adjusted-price fallback was unavailable. Keep the
+            # fresh source bars visible to the caller, but never label them raw
+            # or adjusted without provider evidence.
+            quote_block = self._overlay_realtime(sina_records, code) if quote_allowed else None
+            name = (quote_block or {}).get('name') or ''
+            return {
+                'code': code,
+                'name': name,
+                'period': normalized_period,
+                'purpose': purpose,
+                'source': 'sina',
+                **sina_cache_meta,
+                'bar_timestamp_convention': 'unknown',
+                'price_adjustment': 'unknown',
+                'price_adjustment_evidence': None,
+                'available': True,
+                'records': sina_records,
+                'patterns': self._pattern_payload(sina_records, code, name),
+                'operation': analyze_operations(sina_records, period=normalized_period),
+                'quote': quote_block,
+                'quoted': bool(quote_block),
+                'quote_updated_at': quote_block['updated_at'] if quote_block else None,
+                'message': (
+                    '前复权备用源未通过 W0 用途准入；本次未读取或请求该来源。复权口径保持未知。'
+                    if efinance_cache_meta.get('cache_status') == 'permission_blocked'
+                    else '前复权备用源暂不可用；返回现有来源日线，复权口径保持未知。'
+                ),
+                **range_metadata(sina_records, sina_cache_meta),
             }, None
 
         if efinance_records:
@@ -1650,6 +1801,8 @@ class StockKlineService:
                 'quote_updated_at': quote_block['updated_at'] if quote_block else None,
                 'message': '在线行情暂不可用，当前展示缓存行情；请留意数据更新时间。',
                 **range_metadata(efinance_records, efinance_cache_meta),
+                'price_adjustment': 'qfq',
+                'price_adjustment_evidence': 'efinance.stock.get_quote_history(fqt=1)',
             }, None
 
         if sina_records:

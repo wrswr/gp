@@ -50,7 +50,7 @@ def test_daily_priority_is_saved_per_user_and_exposed_in_settings_payload(tmp_pa
     ]
     assert payload["data_sources"]["config_path"].endswith("data_source_preferences.json")
     assert [item["id"] for item in payload["data_sources"]["daily_ohlcv_sources"]] == [
-        "eastmoney", "sina", "baostock", "tushare",
+        "eastmoney", "sina", "baostock", "tushare", "pingan_terminal",
     ]
 
 
@@ -318,3 +318,30 @@ def test_daily_source_chain_adapts_provider_schema_before_fallback(monkeypatch):
     assert list(normalized.columns) == ohlcv_fetch._CANON
     assert normalized.loc[0, "timestamps"] == "2026-10-26 00:00:00"
     assert provenance["source"] == "sina"
+
+
+def test_eastmoney_fallback_passes_review_scope_and_deadline_to_efinance(monkeypatch):
+    import time
+
+    calls = []
+    monkeypatch.setattr(
+        ohlcv_fetch, "fetch_daily_eastmoney",
+        lambda *_args, **_kwargs: pd.DataFrame(columns=ohlcv_fetch._CANON),
+    )
+    monkeypatch.setattr(ohlcv_fetch, "fetch_daily_sina", lambda *_args, **_kwargs: pytest.fail("Sina is later"))
+    monkeypatch.setattr(ohlcv_fetch, "source_is_allowed", lambda *_args, **_kwargs: True)
+
+    def efinance(code, start, end, *, klt, purpose, deadline_at):
+        calls.append((code, start, end, klt, purpose, deadline_at))
+        return _one_bar()
+
+    monkeypatch.setattr(ohlcv_fetch, "fetch_efinance_ohlcv", efinance)
+    deadline = time.monotonic() + 20
+    frame, provenance = ohlcv_fetch._fetch_daily_with_provenance(
+        "600000", "20261026", "20261026", require_policy=True,
+        purpose="current_review", source_order=("eastmoney",), deadline_at=deadline,
+    )
+
+    assert not frame.empty
+    assert provenance["source"] == "efinance"
+    assert calls == [("600000", "20261026", "20261026", 101, "current_review", deadline)]

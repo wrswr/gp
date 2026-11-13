@@ -864,7 +864,7 @@ class CapitalFlowAnalyzer:
             logger.debug("Tushare未安装")
             return None
         if cls._tushare_token is None:
-            import os, json
+            import json
             config_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                        'config', 'tushare_config.json')
             try:

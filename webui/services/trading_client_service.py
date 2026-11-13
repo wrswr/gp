@@ -217,8 +217,6 @@ class TradingClientService:
         roots = [
             os.environ.get('ProgramFiles'),
             os.environ.get('ProgramFiles(x86)'),
-            os.environ.get('LOCALAPPDATA'),
-            os.environ.get('APPDATA'),
         ]
         executable_names = set()
         for adapter in adapters:
@@ -244,28 +242,49 @@ class TradingClientService:
         for root in shortcut_roots:
             if not root.exists():
                 continue
-            for path in root.glob('**/*.lnk'):
-                client = {
-                    'platform': 'windows',
-                    'name': path.stem,
-                    'path': str(path),
-                    'bundle_id': '',
-                    'executable': path.name,
-                    'category': '',
-                    'url_schemes': [],
-                }
-                if self._looks_like_trading_client(client, config):
-                    clients.append(client)
+            try:
+                shortcut_paths = root.glob('**/*.lnk')
+                for path in shortcut_paths:
+                    client = {
+                        'platform': 'windows',
+                        'name': path.stem,
+                        'path': str(path),
+                        'bundle_id': '',
+                        'executable': path.name,
+                        'category': '',
+                        'url_schemes': [],
+                    }
+                    if self._looks_like_trading_client(client, config):
+                        clients.append(client)
+            except OSError:
+                # A vanished/inaccessible Start Menu entry must not make a
+                # stock-context request fail; client discovery is advisory.
+                continue
 
         for root_raw in roots:
             if not root_raw:
                 continue
             root = Path(root_raw)
-            if not root.exists():
+            if not root.is_dir():
                 continue
-            for exe_name in executable_names:
-                for path in root.glob(f'**/{exe_name}'):
-                    if path.is_file():
+            root_depth = len(root.parts)
+            target_executables = {str(name).casefold() for name in executable_names}
+            skipped_dirs = {
+                'common files', 'internet explorer', 'microsoft office',
+                'microsoft.net', 'windows defender', 'windows kits', 'windows nt',
+                'windows powershell', 'windowsapps',
+            }
+            try:
+                for current, dirs, files in os.walk(root, topdown=True, onerror=lambda _error: None):
+                    depth = len(Path(current).parts) - root_depth
+                    dirs[:] = (
+                        [name for name in dirs if name.casefold() not in skipped_dirs]
+                        if depth < 3 else []
+                    )
+                    for executable in files:
+                        if executable.casefold() not in target_executables:
+                            continue
+                        path = Path(current) / executable
                         clients.append({
                             'platform': 'windows',
                             'name': path.stem,
@@ -275,6 +294,10 @@ class TradingClientService:
                             'category': '',
                             'url_schemes': [],
                         })
+            except OSError:
+                # Client detection is advisory. An inaccessible installation
+                # folder must not fail the stock context used by quick review.
+                continue
         return clients
 
     def _parse_desktop_entry(self, path):

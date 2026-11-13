@@ -87,7 +87,7 @@
   const controls = [...form.querySelectorAll('[data-source-rank]')];
   const meta = document.getElementById('dataSourcePriorityMeta');
   const path = document.getElementById('dataSourcePriorityPath');
-  const defaultOrder = ['eastmoney', 'sina', 'baostock', 'tushare'];
+  const defaultOrder = ['eastmoney', 'sina', 'baostock', 'tushare', 'pingan_terminal'];
 
   async function request(url, options) {
     const response = await fetch(url, options);
@@ -112,8 +112,8 @@
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const ranks = controls.map(control => Number(control.value));
-    if (ranks.length !== 4 || new Set(ranks).size !== 4) {
-      if (meta) meta.textContent = '四个平台的等级必须各不相同';
+    if (ranks.length !== 5 || new Set(ranks).size !== 5) {
+      if (meta) meta.textContent = '五个来源的等级必须各不相同';
       return;
     }
     const priority = controls

@@ -11,6 +11,8 @@ from typing import List, Dict, Tuple, Optional
 from pathlib import Path
 import sys
 import logging
+import re
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 # 添加项目根目录到路径
@@ -23,6 +25,27 @@ from analysis.market_env_analyzer import MarketEnvAnalyzer
 from analysis.comprehensive_score_filter import ComprehensiveScoreFilter
 
 logger = logging.getLogger(__name__)
+
+_SECRET_ASSIGN_RE = re.compile(
+    r"(?i)(?:[\"']?)(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization|cookie)(?:[\"']?)(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|(?:Bearer|Basic)\s+[^\s,;&]+|[^\s,;&]+)"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|secret|signature)=)[^&#\s]+"
+)
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_URL_CREDENTIALS_RE = re.compile(r"(?i)(https?://)[^/\s@]+@")
+
+
+def _safe_error_message(value: object, limit: int = 300) -> str:
+    """Redact common credentials and bound exception text before persistence."""
+    message = " ".join(str(value or "").split())
+    message = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", message)
+    message = _BEARER_RE.sub("Bearer [REDACTED]", message)
+    message = _QUERY_SECRET_RE.sub(r"\1[REDACTED]", message)
+    message = _SECRET_ASSIGN_RE.sub(r"\1\2[REDACTED]", message)
+    if len(message) > limit:
+        return message[: limit - 1] + "…"
+    return message or "未提供异常说明"
 
 
 class AsyncOpportunityScorer:
@@ -56,6 +79,40 @@ class AsyncOpportunityScorer:
         
         # 线程池用于运行同步操作
         self.executor = ThreadPoolExecutor(max_workers=max_concurrent)
+        self._error_lock = threading.Lock()
+        self._scoring_error_details: Dict[str, Dict[str, str]] = {}
+        self.collected_data: Dict[str, Dict] = {}
+
+    def _record_scoring_error(
+        self,
+        stock_code: str,
+        phase: str,
+        error_type: str,
+        message: object,
+    ) -> None:
+        code = str(stock_code or "").strip()
+        if not code:
+            return
+        detail = {
+            "stock_code": code,
+            "phase": phase,
+            "error_type": str(error_type or "UnknownError")[:100],
+            "message": _safe_error_message(message),
+        }
+        with self._error_lock:
+            # Keep the first failure; timed-out worker threads may finish later.
+            self._scoring_error_details.setdefault(code, detail)
+
+    def get_scoring_error_details(
+        self, stock_codes: Optional[List[str]] = None
+    ) -> List[Dict[str, str]]:
+        with self._error_lock:
+            details = {
+                code: dict(item) for code, item in self._scoring_error_details.items()
+            }
+        order = [str(code) for code in (stock_codes or [])]
+        order.extend(code for code in details if code not in order)
+        return [details[code] for code in order if code in details]
 
     async def score_batch_stocks(
         self,
@@ -76,6 +133,9 @@ class AsyncOpportunityScorer:
         Returns:
             (通过过滤的股票, 未通过过滤的股票, 失败的股票代码列表)
         """
+        with self._error_lock:
+            self._scoring_error_details.clear()
+
         tasks = []
         for stock_code in stock_codes:
             task = self._score_stock_with_timeout(stock_code, market_data)
@@ -95,33 +155,75 @@ class AsyncOpportunityScorer:
 
         for stock_code, result in zip(stock_codes, results):
             if isinstance(result, Exception):
-                logger.error(f"评分 {stock_code} 失败: {str(result)}")
+                message = _safe_error_message(result)
+                self._record_scoring_error(
+                    stock_code, "scoring", type(result).__name__, message
+                )
+                logger.error(
+                    "评分 %s 失败 [%s]: %s",
+                    stock_code,
+                    type(result).__name__,
+                    message,
+                )
                 error_stocks.append(stock_code)
                 if show_progress:
                     print(f"   ❌ {stock_code}: 评分失败")
-            elif result is None:
+                continue
+            if result is None:
+                self._record_scoring_error(
+                    stock_code, "scoring", "EmptyScoreResult", "评分器未返回结果"
+                )
                 error_stocks.append(stock_code)
                 if show_progress:
                     print(f"   ⚠️  {stock_code}: 评分为空")
-            else:
-                # 应用过滤
-                passed, reason, details = self.filter.filter(result)
+                continue
+            if not isinstance(result, dict):
+                self._record_scoring_error(
+                    stock_code,
+                    "scoring",
+                    "InvalidScoreResult",
+                    f"评分器返回不支持的结果类型: {type(result).__name__}",
+                )
+                error_stocks.append(stock_code)
+                continue
+            if result.get("error"):
+                self._record_scoring_error(
+                    stock_code, "scoring", "ScorerReportedError", result.get("error")
+                )
+                error_stocks.append(stock_code)
+                continue
+
+            try:
+                passed, reason, _details = self.filter.filter(result)
+            except Exception as exc:
+                message = _safe_error_message(exc)
+                self._record_scoring_error(
+                    stock_code, "filter", type(exc).__name__, message
+                )
+                logger.error(
+                    "评分过滤 %s 失败 [%s]: %s",
+                    stock_code,
+                    type(exc).__name__,
+                    message,
+                )
+                error_stocks.append(stock_code)
+                continue
                 
-                if passed:
-                    passed_stocks[stock_code] = result
-                    if show_progress:
-                        rating = result.get("rating", "?")
-                        score = result.get("total_score", 0)
-                        print(f"   ✅ {stock_code}: {rating} ({score:.1f}分) - 通过")
-                else:
-                    failed_stocks[stock_code] = {
-                        "score": result.get("total_score", 0),
-                        "rating": result.get("rating", "?"),
-                        "reason": reason,
-                        "full_result": result,
-                    }
-                    if show_progress:
-                        print(f"   ⏭️  {stock_code}: 未通过 ({reason})")
+            if passed:
+                passed_stocks[stock_code] = result
+                if show_progress:
+                    rating = result.get("rating", "?")
+                    score = result.get("total_score", 0)
+                    print(f"   ✅ {stock_code}: {rating} ({score:.1f}分) - 通过")
+            else:
+                failed_stocks[stock_code] = {
+                    "score": result.get("total_score", 0),
+                    "rating": result.get("rating", "?"),
+                    "reason": reason,
+                    "full_result": result,
+                }
+                if show_progress:
+                    print(f"   ⏭️  {stock_code}: 未通过 ({reason})")
 
         if show_progress:
             print(
@@ -219,35 +321,78 @@ class AsyncOpportunityScorer:
                 return score_result
 
             except asyncio.TimeoutError:
-                logger.warning(f"{stock_code} 评分超时（{self.timeout_per_stock}s）")
+                message = f"评分超过 {self.timeout_per_stock}s 超时"
+                self._record_scoring_error(
+                    stock_code, "scoring", "TimeoutError", message
+                )
+                logger.warning("%s %s", stock_code, message)
                 return None
             except Exception as e:
-                logger.error(f"{stock_code} 评分异常: {str(e)}")
+                message = _safe_error_message(e)
+                self._record_scoring_error(
+                    stock_code, "scoring", type(e).__name__, message
+                )
+                logger.error(
+                    "%s 评分异常 [%s]: %s", stock_code, type(e).__name__, message
+                )
                 return None
+
+    def _collected_inputs(self, stock_code: str) -> Dict:
+        """Reuse this batch's acquisition result, including explicit missing inputs."""
+        entry = self.collected_data.get(stock_code)
+        if entry is None:
+            return {}
+        comprehensive = entry.get('comprehensive') or {}
+        result = {}
+        if 'comprehensive' in entry or 'fundamental' in entry:
+            result['fundamental_data'] = comprehensive.get('fundamental_data') or entry.get('fundamental') or {}
+        if 'comprehensive' in entry or 'sentiment' in entry:
+            result['news_data'] = comprehensive.get('sentiment_data') or entry.get('sentiment') or {}
+        return result
 
     def _score_v4_1_sync(
         self, stock_code: str, market_data: Optional[Dict] = None
     ) -> Optional[Dict]:
         """同步评分（v4.1版本）"""
         try:
-            result = self.scorer.analyze_and_score(stock_code, market_data)
+            result = self.scorer.analyze_and_score(stock_code, market_data, **self._collected_inputs(stock_code))
             return result
         except Exception as e:
-            logger.error(f"v4.1评分异常: {str(e)}")
+            message = _safe_error_message(e)
+            self._record_scoring_error(
+                stock_code, "scoring", type(e).__name__, message
+            )
+            logger.error(
+                "v4.1评分异常 %s [%s]: %s",
+                stock_code,
+                type(e).__name__,
+                message,
+            )
             return None
 
     def _score_base_sync(self, stock_code: str) -> Optional[Dict]:
         """同步评分（基础版本）"""
         try:
-            result = self.scorer.calculate_comprehensive_score(stock_code)
+            result = self.scorer.calculate_comprehensive_score(stock_code, **self._collected_inputs(stock_code))
             return result
         except Exception as e:
-            logger.error(f"基础评分异常: {str(e)}")
+            message = _safe_error_message(e)
+            self._record_scoring_error(
+                stock_code, "scoring", type(e).__name__, message
+            )
+            logger.error(
+                "基础评分异常 %s [%s]: %s",
+                stock_code,
+                type(e).__name__,
+                message,
+            )
             return None
 
     def shutdown(self):
         """关闭线程池"""
-        self.executor.shutdown(wait=True)
+        # asyncio's timeout cannot terminate a running HTTP worker. Do not
+        # block report finalization waiting for the timed-out worker again.
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 
 async def batch_score_stocks(

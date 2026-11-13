@@ -140,10 +140,24 @@ def get_conn() -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    # Set the timeout before journal-mode negotiation; Docker Desktop bind
+    # mounts on Windows may not support SQLite WAL sidecars reliably. In that
+    # case deployments can select DELETE mode without changing native installs.
+    conn.execute("PRAGMA busy_timeout=5000")
+    requested_mode = os.environ.get("KRONOS_SQLITE_JOURNAL_MODE", "WAL").strip().upper()
+    if requested_mode not in {"WAL", "DELETE"}:
+        requested_mode = "WAL"
+    try:
+        conn.execute(f"PRAGMA journal_mode={requested_mode}")
+    except sqlite3.OperationalError:
+        if requested_mode != "WAL":
+            conn.close()
+            raise
+        # Safe compatibility fallback: SQLite's rollback journal works on
+        # filesystems where WAL/shared-memory sidecars cannot be opened.
+        conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
     connections[key] = conn
     _local.connections = connections
 

@@ -453,7 +453,10 @@
             const modelLabel = model.model_label || [model.model_id, model.model_version].filter(Boolean).join(" · ") || model.model_version || "模型未知";
             return `${modelLabel} · ${horizon}日：已评分 ${Number(metric.scored_denominator || 0)}/${Number(metric.requested_denominator || 0)}，覆盖 ${(Number(metric.coverage || 0) * 100).toFixed(1)}%`;
           }));
-        evaluationStatus.textContent = `${scopeText}；状态 ${payload.effect_status || "not_confirmed"} / ${payload.acceptance_status || "not_accepted"}。${modelLines.join("；") || "暂无可评估归档"}。此报告不证明来源真实性、252日确认期或真实预测效果。`;
+        const effectStatus = payload.effect_status === "not_confirmed"
+          ? "待成熟样本确认"
+          : (payload.effect_status || "状态未知");
+        evaluationStatus.textContent = `${scopeText}；本地归档可用于开发研究；预测效果：${effectStatus}。${modelLines.join("；") || "暂无可评估归档"}。数据可用于开发不等于历史时点完整或预测效果已验证。`;
       } catch (error) {
         if (token === sessionToken) evaluationStatus.textContent = `归档评估失败：${error?.message || "请求异常"}；没有修改归档。`;
       } finally {
