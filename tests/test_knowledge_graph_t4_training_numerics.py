@@ -18,6 +18,12 @@ def test_fit_numerics_preserve_denominator_and_reject_invalid_model(monkeypatch,
     # separate integration tests; no database, network or real model is used.
     monkeypatch.setattr(fm, "validate_record", lambda kind, value: value)
     monkeypatch.setattr(fm, "pit_availability", lambda *args: (True, "available"))
+    monkeypatch.setattr(fm, "validate_preregistration", lambda *args, **kwargs: {
+        "candidate_direction_rule": {
+            "rule_id": "raw_logit_threshold_v1", "version": "numeric-test-v1",
+            "threshold": 0.0, "tie_policy": "abstain",
+        },
+    })
     monkeypatch.setattr(fm, "forecast_snapshot_artifact_error", lambda value: None)
     monkeypatch.setattr(fm, "_trial_preprocessing_contract_blockers", lambda *args: [])
     monkeypatch.setattr(fm, "pipeline_code_manifest", lambda: {
@@ -29,6 +35,7 @@ def test_fit_numerics_preserve_denominator_and_reject_invalid_model(monkeypatch,
     ))
     spec = {
         "status": "frozen", "fit_data_cutoff": stamp, "pipeline_code_sha256": code_hash,
+        "frozen_at": stamp,
         "training_config": {"method": "logistic_l2_full_batch_v1", "minimum_samples": 2,
                             "learning_rate": rate, "l2_lambda": 0.0, "iterations": 2},
         "feature_ids": ["f"], "factor_versions": {"f": "v1"}, "target_version": "target",

@@ -27,6 +27,7 @@ from research.knowledge_graph.service import (
     _load_factor_observation_refs,
     _latest_ledger_rows_asof,
 )
+from research.knowledge_graph.pipeline_manifest import pipeline_code_manifest
 from research.knowledge_graph.store import KnowledgeGraphStore, StorageBoundaryError
 from research.knowledge_graph.view import render_research_index
 
@@ -195,8 +196,22 @@ def test_candidate_forecast_score_reuses_fitted_preprocessor_artifact():
     assert scored["status"] == "candidate_score_only"
     assert scored["raw_score"] == 4.0
     assert scored["feature_preprocessor_sha256"] == preprocessor["preprocessor_sha256"]
-    assert scored["direction"] == "unknown"
+    assert scored["direction"] == "up"
+    assert scored["direction_rule"] == payload["metadata"]["candidate_direction_rule"]
     assert scored["probability"] is None
+
+    payload["metadata"]["candidate_direction_rule"]["threshold"] = 4.0
+    payload["metadata"]["direction_threshold"] = 4.0
+    tied = _candidate_model_score(
+        payload,
+        {"factor_version": "factor-set-v1", "eligible_for_model": True,
+         "values": {"factor-a": 3.0, "factor-b": 7.0},
+         "availability": {"factor-a": True, "factor-b": True}},
+        anchor_at=anchor,
+        expected_pipeline_code_sha256="a" * 64,
+    )
+    assert tied["direction"] == "abstain"
+    assert tied["probability"] is None
 
     missing_preprocessor = {**payload, "metadata": dict(payload["metadata"])}
     missing_preprocessor["metadata"].pop("feature_preprocessor")
@@ -234,6 +249,11 @@ def _model_payload(now: datetime) -> dict:
             "target_version": "next_3_valid_stock_bars_v1",
             "probability_status": "uncalibrated",
             "calibration_status": "unknown",
+            "candidate_direction_rule": {
+                "rule_id": "raw_logit_threshold_v1", "version": "t4-v1",
+                "threshold": 0.0, "tie_policy": "abstain",
+            },
+            "direction_threshold": 0.0,
         },
     }
 
@@ -258,6 +278,10 @@ def _frozen_trial_payload(now: datetime) -> dict:
         },
         "coverage_floors": {"full_slot": 0.1, "mature_label": 0.1},
         "maximum_reverse_rate_upper_bound": 0.1,
+        "candidate_direction_rule": {
+            "rule_id": "raw_logit_threshold_v1", "version": "t4-v1",
+            "threshold": 0.0, "tie_policy": "abstain",
+        },
         "abstention_policy": {"version": "abstention-v1", "rules": ["record_only"]},
         "statistical_method": {
             "method_id": "t4-test-method", "version": "v1",
@@ -1539,10 +1563,32 @@ def test_snapshot_creation_and_replay_gate_nested_factor_evidence(
         "instrument_id": "600460", "anchor_at": anchor, "target_version": "next_3_valid_stock_bars_v1",
         "input_refs": refs, "feature_values": {}, "retrieval": None, "model_version": None,
         "factor_set_version": "factor-v1", "input_status": "available",
+        "candidate_forecasts": {"factor_model_score": {
+            "status": "candidate_score_only", "direction": "up", "raw_score": 0.5,
+            "direction_rule": {"rule_id": "raw_logit_threshold_v1", "version": "t4-v1",
+                               "threshold": 0.0, "tie_policy": "abstain"},
+            "probability": None, "calibration_status": "unknown",
+            "model_snapshot_id": "model-t4", "model_payload_sha256": "a" * 64,
+            "model_ledger_payload_sha256": "b" * 64,
+            "model_trial_version_id": "trial-t4", "model_trial_spec_sha256": "c" * 64,
+            "model_factor_set_version": "factor-v1",
+            "model_target_version": "next_3_valid_stock_bars_v1",
+            "model_code_sha256": pipeline_code_manifest()["pipeline_code_sha256"],
+        }},
     }
     first = service.create_research_snapshot(**kwargs, request_id="factor-valid")
-    assert first["snapshot"]["output_status"] == "abstain"
+    assert first["snapshot"]["output_status"] == "up"
+    assert first["snapshot"]["direction"] == "up"
+    assert first["snapshot"]["metadata"]["formal_chain_touched"] is False
+    assert first["snapshot"]["metadata"]["probability"] is None
     assert service.create_research_snapshot(**kwargs, request_id="factor-valid")["idempotent_replay"]
+
+    missing_rule = {**kwargs, "candidate_forecasts": {"factor_model_score": {
+        **kwargs["candidate_forecasts"]["factor_model_score"], "direction_rule": None,
+    }}}
+    no_rule = service.create_research_snapshot(**missing_rule, request_id="factor-no-rule")
+    assert no_rule["snapshot"]["output_status"] == "abstain"
+    assert "candidate_direction_missing_or_invalid" in no_rule["snapshot"]["reason_codes"]
 
     if changed_evidence == "archive":
         (store.root / raw_ref).write_bytes(b"Modified archive")

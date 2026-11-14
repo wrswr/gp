@@ -62,6 +62,8 @@ _SCHEMA = {
     "forecast_run": ({"schema_version","revision","run_id","snapshot_id","snapshot_revision","snapshot_payload_sha256","namespace_sha256","request_sha256","started_at","created_at","outcome"},{"metadata"},"run_id"),
     "label_event": ({"schema_version","revision","label_id","snapshot_id","target_version","bar_dates","bar_sha256s","actual_session_span","return_value","direction","status","matured_at"},{"correction_of","missing_reason","metadata"},"label_id"),
     "evaluation_run": ({"schema_version","revision","evaluation_id","trial_version_id","target_version","created_at","sampling_seed","slot_count","slot_roster_sha256","method_versions","metrics","status","limitations","report_sha256"},{"metadata"},"evaluation_id"),
+    "factor_promotion_approval": ({"schema_version","revision","approval_id","evaluation_id","evaluation_payload_sha256","trial_spec_sha256","candidate_code_sha256","candidate_method_version","target_version","reviewer_ref","reason","created_at"},{"model_snapshot_id","model_payload_sha256"},"approval_id"),
+    "factor_release": ({"schema_version","revision","release_id","approval_id","rollback_to","operator_ref","reason","created_at"},set(),"release_id"),
 }
 _ENUMS = {
     ("source_document","time_precision"): {"instant","date","unknown"}, ("source_document","capture_status"): {"captured","missing","failed","retracted","unknown"}, ("source_document","license_scope"): {"unknown","internal_research","internal_display","redistribution"},
@@ -560,6 +562,36 @@ def validate_record(record_type: str, payload: Any) -> dict[str, Any]:
                     raise ContractError("unversioned_trial_rule", f"{field}.version is required in frozen trials")
             if trial_spec_digest(payload) != payload["spec_sha256"]:
                 raise ContractError("trial_spec_hash_mismatch", "spec_sha256 does not match canonical frozen spec")
+    if record_type == "factor_release":
+        if payload["release_id"] != "daily-direction":
+            raise ContractError("invalid_factor_release", "release_id")
+        approval_id, rollback_to = payload["approval_id"], payload["rollback_to"]
+        if approval_id is not None and (not isinstance(approval_id, str) or not _SHA256.fullmatch(approval_id)):
+            raise ContractError("invalid_factor_release", "approval_id")
+        if rollback_to is None:
+            if approval_id is None:
+                raise ContractError("invalid_factor_release", "approval_id")
+        elif type(rollback_to) is not int or not 0 <= rollback_to < rev - 1:
+            raise ContractError("invalid_factor_release", "rollback_to")
+        for field, limit in (("operator_ref", 256), ("reason", 2000)):
+            if not isinstance(payload[field], str) or not payload[field].strip() or len(payload[field]) > limit:
+                raise ContractError("invalid_factor_release", field)
+        if not isinstance(_parse_time(payload["created_at"], "created_at"), datetime):
+            raise ContractError("invalid_factor_release", "created_at")
+    if record_type == "factor_promotion_approval":
+        if "model_snapshot_id" in payload or "model_payload_sha256" in payload:
+            if not isinstance(payload.get("model_snapshot_id"), str) or not payload["model_snapshot_id"].strip():
+                raise ContractError("invalid_promotion_approval_field", "model_snapshot_id")
+            if not isinstance(payload.get("model_payload_sha256"), str) or not _SHA256.fullmatch(payload["model_payload_sha256"]):
+                raise ContractError("invalid_hash", "model_payload_sha256")
+        for field in ("approval_id", "evaluation_id", "evaluation_payload_sha256", "candidate_code_sha256"):
+            if not isinstance(payload[field], str) or not _SHA256.fullmatch(payload[field]):
+                raise ContractError("invalid_hash", field)
+        for field, limit in (("reviewer_ref", 256), ("reason", 2000), ("candidate_method_version", 256), ("target_version", 256)):
+            if not isinstance(payload[field], str) or not payload[field].strip() or len(payload[field]) > limit:
+                raise ContractError("invalid_promotion_approval_field", field)
+        if not isinstance(_parse_time(payload["created_at"], "created_at"), datetime):
+            raise ContractError("invalid_promotion_approval_timestamp", "created_at")
     if record_type == "evaluation_run":
         if isinstance(payload["sampling_seed"], bool) or not isinstance(payload["sampling_seed"], int):
             raise ContractError("invalid_sampling_seed", "sampling_seed must be an integer")

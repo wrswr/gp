@@ -276,6 +276,12 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
             return jsonify({"status": "unavailable", "reason": "forecast_run_missing_or_unverifiable"}), 404
         return jsonify(record), 200
 
+    @blueprint.get("/evaluations/<evaluation_id>/promotion-evidence")
+    def get_promotion_evidence(evaluation_id: str):
+        if len(evaluation_id) != 64 or any(char not in "0123456789abcdef" for char in evaluation_id):
+            return jsonify({"status": "unavailable", "reason": "evaluation_id_invalid"}), 400
+        return jsonify(service.get_factor_promotion_evidence(evaluation_id)), 200
+
     @blueprint.get("/forecast/<snapshot_id>")
     def get_forecast(snapshot_id: str):
         try:

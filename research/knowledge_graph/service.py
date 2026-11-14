@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 import hashlib
 import heapq
+import math
 from json import JSONDecodeError
 from pathlib import Path, PurePosixPath
 import sqlite3
@@ -30,7 +31,10 @@ from .factor_model import fit_logistic_candidate
 from .factor_observation import build_factor_observation
 from .labels import TARGET_VERSION, build_label
 from .permissions import resolve_source_permission, resolve_source_permission_for_reinstatement
-from .trial_protocol import evaluate_frozen_gate, freeze_trial_spec, validate_preregistration
+from .trial_protocol import (
+    evaluate_frozen_gate, freeze_trial_spec, validate_candidate_direction_rule,
+    validate_preregistration,
+)
 from .retrieval import RetrievalPolicy, retrieve_cases, to_retrieval_record
 from .source_adapter import OHLCVProfile, normalize_batch
 from .store import ImmutableConflict, KnowledgeGraphStore, RevisionError, StorageBoundaryError
@@ -2515,9 +2519,56 @@ class KnowledgeGraphResearchService:
             if input_status != "available" and not input_reasons:
                 reason_codes.append("required_input_unavailable")
         else:
-            # No pre-registered decision rule/calibration gate is currently
-            # frozen, so a candidate model is not allowed to emit direction.
-            output_status, reason_codes = "abstain", ["candidate_rule_not_frozen", "uncalibrated_research_model"]
+            candidate_score = safe_candidates.get("factor_model_score") if isinstance(safe_candidates, dict) else None
+            candidate_direction = candidate_score.get("direction") if isinstance(candidate_score, dict) else None
+            try:
+                direction_rule = validate_candidate_direction_rule(
+                    candidate_score.get("direction_rule") if isinstance(candidate_score, dict) else None,
+                )
+            except (TypeError, ValueError):
+                direction_rule = None
+            raw_score = candidate_score.get("raw_score") if isinstance(candidate_score, dict) else None
+            expected_candidate_direction = None
+            if direction_rule is not None and isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool) and math.isfinite(float(raw_score)):
+                if raw_score > direction_rule["threshold"]:
+                    expected_candidate_direction = "up"
+                elif raw_score < direction_rule["threshold"]:
+                    expected_candidate_direction = "down"
+                else:
+                    expected_candidate_direction = "abstain"
+            valid_candidate_direction = (
+                isinstance(candidate_score, dict)
+                and candidate_score.get("status") == "candidate_score_only"
+                and candidate_direction == expected_candidate_direction
+                and direction_rule is not None
+                and isinstance(raw_score, (int, float)) and not isinstance(raw_score, bool)
+                and math.isfinite(float(raw_score))
+                and candidate_score.get("probability") is None
+                and candidate_score.get("calibration_status") == "unknown"
+                and candidate_score.get("model_snapshot_id")
+                and isinstance(candidate_score.get("model_payload_sha256"), str)
+                and len(candidate_score["model_payload_sha256"]) == 64
+                and isinstance(candidate_score.get("model_ledger_payload_sha256"), str)
+                and len(candidate_score["model_ledger_payload_sha256"]) == 64
+                and isinstance(candidate_score.get("model_trial_version_id"), str)
+                and bool(candidate_score["model_trial_version_id"].strip())
+                and isinstance(candidate_score.get("model_trial_spec_sha256"), str)
+                and len(candidate_score["model_trial_spec_sha256"]) == 64
+                and candidate_score.get("model_factor_set_version") == factor_set_version
+                and candidate_score.get("model_target_version") == target_version
+                and candidate_score.get("model_code_sha256") == pipeline_code_sha256
+            )
+            if valid_candidate_direction:
+                output_status = candidate_direction
+                reason_codes = [
+                    "research_only_candidate_direction",
+                    "direction_rule:" + direction_rule["rule_id"] + ":" + direction_rule["version"],
+                    "uncalibrated_not_official_prediction",
+                ]
+            else:
+                output_status, reason_codes = "abstain", [
+                    "candidate_direction_missing_or_invalid", "uncalibrated_research_model",
+                ]
         snapshot_id = str(uuid.uuid4())
         if request_id is not None:
             snapshot_id = sha256_json({
@@ -2574,7 +2625,8 @@ class KnowledgeGraphResearchService:
             "feature_sha256": feature_hash, "retrieval_sha256": retrieval_hash,
             "model_version": model_version or "unavailable",
             "factor_set_version": factor_set_version or "unavailable",
-            "output_status": output_status, "direction": "unknown",
+            "output_status": output_status,
+            "direction": output_status if output_status in {"up", "down"} else "unknown",
             "calibration_status": "unknown", "reason_codes": reason_codes,
             "metadata": {
                 "research_only": True, "formal_chain_touched": False, "probability": None,
@@ -2709,6 +2761,11 @@ class KnowledgeGraphResearchService:
             return None, "candidate_model_trial_spec_preregistration_invalid"
         if preregistration.get("candidate_code_sha256") != trial_payload.get("pipeline_code_sha256"):
             return None, "candidate_model_trial_spec_preregistration_code_mismatch"
+        if (
+            model_metadata.get("candidate_direction_rule") != preregistration.get("candidate_direction_rule")
+            or model_metadata.get("direction_threshold") != preregistration["candidate_direction_rule"]["threshold"]
+        ):
+            return None, "candidate_model_direction_rule_differs_from_frozen_trial"
         try:
             model_cutoff = _parse_time(model.get("trained_through"), "model_trained_through")
             trial_cutoff = _parse_time(trial_payload.get("fit_data_cutoff"), "trial_fit_data_cutoff")
@@ -3364,6 +3421,11 @@ class KnowledgeGraphResearchService:
         trial_row = self.store.get_record("trial_spec", trial_version_id)
         if trial_row is None:
             return {"status": "not_evaluable", "reason": "frozen_trial_spec_not_found", "slot_count": len(raw_slots)}
+        if trial_row.get("record_type") != "trial_spec" or trial_row.get("record_id") != trial_version_id:
+            return {"status": "not_evaluable", "reason": "frozen_trial_spec_ledger_identity_mismatch", "slot_count": len(raw_slots)}
+        ledger_ok, ledger_reason = KnowledgeGraphStore.record_ledger_integrity(trial_row)
+        if not ledger_ok:
+            return {"status": "not_evaluable", "reason": f"frozen_trial_spec_ledger_invalid:{ledger_reason}", "slot_count": len(raw_slots)}
         try:
             trial_spec = validate_record("trial_spec", trial_row.get("payload"))
             registration = validate_preregistration(
@@ -3372,6 +3434,8 @@ class KnowledgeGraphResearchService:
             )
         except (ContractError, KeyError, TypeError, ValueError):
             return {"status": "not_evaluable", "reason": "frozen_trial_preregistration_invalid", "slot_count": len(raw_slots)}
+        if trial_spec.get("trial_version_id") != trial_version_id:
+            return {"status": "not_evaluable", "reason": "frozen_trial_spec_payload_identity_mismatch", "slot_count": len(raw_slots)}
         if trial_spec.get("status") != "frozen":
             return {"status": "not_evaluable", "reason": "trial_spec_not_frozen", "slot_count": len(raw_slots)}
         if (method_versions != registration["method_versions"]
@@ -3540,6 +3604,10 @@ class KnowledgeGraphResearchService:
             return {"status": "not_evaluable", "reason": "caller_source_lock_differs_from_frozen_rosters", "slot_count": len(raw_slots)}
 
         canonical_slots = []
+        common_input_mismatches = []
+        candidate_models: set[tuple[str, str]] = set()
+        candidate_model_binding_missing = 0
+        candidate_direction_model_bindings = 0
         label_refs: list[dict[str, Any]] = []
         snapshot_refs_by_identity: dict[tuple[str, int], dict[str, Any]] = {}
         for roster_id in sorted(roster_slots):
@@ -3549,6 +3617,8 @@ class KnowledgeGraphResearchService:
                 slot = by_instrument[instrument_id]
                 raw_predictions = slot.get("predictions") if isinstance(slot.get("predictions"), dict) else {}
                 predictions = {}
+                used_snapshot_ids: set[str] = set()
+                market_input_hashes = {}
                 for method_id in methods:
                     raw_prediction = raw_predictions.get(method_id)
                     if raw_prediction is None:
@@ -3562,7 +3632,33 @@ class KnowledgeGraphResearchService:
                     if stored_prediction is None:
                         predictions[method_id] = {"invalid_record": True}
                         continue
+                    snapshot_id = stored_prediction["record_id"]
+                    if snapshot_id in used_snapshot_ids:
+                        return {
+                            "status": "not_evaluable",
+                            "reason": "forecast_snapshot_reused_across_methods",
+                            "slot_count": len(raw_slots),
+                            "slot_id": slot["slot_id"],
+                        }
+                    used_snapshot_ids.add(snapshot_id)
                     predictions[method_id] = stored_prediction["payload"]
+                    if method_id == "candidate":
+                        forecasts = predictions[method_id]["metadata"].get("candidate_forecasts")
+                        score = forecasts.get("factor_model_score") if isinstance(forecasts, dict) else None
+                        model_id = score.get("model_snapshot_id") if isinstance(score, dict) else None
+                        model_hash = score.get("model_ledger_payload_sha256") if isinstance(score, dict) else None
+                        if isinstance(model_id, str) and model_id and isinstance(model_hash, str) and model_hash:
+                            candidate_models.add((model_id, model_hash))
+                            if predictions[method_id]["output_status"] in {"up", "down"}:
+                                candidate_direction_model_bindings += 1
+                        else:
+                            candidate_model_binding_missing += 1
+                    refs = predictions[method_id]["metadata"]["input_refs"]
+                    bar_refs = sorted(
+                        (ref["record_id"], ref["revision"], ref["payload_sha256"])
+                        for ref in refs if ref.get("record_type") == "bar"
+                    )
+                    market_input_hashes[method_id] = sha256_json(bar_refs) if bar_refs else None
                     identity = (stored_prediction["record_id"], stored_prediction["revision"])
                     snapshot_refs_by_identity[identity] = {
                         "record_type": "forecast_snapshot", "record_id": identity[0], "revision": identity[1],
@@ -3599,6 +3695,19 @@ class KnowledgeGraphResearchService:
                         continue
                     canonical_labels.append(label)
                     label_refs.append({"record_type": "label_event", "record_id": stored["record_id"], "revision": stored["revision"], "payload_sha256": stored["payload_sha256"]})
+                if market_input_hashes and (
+                    None in market_input_hashes.values()
+                    or len(set(market_input_hashes.values())) > 1
+                ):
+                    common_input_mismatches.append({
+                        "slot_id": slot["slot_id"],
+                        "reason": "common_market_input_missing_or_mismatched",
+                        "market_input_sha256_by_method": market_input_hashes,
+                    })
+                    predictions = {
+                        method_id: {"invalid_record": True} if prediction is not None else None
+                        for method_id, prediction in predictions.items()
+                    }
                 canonical_slots.append({
                     "slot_id": slot["slot_id"], "universe_roster_id": roster_id,
                     "instrument_id": instrument_id, "anchor_at": roster["anchor_at"],
@@ -3607,6 +3716,19 @@ class KnowledgeGraphResearchService:
 
         slot_roster_sha256 = computed_source_lock
         input_manifest = {
+            "candidate_models": [
+                {"record_id": model_id, "payload_sha256": digest}
+                for model_id, digest in sorted(candidate_models)
+            ],
+            "candidate_model_binding_missing": candidate_model_binding_missing,
+            "candidate_direction_model_bindings": candidate_direction_model_bindings,
+            "trial": {
+                "record_type": "trial_spec",
+                "record_id": trial_version_id,
+                "revision": trial_row["revision"],
+                "payload_sha256": trial_row["payload_sha256"],
+                "spec_sha256": trial_spec["spec_sha256"],
+            },
             "rosters": roster_hashes,
             "snapshots": sorted(snapshot_refs_by_identity.values(), key=lambda item: (item["record_id"], item["revision"])),
             "labels": sorted({sha256_json(item): item for item in label_refs}.values(), key=lambda item: (item["record_id"], item["revision"])),
@@ -3624,19 +3746,15 @@ class KnowledgeGraphResearchService:
         report["summary"]["roster_count"] = len(roster_rows)
         report["summary"]["expected_roster_count"] = len(expected_anchors) if not historical_diagnostic else len(roster_rows)
         report["summary"]["roster_ids"] = sorted(roster_rows)
+        report["summary"]["common_input_mismatches"] = common_input_mismatches
         record = report.get("evaluation_record")
         if isinstance(record, dict):
             report_sha256 = sha256_json({"summary": report["summary"], "paired_rows": report["paired_rows"]})
             record = dict(record)
             record["report_sha256"] = report_sha256
-            record["evaluation_id"] = sha256_json({
-                "trial_version_id": trial_version_id, "roster_sha256": slot_roster_sha256,
-                "report_sha256": report_sha256, "sampling_seed": sampling_seed,
-            })
             report["evaluation_record"] = record
-        frozen_trial = self.store.get_record("trial_spec", trial_version_id)
         acceptance_gate = evaluate_frozen_gate(
-            frozen_trial["payload"] if frozen_trial else None,
+            trial_spec,
             report,
             inference_artifact=inference_artifact,
         )
@@ -3646,13 +3764,223 @@ class KnowledgeGraphResearchService:
             record = dict(record)
             metadata = dict(record.get("metadata") or {})
             metadata["acceptance_gate"] = acceptance_gate
+            acceptance_gate_sha256 = sha256_json(acceptance_gate)
+            metadata["acceptance_gate_sha256"] = acceptance_gate_sha256
             metadata["source_manifest"] = input_manifest
             metadata["source_manifest_sha256"] = source_manifest_sha256
             record["metadata"] = metadata
+            record["evaluation_id"] = self._bound_evaluation_id(record, acceptance_gate_sha256)
             record = validate_record("evaluation_run", record)
             report["evaluation_record"] = record
             report["stored_evaluation"] = self.store.append("evaluation_run", record)
         return report
+
+    @staticmethod
+    def _bound_evaluation_id(record: dict[str, Any], gate_sha256: str) -> str:
+        return sha256_json({
+            "trial_version_id": record["trial_version_id"],
+            "roster_sha256": record["slot_roster_sha256"],
+            "report_sha256": record["report_sha256"],
+            "sampling_seed": record["sampling_seed"],
+            "acceptance_gate_sha256": gate_sha256,
+        })
+
+    def get_factor_promotion_evidence(self, evaluation_id: str) -> dict[str, Any]:
+        """Resolve a passing evaluation and its exact registered trial revision."""
+        try:
+            row = self.store.get_record("evaluation_run", evaluation_id)
+            if row is None or not KnowledgeGraphStore.record_ledger_integrity(row)[0]:
+                raise ValueError("evaluation_ledger_unavailable")
+            record = validate_record("evaluation_run", row["payload"])
+            metadata = record.get("metadata") or {}
+            gate = metadata["acceptance_gate"]
+            manifest = metadata["source_manifest"]
+            trial_ref = manifest["trial"]
+            gate_sha256 = sha256_json(gate)
+            if (
+                record["evaluation_id"] != evaluation_id
+                or self._bound_evaluation_id(record, gate_sha256) != evaluation_id
+                or gate.get("status") != "candidate_passed_frozen_gate"
+                or gate.get("blockers") != []
+                or metadata.get("acceptance_gate_sha256") != gate_sha256
+                or metadata.get("source_manifest_sha256") != sha256_json(manifest)
+                or trial_ref["record_id"] != record["trial_version_id"]
+                or gate.get("trial_version_id") != record["trial_version_id"]
+            ):
+                raise ValueError("evaluation_binding_invalid")
+            trial = self.store.get_record("trial_spec", trial_ref["record_id"], trial_ref["revision"])
+            if (
+                trial is None or not KnowledgeGraphStore.record_ledger_integrity(trial)[0]
+                or trial["payload_sha256"] != trial_ref["payload_sha256"]
+            ):
+                raise ValueError("trial_ledger_unavailable")
+            spec = validate_record("trial_spec", trial["payload"])
+            if (
+                spec["status"] != "frozen"
+                or spec["spec_sha256"] != trial_ref["spec_sha256"]
+                or spec["spec_sha256"] != gate.get("trial_spec_sha256")
+                or spec["target_version"] != record["target_version"]
+            ):
+                raise ValueError("trial_binding_invalid")
+            registration = validate_preregistration(
+                spec.get("metadata"), frozen_at=spec["frozen_at"], fit_data_cutoff=spec["fit_data_cutoff"],
+            )
+            if (
+                record["method_versions"] != registration["method_versions"]
+                or record["target_version"] != registration["label_version"]
+                or record["sampling_seed"] != spec["random_seed"]
+                or spec["pipeline_code_sha256"] != registration["candidate_code_sha256"]
+            ):
+                raise ValueError("evaluation_preregistration_binding_invalid")
+            models = manifest.get("candidate_models")
+            if manifest.get("candidate_model_binding_missing") != 0 or not isinstance(models, list) or len(models) != 1:
+                raise ValueError("single_evaluated_model_binding_required")
+            direction_count = manifest.get("candidate_direction_model_bindings")
+            if type(direction_count) is not int or direction_count <= 0:
+                return {"status": "unavailable", "reason": "evaluated_model_direction_output_missing"}
+            model_ref = models[0]
+            model_row = self.store.get_record("factor_weight_snapshot", model_ref["record_id"], 1)
+            if (
+                model_row is None or not KnowledgeGraphStore.record_ledger_integrity(model_row)[0]
+                or model_row["payload_sha256"] != model_ref["payload_sha256"]
+            ):
+                raise ValueError("evaluated_model_ledger_invalid")
+            model = validate_record("factor_weight_snapshot", model_row["payload"])
+            model_metadata = model.get("metadata") or {}
+            if (
+                model["method_version"] != registration["method_versions"]["candidate"]
+                or model["factor_set_version"] != spec["factor_set_version"]
+                or model_metadata.get("trial_version_id") != spec["trial_version_id"]
+                or model_metadata.get("trial_spec_sha256") != spec["spec_sha256"]
+                or model_metadata.get("target_version") != spec["target_version"]
+            ):
+                raise ValueError("evaluated_model_trial_binding_invalid")
+        except (ContractError, KeyError, TypeError, ValueError, AttributeError, sqlite3.Error, OSError, StorageBoundaryError):
+            return {"status": "unavailable", "reason": "promotion_evidence_invalid_or_unavailable"}
+        return {
+            "status": "eligible_for_approval",
+            "evaluation_id": evaluation_id,
+            "evaluation_payload_sha256": row["payload_sha256"],
+            "trial_spec_sha256": spec["spec_sha256"],
+            "target_version": spec["target_version"],
+            "candidate_code_sha256": spec["pipeline_code_sha256"],
+            "candidate_method_version": registration["method_versions"]["candidate"],
+            "model_snapshot_id": model["weight_snapshot_id"],
+            "model_payload_sha256": model_row["payload_sha256"],
+        }
+
+    def record_factor_promotion_approval(
+        self, evaluation_id: str, *, reviewer_ref: str, reason: str,
+    ) -> dict[str, Any]:
+        """Record a product decision from a trusted operator context."""
+        evidence = self.get_factor_promotion_evidence(evaluation_id)
+        if evidence["status"] != "eligible_for_approval":
+            return evidence
+        binding = {key: value for key, value in evidence.items() if key != "status"}
+        binding.update(reviewer_ref=reviewer_ref, reason=reason)
+        try:
+            approval_id = sha256_json(binding)
+            record = validate_record("factor_promotion_approval", {
+                **binding, "schema_version": 1, "revision": 1,
+                "approval_id": approval_id, "created_at": self._now(),
+            })
+            try:
+                self.store.append("factor_promotion_approval", record)
+            except ImmutableConflict:
+                prior = self.store.get_record("factor_promotion_approval", approval_id, 1)
+                if (
+                    prior is None or not KnowledgeGraphStore.record_ledger_integrity(prior)[0]
+                    or any(prior["payload"].get(key) != value for key, value in binding.items())
+                ):
+                    raise
+                record = prior["payload"]
+        except (ContractError, TypeError, ValueError, sqlite3.Error, OSError,
+                StorageBoundaryError, ImmutableConflict, RevisionError):
+            return {"status": "unavailable", "reason": "promotion_approval_not_recorded"}
+        return {"status": "approved", "approval": record}
+
+    def get_factor_promotion_approval(self, approval_id: str) -> dict[str, Any]:
+        """Verify a stored product decision against its current ledger evidence."""
+        try:
+            row = self.store.get_record("factor_promotion_approval", approval_id, 1)
+            if row is None or not KnowledgeGraphStore.record_ledger_integrity(row)[0]:
+                raise ValueError("approval_ledger_unavailable")
+            approval = validate_record("factor_promotion_approval", row["payload"])
+            binding = {
+                key: value for key, value in approval.items()
+                if key not in {"schema_version", "revision", "approval_id", "created_at"}
+            }
+            evidence = self.get_factor_promotion_evidence(approval["evaluation_id"])
+            if (
+                approval["approval_id"] != approval_id
+                or sha256_json(binding) != approval_id
+                or evidence.get("status") != "eligible_for_approval"
+                or any(approval.get(key) != value for key, value in evidence.items() if key != "status")
+            ):
+                raise ValueError("approval_binding_invalid")
+        except (ContractError, KeyError, TypeError, ValueError, sqlite3.Error, OSError, StorageBoundaryError):
+            return {"status": "unavailable", "reason": "promotion_approval_invalid_or_unavailable"}
+        return {"status": "approved", "approval": approval, "payload_sha256": row["payload_sha256"]}
+
+    def get_daily_factor_release(self) -> dict[str, Any]:
+        """Resolve the release ledger head and revalidate any active approval."""
+        try:
+            row = self.store.get_record("factor_release", "daily-direction")
+            if row is None:
+                return {"status": "baseline", "revision": 0}
+            if not KnowledgeGraphStore.record_ledger_integrity(row)[0]:
+                raise ValueError("release_ledger_invalid")
+            release = validate_record("factor_release", row["payload"])
+            approval_id = release["approval_id"]
+            if approval_id is None:
+                return {"status": "baseline", "revision": release["revision"], "release": release}
+            evidence = self.get_factor_promotion_approval(approval_id)
+            if evidence["status"] != "approved":
+                raise ValueError("release_approval_unavailable")
+        except (ContractError, KeyError, TypeError, ValueError, sqlite3.Error, OSError, StorageBoundaryError):
+            return {"status": "unavailable", "reason": "factor_release_unverifiable"}
+        return {
+            "status": "released", "revision": release["revision"], "release": release,
+            "approval": evidence["approval"],
+        }
+
+    def change_daily_factor_release(
+        self, *, expected_revision: int, operator_ref: str, reason: str,
+        approval_id: str | None = None, rollback_to: int | None = None,
+    ) -> dict[str, Any]:
+        """Append a release or restore an earlier revision, including baseline 0."""
+        kind, release_id = "factor_release", "daily-direction"
+        try:
+            if type(expected_revision) is not int or expected_revision < 0:
+                raise ValueError("expected_revision_invalid")
+            if (approval_id is None) == (rollback_to is None):
+                raise ValueError("provide_approval_or_rollback")
+            current = self.store.get_record(kind, release_id)
+            if current is not None and not KnowledgeGraphStore.record_ledger_integrity(current)[0]:
+                raise ValueError("release_ledger_invalid")
+            if expected_revision != (current["revision"] if current else 0):
+                return {"status": "conflict", "reason": "release_revision_changed"}
+            if rollback_to is not None:
+                if type(rollback_to) is not int or not 0 <= rollback_to < expected_revision:
+                    raise ValueError("rollback_revision_invalid")
+                if rollback_to:
+                    prior = self.store.get_record(kind, release_id, rollback_to)
+                    if prior is None or not KnowledgeGraphStore.record_ledger_integrity(prior)[0]:
+                        raise ValueError("rollback_revision_unavailable")
+                    approval_id = prior["payload"]["approval_id"]
+            if approval_id is not None and self.get_factor_promotion_approval(approval_id)["status"] != "approved":
+                raise ValueError("release_approval_unavailable")
+            record = validate_record(kind, {
+                "schema_version": 1, "revision": expected_revision + 1, "release_id": release_id,
+                "approval_id": approval_id, "rollback_to": rollback_to, "operator_ref": operator_ref,
+                "reason": reason, "created_at": self._now(),
+            })
+            self.store.append(kind, record)
+        except (ImmutableConflict, RevisionError):
+            return {"status": "conflict", "reason": "release_revision_changed"}
+        except (ContractError, TypeError, ValueError, sqlite3.Error, OSError, StorageBoundaryError):
+            return {"status": "unavailable", "reason": "factor_release_not_recorded"}
+        return {"status": "recorded", "release": record}
 
     def search_evidence(self, query: str, *, anchor_at: str, limit: int = 10, entity_ids: Iterable[str] = (), purpose: str = "research") -> dict[str, Any]:
         if self.evidence_index is None:

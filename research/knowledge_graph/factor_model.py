@@ -11,6 +11,7 @@ from .contracts import (
 )
 from .feature_preprocessing import fit_feature_preprocessor, validate_feature_preprocessing_specs
 from .pipeline_manifest import pipeline_code_manifest
+from .trial_protocol import validate_preregistration
 
 
 def _sigmoid(value: float) -> float:
@@ -108,6 +109,11 @@ def fit_logistic_candidate(
         raise ValueError("trial_spec_must_be_frozen_before_fit")
     if not pit_availability("trial_spec", spec, spec["fit_data_cutoff"])[0]:
         raise ValueError("trial_spec_not_frozen_by_its_training_cutoff")
+    registration = validate_preregistration(
+        spec.get("metadata"), frozen_at=spec.get("frozen_at"),
+        fit_data_cutoff=spec.get("fit_data_cutoff"),
+    )
+    direction_rule = registration["candidate_direction_rule"]
     config = spec["training_config"]
     implementation = pipeline_code_manifest()
     if implementation.get("status") != "complete":
@@ -469,8 +475,9 @@ def fit_logistic_candidate(
             }),
             "target_version": spec["target_version"],
             "calibration_status": "unknown", "probability_status": "uncalibrated",
-            "direction_threshold": None, "denominator": denominator,
+            "candidate_direction_rule": direction_rule,
+            "direction_threshold": direction_rule["threshold"], "denominator": denominator,
         },
     }
     model = validate_record("factor_weight_snapshot", model)
-    return {"status": "candidate", "reason": "research_only_uncalibrated_no_direction_threshold", "denominator": denominator, "model_snapshot": model}
+    return {"status": "candidate", "reason": "research_only_uncalibrated_preregistered_direction_rule", "denominator": denominator, "model_snapshot": model}

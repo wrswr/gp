@@ -34,9 +34,11 @@ _ID_FIELD = {
     "trial_spec":"trial_version_id", "universe_roster":"roster_id", "evaluation_run":"evaluation_id",
     "retrieval_run":"retrieval_id", "forecast_snapshot":"snapshot_id", "label_event":"label_id",
     "forecast_run":"run_id",
+    "factor_promotion_approval":"approval_id",
+    "factor_release":"release_id",
     "conflict_group":"conflict_group_id",
 }
-_IMMUTABLE_RECORD_TYPES = {"factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "evaluation_run"}
+_IMMUTABLE_RECORD_TYPES = {"factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "evaluation_run", "factor_promotion_approval"}
 
 
 class KnowledgeGraphStore:

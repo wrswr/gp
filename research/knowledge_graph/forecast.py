@@ -19,6 +19,7 @@ from .contracts import ContractError, _parse_time, sha256_json, validate_record
 from .feature_preprocessing import apply_feature_preprocessor
 from .pipeline_manifest import PIPELINE_SOURCE_FILES as _PIPELINE_SOURCE_FILES
 from .pipeline_manifest import PIPELINE_VERSION, pipeline_code_manifest
+from .trial_protocol import validate_candidate_direction_rule
 
 
 C1_LAMBDAS = (0.0, 0.25, 0.5, 0.75, 1.0)
@@ -68,7 +69,7 @@ def _candidate_model_score(
     model: Any, factor_evidence: dict[str, Any], *, anchor_at: str,
     expected_pipeline_code_sha256: str,
 ) -> dict[str, Any]:
-    """Return an uncalibrated raw research score; never emit direction/probability."""
+    """Return an uncalibrated raw score and only the frozen candidate direction."""
     if not isinstance(model, dict):
         return {"status": "not_confirmed", "reason": "candidate_model_not_supplied"}
     try:
@@ -88,6 +89,12 @@ def _candidate_model_score(
         return {"status": "not_confirmed", "reason": "candidate_model_trial_spec_hash_missing"}
     if metadata.get("probability_status") != "uncalibrated" or metadata.get("calibration_status") not in {None, "unknown", "uncalibrated"}:
         return {"status": "not_confirmed", "reason": "candidate_model_calibration_contract_unrecognized"}
+    try:
+        direction_rule = validate_candidate_direction_rule(metadata.get("candidate_direction_rule"))
+    except (TypeError, ValueError):
+        return {"status": "not_confirmed", "reason": "candidate_model_direction_rule_missing_or_invalid"}
+    if metadata.get("direction_threshold") != direction_rule["threshold"]:
+        return {"status": "not_confirmed", "reason": "candidate_model_direction_rule_threshold_mismatch"}
     try:
         cutoff = _parse_time(anchor_at, "anchor_at")
         trained_through = _parse_time(artifact["trained_through"], "trained_through")
@@ -145,6 +152,12 @@ def _candidate_model_score(
         return {"status": "unavailable", "reason": "candidate_model_numeric_input_invalid"}
     if not math.isfinite(raw_score) or any(not math.isfinite(value) for value in contributions.values()):
         return {"status": "unavailable", "reason": "candidate_model_score_nonfinite"}
+    if raw_score > direction_rule["threshold"]:
+        direction = "up"
+    elif raw_score < direction_rule["threshold"]:
+        direction = "down"
+    else:
+        direction = "abstain"
     return {
         "status": "candidate_score_only",
         "model_snapshot_id": artifact["weight_snapshot_id"],
@@ -154,23 +167,38 @@ def _candidate_model_score(
         "feature_preprocessor_sha256": preprocessor_sha256,
         "trained_through": artifact["trained_through"],
         "raw_score": raw_score,
+        "direction_rule": direction_rule,
         "factor_contributions": contributions,
         "probability": None,
-        "direction": "unknown",
+        "direction": direction,
         "calibration_status": "unknown",
-        "reason": "uncalibrated_score_is_not_a_probability_or_direction",
+        "reason": "candidate_direction_from_preregistered_raw_logit_rule_uncalibrated_not_official",
     }
 
 
-def _c1_candidates(b1_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+def build_c1_candidates(b1_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build the registered C1 variants from an existing B1 forecast."""
     anchor = b1_snapshot.get("anchor") if isinstance(b1_snapshot.get("anchor"), dict) else {}
     anchor_price = anchor.get("price")
+    variants = [
+        {
+            "method_id": "C1",
+            "method_version": "c1-log-shrink-v1",
+            "variant_id": f"c1-log-shrink-v1:{value:g}",
+            "lambda": value,
+        }
+        for value in C1_LAMBDAS
+    ]
     if b1_snapshot.get("data_status") != "available" or isinstance(anchor_price, bool) or not isinstance(anchor_price, (int, float)) or not math.isfinite(float(anchor_price)) or anchor_price <= 0:
-        return [{"lambda": value, "status": "unavailable", "reason": "B1_baseline_unavailable", "horizons": []} for value in C1_LAMBDAS]
+        return [{**variant, "status": "unavailable", "reason": "B1_baseline_unavailable", "horizons": []} for variant in variants]
+    source_horizons = b1_snapshot.get("horizon_results")
+    if not isinstance(source_horizons, list):
+        source_horizons = []
     output = []
-    for shrinkage in C1_LAMBDAS:
+    for variant in variants:
+        shrinkage = variant["lambda"]
         horizons = []
-        for item in b1_snapshot.get("horizon_results", []):
+        for item in source_horizons:
             horizon = item.get("horizon_sessions") if isinstance(item, dict) else None
             raw_return = item.get("point_return") if isinstance(item, dict) else None
             if isinstance(raw_return, bool) or not isinstance(raw_return, (int, float)) or not math.isfinite(float(raw_return)) or raw_return <= -1:
@@ -201,8 +229,17 @@ def _c1_candidates(b1_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
                 "interval": None,
                 "calibration_status": "unknown",
             })
-        status = "available" if horizons and all(row["status"] == "available" for row in horizons) else "unavailable"
-        output.append({"method_id": "C1", "method_version": "c1-log-shrink-v1", "lambda": shrinkage, "status": status, "horizons": horizons})
+        complete = (
+            len(horizons) == 3
+            and all(row["status"] == "available" for row in horizons)
+            and {row["horizon_sessions"] for row in horizons} == {1, 2, 3}
+        )
+        output.append({
+            **variant,
+            "status": "available" if complete else "unavailable",
+            "reason": None if complete else "C1_requires_three_distinct_horizons",
+            "horizons": horizons,
+        })
     return output
 
 
@@ -280,7 +317,7 @@ def build_daily_research_candidates(
         "implementation_manifest": implementation,
         "factor_evidence": p0,
         "baselines": baselines,
-        "C1_candidates": _c1_candidates(b1),
+        "C1_candidates": build_c1_candidates(b1),
         "factor_model_score": _candidate_model_score(
             candidate_model, p0, anchor_at=anchor_at,
             expected_pipeline_code_sha256=implementation["pipeline_code_sha256"],

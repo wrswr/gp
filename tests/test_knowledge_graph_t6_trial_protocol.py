@@ -45,6 +45,10 @@ def _preregistration() -> dict:
         "universe_policy": {"sample_size": 1000, "selection": "sha256_rank_asof", "shortfall": "fail_no_top_up"},
         "coverage_floors": {"full_slot": 0.0, "mature_label": 0.0},
         "maximum_reverse_rate_upper_bound": 0.10,
+        "candidate_direction_rule": {
+            "rule_id": "raw_logit_threshold_v1", "version": "synthetic-v1",
+            "threshold": 0.0, "tie_policy": "abstain",
+        },
         "abstention_policy": {"version": "abstain-v1", "rules": ["explicit-unknown-only"]},
         "statistical_method": {"method_id": "independent-method-review", "version": "pending-v1", "review_status": "pending_review"},
     }
@@ -260,6 +264,7 @@ def test_preregistration_accepts_frozen_time_order_versions_and_pending_stats():
         (lambda r: r["universe_policy"].update(sample_size=999), "universe_policy_must_preserve_frozen_1000_slot_rule"),
         (lambda r: r["diagnostic_only_ranges"].append({"start": EVALUATION_START, "end": EVALUATION_END}), "forward_evaluation_overlaps_diagnostic_only_range"),
         (lambda r: r.update(candidate_code_sha256="not-a-hash"), "candidate_code_sha256_must_be_sha256"),
+        (lambda r: r.update(candidate_direction_rule={"rule_id": "raw_logit_threshold_v1", "version": "v1", "threshold": float("nan"), "tie_policy": "abstain"}), "candidate_direction_rule_threshold_must_be_finite"),
     ],
 )
 def test_preregistration_rejects_schedule_or_protocol_tampering(mutate, error):

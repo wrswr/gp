@@ -35,6 +35,26 @@ def _ratio(value: Any, field: str) -> float:
     return float(value)
 
 
+def validate_candidate_direction_rule(value: Any) -> dict[str, Any]:
+    """Validate the explicit, versioned rule used only for candidate direction."""
+    if not isinstance(value, dict) or set(value) != {"rule_id", "version", "threshold", "tie_policy"}:
+        raise ValueError("candidate_direction_rule_schema_invalid")
+    if value.get("rule_id") != "raw_logit_threshold_v1":
+        raise ValueError("candidate_direction_rule_id_unsupported")
+    version = value.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError("candidate_direction_rule_version_required")
+    threshold = value.get("threshold")
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(float(threshold)):
+        raise ValueError("candidate_direction_rule_threshold_must_be_finite")
+    if value.get("tie_policy") != "abstain":
+        raise ValueError("candidate_direction_rule_tie_policy_unsupported")
+    return {
+        "rule_id": "raw_logit_threshold_v1", "version": version.strip(),
+        "threshold": float(threshold), "tie_policy": "abstain",
+    }
+
+
 def _candidate_metrics_binding(summary: Any) -> dict[str, Any] | None:
     """Canonical metrics that an independent signed result must attest to."""
     if not isinstance(summary, dict):
@@ -116,6 +136,7 @@ def validate_preregistration(metadata: Any, *, frozen_at: str, fit_data_cutoff: 
         "evaluation_anchors", "diagnostic_only_ranges", "source_lock_sha256", "embedding_model_sha256", "index_snapshot_sha256",
         "candidate_code_sha256", "method_versions", "label_version", "universe_policy", "coverage_floors",
         "maximum_reverse_rate_upper_bound", "abstention_policy", "statistical_method",
+        "candidate_direction_rule",
     }
     missing = sorted(required - registration.keys())
     if missing:
@@ -143,6 +164,7 @@ def validate_preregistration(metadata: Any, *, frozen_at: str, fit_data_cutoff: 
         raise ValueError("evaluation_anchor_outside_preregistered_window")
     if registration["label_version"] != "next_3_valid_stock_bars_v1":
         raise ValueError("unsupported_label_version")
+    registration["candidate_direction_rule"] = validate_candidate_direction_rule(registration["candidate_direction_rule"])
     for field in ("source_lock_sha256", "embedding_model_sha256", "index_snapshot_sha256", "candidate_code_sha256"):
         value = registration[field]
         if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
@@ -247,6 +269,11 @@ def evaluate_frozen_gate(
         summary = report["summary"]
         if summary.get("status") != "descriptive_only":
             blockers.append("paired_report_status_not_descriptive")
+        common_input_mismatches = summary.get("common_input_mismatches")
+        if not isinstance(common_input_mismatches, list):
+            blockers.append("common_market_input_audit_missing")
+        elif common_input_mismatches:
+            blockers.append("common_market_input_mismatch")
         evaluation_record = report.get("evaluation_record") if isinstance(report.get("evaluation_record"), dict) else {}
         evaluation_metadata = evaluation_record.get("metadata") if isinstance(evaluation_record.get("metadata"), dict) else {}
         if evaluation_metadata.get("historical_diagnostic") is True:
@@ -269,6 +296,14 @@ def evaluate_frozen_gate(
         if not manifest_hash_valid:
             blockers.append("evaluation_source_manifest_hash_mismatch")
         else:
+            trial_ref = manifest.get("trial")
+            if (
+                not isinstance(trial_ref, dict)
+                or trial_ref.get("record_type") != "trial_spec"
+                or trial_ref.get("record_id") != spec["trial_version_id"]
+                or trial_ref.get("spec_sha256") != spec["spec_sha256"]
+            ):
+                blockers.append("evaluation_trial_manifest_binding_mismatch")
             rosters = manifest.get("rosters")
             if (not isinstance(rosters, list) or any(not isinstance(item, dict) for item in rosters)
                     or any(not isinstance(item.get("roster_id"), str) or not item.get("roster_id")
