@@ -8,10 +8,10 @@
 
 ## 2026-11-15 实施推进记录
 
-- 最新 dev 提交：`c3eb4ea feat(research): persist candidate unit attempts`；当前准备提交模型内容哈希绑定修正。其前为 `4d5e6d4`、`8f33ba3`、`cb7f39d`、`23e0d09` 和 `a9723c4`。提交记录不代表 v1.0 全部完成。
+- 最新 dev 提交：`2b2f5a0 fix(research): bind candidate unit to model payload`；其前为 `c3eb4ea`、`4d5e6d4`、`8f33ba3`、`cb7f39d`、`23e0d09` 和 `a9723c4`。提交记录不代表 v1.0 全部完成。
 - 修复候选方向闭环：冻结试验必须显式包含版本化 `candidate_direction_rule`（`raw_logit_threshold_v1`、有限阈值、平局弃权）；模型训练产物复制该规则，预测只按冻结规则生成研究候选 up/down/abstain。试验规则、模型副本、代码哈希、模型账本引用和目标版本在装配研究快照时一并核验。规则缺失/不匹配即弃权；`probability=null`、`formal_chain_touched=false` 保持不变。
 - 真实调用路径不再因“direction 永远 unknown”而让候选模型无法进入配对方向评价；晋级仍需相同槽位、成熟标签、独立统计审查、覆盖率、人工审批，不会因本次修复自动进入正式评分/推荐。
-- 验证：知识网测试全集 `433 passed`；包含冻结协议、PIT/模型快照、训练数值、标签/配对评价、运行回执，以及三日预览/正式研判服务测试。无网络、真实供应商或真实模型调用；不构成预测效果结论。
+- 验证：候选生命周期、API 和模型 payload 哈希绑定用例 `5 passed`；知识网测试全集 `438 passed`（截至 `2b2f5a0`）。无网络、真实供应商或真实模型调用；不构成预测效果结论。
 - 页面：Kimi 设计图仅作为布局参考，已实现的两次 UI 切片提交为 `23e0d09`、`cb7f39d`。当前 DOM/browser 有加载模板的证据，但页面当时没有可展开的批量股票明细，故未验证候选诊断行的真实渲染样本。
 - Docker：本轮执行 `docker compose build lumo-trade` 与 `docker compose up -d --no-deps --force-recreate lumo-trade`；新镜像 `sha256:6840952bca488f011f8757c6a7df27ef00f40ac7569541f839d9d36d9c78a20e`，容器 `running/healthy`，`/desktop/quick_review` HTTP 200，容器内知识网协议模块可导入。运行数据挂载保持不变；独立 EOD collector 未更新。注意 Docker 以整个当前工作树为构建上下文，镜像包含当时未提交的其他工作树源码改动，不等于仅由 Git commit `8f33ba3` 构建。
 - 候选槽位的后端持久化现已由 `c3eb4ea` 提供，但 Quick Review/批量链路仍未把运行 cohort 和完整终态接到该 API，也未在 UI 展示候选 attempt 历史；候选并发尝试需要串行化约束/并发回归。
@@ -29,7 +29,7 @@
 
 ## 2026-11-15 后续候选方向与槽位进展
 
-- 最新提交：`c3eb4ea feat(research): persist candidate unit attempts`；其前 `8f33ba3` 冻结候选方向与晋级门禁，概率保持未校准/空值。
+- 最新提交：`2b2f5a0 fix(research): bind candidate unit to model payload`；其前 `c3eb4ea` 落候选槽位/尝试 API，`8f33ba3` 冻结候选方向与晋级门禁，概率保持未校准/空值。
 - 候选槽位后端已提交：`candidate_unit` 使用请求 cohort × 股票 × 锚点 × 目标 × 候选模型的确定性哈希身份；不可变 `candidate_attempt` 追加 produced、abstained、no_output、blocked_data、protocol_broken、run_failed 状态，并可通过 `retry_of` 串接重试。失败原因只记录异常类型/安全原因码，不落异常正文。尝试绑定预测快照的记录 ID、revision、payload SHA-256；槽位绑定候选模型账本 payload SHA-256、代码哈希及 trial hash，读取时复核模型、槽位、尝试和预测快照的账本引用。
 - 查询面：认证知识网 API 增加候选单元只读查询；`/status` 计数包括 candidate_unit / candidate_attempt。存储按候选单元过滤并以账本写入时刻排序，避免逐个查询时扫全表，并保留无 JSON1 SQLite 的过滤回退路径。
 - 本次真实代码测试：新生命周期/API 用例 `5 passed`；完整知识网测试 `438 passed`。此前一次完整回归暴露 `_now()` 在主实现中为字符串且 unresolved 模型的可选哈希字段不能写 null，均已修复并重跑通过。未运行全仓回归、真实行情/模型、容器重建或效果评估。
