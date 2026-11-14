@@ -64,7 +64,7 @@ _SCHEMA = {
     "evaluation_run": ({"schema_version","revision","evaluation_id","trial_version_id","target_version","created_at","sampling_seed","slot_count","slot_roster_sha256","method_versions","metrics","status","limitations","report_sha256"},{"metadata"},"evaluation_id"),
     "factor_promotion_approval": ({"schema_version","revision","approval_id","evaluation_id","evaluation_payload_sha256","trial_spec_sha256","candidate_code_sha256","candidate_method_version","target_version","reviewer_ref","reason","created_at"},{"model_snapshot_id","model_payload_sha256"},"approval_id"),
     "factor_release": ({"schema_version","revision","release_id","approval_id","rollback_to","operator_ref","reason","created_at"},set(),"release_id"),
-    "candidate_unit": ({"schema_version","revision","candidate_unit_id","cohort_id","instrument_id","anchor_at","target_version","candidate_model_snapshot_id","created_at"},{"trial_version_id","trial_spec_sha256","candidate_method_version","code_sha256","metadata"},"candidate_unit_id"),
+    "candidate_unit": ({"schema_version","revision","candidate_unit_id","cohort_id","instrument_id","anchor_at","target_version","candidate_model_snapshot_id","created_at"},{"trial_version_id","trial_spec_sha256","candidate_method_version","code_sha256","candidate_model_payload_sha256","metadata"},"candidate_unit_id"),
     "candidate_attempt": ({"schema_version","revision","attempt_id","candidate_unit_id","retry_of","status","started_at","created_at","reason_codes"},{"forecast_snapshot_id","forecast_snapshot_revision","forecast_snapshot_payload_sha256","forecast_run_id"},"attempt_id"),
 }
 _ENUMS = {
@@ -600,7 +600,7 @@ def validate_record(record_type: str, payload: Any) -> dict[str, Any]:
         for field in ("candidate_unit_id", "cohort_id", "instrument_id", "target_version", "candidate_model_snapshot_id"):
             if not isinstance(payload[field], str) or not payload[field].strip():
                 raise ContractError("invalid_candidate_unit", field)
-        for field in ("trial_spec_sha256", "code_sha256"):
+        for field in ("trial_spec_sha256", "code_sha256", "candidate_model_payload_sha256"):
             value = payload.get(field)
             if value is not None and (not isinstance(value, str) or not _SHA256.fullmatch(value)):
                 raise ContractError("invalid_candidate_unit_hash", field)

@@ -16,17 +16,25 @@ from research.knowledge_graph.store import KnowledgeGraphStore, ImmutableConflic
 def _service(tmp_path, monkeypatch):
     store = KnowledgeGraphStore(tmp_path / "kg", allowed_root=tmp_path)
     service = KnowledgeGraphResearchService(store)
-    monkeypatch.setattr(
-        service, "_now",
-        lambda: datetime(2026, 11, 15, 9, tzinfo=timezone.utc).isoformat(),
-    )
+    fixed_now = datetime(2026, 11, 15, 9, tzinfo=timezone.utc).isoformat()
+    monkeypatch.setattr(service, "_now", lambda: fixed_now)
+    model_payload = validate_record("factor_weight_snapshot", {
+        "schema_version": 1, "revision": 1, "weight_snapshot_id": "model-a",
+        "factor_set_version": "factor-v1", "method_version": "logistic-candidate-v1",
+        "trained_through": "2026-11-14T08:00:00Z", "created_at": "2026-11-15T08:00:00Z",
+        "weights": {"factor-a": 0.1}, "sample_count": 10,
+        "training_input_sha256": "e" * 64, "code_sha256": "a" * 64,
+        "status": "candidate",
+        "metadata": {"trial_version_id": "trial-a", "trial_spec_sha256": "b" * 64},
+    })
+    model_row = store.append("factor_weight_snapshot", model_payload)
     model = {
         "weight_snapshot_id": "model-a", "method_version": "logistic-candidate-v1",
         "code_sha256": "a" * 64,
         "metadata": {
             "trial_version_id": "trial-a", "trial_spec_sha256": "b" * 64,
             "_kg_ledger_created_at": "2026-11-15T08:00:00Z",
-            "_kg_ledger_payload_sha256": "c" * 64,
+            "_kg_ledger_payload_sha256": model_row["payload_sha256"],
         },
     }
     monkeypatch.setattr(service, "_load_candidate_model_snapshot", lambda *args, **kwargs: (model, None))
@@ -85,6 +93,8 @@ def test_candidate_unit_is_stable_and_each_retry_appends_an_attempt(tmp_path, mo
     )
 
     assert first["candidate_unit"]["candidate_unit_id"] == second["candidate_unit"]["candidate_unit_id"]
+    model_row = store.get_record("factor_weight_snapshot", "model-a")
+    assert first["candidate_unit"]["candidate_model_payload_sha256"] == model_row["payload_sha256"]
     assert first["candidate_attempt"]["status"] == "produced"
     assert second["candidate_attempt"]["status"] == "abstained"
     persisted = service.get_candidate_unit(first["candidate_unit"]["candidate_unit_id"])

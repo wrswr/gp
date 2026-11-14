@@ -2913,6 +2913,7 @@ class KnowledgeGraphResearchService:
         for field, value in (
             ("trial_spec_sha256", metadata.get("trial_spec_sha256")),
             ("code_sha256", model.get("code_sha256") if isinstance(model, dict) else None),
+            ("candidate_model_payload_sha256", metadata.get("_kg_ledger_payload_sha256")),
         ):
             if value is not None:
                 raw_payload[field] = value
@@ -3011,9 +3012,30 @@ class KnowledgeGraphResearchService:
             return None
         if not KnowledgeGraphStore.record_ledger_integrity(row)[0]:
             return None
+        unit = row["payload"]
+        unit_metadata = unit.get("metadata") if isinstance(unit.get("metadata"), dict) else {}
+        model_payload_sha256 = unit.get("candidate_model_payload_sha256")
+        if unit_metadata.get("registration_status") == "registered":
+            model_row = self.store.get_record("factor_weight_snapshot", unit["candidate_model_snapshot_id"])
+            if (
+                not isinstance(model_payload_sha256, str)
+                or model_row is None
+                or not KnowledgeGraphStore.record_ledger_integrity(model_row)[0]
+                or model_row.get("payload_sha256") != model_payload_sha256
+                or model_row["payload"].get("code_sha256") != unit.get("code_sha256")
+                or model_row["payload"].get("method_version") != unit.get("candidate_method_version")
+            ):
+                return None
+            model_metadata = model_row["payload"].get("metadata")
+            model_metadata = model_metadata if isinstance(model_metadata, dict) else {}
+            if (
+                model_metadata.get("trial_version_id") != unit.get("trial_version_id")
+                or model_metadata.get("trial_spec_sha256") != unit.get("trial_spec_sha256")
+            ):
+                return None
         attempts = self._candidate_attempts(candidate_unit_id)
         return {
-            "candidate_unit": row["payload"],
+            "candidate_unit": unit,
             "attempts": attempts,
             "current_status": attempts[-1]["status"] if attempts else "awaiting_run",
         }
