@@ -64,6 +64,8 @@ _SCHEMA = {
     "evaluation_run": ({"schema_version","revision","evaluation_id","trial_version_id","target_version","created_at","sampling_seed","slot_count","slot_roster_sha256","method_versions","metrics","status","limitations","report_sha256"},{"metadata"},"evaluation_id"),
     "factor_promotion_approval": ({"schema_version","revision","approval_id","evaluation_id","evaluation_payload_sha256","trial_spec_sha256","candidate_code_sha256","candidate_method_version","target_version","reviewer_ref","reason","created_at"},{"model_snapshot_id","model_payload_sha256"},"approval_id"),
     "factor_release": ({"schema_version","revision","release_id","approval_id","rollback_to","operator_ref","reason","created_at"},set(),"release_id"),
+    "candidate_unit": ({"schema_version","revision","candidate_unit_id","cohort_id","instrument_id","anchor_at","target_version","candidate_model_snapshot_id","created_at"},{"trial_version_id","trial_spec_sha256","candidate_method_version","code_sha256","metadata"},"candidate_unit_id"),
+    "candidate_attempt": ({"schema_version","revision","attempt_id","candidate_unit_id","retry_of","status","started_at","created_at","reason_codes"},{"forecast_snapshot_id","forecast_snapshot_revision","forecast_snapshot_payload_sha256","forecast_run_id"},"attempt_id"),
 }
 _ENUMS = {
     ("source_document","time_precision"): {"instant","date","unknown"}, ("source_document","capture_status"): {"captured","missing","failed","retracted","unknown"}, ("source_document","license_scope"): {"unknown","internal_research","internal_display","redistribution"},
@@ -592,6 +594,46 @@ def validate_record(record_type: str, payload: Any) -> dict[str, Any]:
                 raise ContractError("invalid_promotion_approval_field", field)
         if not isinstance(_parse_time(payload["created_at"], "created_at"), datetime):
             raise ContractError("invalid_promotion_approval_timestamp", "created_at")
+    if record_type == "candidate_unit":
+        if not isinstance(payload["candidate_unit_id"], str) or not _SHA256.fullmatch(payload["candidate_unit_id"]):
+            raise ContractError("invalid_candidate_unit", "candidate_unit_id")
+        for field in ("candidate_unit_id", "cohort_id", "instrument_id", "target_version", "candidate_model_snapshot_id"):
+            if not isinstance(payload[field], str) or not payload[field].strip():
+                raise ContractError("invalid_candidate_unit", field)
+        for field in ("trial_spec_sha256", "code_sha256"):
+            value = payload.get(field)
+            if value is not None and (not isinstance(value, str) or not _SHA256.fullmatch(value)):
+                raise ContractError("invalid_candidate_unit_hash", field)
+        if payload.get("trial_version_id") is not None and (not isinstance(payload["trial_version_id"], str) or not payload["trial_version_id"].strip()):
+            raise ContractError("invalid_candidate_unit", "trial_version_id")
+        if payload.get("candidate_method_version") is not None and (not isinstance(payload["candidate_method_version"], str) or not payload["candidate_method_version"].strip()):
+            raise ContractError("invalid_candidate_unit", "candidate_method_version")
+        if not isinstance(_parse_time(payload["anchor_at"], "anchor_at"), datetime) or not isinstance(_parse_time(payload["created_at"], "created_at"), datetime):
+            raise ContractError("invalid_candidate_unit_time", "anchor_at and created_at must be timezone-aware")
+        if payload.get("metadata") is not None and not isinstance(payload["metadata"], dict):
+            raise ContractError("invalid_candidate_unit", "metadata")
+    if record_type == "candidate_attempt":
+        if not isinstance(payload["candidate_unit_id"], str) or not _SHA256.fullmatch(payload["candidate_unit_id"]):
+            raise ContractError("invalid_candidate_attempt", "candidate_unit_id")
+        if not isinstance(payload["attempt_id"], str) or not payload["attempt_id"].strip():
+            raise ContractError("invalid_candidate_attempt", "attempt_id")
+        if payload["retry_of"] is not None and (not isinstance(payload["retry_of"], str) or not payload["retry_of"].strip()):
+            raise ContractError("invalid_candidate_attempt", "retry_of")
+        if payload["status"] not in {"produced", "abstained", "no_output", "blocked_data", "protocol_broken", "run_failed"}:
+            raise ContractError("invalid_candidate_attempt_status", "status")
+        reasons = payload["reason_codes"]
+        if not isinstance(reasons, list) or any(not isinstance(item, str) or not item for item in reasons):
+            raise ContractError("invalid_candidate_attempt_reasons", "reason_codes")
+        for field in ("started_at", "created_at"):
+            if not isinstance(_parse_time(payload[field], field), datetime):
+                raise ContractError("invalid_candidate_attempt_time", field)
+        if "forecast_snapshot_id" in payload:
+            if not isinstance(payload["forecast_snapshot_id"], str) or not payload["forecast_snapshot_id"]:
+                raise ContractError("invalid_candidate_attempt_snapshot_ref", "forecast_snapshot_id")
+            if type(payload.get("forecast_snapshot_revision")) is not int or payload["forecast_snapshot_revision"] < 1:
+                raise ContractError("invalid_candidate_attempt_snapshot_ref", "forecast_snapshot_revision")
+            if not isinstance(payload.get("forecast_snapshot_payload_sha256"), str) or not _SHA256.fullmatch(payload["forecast_snapshot_payload_sha256"]):
+                raise ContractError("invalid_candidate_attempt_snapshot_ref", "forecast_snapshot_payload_sha256")
     if record_type == "evaluation_run":
         if isinstance(payload["sampling_seed"], bool) or not isinstance(payload["sampling_seed"], int):
             raise ContractError("invalid_sampling_seed", "sampling_seed must be an integer")

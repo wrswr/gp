@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import sqlite3
 from typing import Callable
 
 from .retrieval import RetrievalPolicy
@@ -10,6 +11,7 @@ from .service import (
     ForecastRunPersistenceError, ForecastRunReadError, ForecastSnapshotReadError,
     KnowledgeGraphResearchService,
 )
+from .store import StorageBoundaryError
 
 
 def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_request: Callable[[], bool]):
@@ -61,7 +63,7 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
             "source_code_scope": "main_repository",
             "data_persistence_scope": "runtime_research_volume",
             "formal_chain_touched": False,
-            "records": {kind: service.store.count(kind) for kind in ("source_document", "instrument", "entity", "event", "relation", "conflict_group", "bar", "market_calendar", "factor_definition", "factor_observation", "factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "label_event", "evaluation_run")},
+            "records": {kind: service.store.count(kind) for kind in ("source_document", "instrument", "entity", "event", "relation", "conflict_group", "bar", "market_calendar", "factor_definition", "factor_observation", "factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "label_event", "evaluation_run", "candidate_unit", "candidate_attempt")},
             "semantic_index": getattr(service.semantic_index, "version", "unavailable"),
             "evidence_index": getattr(service.evidence_index, "version", "unavailable"),
             "shape_index": getattr(service.shape_index, "version", "unavailable"),
@@ -250,6 +252,12 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
         model_id = payload.get("candidate_model_snapshot_id")
         if model_id is not None and not isinstance(model_id, str):
             return jsonify({"status": "unavailable", "reason": "candidate_model_snapshot_id_invalid", "formal_chain_touched": False}), 400
+        cohort_id = payload.get("cohort_id")
+        retry_of = payload.get("retry_of")
+        if cohort_id is not None and (not isinstance(cohort_id, str) or not cohort_id.strip()):
+            return jsonify({"status": "unavailable", "reason": "candidate_cohort_id_invalid", "formal_chain_touched": False}), 400
+        if retry_of is not None and (not isinstance(retry_of, str) or not retry_of.strip()):
+            return jsonify({"status": "unavailable", "reason": "candidate_retry_parent_invalid", "formal_chain_touched": False}), 400
         try:
             result = service.create_daily_research_snapshot(
                 instrument_id=payload["instrument_id"], anchor_at=payload["anchor_at"],
@@ -257,6 +265,7 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
                 request_id=payload["request_id"], generated_at=payload["generated_at"],
                 calendar_ref=payload.get("calendar_ref"), retrieval=payload.get("retrieval"),
                 candidate_model_snapshot_id=model_id,
+                cohort_id=cohort_id, retry_of=retry_of,
             )
         except ForecastSnapshotReadError:
             return jsonify({"status": "unavailable", "reason": "forecast_snapshot_read_failed", "formal_chain_touched": False}), 503
@@ -265,6 +274,18 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
         except (KeyError, TypeError, ValueError):
             return jsonify({"status": "unavailable", "reason": "daily_candidate_request_rejected", "formal_chain_touched": False}), 400
         return jsonify(result), (200 if result.get("idempotent_replay") else 201)
+
+    @blueprint.get("/candidate-units/<candidate_unit_id>")
+    def get_candidate_unit(candidate_unit_id: str):
+        if len(candidate_unit_id) != 64 or any(char not in "0123456789abcdef" for char in candidate_unit_id):
+            return jsonify({"status": "unavailable", "reason": "candidate_unit_id_invalid"}), 400
+        try:
+            result = service.get_candidate_unit(candidate_unit_id)
+        except (sqlite3.Error, OSError, StorageBoundaryError, ValueError):
+            return jsonify({"status": "unavailable", "reason": "candidate_unit_read_failed"}), 503
+        if result is None:
+            return jsonify({"status": "unavailable", "reason": "candidate_unit_missing_or_unverifiable"}), 404
+        return jsonify(result), 200
 
     @blueprint.get("/forecast-runs/<run_id>")
     def get_forecast_run(run_id: str):

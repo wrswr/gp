@@ -36,9 +36,11 @@ _ID_FIELD = {
     "forecast_run":"run_id",
     "factor_promotion_approval":"approval_id",
     "factor_release":"release_id",
+    "candidate_unit":"candidate_unit_id",
+    "candidate_attempt":"attempt_id",
     "conflict_group":"conflict_group_id",
 }
-_IMMUTABLE_RECORD_TYPES = {"factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "evaluation_run", "factor_promotion_approval"}
+_IMMUTABLE_RECORD_TYPES = {"factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "evaluation_run", "factor_promotion_approval", "candidate_unit", "candidate_attempt"}
 
 
 class KnowledgeGraphStore:
@@ -152,6 +154,9 @@ class KnowledgeGraphStore:
             "ON research_record(json_extract(payload_json, '$.instrument_id'), "
             "json_extract(payload_json, '$.anchor_at')) "
             "WHERE record_type='forecast_snapshot'",
+            "CREATE INDEX IF NOT EXISTS idx_research_candidate_attempt_unit "
+            "ON research_record(json_extract(payload_json, '$.candidate_unit_id'), created_at, record_id) "
+            "WHERE record_type='candidate_attempt'",
         ):
             try:
                 conn.execute(statement)
@@ -229,7 +234,7 @@ class KnowledgeGraphStore:
         self, record_type: str | None = None, *, record_id: str | None = None,
         instrument_id: str | None = None, frequency: str | None = None,
         trade_date_from: str | None = None, trade_date_to: str | None = None,
-        exchange: str | None = None,
+        exchange: str | None = None, candidate_unit_id: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Stream records with optional indexed domain filters.
 
@@ -248,6 +253,11 @@ class KnowledgeGraphStore:
             raise ValueError("trade_date_filter_requires_bar_record_type")
         if exchange is not None and (record_type != "market_calendar" or not isinstance(exchange, str) or not exchange):
             raise ValueError("exchange_filter_requires_calendar_record_type")
+        if candidate_unit_id is not None and (
+            record_type != "candidate_attempt" or not isinstance(candidate_unit_id, str)
+            or not candidate_unit_id
+        ):
+            raise ValueError("candidate_unit_filter_requires_candidate_attempt_record_type")
         for field, value in (("trade_date_from", trade_date_from), ("trade_date_to", trade_date_to)):
             if value is not None:
                 try:
@@ -280,6 +290,8 @@ class KnowledgeGraphStore:
             json_filters.append(("$.trade_date", "<=", trade_date_to))
         if exchange is not None:
             json_filters.append(("$.exchange", "=", exchange))
+        if candidate_unit_id is not None:
+            json_filters.append(("$.candidate_unit_id", "=", candidate_unit_id))
         filtered_clauses = list(clauses)
         filtered_params = list(params)
         for path, operator, value in json_filters:
@@ -287,7 +299,10 @@ class KnowledgeGraphStore:
             filtered_params.append(value)
         where = " WHERE " + " AND ".join(filtered_clauses) if filtered_clauses else ""
         fallback_where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        order = " ORDER BY record_type,record_id,revision" if record_type is None else " ORDER BY record_id,revision"
+        if record_type == "candidate_attempt":
+            order = " ORDER BY created_at,record_id,revision"
+        else:
+            order = " ORDER BY record_type,record_id,revision" if record_type is None else " ORDER BY record_id,revision"
 
         def does_not_match(payload: dict[str, Any], path: str, operator: str, value: Any) -> bool:
             metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
@@ -297,6 +312,7 @@ class KnowledgeGraphStore:
                 "$.frequency": payload.get("frequency"),
                 "$.trade_date": payload.get("trade_date"),
                 "$.exchange": payload.get("exchange"),
+                "$.candidate_unit_id": payload.get("candidate_unit_id"),
             }
             current = values[path]
             if current is None:

@@ -2793,6 +2793,237 @@ class KnowledgeGraphResearchService:
         calendar_ref: dict[str, Any] | None = None,
         retrieval: dict[str, Any] | None = None,
         candidate_model_snapshot_id: str | None = None,
+        cohort_id: str | None = None, retry_of: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist a candidate slot and immutable attempt around daily assembly."""
+        if candidate_model_snapshot_id is None:
+            if cohort_id is not None or retry_of is not None:
+                raise ValueError("candidate_cohort_requires_candidate_model")
+            return self._create_daily_research_snapshot_impl(
+                instrument_id=instrument_id, anchor_at=anchor_at, input_snapshot=input_snapshot,
+                input_refs=input_refs, request_id=request_id, generated_at=generated_at,
+                calendar_ref=calendar_ref, retrieval=retrieval,
+                candidate_model_snapshot_id=None,
+            )
+        if not isinstance(candidate_model_snapshot_id, str) or not candidate_model_snapshot_id.strip():
+            raise ValueError("candidate_model_snapshot_id_invalid")
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("candidate_request_id_required")
+        effective_cohort = cohort_id if cohort_id is not None else request_id
+        if not isinstance(effective_cohort, str) or not effective_cohort.strip() or len(effective_cohort) > 200:
+            raise ValueError("candidate_cohort_id_invalid")
+        attempt_started_at = self._now()
+        slot = self._ensure_candidate_unit(
+            candidate_model_snapshot_id=candidate_model_snapshot_id.strip(),
+            cohort_id=effective_cohort.strip(), instrument_id=instrument_id,
+            anchor_at=anchor_at, target_version="next_3_valid_stock_bars_v1",
+        )
+        previous_attempts = self._candidate_attempts(slot["candidate_unit_id"])
+        latest_attempt = previous_attempts[-1] if previous_attempts else None
+        if latest_attempt is not None and retry_of != latest_attempt["attempt_id"]:
+            rejected_attempt_id = str(uuid.uuid4())
+            self._append_candidate_attempt(
+                attempt_id=rejected_attempt_id, candidate_unit_id=slot["candidate_unit_id"],
+                retry_of=retry_of, status="protocol_broken", started_at=attempt_started_at,
+                reason_codes=["candidate_retry_must_reference_latest_attempt"],
+            )
+            raise ValueError("candidate_retry_must_reference_latest_attempt")
+        if retry_of is not None and (
+            latest_attempt is None or retry_of != latest_attempt["attempt_id"]
+        ):
+            rejected_attempt_id = str(uuid.uuid4())
+            self._append_candidate_attempt(
+                attempt_id=rejected_attempt_id, candidate_unit_id=slot["candidate_unit_id"],
+                retry_of=retry_of, status="protocol_broken", started_at=attempt_started_at,
+                reason_codes=["candidate_retry_parent_not_latest"],
+            )
+            raise ValueError("candidate_retry_parent_not_latest")
+        attempt_id = str(uuid.uuid4())
+        try:
+            result = self._create_daily_research_snapshot_impl(
+                instrument_id=instrument_id, anchor_at=anchor_at, input_snapshot=input_snapshot,
+                input_refs=input_refs, request_id=request_id, generated_at=generated_at,
+                calendar_ref=calendar_ref, retrieval=retrieval,
+                candidate_model_snapshot_id=candidate_model_snapshot_id.strip(),
+            )
+        except Exception as exc:
+            self._append_candidate_attempt(
+                attempt_id=attempt_id, candidate_unit_id=slot["candidate_unit_id"],
+                retry_of=retry_of, status="run_failed", started_at=attempt_started_at,
+                reason_codes=[f"candidate_run_failed:{type(exc).__name__}"],
+            )
+            raise
+        snapshot = result.get("snapshot") if isinstance(result, dict) else None
+        candidates = snapshot.get("metadata", {}).get("candidate_forecasts") if isinstance(snapshot, dict) else None
+        score = candidates.get("factor_model_score") if isinstance(candidates, dict) else None
+        status, reasons = self._candidate_attempt_terminal(snapshot, score)
+        stored = result.get("stored") if isinstance(result, dict) else None
+        self._append_candidate_attempt(
+            attempt_id=attempt_id, candidate_unit_id=slot["candidate_unit_id"],
+            retry_of=retry_of, status=status, started_at=attempt_started_at,
+            reason_codes=reasons, stored=stored,
+            forecast_run_id=result.get("run_id") if isinstance(result, dict) else None,
+        )
+        return {
+            **result,
+            "candidate_unit": slot,
+            "candidate_attempt": {
+                "attempt_id": attempt_id, "retry_of": retry_of,
+                "status": status, "reason_codes": reasons,
+            },
+        }
+
+    def _ensure_candidate_unit(
+        self, *, candidate_model_snapshot_id: str, cohort_id: str,
+        instrument_id: str, anchor_at: str, target_version: str,
+    ) -> dict[str, Any]:
+        unit_id = sha256_json({
+            "namespace": "candidate-unit-v1", "cohort_id": cohort_id,
+            "instrument_id": instrument_id, "anchor_at": anchor_at,
+            "target_version": target_version,
+            "candidate_model_snapshot_id": candidate_model_snapshot_id,
+        })
+        existing = self.store.get_record("candidate_unit", unit_id)
+        if existing is not None:
+            if not KnowledgeGraphStore.record_ledger_integrity(existing)[0]:
+                raise ValueError("candidate_unit_manifest_ledger_invalid")
+            payload = existing["payload"]
+            expected = (cohort_id, instrument_id, anchor_at, target_version, candidate_model_snapshot_id)
+            actual = (payload["cohort_id"], payload["instrument_id"], payload["anchor_at"], payload["target_version"], payload["candidate_model_snapshot_id"])
+            if actual != expected:
+                raise ValueError("candidate_unit_manifest_identity_conflict")
+            return payload
+        model, model_issue = self._load_candidate_model_snapshot(
+            candidate_model_snapshot_id, anchor_at=anchor_at,
+        )
+        metadata = model.get("metadata") if isinstance(model, dict) and isinstance(model.get("metadata"), dict) else {}
+        raw_payload: dict[str, Any] = {
+            "schema_version": 1, "revision": 1, "candidate_unit_id": unit_id,
+            "cohort_id": cohort_id, "instrument_id": instrument_id, "anchor_at": anchor_at,
+            "target_version": target_version,
+            "candidate_model_snapshot_id": candidate_model_snapshot_id,
+            "trial_version_id": metadata.get("trial_version_id"),
+            "candidate_method_version": model.get("method_version") if isinstance(model, dict) else None,
+            "created_at": self._now(),
+            "metadata": {
+                "registration_status": "registered" if model is not None else "unresolved",
+                "resolution_reason": model_issue,
+            },
+        }
+        for field, value in (
+            ("trial_spec_sha256", metadata.get("trial_spec_sha256")),
+            ("code_sha256", model.get("code_sha256") if isinstance(model, dict) else None),
+        ):
+            if value is not None:
+                raw_payload[field] = value
+        payload = validate_record("candidate_unit", raw_payload)
+        try:
+            self.store.append("candidate_unit", payload, pit_anchor_at=anchor_at)
+        except ImmutableConflict:
+            raced = self.store.get_record("candidate_unit", unit_id)
+            if raced is None or not KnowledgeGraphStore.record_ledger_integrity(raced)[0]:
+                raise
+            prior = raced["payload"]
+            if any(prior.get(key) != payload.get(key) for key in (
+                "candidate_unit_id", "cohort_id", "instrument_id", "anchor_at", "target_version",
+                "candidate_model_snapshot_id",
+            )):
+                raise ValueError("candidate_unit_manifest_identity_conflict")
+            return prior
+        return payload
+
+    def _candidate_attempts(self, candidate_unit_id: str) -> list[dict[str, Any]]:
+        rows = list(self.store.iter_records(
+            "candidate_attempt", candidate_unit_id=candidate_unit_id,
+        ))
+        if any(not KnowledgeGraphStore.record_ledger_integrity(row)[0] for row in rows):
+            raise ValueError("candidate_attempt_ledger_invalid")
+        for row in rows:
+            payload = row["payload"]
+            snapshot_id = payload.get("forecast_snapshot_id")
+            if snapshot_id is None:
+                continue
+            snapshot_row = self.store.get_record(
+                "forecast_snapshot", snapshot_id, payload.get("forecast_snapshot_revision"),
+            )
+            if (
+                snapshot_row is None
+                or not KnowledgeGraphStore.record_ledger_integrity(snapshot_row)[0]
+                or snapshot_row.get("payload_sha256") != payload.get("forecast_snapshot_payload_sha256")
+            ):
+                raise ValueError("candidate_attempt_snapshot_reference_invalid")
+        return [row["payload"] for row in rows]
+
+    def _append_candidate_attempt(
+        self, *, attempt_id: str, candidate_unit_id: str, retry_of: str | None,
+        status: str, started_at: str, reason_codes: list[str],
+        stored: dict[str, Any] | None = None, forecast_run_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema_version": 1, "revision": 1, "attempt_id": attempt_id,
+            "candidate_unit_id": candidate_unit_id, "retry_of": retry_of,
+            "status": status, "started_at": started_at,
+            "created_at": self._now(), "reason_codes": reason_codes,
+        }
+        if isinstance(stored, dict) and all(key in stored for key in (
+            "record_id", "revision", "payload_sha256",
+        )):
+            payload.update(
+                forecast_snapshot_id=stored["record_id"],
+                forecast_snapshot_revision=stored["revision"],
+                forecast_snapshot_payload_sha256=stored["payload_sha256"],
+            )
+        if isinstance(forecast_run_id, str) and forecast_run_id:
+            payload["forecast_run_id"] = forecast_run_id
+        record = validate_record("candidate_attempt", payload)
+        self.store.append("candidate_attempt", record, pit_anchor_at=started_at)
+        return record
+
+    @staticmethod
+    def _candidate_attempt_terminal(
+        snapshot: Any, score: Any,
+    ) -> tuple[str, list[str]]:
+        reasons: list[str] = []
+        if isinstance(score, dict) and isinstance(score.get("reason"), str):
+            reasons.append(score["reason"])
+        if isinstance(snapshot, dict) and isinstance(snapshot.get("reason_codes"), list):
+            reasons.extend(item for item in snapshot["reason_codes"] if isinstance(item, str))
+        if isinstance(score, dict) and score.get("status") == "candidate_score_only":
+            if score.get("direction") in {"up", "down"}:
+                return "produced", sorted(set(reasons))
+            if score.get("direction") == "abstain":
+                return "abstained", sorted(set(reasons))
+            return "no_output", sorted(set(reasons + ["candidate_direction_not_produced"]))
+        joined = " ".join(reasons).lower()
+        if any(marker in joined for marker in ("not_found", "not_available_asof", "snapshot_read_failed")):
+            return "blocked_data", sorted(set(reasons + ["candidate_model_or_input_unavailable"]))
+        if isinstance(snapshot, dict) and snapshot.get("output_status") == "abstain":
+            return "abstained", sorted(set(reasons + ["candidate_output_abstained"]))
+        if any(marker in joined for marker in ("hash", "mismatch", "invalid", "ledger", "binding", "protocol")):
+            return "protocol_broken", sorted(set(reasons + ["candidate_protocol_validation_failed"]))
+        if isinstance(snapshot, dict) and snapshot.get("output_status") == "unavailable":
+            return "blocked_data", sorted(set(reasons + ["candidate_data_or_input_blocked"]))
+        return "no_output", sorted(set(reasons + ["candidate_direction_not_produced"]))
+
+    def get_candidate_unit(self, candidate_unit_id: str) -> dict[str, Any] | None:
+        row = self.store.get_record("candidate_unit", candidate_unit_id)
+        if row is None:
+            return None
+        if not KnowledgeGraphStore.record_ledger_integrity(row)[0]:
+            return None
+        attempts = self._candidate_attempts(candidate_unit_id)
+        return {
+            "candidate_unit": row["payload"],
+            "attempts": attempts,
+            "current_status": attempts[-1]["status"] if attempts else "awaiting_run",
+        }
+
+    def _create_daily_research_snapshot_impl(
+        self, *, instrument_id: str, anchor_at: str, input_snapshot: dict[str, Any],
+        input_refs: Any, request_id: str, generated_at: str,
+        calendar_ref: dict[str, Any] | None = None,
+        retrieval: dict[str, Any] | None = None,
+        candidate_model_snapshot_id: str | None = None,
     ) -> dict[str, Any]:
         """Assemble isolated P0 evidence and B0/B1/C1 research outputs.
 

@@ -26,6 +26,14 @@
 - Kimi 对照稿：[lumo-quick-review-v1.png](C:/Users/Admin123/ego/lumo-v1-baseline-20261115/lumo-quick-review-v1.png)。Kimi 稿用于布局参考，不复用图中的示例股票值、评分、因子影响、新闻、样本量或状态作为真实应用数据。
 - 容器只读核对：`lumo-trade` 使用 `lumo-trade:local`，启动时间为 `2026-11-14T08:20:04Z`，只 bind mount `E:\lumo-trade\runtime -> /data/user`，源码不 bind mount。因此源码提交不会自动进入当前运行容器；需独立构建/重建才会更新页面。本轮尚未重建。
 
+## 2026-11-15 后续候选方向与槽位进展
+
+- 最新提交：`8f33ba3 feat(research): freeze candidate direction and promotion gates`；候选规则与晋级门禁已冻结在代码，概率保持未校准/空值。
+- 候选槽位实现正在当前工作树、尚未提交：`candidate_unit` 使用请求 cohort × 股票 × 锚点 × 目标 × 候选模型的确定性哈希身份；不可变 `candidate_attempt` 追加 produced、abstained、no_output、blocked_data、protocol_broken、run_failed 状态，并可通过 `retry_of` 串接重试。失败原因只记录异常类型/安全原因码，不落异常正文。尝试绑定预测快照的记录 ID、revision、payload SHA-256；读取时复核账本完整性和引用哈希。
+- 查询面：认证知识网 API 增加候选单元只读查询；`/status` 计数包括 candidate_unit / candidate_attempt。存储按候选单元过滤并以账本写入时刻排序，避免逐个查询时扫全表，并保留无 JSON1 SQLite 的过滤回退路径。
+- 本次真实代码测试：新生命周期/API 用例 `5 passed`；完整知识网测试 `438 passed`。此前一次完整回归暴露 `_now()` 在主实现中为字符串且 unresolved 模型的可选哈希字段不能写 null，均已修复并重跑通过。未运行全仓回归、真实行情/模型、容器重建或效果评估。
+- 未闭环：Quick Review / 批量任务尚未创建并持久化本次请求 cohort 的完整候选槽位，也没有 UI 显示全部候选状态和失败重试历史的端到端证据；因此目前 API 槽位能力尚未接通页面批量主调用链。候选并发尝试仍需串行化约束/并发测试后再视为闭环。正式 release-head 仍无经批准的 raw-score→正式评分映射，不接入正式评分；无独立成熟标签，效果 `not_confirmed`。
+
 ## 已核对的实际调用链
 
 1. `webui/services/review_orchestration_service.py::run_review` 对当前、已准入且非临时的日线输入调用 `research.knowledge_graph.forecast.build_daily_research_candidates()`，返回值落在每只股票的 `candidate_diagnostics`。历史输入、未准入或未确认收盘数据返回明确 unavailable 状态。
