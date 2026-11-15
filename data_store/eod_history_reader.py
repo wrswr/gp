@@ -61,7 +61,7 @@ def _code(row: dict[str, Any]) -> str:
 def _row_to_record(row: dict[str, Any], anchor_date: str) -> tuple[str, dict[str, Any]] | None:
     code = _code(row)
     trade_date = _day(row.get("trade_date") or row.get("date") or anchor_date)
-    if not code or not trade_date:
+    if not code or not trade_date or trade_date > anchor_date:
         return None
     values = {
         "open": _number(row.get("open")),
@@ -121,9 +121,8 @@ def read_daily_snapshot_history(
     if not normalized:
         return None
     cutoff = _day(as_of) if as_of else None
-    chosen: dict[str, tuple[str, str, str, dict[str, Any]]] = {}
+    chosen: dict[str, tuple[str, str, str, dict[str, Any], str]] = {}
     statuses: set[str] = set()
-    snapshot_ids: set[str] = set()
     invalid_rows = 0
     manifest_count = 0
     for manifest_path in _manifest_paths(_snapshot_root(root)):
@@ -142,8 +141,6 @@ def read_daily_snapshot_history(
         status = str(manifest.get("status") or "unknown")
         statuses.add(status)
         snapshot_id = str(manifest.get("snapshot_id") or "")
-        if snapshot_id:
-            snapshot_ids.add(snapshot_id)
         created = str(manifest.get("created_at") or "")
         for row in rows:
             if not isinstance(row, dict) or _code(row) != normalized:
@@ -156,19 +153,21 @@ def read_daily_snapshot_history(
             candidate_key = (created, snapshot_id)
             previous = chosen.get(day)
             if previous is None or candidate_key >= (previous[0], previous[1]):
-                chosen[day] = (created, snapshot_id, status, record)
+                chosen[day] = (created, snapshot_id, status, record, manifest["input_sha256"])
             if len(chosen) >= MAX_ROWS:
                 break
     if not chosen:
         return None
     selected_days = sorted(chosen)
-    records = [chosen[day][3] for day in selected_days]
-    selected_statuses = {chosen[day][2] for day in selected_days}
     try:
         requested_limit = max(1, min(int(limit), MAX_ROWS))
     except (TypeError, ValueError, OverflowError):
         requested_limit = 120
-    records = records[-requested_limit:]
+    selected_days = selected_days[-requested_limit:]
+    records = [chosen[day][3] for day in selected_days]
+    selected_statuses = {chosen[day][2] for day in selected_days}
+    snapshot_by_date = {day: chosen[day][1] for day in selected_days}
+    snapshot_ids = {value for value in snapshot_by_date.values() if value}
     # An unrelated blocked retry must not poison this security's selected
     # rows; readiness is evaluated only for manifests that supplied them.
     ready = selected_statuses == {"ready"}
@@ -178,6 +177,9 @@ def read_daily_snapshot_history(
         "source": "eod_snapshot",
         "source_id": "eod_snapshot",
         "snapshot_ids": sorted(snapshot_ids),
+        "snapshot_by_date": snapshot_by_date,
+        "snapshot_created_at_by_date": {day: chosen[day][0] or None for day in selected_days},
+        "snapshot_input_sha256_by_date": {day: chosen[day][4] for day in selected_days},
         "manifest_count": manifest_count,
         "manifest_statuses": sorted(statuses),
         "formal_usable_for_prediction": ready,
