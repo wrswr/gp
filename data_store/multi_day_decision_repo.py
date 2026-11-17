@@ -6,8 +6,57 @@ import json
 import math
 import sqlite3
 import uuid
+import logging
+import os
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
+
+from data_store.connection import sqlite_write_scope
+
+
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def _snapshot_write(conn):
+    # A savepoint also works inside a caller-owned transaction; never commit it.
+    name = "snapshot_" + uuid.uuid4().hex
+    outer = conn.in_transaction
+    started = time.monotonic()
+    main_path = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "")
+    db_alias = hashlib.sha256(os.path.abspath(main_path).encode()).hexdigest()[:12]
+    logger.info("snapshot_write start db=%s pid=%s tid=%s outer_transaction=%s",
+                db_alias, os.getpid(), threading.get_ident(), outer)
+    opened = False
+    try:
+        conn.execute(f"SAVEPOINT {name}")
+        opened = True
+        yield
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+    except BaseException as exc:
+        if opened:
+            if outer:
+                # Preserve work owned by the caller's outer transaction.
+                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+            else:
+                # RELEASE of the outermost savepoint commits. A SHARED reader
+                # can block that commit; rolling back TO then releasing again
+                # merely retries the blocked commit and leaves our writer open.
+                # Abort the transaction we own instead, releasing its write lock.
+                conn.rollback()
+        logger.warning("snapshot_write failed db=%s pid=%s tid=%s elapsed_ms=%.1f error=%s sqlite_code=%s outer_transaction=%s",
+                       db_alias, os.getpid(), threading.get_ident(),
+                       (time.monotonic()-started)*1000, type(exc).__name__,
+                       getattr(exc, "sqlite_errorcode", None), outer)
+        raise
+    finally:
+        logger.info("snapshot_write end db=%s pid=%s tid=%s elapsed_ms=%.1f transaction_open=%s",
+                    db_alias, os.getpid(), threading.get_ident(),
+                    (time.monotonic()-started)*1000, conn.in_transaction)
 
 
 def _json_safe(value: Any) -> Any:
@@ -74,29 +123,35 @@ def save_decision_snapshot(conn: sqlite3.Connection, *, trade_date: str,
         seen_codes.add(code)
         clean_members.append((rank, code, item))
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    conn.execute(
-        """INSERT INTO multi_day_decision_snapshot
-           (snapshot_id, trade_date, decision_cutoff_at, created_at, pool_type,
-            source_run_id, universe_version, framework_version, ruleset_version,
-            config_hash, source_metadata_json, member_count, lineage_status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (snapshot_id, trade_date, decision_cutoff_at, now, pool_type, source_run_id,
-         universe_version, framework_version, ruleset_version, config_hash,
-         canonical_json(source_metadata), len(clean_members), lineage_status),
-    )
-    conn.executemany(
-        """INSERT INTO multi_day_decision_member
-           (snapshot_id, code, item_rank, original_filter_passed,
-            candidate_sources_json, input_snapshot_json, assessment_json,
-            qualification_json, label_status)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
-        [(snapshot_id, code, rank, int(bool(item.get("original_filter_passed"))),
+    # Serialize before acquiring any write lock.
+    metadata_json = canonical_json(source_metadata)
+    member_rows = [(snapshot_id, code, rank, int(bool(item.get("original_filter_passed"))),
           canonical_json(item.get("candidate_sources") or []),
           canonical_json(item.get("input_snapshot") or {}),
           canonical_json(item.get("assessment") or {}),
           canonical_json(item.get("qualification") or {}))
-         for rank, code, item in clean_members],
-    )
+         for rank, code, item in clean_members]
+    with sqlite_write_scope(
+        conn, operation="decision_snapshot_save", correlation_id=source_run_id,
+    ), _snapshot_write(conn):
+        conn.execute(
+            """INSERT INTO multi_day_decision_snapshot
+               (snapshot_id, trade_date, decision_cutoff_at, created_at, pool_type,
+                source_run_id, universe_version, framework_version, ruleset_version,
+                config_hash, source_metadata_json, member_count, lineage_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (snapshot_id, trade_date, decision_cutoff_at, now, pool_type, source_run_id,
+             universe_version, framework_version, ruleset_version, config_hash,
+             metadata_json, len(clean_members), lineage_status),
+        )
+        conn.executemany(
+            """INSERT INTO multi_day_decision_member
+               (snapshot_id, code, item_rank, original_filter_passed,
+                candidate_sources_json, input_snapshot_json, assessment_json,
+                qualification_json, label_status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+            member_rows,
+        )
     return snapshot_id
 
 
