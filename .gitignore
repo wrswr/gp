@@ -112,6 +112,7 @@ resources/get-pip.py
 examples/data/
 
 # Never publish machine-local runtime state, credentials, or datasets
+/config/llm_config.json
 .env.*
 !.env.example
 runtime/

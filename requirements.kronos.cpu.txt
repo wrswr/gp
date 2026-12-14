@@ -1,0 +1,4 @@
+# Runtime support for the hash-pinned CPU Kronos-mini model.
+einops
+huggingface_hub>=0.33.1
+safetensors

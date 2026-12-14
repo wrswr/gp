@@ -8,7 +8,7 @@ const source = fs.readFileSync(sourcePath, "utf8");
 
 function node() {
   return {
-    textContent: "", disabled: false, hidden: false, value: "B1", children: [], listeners: {},
+    textContent: "", disabled: false, hidden: false, value: "B0", children: [], listeners: {},
     get childElementCount() { return this.children.length; },
     replaceChildren(...items) { this.children = [...items]; },
     appendChild(item) { this.children.push(item); return item; },
@@ -39,10 +39,17 @@ async function run() {
   nodes.c6DailyForecastCode.value = "600000.SH";
   nodes.c6DailyAuthLogout.hidden = true;
   const dailyPayload = { period: "daily", available: true,
-    records: Array.from({ length: 21 }, (_, index) => ({ date: `2026-10-${String(index + 1).padStart(2, "0")}` })),
-    source: "synthetic-daily-source", data_received_at: "2026-10-31T01:00:00Z",
+    records: Array.from({ length: 21 }, (_, index) => ({
+      date: `2026-10-${String(index + 1).padStart(2, "0")}`,
+      open: 10, high: 10.2, low: 9.8, close: 10, volume: 1000, amount: 10000,
+    })),
+    source: "eastmoney", data_as_of: "2026-10-21", data_received_at: "2026-10-31T01:00:00Z",
     cache_status: "fresh", cache_source: "fixture", data_stale: false,
-    provenance_status: "caller_supplied_unverified", price_adjustment: "unknown",
+    provenance_status: "caller_supplied_unverified", price_adjustment: "qfq",
+    adjustment_contract: { adjustment_mode: "qfq", basis_reference_status: "known",
+      basis_reference: "front_adjusted_as_of_2026-10-21",
+      parameters: { adjustment_anchor_date: "2026-10-21" } },
+    range_coverage: { complete: true, missing_ranges: [] },
     quoted: true, quote: { price: 99.99 }, quote_updated_at: "2026-10-31T02:00:00Z" };
   const quoteSnapshotInputs = [];
   const window = {
@@ -54,7 +61,8 @@ async function run() {
     success: true,
     status: "not_confirmed",
     compatibility_status: "not_confirmed",
-    evidence_reasons: ["browser_supplied_rows_are_not_authenticated", "price_adjustment_basis_unverified"],
+    evidence_reasons: ["browser_supplied_rows_are_not_authenticated",
+      "price_adjustment_basis_caller_supplied_unverified"],
     persisted: false,
     target_contract_compatibility: {
       structurally_compatible: true,
@@ -62,11 +70,11 @@ async function run() {
       f2_target_version: "close-session-return-v1",
     },
     forecast: {
-      model_ref: { model_id: "B1" }, anchor: { date: "2026-10-30", price: 10 },
+      model_ref: { model_id: "zero-return-b0-v1" }, anchor: { date: "2026-10-21", price: 10 },
       horizon_results: [
-        { target_horizon: 1, point_price: 10.1, point_return: 0.01, target_at: null },
-        { target_horizon: 2, point_price: 10.2, point_return: 0.02, target_at: null },
-        { target_horizon: 3, point_price: null, point_return: null, target_at: null },
+        { horizon_sessions: 1, availability: "available", point_price: 10, point_return: 0, target_date: null },
+        { horizon_sessions: 2, availability: "available", point_price: 10, point_return: 0, target_date: null },
+        { horizon_sessions: 3, availability: "available", point_price: 10, point_return: 0, target_date: null },
       ],
     },
   };
@@ -117,19 +125,19 @@ async function run() {
   };
   const fetch = (...args) => fetchImpl(...args);
   const document = { getElementById: (id) => nodes[id] || null, createElement: () => node() };
-  vm.runInNewContext(source, { document, window, fetch }, { filename: sourcePath });
+  vm.runInNewContext(source, { document, window, fetch, URLSearchParams }, { filename: sourcePath });
   assert.equal(nodes.c6DailyForecastRun.disabled, false);
   await nodes.c6DailyForecastRun.listeners.click();
   assert.equal(sent.length, 1);
   assert.equal(sent[0].url, "/api/daily-forecast/preview");
   const body = JSON.parse(sent[0].options.body);
   assert.equal(body.code, "600000.SH");
-  assert.equal(body.model, "B1");
+  assert.equal(body.model, "B0");
   assert.deepEqual(body.kline_payload, {
-    period: "daily", records: dailyPayload.records, source: "synthetic-daily-source",
+    period: "daily", records: dailyPayload.records, source: "eastmoney",
     data_received_at: "2026-10-31T01:00:00Z", cache_status: "fresh",
     cache_source: "fixture", data_stale: false,
-    provenance_status: "caller_supplied_unverified", price_adjustment: "unknown",
+    provenance_status: "caller_supplied_unverified", price_adjustment: "qfq",
   });
   assert.equal("quote" in body.kline_payload, false);
   assert.equal("quote_updated_at" in body.kline_payload, false);
@@ -140,9 +148,27 @@ async function run() {
   assert.match(nodes.c6DailyForecastStatus.textContent, /浏览器日线未认证/);
   assert.match(nodes.c6DailyForecastStatus.textContent, /复权口径未核验/);
   assert.equal(nodes.c6DailyForecastResults.children.length, 3);
-  assert.match(nodes.c6DailyForecastResults.children[0].textContent, /第 1 个交易日基准值/);
-  assert.match(nodes.c6DailyForecastResults.children[2].textContent, /基准值：不可用；参考涨跌 不可用/);
+  assert.match(nodes.c6DailyForecastResults.children[0].textContent, /第 1 个交易日零漂移控制基线点位/);
+  assert.match(nodes.c6DailyForecastResults.children[2].textContent, /零漂移控制基线点位：10\.000；参考涨跌 0\.00%/);
   assert.equal("innerHTML" in nodes.c6DailyForecastResults.children[0], false);
+
+  const originalFetchImpl = fetchImpl;
+  const b1Payload = JSON.parse(JSON.stringify(successPayload));
+  b1Payload.forecast.model_ref.model_id = "legacy-drift-b1-v1";
+  b1Payload.forecast.horizon_results.forEach((row, index) => {
+    row.point_price = 10.1 + index * 0.1;
+    row.point_return = row.point_price / 10 - 1;
+  });
+  nodes.c6DailyForecastModel.value = "B1";
+  nodes.c6DailyForecastModel.listeners.change();
+  assert.match(nodes.c6DailyForecastStatus.textContent, /B1 趋势漂移是研究对照点位/);
+  fetchImpl = async (url) => ({ ok: true, status: 200, json: async () => b1Payload });
+  await nodes.c6DailyForecastRun.listeners.click();
+  assert.match(nodes.c6DailyForecastStatus.textContent, /B1 趋势漂移研究对照/);
+  assert.match(nodes.c6DailyForecastResults.children[0].textContent, /趋势漂移对照点位：10\.100/);
+  fetchImpl = originalFetchImpl;
+  nodes.c6DailyForecastModel.value = "B0";
+  nodes.c6DailyForecastModel.listeners.change();
 
   const overlaidPayload = {
     ...dailyPayload,
@@ -172,10 +198,10 @@ async function run() {
   window.lumoC6DailyForecastContextChanged();
 
   nodes.c6DailyForecastModel.value = "KRONOS";
-  await nodes.c6DailyForecastRun.listeners.click();
-  const kronosSelectionPreview = JSON.parse(sent.at(-1).options.body);
-  assert.equal(kronosSelectionPreview.model, "B1", "browser K-lines stay on the unarchived baseline preview path");
-  assert.match(nodes.c6DailyForecastStatus.textContent, /Kronos 仅走正式服务端路径/);
+  nodes.c6DailyForecastModel.listeners.change();
+  assert.equal(nodes.c6DailyForecastRun.disabled, true,
+    "local Kronos preview requires an explicitly loaded local model");
+  assert.match(nodes.c6DailyForecastStatus.textContent, /先登录并加载本地 Kronos 固定权重/);
 
   assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "formal run requires login");
   assert.equal(nodes.c6DailyForecastEvaluate.disabled, true, "archive evaluation requires login");
@@ -191,7 +217,7 @@ async function run() {
   assert.equal(nodes.c6DailyForecastFormalRun.disabled, false, "B0 must not require Kronos weights");
   nodes.c6DailyForecastModel.value = "KRONOS";
   nodes.c6DailyForecastModel.listeners.change();
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "Kronos still requires its loaded server model");
+  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "Kronos research preview cannot replace a formally admitted model");
   assert.equal(nodes.c6DailyForecastEvaluate.disabled, false);
   await nodes.c6DailyForecastLoadModel.listeners.click();
   const modelLoad = sent.find((entry) => entry.url === "/api/c6/model/load");
@@ -199,7 +225,15 @@ async function run() {
   assert.deepEqual(JSON.parse(modelLoad.options.body), { model_key: "kronos-mini", device: "cpu" });
   assert.equal(modelLoad.options.headers.Authorization, `Bearer ${"A".repeat(54)}`);
   assert.match(nodes.c6DailyAuthStatus.textContent, /Kronos-mini 已加载/);
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, false);
+  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true,
+    "loading the local research model does not grant formal forecast admission");
+  assert.equal(nodes.c6DailyForecastRun.disabled, false,
+    "a successfully loaded local model enables only the unarchived preview");
+  await nodes.c6DailyForecastRun.listeners.click();
+  const kronosSelectionPreview = JSON.parse(sent.at(-1).options.body);
+  assert.equal(kronosSelectionPreview.model, "KRONOS",
+    "Kronos selection runs the separate unarchived research path");
+  assert.match(nodes.c6DailyForecastStatus.textContent, /本地模型研究预览；未归档、未正式准入/);
   fetchImpl = async (url, options) => {
     sent.push({ url, options });
     if (url === "/api/c6/model/load") return { ok: true, status: 200,
@@ -223,8 +257,8 @@ async function run() {
     return { ok: true, status: 200, json: async () => successPayload };
   };
   await nodes.c6DailyForecastLoadModel.listeners.click();
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, false,
-    "formal prediction becomes available again only after a verified model load");
+  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true,
+    "a failed/reloaded research model never enables formal Kronos output");
   await nodes.c6DailyForecastEvaluate.listeners.click();
   const evaluationRequest = sent.find((entry) => entry.url === "/api/daily-forecast/evaluation");
   assert.ok(evaluationRequest, "read-only archive evaluation endpoint called");
@@ -249,6 +283,8 @@ async function run() {
   await nodes.c6DailyForecastEvaluate.listeners.click();
   assert.match(nodes.c6DailyForecastEvaluationStatus.textContent,
     /本次评估 2 条；账户归档总数未提供/);
+  nodes.c6DailyForecastModel.value = "B0";
+  nodes.c6DailyForecastModel.listeners.change();
   await nodes.c6DailyForecastFormalRun.listeners.click();
   const formalRequest = sent.find((entry) => entry.url === "/api/daily-forecast/run");
   assert.ok(formalRequest, "formal forecast endpoint called");
@@ -256,12 +292,14 @@ async function run() {
   const formalBody = JSON.parse(formalRequest.options.body);
   assert.deepEqual(Object.keys(formalBody).sort(), ["code", "model", "requested_end", "requested_start"]);
   assert.equal(formalBody.code, "600000.SH");
-  assert.equal(formalBody.model, "KRONOS", "authenticated formal archive can select the loaded server model");
+  assert.equal(formalBody.model, "B0", "formal archive remains on the separately admitted deterministic path");
   assert.equal(formalBody.requested_start, "2026-10-01");
   assert.match(nodes.c6DailyAuthStatus.textContent, /trusted_daily_evidence_resolver_not_configured/);
   assert.match(nodes.c6DailyAuthStatus.textContent, /服务器尚未安装管理员签名的数据源证据配置/);
   assert.match(nodes.c6DailyAuthStatus.textContent, /没有生成或归档预测/);
   assert.equal(nodes.c6DailyForecastResults.children.length, 0, "blocked formal run renders no forecast");
+  nodes.c6DailyForecastModel.value = "KRONOS";
+  nodes.c6DailyForecastModel.listeners.change();
   await nodes.c6DailyAuthLogout.listeners.click();
   assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "formal run disabled after logout");
   assert.equal(nodes.c6DailyForecastEvaluate.disabled, true, "archive evaluation disabled after logout");
@@ -289,6 +327,8 @@ async function run() {
   await nodes.c6DailyAuthLogin.listeners.click();
   assert.equal(nodes.c6DailyForecastFormalRun.disabled, true,
     "a new session must load the model again after a stale prior-session response");
+  nodes.c6DailyForecastModel.value = "B0";
+  nodes.c6DailyForecastModel.listeners.change();
 
   window.__lumoC6KlineContext = { code: "600000.SH", payload: { period: "5m", available: true, records: [] } };
   window.lumoC6DailyForecastContextChanged();
@@ -313,12 +353,24 @@ async function run() {
     return { ok: true, status: 200, json: async () => ({ success: true, data: dailyPayload }) };
   };
   await nodes.c6DailyForecastLoadBars.listeners.click();
-  assert.equal(sent.at(-1).url, "/api/stock-kline/600000.SH?period=daily&limit=120");
+  assert.equal(sent.at(-1).url,
+    "/api/stock-kline/600000.SH?period=daily&limit=120&purpose=three_day_forecast&prefer_adjusted=1");
   assert.equal(sent.at(-1).options.method, "GET");
   assert.equal(window.__lumoC6KlineContext.code, "600000.SH");
   assert.equal(quoteSnapshotInputs.at(-1), dailyPayload, "loaded K-lines refresh the separate quote display");
   assert.equal(nodes.c6DailyForecastRun.disabled, false);
-  assert.match(nodes.c6DailyForecastStatus.textContent, /日线来源\/复权口径仍未认证/);
+  assert.match(nodes.c6DailyForecastStatus.textContent, /前复权日线/);
+
+  const unverifiedPayload = { ...dailyPayload, price_adjustment: "unknown",
+    adjustment_contract: null, range_coverage: { complete: false, missing_ranges: ["20261021"] },
+    data_stale: true };
+  fetchImpl = async () => ({ ok: true, status: 200,
+    json: async () => ({ success: true, data: unverifiedPayload }) });
+  await nodes.c6DailyForecastLoadBars.listeners.click();
+  assert.equal(window.__lumoC6KlineContext, null,
+    "unadjusted, stale, or incomplete rows must not become forecast preview input");
+  assert.equal(nodes.c6DailyForecastRun.disabled, true);
+  assert.match(nodes.c6DailyForecastStatus.textContent, /前复权口径、锚点或交易日覆盖未核验/);
 
   fetchImpl = async () => ({ ok: false, status: 503,
     json: async () => ({ success: false, error: "stock_kline_unavailable" }) });

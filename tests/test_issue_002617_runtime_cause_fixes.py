@@ -283,3 +283,31 @@ def test_news_collector_empty_fallback_path_is_safe_when_console_is_not_utf8(mon
     result = collector.get_comprehensive_news(verbose=True)
     assert result["news"] == []
     assert result["announcements"] == []
+
+def test_short_heat_does_not_invent_risk_baseline_when_signal_score_is_unknown(monkeypatch):
+    from analysis import decision_framework
+
+    monkeypatch.setattr(decision_framework, "assess_short_heat", lambda _data: {
+        "level": "退潮高风险",
+        "price_action_risk_adjustment": 15,
+        "price_action_evidence": ["fixture-only high-open fade"],
+        "heat_evidence": ["fixture-only heat"],
+        "fade_evidence": [],
+        "summary": "fixture-only short-heat result",
+    })
+    result = build_decision_assessment({
+        "stock_code": "600460",
+        "scores": {},
+        "details": {},
+        "review_evidence": {"items": [], "minimum": 5},
+    }, {"level": "unknown", "indices": []})
+
+    assert result["risk"] is None
+    unscored = [
+        factor for factor in result["risk_factors"]
+        if factor["name"] in {"高开回落/高振幅盘面风险", "短线热度退潮高风险"}
+    ]
+    assert len(unscored) == 2
+    assert all(factor["contrib"] is None for factor in unscored)
+    assert all(factor["scoring_applied"] is False for factor in unscored)
+    assert all("风险基线缺失" in factor["detail"] for factor in unscored)

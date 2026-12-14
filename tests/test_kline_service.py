@@ -343,3 +343,58 @@ def test_force_refresh_bypasses_warm_provider_cache(_isolate_provider_cache, mon
     assert len(calls) == 1
     service._fetch_sina_kline_cached("600000", "daily", 1, force_refresh=True)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("suspended_sessions", "bar_dates", "expected_latest", "complete", "missing"),
+    [
+        (["2026-12-09"], ["2026-12-08", "2026-12-10"], "2026-12-10", True, []),
+        ([], ["2026-12-08", "2026-12-10"], "2026-12-10", False, ["20261209"]),
+        (["2026-12-10"], ["2026-12-08", "2026-12-09"], "2026-12-09", True, []),
+    ],
+)
+def test_current_review_qfq_coverage_excludes_only_verified_suspensions(
+    monkeypatch, suspended_sessions, bar_dates, expected_latest, complete, missing,
+):
+    import pandas as pd
+    import webui.services.capture_kline_service as capture_module
+    from data_store import daily_market_data_service, official_calendar
+
+    monkeypatch.setattr(capture_module, "_expected_latest_eod_session", lambda _now: "2026-12-10")
+    monkeypatch.setattr(
+        official_calendar,
+        "calendar_rows",
+        lambda *_args: ([('20261208', 1), ('20261209', 1), ('20261210', 1)], {"version": "test-calendar"}),
+    )
+    frame = pd.DataFrame([
+        {"timestamps": day, "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.2,
+         "volume": 1000, "amount": 10000}
+        for day in bar_dates
+    ])
+    monkeypatch.setattr(
+        daily_market_data_service,
+        "get_daily",
+        lambda *_args, **_kwargs: (frame, {
+            "source": "baostock",
+            "data_stale": False,
+            "cache_status": "hit",
+            "adjustment_contract": {
+                "source": "baostock",
+                "adjustment_mode": "qfq",
+                "basis_reference_status": "known",
+                "basis_reference": "front_adjusted_as_of_2026-12-10",
+            },
+            "suspended_sessions": suspended_sessions,
+            "status_conflict_sessions": [],
+        }),
+    )
+
+    service = CaptureKlineService(".")
+    payload = service._local_qfq_current_review_payload("002647", "daily", 3)
+
+    assert payload is not None
+    coverage = payload["range_coverage"]
+    assert coverage["complete"] is complete
+    assert coverage["missing_ranges"] == missing
+    assert coverage["expected_latest_stock_session"] == expected_latest
+    assert payload["data_stale"] is False

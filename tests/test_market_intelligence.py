@@ -8,6 +8,16 @@ from webui.services import market_intelligence as market_intelligence_module
 from webui.services.market_intelligence import MarketIntelligenceService
 
 
+def _allow_market_cloud_tushare_rights(monkeypatch):
+    from data_store import source_rights_gate
+
+    monkeypatch.setattr(
+        source_rights_gate,
+        "check_source_rights",
+        lambda *args, **kwargs: SimpleNamespace(allowed=True),
+    )
+
+
 class StubMarketIntelligenceService(MarketIntelligenceService):
     def __init__(self):
         super().__init__(ttl_seconds=180)
@@ -204,6 +214,7 @@ def test_market_cloud_prefers_tushare_and_converts_units(monkeypatch):
             ])
 
     fake_pro = FakePro()
+    _allow_market_cloud_tushare_rights(monkeypatch)
     monkeypatch.setenv("TUSHARE_TOKEN", "fake-token")
     monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda token: fake_pro))
     # 桩数据只有 2 行,压低"全市场覆盖"门槛以命中提前返回分支
@@ -349,6 +360,7 @@ def test_market_cloud_trade_date_uses_tushare_history_only(monkeypatch):
             ])
 
     fake_pro = FakePro()
+    _allow_market_cloud_tushare_rights(monkeypatch)
     monkeypatch.setenv("TUSHARE_TOKEN", "fake-token")
     monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda token: fake_pro))
 
@@ -444,6 +456,146 @@ def test_market_cloud_overlay_keeps_stale_rows_when_quotes_unavailable(monkeypat
     assert len(rows) == 2
     assert [row["trade_date"] for row in rows] == ["20260727", "20260727"]
     assert all("quoted" not in row for row in rows)
+
+
+def test_target_date_universe_probe_uses_real_adapter_and_reports_historical_gap(monkeypatch):
+    """The service must call the identity adapter and reject current names for a past session."""
+    import requests
+
+    monkeypatch.setattr(requests, "get", lambda *args, **kwargs: pytest.fail("must not fetch historical identity"))
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: pytest.fail("must not fetch historical identity"))
+
+    result = MarketIntelligenceService().market_cloud_universe_coverage("2026-12-11")
+
+    assert result["status"] == "source_incomplete"
+    assert result["reason_code"] == "dated_target_roster_identity_not_supported"
+    assert result["trade_date"] == "20261211"
+    provider_statuses = {provider["source_id"]: provider["status"] for provider in result["providers"]}
+    assert provider_statuses["eastmoney"] == "unavailable"
+    assert provider_statuses["tushare"] == "unavailable"
+    assert provider_statuses["sina"] == "empty"
+    assert provider_statuses["tencent"] == "empty"
+
+
+def test_target_date_universe_probe_does_not_treat_empty_or_failed_source_as_complete(monkeypatch):
+    from data_store import data_acquisition_adapter
+
+    service = MarketIntelligenceService()
+    empty_batch = {
+        "status": "empty", "records": [],
+        "providers": [
+            {"source_id": "eastmoney", "status": "empty", "record_count": 0, "metadata": {}},
+        ],
+    }
+    monkeypatch.setattr(data_acquisition_adapter, "acquire_dataset", lambda *a, **k: empty_batch)
+    empty = service.market_cloud_universe_coverage("20261211")
+    assert empty["status"] == "not_collected"
+
+    error_batch = {
+        "status": "error", "records": [],
+        "providers": [
+            {"source_id": "eastmoney", "status": "error", "record_count": 0, "metadata": {}},
+        ],
+    }
+    monkeypatch.setattr(data_acquisition_adapter, "acquire_dataset", lambda *a, **k: error_batch)
+    error = service.market_cloud_universe_coverage("20261211")
+    assert error["status"] == "source_error"
+
+
+def test_target_date_universe_probe_requires_provider_completeness_evidence(monkeypatch):
+    from data_store import data_acquisition_adapter
+
+    service = MarketIntelligenceService()
+    provider = {
+        "source_id": "verified_provider", "status": "ready", "record_count": 1,
+        "metadata": {
+            "identity_as_of": "20261211", "response_sha256": "a" * 64,
+            "source_version": "provider-contract-v1",
+            # Deliberately no complete_universe assertion.
+        },
+    }
+    monkeypatch.setattr(data_acquisition_adapter, "acquire_dataset", lambda *a, **k: {
+        "status": "ready", "providers": [provider],
+        "records": [{
+            "source_id": "verified_provider", "ts_code": "600460.SH", "name": "士兰微",
+            "is_st": "0", "identity_as_of": "20261211",
+        }],
+    })
+
+    result = service.market_cloud_universe_coverage("20261211")
+
+    assert result["status"] == "source_incomplete"
+    assert result["reason_code"] == "dated_target_roster_completeness_not_certified"
+
+
+def test_tushare_market_cloud_does_not_open_client_when_rights_are_blocked(monkeypatch):
+    from data_store import source_rights_gate
+
+    calls = []
+    monkeypatch.setattr(
+        source_rights_gate, "check_source_rights",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or SimpleNamespace(allowed=False),
+    )
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(
+        pro_api=lambda *_: pytest.fail("rights must be checked before client creation"),
+    ))
+
+    rows = MarketIntelligenceService().fetch_tushare_market_cloud_stocks(
+        limit=100, trade_date="20260617",
+    )
+
+    assert rows == []
+    assert len(calls) == 1
+    assert calls[0][0][:3] == ("tushare_pro", "security_identity", "historical_research")
+
+
+def test_tushare_market_cloud_keeps_optional_fields_unknown_when_optional_rights_are_blocked(monkeypatch):
+    from data_store import source_rights_gate
+    from data_store.official_calendar import latest_completed_session
+
+    target_day = latest_completed_session()
+    assert target_day
+    target_day = target_day.replace("-", "")
+
+    class FakePro:
+        def stock_basic(self, **kwargs):
+            return pd.DataFrame([{
+                "ts_code": "600460.SH", "symbol": "600460", "name": "士兰微",
+                "industry": "电子", "market": "主板",
+            }])
+
+        def daily(self, trade_date=None, **kwargs):
+            return pd.DataFrame([{
+                "ts_code": "600460.SH", "trade_date": trade_date,
+                "close": 22.0, "pct_chg": 1.0, "amount": 1000.0,
+            }])
+
+        def daily_basic(self, **kwargs):
+            pytest.fail("blocked fundamental scope must not be requested")
+
+        def moneyflow_dc(self, **kwargs):
+            pytest.fail("blocked sentiment scope must not be requested")
+
+    fake_pro = FakePro()
+    monkeypatch.setattr(
+        source_rights_gate, "check_source_rights",
+        lambda source, dataset, purpose, **kwargs: SimpleNamespace(
+            allowed=dataset in {"security_identity", "ohlcv"},
+        ),
+    )
+    monkeypatch.setenv("TUSHARE_TOKEN", "fake-token")
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(pro_api=lambda token: fake_pro))
+
+    rows = MarketIntelligenceService().fetch_tushare_market_cloud_stocks(
+        limit=100, trade_date=target_day,
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["price"] == 22.0
+    assert rows[0]["market_cap"] is None
+    assert rows[0]["turnover_rate"] is None
+    assert rows[0]["main_net_inflow"] is None
+    assert rows[0]["main_net_inflow_text"] == "—"
 
 
 def test_cloud_quotes_overlay_due_rules():

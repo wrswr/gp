@@ -47,7 +47,7 @@ def _full_suite(code: str = "688111") -> dict:
             "available": True,
             "execution_plan": {
                 "stop_loss": {"price": 28.5, "drop_pct": 7.5, "basis": "ATR(20)×1.5 下沿"},
-                "risk_reward": {"ratio": "1:2.6", "expected_return_pct": 19.5},
+                "risk_reward": {"ratio": "1:2.6", "scenario_upside_pct": 19.5, "calibration_status": "uncalibrated"},
             },
             "scaled_entry": [
                 {"label": "现价建仓", "price": 30.8, "position_pct": 10},

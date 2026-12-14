@@ -11,6 +11,11 @@ Public surface:
 
 DB path defaults to `data/lumo_data.sqlite`; override with `KRONOS_SQLITE_PATH`.
 """
+from data_store.network_environment import clear_invalid_sslkeylogfile
+
+# Clean stale local TLS capture configuration before providers create SSL contexts.
+clear_invalid_sslkeylogfile()
+
 from data_store.connection import get_conn, close_conn, db_path
 from data_store.schema import migrate
 from data_store import (

@@ -30,7 +30,7 @@ def _write_csv(directory, name, rows):
     lines = [CSV_HEADER]
     for r in rows:
         lines.append(
-            f"{r['date']},f.md,1,{r.get('code', '600000')},X,{r['score']},"
+            f"{r['date']},f.md,1,{r.get('code', '600000')},{r.get('name', 'X')},{r['score']},"
             f"{'' if r.get('quant') is None else r['quant']},"
             f"{'' if r.get('ret') is None else r['ret']}\n"
         )
@@ -68,6 +68,52 @@ def test_sqlite_takes_priority_over_csv(tmp_path):
     assert health["baseline"]["full"]["avg_return"] == pytest.approx(4.0)
 
 
+def test_current_research_universe_excludes_chinext_and_identified_st_rows(tmp_path):
+    _write_csv(
+        tmp_path,
+        "backtest_rebuilt_20260103_000000.csv",
+        [
+            {"date": "2026-01-01", "code": "600000", "name": "浦发银行", "score": 72, "quant": 60, "ret": 1.0},
+            {"date": "2026-01-02", "code": "300410", "name": "正业科技", "score": 72, "quant": 60, "ret": 50.0},
+            {"date": "2026-01-03", "code": "600001", "name": "*ST 示例", "score": 72, "quant": 60, "ret": -50.0},
+            {"date": "2026-01-04", "code": "600002", "name": "", "score": 72, "quant": 60, "ret": 99.0},
+        ],
+    )
+
+    health = ScoringHealthService([tmp_path]).health()
+
+    assert health["available"] is True
+    assert health["total_rows"] == 1
+    assert health["universe"]["id"] == "shenzhen_shanghai_mainboard_non_st"
+    assert health["universe"]["input_rows"] == 4
+    assert health["universe"]["included_rows"] == 1
+    assert health["universe"]["excluded_rows"] == 3
+    assert health["universe"]["excluded_by_reason"] == {
+        "outside_sh_sz_mainboard": 1,
+        "security_identity_unknown": 1,
+        "st_security": 1,
+    }
+
+
+def test_direction_history_uses_only_current_research_universe():
+    import pandas as pd
+
+    history = pd.DataFrame(
+        [
+            {"code": "600000", "name": "浦发银行", "score": 72, "return_5d": 1.0, "report_date": "2026-01-01"},
+            {"code": "300410", "name": "正业科技", "score": 72, "return_5d": 50.0, "report_date": "2026-01-01"},
+            {"code": "600001", "name": "*ST 示例", "score": 72, "return_5d": -50.0, "report_date": "2026-01-01"},
+            {"code": "600002", "name": "", "score": 72, "return_5d": 99.0, "report_date": "2026-01-01"},
+        ]
+    )
+
+    prepared = ScoringHealthService.prepare_direction_history(history, as_of="2026-03-01")
+
+    assert prepared["code_norm"].tolist() == ["600000"]
+    assert prepared.attrs["research_universe"]["excluded_rows"] == 3
+    assert prepared.attrs["research_universe"]["excluded_by_reason"]["security_identity_unknown"] == 1
+
+
 def test_falls_back_to_backtest_recommendations_csv(tmp_path):
     rows = [
         {"date": "2026-06-10", "score": 90, "quant": 80, "ret": 3.0},
@@ -82,9 +128,11 @@ def test_falls_back_to_backtest_recommendations_csv(tmp_path):
     assert health["total_rows"] == 2
     assert health["baseline"]["full"]["win_rate"] == pytest.approx(0.5)
     assert health["daily"][0]["date"] == "2026-06-10"
-    assert health["daily"][0]["annualized_return"] is not None
-    assert health["daily"][0]["rolling_annualized_return"] is not None
-    assert health["top_recent"][0]["return_5d"] == pytest.approx(3.0)
+    assert health["daily"][0]["win_rate"] is None
+    assert health["daily"][0]["avg_return"] is None
+    assert health["daily"][0]["annualized_return"] is None
+    assert health["daily"][0]["rolling_annualized_return"] is None
+    assert health["top_recent"] == [] and health["lag_recent"] == []
 
 
 def test_prefers_newer_recommendations_over_older_rebuilt_csv(tmp_path):
@@ -111,19 +159,25 @@ def test_prefers_newer_recommendations_over_older_rebuilt_csv(tmp_path):
     assert health["baseline"]["full"]["avg_return"] == pytest.approx(4.0)
 
 
-def test_sample_rows_clean_nan_name_and_pad_code(tmp_path):
+def test_sample_rows_pad_code_when_identity_is_present(tmp_path):
     path = tmp_path / "backtest" / "recommendations.csv"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "report_date,code,name,score,quant_score,return_5d\n"
-        "2026-06-10,2183,,90,80,3.0\n",
+        "2026-06-10,2183,测试股票,90,80,3.0\n"
+        "2026-06-10,600000,浦发银行,72,60,-1.0\n",
         encoding="utf-8",
     )
 
     health = ScoringHealthService([tmp_path]).health()
 
+    assert health["available"] is True
     assert health["top_recent"][0]["code"] == "002183"
-    assert health["top_recent"][0]["name"] == "002183"
+    assert health["top_recent"][0]["name"] == "测试股票"
+    assert health["lag_recent"][0]["code"] == "600000"
+    assert {row["code"] for row in health["top_recent"]}.isdisjoint(
+        {row["code"] for row in health["lag_recent"]}
+    )
 
 
 def test_tier_stats_full_and_recent_window(tmp_path):
@@ -287,27 +341,29 @@ def _daily_map(health):
 
 
 def test_rolling_annualized_chains_report_days_geometrically(tmp_path):
-    """滚动年化 = 逐个报告日的组合 5 日收益几何链乘,而不是先取算术均值再 ^50.4。"""
-    import math
+    """达到样本门槛后，滚动年化才按报告日几何链乘。"""
+    from datetime import date, timedelta
 
-    from analysis.backtest_metrics import ANNUAL_CYCLES
+    from analysis.backtest_metrics import annualize_chained
 
-    rows = [
-        {"date": "2026-05-06", "score": 72, "quant": 60, "ret": 10.0},
-        {"date": "2026-05-07", "score": 72, "quant": 60, "ret": -10.0},
-    ]
-    _write_csv(tmp_path, "backtest_rebuilt_20260507_000000.csv", rows)
+    returns = [10.0, -10.0] * 10
+    rows = []
+    start = date(2026, 5, 1)
+    for index, value in enumerate(returns):
+        day = (start + timedelta(days=index)).isoformat()
+        rows.extend(
+            {"date": day, "score": 72, "quant": 60, "ret": value}
+            for _ in range(2)
+        )
+    _write_csv(tmp_path, "backtest_rebuilt_20260520_000000.csv", rows)
 
     daily = _daily_map(ScoringHealthService([tmp_path]).health())
 
-    expected = (math.prod([1.10, 0.90]) ** (ANNUAL_CYCLES / 2) - 1) * 100
-    assert daily["2026-05-07"]["rolling_annualized_return"] == pytest.approx(expected, abs=1e-2)
-    # 算术口径下 mean(+10,-10)=0 → 年化 0%,几何口径必须为负
-    assert daily["2026-05-07"]["rolling_annualized_return"] < -20.0
-    # 首日只有一笔,链乘退化为单周期
-    assert daily["2026-05-06"]["rolling_annualized_return"] == pytest.approx(
-        daily["2026-05-06"]["annualized_return"]
-    )
+    expected = annualize_chained(returns, [2] * len(returns))
+    last_day = (start + timedelta(days=len(returns) - 1)).isoformat()
+    assert daily[last_day]["rolling_annualized_return"] == pytest.approx(expected, abs=1e-2)
+    # 单日报告仅有 2 个样本，不输出单日年化值。
+    assert daily[last_day]["annualized_return"] is None
 
 
 def test_rolling_annualized_is_none_on_days_without_evaluable_samples(tmp_path):
@@ -321,7 +377,7 @@ def test_rolling_annualized_is_none_on_days_without_evaluable_samples(tmp_path):
 
     daily = _daily_map(ScoringHealthService([tmp_path]).health())
 
-    assert daily["2026-05-06"]["rolling_annualized_return"] is not None
+    assert daily["2026-05-06"]["rolling_annualized_return"] is None
     assert daily["2026-05-07"]["evaluable"] == 0
     assert daily["2026-05-07"]["rolling_annualized_return"] is None
     assert daily["2026-05-08"]["rolling_annualized_return"] is None
@@ -329,35 +385,45 @@ def test_rolling_annualized_is_none_on_days_without_evaluable_samples(tmp_path):
 
 def test_rolling_window_spans_report_days_not_only_valued_days(tmp_path):
     """窗口按最近 20 个报告日取(空天照样占位),旧值不能因为中间空天而赖在窗口里。"""
-    rows = [{"date": "2026-05-01", "score": 72, "quant": 60, "ret": 30.0}]
+    rows = [{"date": "2026-05-01", "score": 72, "quant": 60, "ret": 30.0}
+            for _ in range(30)]
     # 中间 20 个报告日无可评估样本 → 05-01 应被挤出窗口
     for i in range(2, 22):
         rows.append({"date": f"2026-05-{i:02d}", "score": 72, "quant": 60, "ret": None})
-    rows.append({"date": "2026-05-22", "score": 72, "quant": 60, "ret": 1.0})
+    rows.extend({"date": "2026-05-22", "score": 72, "quant": 60, "ret": 1.0}
+                for _ in range(30))
     _write_csv(tmp_path, "backtest_rebuilt_20260522_000000.csv", rows)
 
     daily = _daily_map(ScoringHealthService([tmp_path]).health())
     last = daily["2026-05-22"]
 
-    # 窗口只剩 05-22 自己 → 等于单周期年化;若 05-01 仍在窗口内会被 +30% 顶高
-    assert last["rolling_annualized_return"] == pytest.approx(last["annualized_return"])
+    # 窗口中只有 05-22 有可评估收益；不足 20 个有效报告日，不做年化。
+    assert last["rolling_annualized_return"] is None
 
 
 def test_rolling_annualized_weights_days_by_evaluable_count(tmp_path):
-    """样本 1 只的天不应与 10 只的天等权。"""
-    import math
+    """达到最小日期和样本门槛后，按每日可评估股票数加权。"""
+    from datetime import date, timedelta
 
-    from analysis.backtest_metrics import ANNUAL_CYCLES
+    from analysis.backtest_metrics import annualize_chained
 
-    rows = [{"date": "2026-05-06", "score": 72, "quant": 60, "ret": 10.0}]
-    rows += [{"date": "2026-05-07", "score": 72, "quant": 60, "ret": -10.0} for _ in range(10)]
-    _write_csv(tmp_path, "backtest_rebuilt_20260507_000000.csv", rows)
+    start = date(2026, 5, 1)
+    daily_returns = [10.0, -10.0] + [0.0] * 18
+    daily_weights = [1, 10] + [2] * 18
+    rows = []
+    for index, (value, count) in enumerate(zip(daily_returns, daily_weights)):
+        day = (start + timedelta(days=index)).isoformat()
+        rows.extend(
+            {"date": day, "score": 72, "quant": 60, "ret": value}
+            for _ in range(count)
+        )
+    _write_csv(tmp_path, "backtest_rebuilt_20260520_000000.csv", rows)
 
     daily = _daily_map(ScoringHealthService([tmp_path]).health())
 
-    log_g = (1 * math.log(1.10) + 10 * math.log(0.90)) / 11
-    expected = (math.exp(log_g * ANNUAL_CYCLES) - 1) * 100
-    assert daily["2026-05-07"]["rolling_annualized_return"] == pytest.approx(expected, abs=1e-2)
+    last_day = (start + timedelta(days=len(daily_returns) - 1)).isoformat()
+    expected = annualize_chained(daily_returns, daily_weights)
+    assert daily[last_day]["rolling_annualized_return"] == pytest.approx(expected, abs=1e-2)
 
 
 def test_report_window_absent_when_history_too_short(tmp_path, monkeypatch):
@@ -372,3 +438,186 @@ def test_report_window_absent_when_history_too_short(tmp_path, monkeypatch):
     health = ScoringHealthService([tmp_path]).health()
     assert health["available"] is True
     assert health["report_window"] is None
+
+
+_CURRENT_SCORE_CONTRACT = "decision-framework-v2+approved-factor:current"
+_CURRENT_SCORER_MANIFEST = "a" * 64
+
+
+def _direction_rows(count, *, code="600000", name="浦发银行", contract=_CURRENT_SCORE_CONTRACT,
+                    manifest=_CURRENT_SCORER_MANIFEST):
+    rows = []
+    for index in range(count):
+        rows.append({
+            "code": code,
+            "name": name,
+            "score": 72,
+            "return_5d": 1.0 if index % 2 == 0 else -1.0,
+            "report_date": "2026-01-05",
+            "score_contract_version": contract,
+            "scorer_manifest_hash": manifest,
+        })
+    return rows
+
+
+def test_directional_forecast_preserves_baseline_without_contract_identity():
+    import pandas as pd
+
+    history = pd.DataFrame([
+        {key: value for key, value in row.items()
+         if key not in {"score_contract_version", "scorer_manifest_hash"}}
+        for row in _direction_rows(20)
+    ])
+    prepared = ScoringHealthService.prepare_direction_history(history, as_of="2026-03-01")
+
+    result = ScoringHealthService.directional_forecast("600000", 72, prepared)
+
+    assert result["available"] is True
+    assert result["sample_count"] == 20
+    assert result["up_pct"] == pytest.approx(50.0)
+    assert result["down_pct"] == pytest.approx(50.0)
+    assert result["identity_filter_applied"] is False
+    assert result["reason"] is None
+
+
+def test_directional_forecast_uses_only_exact_score_identity_and_reports_denominator():
+    import pandas as pd
+
+    rows = _direction_rows(20)
+    rows.extend([
+        *_direction_rows(1, contract=None),
+        *_direction_rows(1, manifest=None),
+        *_direction_rows(1, contract=None, manifest=None),
+        *_direction_rows(1, contract="older-contract"),
+    ])
+    prepared = ScoringHealthService.prepare_direction_history(
+        pd.DataFrame(rows), as_of="2026-03-01",
+    )
+
+    result = ScoringHealthService.directional_forecast(
+        "600000", 72, prepared,
+        require_exact_contract=True,
+        score_contract_version=_CURRENT_SCORE_CONTRACT,
+        scorer_manifest_hash=_CURRENT_SCORER_MANIFEST,
+    )
+
+    assert result["available"] is True
+    assert result["sample_count"] == 20
+    assert result["identity_filter_applied"] is True
+    assert result["history_input_count"] == 24
+    assert result["identity_input_count"] == 24
+    assert result["matching_identity_count"] == 20
+    assert result["mature_matching_count"] == 20
+    assert result["excluded_count"] == 4
+    assert result["excluded_by_reason"] == {
+        "history_both_identity_fields_missing": 1,
+        "history_score_contract_version_missing": 1,
+        "history_scorer_manifest_hash_missing": 1,
+        "score_identity_mismatch": 1,
+    }
+
+
+def test_directional_forecast_does_not_reach_peer_threshold_with_other_contract_rows():
+    import pandas as pd
+
+    rows = _direction_rows(19)
+    rows.extend(_direction_rows(10, code="600519", name="贵州茅台"))
+    rows.extend([
+        *_direction_rows(1, code="600519", name="贵州茅台", contract="older-contract"),
+        *_direction_rows(1, code="600519", name="贵州茅台", manifest="b" * 64),
+        *_direction_rows(1, code="600519", name="贵州茅台", contract=None),
+        *_direction_rows(1, code="600519", name="贵州茅台", manifest=None),
+        *_direction_rows(1, code="600519", name="贵州茅台", contract=None, manifest=None),
+    ])
+    prepared = ScoringHealthService.prepare_direction_history(
+        pd.DataFrame(rows), as_of="2026-03-01",
+    )
+
+    result = ScoringHealthService.directional_forecast(
+        "600000", 72, prepared,
+        require_exact_contract=True,
+        score_contract_version=_CURRENT_SCORE_CONTRACT,
+        scorer_manifest_hash=_CURRENT_SCORER_MANIFEST,
+    )
+
+    assert result["available"] is False
+    assert result["reason"] == "insufficient_matching_mature_history"
+    assert result["sample_count"] == 29
+    assert result["history_input_count"] == 34
+    assert result["matching_identity_count"] == 29
+    assert result["mature_matching_count"] == 29
+    assert result["excluded_count"] == 5
+    assert sum(result["excluded_by_reason"].values()) == 5
+
+
+def test_directional_forecast_labels_v4_qfq_research_history_when_stock_samples_are_insufficient():
+    import pandas as pd
+
+    rows = []
+    for code in ("600519", "600900", "000725", "600699"):
+        rows.extend(_direction_rows(1, code=code))
+    for row in rows:
+        row["sample_source"] = "cross_source_verified_qfq_research_observation_v4"
+    prepared = ScoringHealthService.prepare_direction_history(
+        pd.DataFrame(rows), as_of="2026-03-01",
+    )
+
+    result = ScoringHealthService.directional_forecast(
+        "600460", None, prepared,
+        require_exact_contract=True,
+        score_contract_version=_CURRENT_SCORE_CONTRACT,
+        scorer_manifest_hash=_CURRENT_SCORER_MANIFEST,
+    )
+
+    assert result["available"] is False
+    assert result["reason"] == "insufficient_matching_mature_history"
+    assert result["matching_identity_count"] == 4
+    assert result["sample_count"] == 0
+    assert "前复权研判观察样本" in result["basis"]
+
+
+def test_directional_forecast_fails_closed_when_history_identity_columns_are_missing():
+    import pandas as pd
+
+    history = pd.DataFrame([
+        {key: value for key, value in row.items() if key != "scorer_manifest_hash"}
+        for row in _direction_rows(20)
+    ])
+
+    result = ScoringHealthService.directional_forecast(
+        "600000", 72, history,
+        require_exact_contract=True,
+        score_contract_version=_CURRENT_SCORE_CONTRACT,
+        scorer_manifest_hash=_CURRENT_SCORER_MANIFEST,
+    )
+
+    assert result["available"] is False
+    assert result["reason"] == "history_identity_columns_missing"
+    assert result["identity_filter_applied"] is True
+    assert result["history_input_count"] == 20
+    assert result["identity_input_count"] == 20
+    assert result["sample_count"] == 0
+    assert result["excluded_count"] == 20
+    assert result["excluded_by_reason"] == {"history_identity_columns_missing": 20}
+
+
+def test_directional_forecast_fails_closed_when_current_identity_is_missing():
+    import pandas as pd
+
+    prepared = ScoringHealthService.prepare_direction_history(
+        pd.DataFrame(_direction_rows(20)), as_of="2026-03-01",
+    )
+
+    result = ScoringHealthService.directional_forecast(
+        "600000", 72, prepared,
+        require_exact_contract=True,
+        score_contract_version=None,
+        scorer_manifest_hash=_CURRENT_SCORER_MANIFEST,
+    )
+
+    assert result["available"] is False
+    assert result["reason"] == "current_score_identity_missing"
+    assert result["identity_filter_applied"] is True
+    assert result["identity_input_count"] == 20
+    assert result["excluded_count"] == 20
+    assert result["excluded_by_reason"] == {"current_score_identity_missing": 20}

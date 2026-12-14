@@ -70,6 +70,118 @@ def test_radar_handles_all_missing():
         assert "数据不足" in radar[key]["label"]
 
 
+def test_chip_radar_does_not_score_local_price_volume_estimate():
+    suite = StockAnalysisSuite()
+    frame = pd.DataFrame({"timestamps": [pd.Timestamp("2026-12-04")]})
+    radar = suite._compute_radar({
+        "ohlcv": frame,
+        "chip": {"details": {
+            "concentration_90": 41.0,
+            "profit_ratio": None,
+            "price_volume_distribution_estimate": {
+                "available": True,
+                "as_of": "2026-12-04",
+                "profit_ratio_estimate_pct": 31.7,
+            },
+        }},
+        "chip_control": {
+            "data_status": "derived_estimate",
+            "cyq_data_status": "unavailable",
+            "cyq_distribution": None,
+        },
+    })
+
+    chip = radar["chip_structure"]
+    assert chip["score"] is None
+    assert chip["available"] is False
+    assert chip["data_status"] == "unavailable"
+    assert chip["diagnostic_status"] == "derived_estimate"
+    assert "估算仅作诊断，不计入筹码评分" in chip["reason"]
+
+
+def test_chip_radar_uses_fresh_same_day_supplier_snapshot():
+    from analysis.stock_analysis_suite import compute_chip_structure_score
+
+    suite = StockAnalysisSuite()
+    frame = pd.DataFrame({"timestamps": [pd.Timestamp("2026-12-04")]})
+    radar = suite._compute_radar({
+        "ohlcv": frame,
+        "chip": {"details": {"concentration_90": 99.0}},
+        "chip_control": {
+            "data_status": "fresh",
+            "cyq_data_status": "fresh",
+            "cyq_distribution": {
+                "data_source": "eastmoney_stock_cyq_em",
+                "as_of": "2026-12-04",
+                "concentration_90_pct": 12.5,
+                "profit_ratio_pct": 55.0,
+            },
+        },
+    })
+
+    chip = radar["chip_structure"]
+    assert chip["score"] == compute_chip_structure_score(12.5, 55.0)
+    assert chip["data_source"] == "eastmoney_stock_cyq_em"
+    assert chip["data_as_of"] == "2026-12-04"
+    assert chip["formal_score_eligible"] is False
+
+
+def test_chip_radar_rejects_stale_or_wrong_day_supplier_snapshot():
+    suite = StockAnalysisSuite()
+    frame = pd.DataFrame({"timestamps": [pd.Timestamp("2026-12-04")]})
+    radar = suite._compute_radar({
+        "ohlcv": frame,
+        "chip": {"details": {}},
+        "chip_control": {
+            "data_status": "stale",
+            "cyq_data_status": "stale",
+            "cyq_distribution": {
+                "data_source": "eastmoney_stock_cyq_em",
+                "as_of": "2026-12-03",
+                "concentration_90_pct": 12.5,
+                "profit_ratio_pct": 55.0,
+            },
+        },
+    })
+
+    assert radar["chip_structure"]["score"] is None
+    assert "供应商状态 stale" in radar["chip_structure"]["reason"]
+
+
+def test_capital_flow_deep_signal_shows_observation_date_and_source():
+    suite = StockAnalysisSuite()
+    signals = suite._build_deep_signals({
+        "capital_flow": {
+            "signals": ["🚨 大单大幅净流出8251万"],
+            "details": {"order_analysis": {
+                "data_as_of": "2026-12-04",
+                "data_source": "pingan_terminal",
+            }},
+        },
+    })
+
+    assert signals == [{
+        "text": "🚨 大单大幅净流出8251万（数据日 2026-12-04 / pingan_terminal）",
+        "tone": "info",
+        "tag": "资金",
+        "data_as_of": "2026-12-04",
+        "data_source": "pingan_terminal",
+    }]
+
+
+def test_capital_flow_deep_signal_marks_missing_observation_date():
+    suite = StockAnalysisSuite()
+    signals = suite._build_deep_signals({
+        "capital_flow": {
+            "signals": ["资金净流出"],
+            "details": {"order_analysis": {"data_source": "pingan_terminal"}},
+        },
+    })
+
+    assert "数据日期未提供，时点不可核验" in signals[0]["text"]
+    assert signals[0]["data_as_of"] is None
+
+
 def test_suite_caches_payload_for_ttl():
     suite = StockAnalysisSuite(ttl_seconds=60)
     calls = []
@@ -93,6 +205,37 @@ def test_suite_recomputes_after_ttl():
     time.sleep(0.1)
     suite.get_full_payload("000001")
     assert len(calls) == 2
+
+
+def test_suite_shares_concurrent_computation_for_same_stock():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    suite = StockAnalysisSuite(ttl_seconds=60)
+    started, release, second_entered = Event(), Event(), Event()
+    calls = []
+
+    def compute(code):
+        calls.append(code)
+        started.set()
+        assert release.wait(5)
+        return {"code": code}
+
+    def second_request():
+        second_entered.set()
+        return suite.get_full_payload("600460")
+
+    suite._compute_full_payload = compute
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(suite.get_full_payload, "600460")
+        try:
+            assert started.wait(5)
+            second = pool.submit(second_request)
+            assert second_entered.wait(5)
+        finally:
+            release.set()
+        assert first.result(timeout=5) == second.result(timeout=5)
+    assert calls == ["600460"]
 
 
 def test_compute_overview_assembles_full_payload():
@@ -234,7 +377,7 @@ def test_expected_return_positive_at_new_high():
     suite._load_ohlcv = lambda code: df  # type: ignore[attr-defined]
     rc = suite.compute_risk_control("000001")
     plan = rc["execution_plan"]
-    assert plan["risk_reward"]["expected_return_pct"] > 0.0, "新高股上行空间被算成 0%"
+    assert plan["risk_reward"]["scenario_upside_pct"] > 0.0, "新高股上行空间被算成 0%"
     ratio = float(plan["risk_reward"]["ratio"].split(":")[1])
     assert ratio > 0.0, f"盈亏比被算成 {plan['risk_reward']['ratio']}"
     # 第一止盈位应高于现价（不能等于现价）
@@ -259,6 +402,25 @@ def test_chip_label_renamed_to_distribution_width():
     labels = {r["label"] for r in rows}
     assert "筹码分布宽度" in labels
     assert "筹码集中度" not in labels
+
+
+def test_derived_price_volume_chip_width_is_not_presented_as_vendor_chip_data():
+    suite = StockAnalysisSuite()
+    rows = suite._build_key_signals({
+        "chip": {"details": {
+            "concentration_90": 41.01,
+            "price_volume_distribution_estimate": {
+                "available": True,
+                "data_source": "local_qfq_ohlcv",
+                "caveat": "历史成交价量衰减估算，不是当前持仓成本",
+            },
+        }},
+    }, {})
+    chip_signal = next(row for row in rows if "成本带宽度" in row["label"])
+    assert chip_signal["label"] == "价量估算成本带宽度"
+    assert "仅诊断，不计评分" in chip_signal["value"]
+    assert chip_signal["tone"] == "warn"
+    assert "不是当前持仓成本" in chip_signal["reason"]
 
 
 def test_performance_section_has_prosperity_blocks():
@@ -312,6 +474,18 @@ def test_related_news_section_groups_by_tier(monkeypatch):
     assert sec["data_status"] in ("fresh", "stale")
     assert [n["title"] for n in sec["tiers"]["direct"]] == ["A"]
     assert [n["title"] for n in sec["tiers"]["board"]] == ["B"]
+
+
+def test_related_news_freshness_respects_utc_offsets_and_invalid_times():
+    from datetime import datetime, timezone
+    from analysis.stock_analysis_suite import _related_news_freshness
+
+    now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
+    assert _related_news_freshness("2026-11-22T11:54:00+00:00", now=now)[0] == "stale"
+    assert _related_news_freshness("2026-12-03T11:30:00+00:00", now=now) == ("fresh", None)
+    status, reason = _related_news_freshness("not-a-timestamp", now=now)
+    assert status == "stale"
+    assert reason and "无法确认" in reason
 
 
 
@@ -373,9 +547,15 @@ def test_collect_inputs_pulls_from_all_analyzers(monkeypatch):
         def __init__(self, code, minimal_api_mode=True): pass
         def get_comprehensive_data(self):
             return {
-                "financial_indicators": {"pe": 4.8, "roe": 14.2},
+                "financial_indicators": {"pe": 4.8, "roe": "N/A"},
                 "industry_comparison": {"pe_rank": 10.0},
-                "financial_reports": {"net_profit_yoy": 12.0},
+                "financial_reports": {
+                    "net_profit_yoy": 12.0,
+                    "roe": 9.3,
+                    "data_source": "东方财富财务报表",
+                    "report_date": "2026-09-30",
+                    "published_at": "2026-10-31",
+                },
             }
 
     monkeypatch.setattr(mod, "ChipAnalyzer", _Chip)
@@ -392,7 +572,55 @@ def test_collect_inputs_pulls_from_all_analyzers(monkeypatch):
     assert inputs["market_regime"] == "sideways"
     assert inputs["models"]["buy_signal_count"] == 16
     assert inputs["fundamental"]["pe"] == 4.8
+    assert inputs["fundamental"]["roe"] == 9.3
+    assert inputs["fundamental"]["roe_source"] == "东方财富财务报表"
+    assert inputs["fundamental"]["report_period"] == "2026-09-30"
+    assert inputs["fundamental"]["published_at"] == "2026-10-31"
     assert inputs["capital_flow"]["details"]["order_analysis"]["main_net_inflow"] == -1e6
+
+
+def test_local_index_regime_fills_missing_market_cycle_without_overriding_primary(monkeypatch):
+    import datetime as dt
+    from analysis import sector_api, stock_analysis_suite as mod
+    from webui.services import market_seasonality_service
+
+    local = {
+        "status": "available", "level": "caution", "as_of": "2026-12-08",
+        "sources": ["sina", "tongdaxin_terminal"], "evidence_ids": ["idx-a", "idx-b"],
+    }
+    monkeypatch.setattr(market_seasonality_service, "read_local_index_regime", lambda _day: local)
+    monkeypatch.setattr(sector_api, "get_sector_sentiment", lambda _code: {})
+
+    class _Fundamental:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get_comprehensive_data(self):
+            return {}
+
+    monkeypatch.setattr(mod, "FundamentalDataCollector", _Fundamental)
+    suite = StockAnalysisSuite(auto_fetch=True)
+    suite._load_ohlcv = lambda _code: None
+    suite._classify_market_regime = lambda _code: ("unknown", None)
+    suite._market_regime_metadata = {}
+    suite._expected_latest_trading_day = lambda: dt.date(2026, 12, 8)
+
+    inputs = suite._collect_inputs("600460")
+    assert inputs["local_index_regime"] == local
+    fallback = suite._compute_radar(inputs)["market_cycle"]
+    assert fallback["data_status"] == "partial"
+    assert fallback["data_as_of"] == "2026-12-08"
+    assert fallback["source"] == "sina / tongdaxin_terminal"
+    assert fallback["reason_codes"] == ["index_trend_only"]
+
+    primary_inputs = {
+        "market_regime": "bull", "capital_flow_ratio": 0.8,
+        "market_data_as_of": "2026-12-08", "market_data_source": "verified_primary",
+        "local_index_regime": local,
+    }
+    primary = suite._compute_radar(primary_inputs)["market_cycle"]
+    assert primary["data_source"] == "verified_primary"
+    assert primary.get("data_status") != "partial"
 
 
 def test_collect_inputs_passes_pb_to_fundamental(monkeypatch):
@@ -415,9 +643,8 @@ def test_collect_inputs_passes_pb_to_fundamental(monkeypatch):
     assert inputs["fundamental"]["pb"] == 1.3
 
 
-def test_fundamental_local_daily_basic_fallback(monkeypatch):
-    """联网基本面整组失败时,PE/PB 从库内 daily_basic 最近一行兜底。"""
-    import pandas as pd
+def test_fundamental_local_daily_basic_without_provenance_is_not_used(monkeypatch):
+    """Online failure must not promote an unattributed legacy snapshot to current-review data."""
     from analysis import stock_analysis_suite as mod
     from data_store import daily_basic_repo
 
@@ -428,11 +655,10 @@ def test_fundamental_local_daily_basic_fallback(monkeypatch):
 
     monkeypatch.setattr(mod, "FundamentalDataCollector", _Boom)
     monkeypatch.setattr(
-        daily_basic_repo, "get_for_code",
-        lambda ts_code, limit=None: pd.DataFrame([
-            {"ts_code": ts_code, "trade_date": "2026-06-09",
-             "pe": 12.0, "pe_ttm": 10.5, "pb": 1.8},
-        ]),
+        daily_basic_repo, "get_latest_fresh_for_code",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("无行级来源血缘的 daily_basic 不应被当前研判读取")
+        ),
     )
 
     suite = StockAnalysisSuite()
@@ -441,8 +667,8 @@ def test_fundamental_local_daily_basic_fallback(monkeypatch):
 
     inputs = suite._collect_inputs("000001")
     assert inputs["fundamental_error"]  # 采集确实失败
-    assert inputs["fundamental"]["pe"] == 10.5  # pe_ttm 优先
-    assert inputs["fundamental"]["pb"] == 1.8
+    assert "pe" not in inputs.get("fundamental", {})
+    assert "pb" not in inputs.get("fundamental", {})
 
 
 def test_compute_full_payload_assembles_overview_and_risk(monkeypatch, tmp_path):
@@ -476,8 +702,8 @@ def test_compute_full_payload_assembles_overview_and_risk(monkeypatch, tmp_path)
     assert "overview" in payload
     assert "risk_control" in payload
     assert "cached_reports" in payload
-    assert payload["ai_interpretation"]["status"] == "not_generated"
-    assert payload["ai_interpretation"]["trigger_endpoint"] == "/api/stock-analysis-suite/000001/ai"
+    assert payload["ai_interpretation"]["status"] == "disabled"
+    assert payload["ai_interpretation"]["reason"] == "third_party_ai_judgment_disabled"
     assert payload["overview"]["radar"]["main_force_phase"]["score"] is not None
     assert payload["risk_control"]["available"] is True
     assert "stub_tabs" in payload
@@ -615,44 +841,33 @@ def test_llm_interpret_stock_markdown_empty_prompt():
     assert "prompt" in msg.lower() or msg
 
 
-def test_trigger_ai_interpretation_persists_markdown(tmp_path, monkeypatch):
+def test_trigger_ai_interpretation_is_disabled_before_llm_or_file_write(tmp_path, monkeypatch):
     suite = StockAnalysisSuite(reports_root=tmp_path)
-    suite.get_full_payload = lambda code: {"overview": {"radar": {}}, "risk_control": {}}  # type: ignore[assignment]
-
-    class _Fake:
-        def interpret_stock_markdown(self, payload, model_full_key=None):
-            return True, "## 1. 核心定性\nfoo", 1234
-
-    monkeypatch.setattr("analysis.stock_analysis_suite.LLMAnalyzer", lambda: _Fake())
-
-    out = suite.trigger_ai_interpretation("000001", name="平安银行")
-    assert out["success"] is True
-    assert out["status"] == "ready"
-    assert out["report"].startswith("## 1. 核心定性")
-    assert out["token_usage"] == 1234
-    assert "cached_path" in out
-    assert Path(out["cached_path"]).exists()
-    assert "000001" in out["cached_path"]
-    assert out["cached_path"].endswith(".md")
-
-
-def test_trigger_ai_interpretation_failure(tmp_path, monkeypatch):
-    suite = StockAnalysisSuite(reports_root=tmp_path)
-    suite.get_full_payload = lambda code: {"overview": {}, "risk_control": {}}  # type: ignore[assignment]
-
-    class _Fake:
-        def interpret_stock_markdown(self, payload, model_full_key=None):
-            return False, "DeepSeek API 超时", None
-
-    monkeypatch.setattr("analysis.stock_analysis_suite.LLMAnalyzer", lambda: _Fake())
+    calls = []
+    monkeypatch.setattr("analysis.stock_analysis_suite.LLMAnalyzer", lambda: calls.append("constructed"))
 
     out = suite.trigger_ai_interpretation("000001", name="平安银行")
     assert out["success"] is False
-    assert out["status"] == "failed"
-    assert "DeepSeek" in out["error"]
+    assert out["status"] == "disabled"
+    assert out["reason"] == "third_party_ai_judgment_disabled"
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
 
 
-def test_trigger_ai_interpretation_force_refresh_invalidates_cache(tmp_path, monkeypatch):
+def test_trigger_ai_interpretation_failure_path_is_also_disabled(tmp_path, monkeypatch):
+    suite = StockAnalysisSuite(reports_root=tmp_path)
+    calls = []
+    monkeypatch.setattr("analysis.stock_analysis_suite.LLMAnalyzer", lambda: calls.append("constructed"))
+
+    out = suite.trigger_ai_interpretation("000001", name="平安银行")
+    assert out["success"] is False
+    assert out["status"] == "disabled"
+    assert out["reason"] == "third_party_ai_judgment_disabled"
+    assert calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_trigger_ai_interpretation_force_refresh_cannot_read_or_rewrite_ai_cache(tmp_path, monkeypatch):
     suite = StockAnalysisSuite(reports_root=tmp_path)
     calls = []
 
@@ -662,18 +877,14 @@ def test_trigger_ai_interpretation_force_refresh_invalidates_cache(tmp_path, mon
 
     suite._compute_full_payload = fake_compute  # type: ignore[attr-defined]
 
-    class _Fake:
-        def interpret_stock_markdown(self, payload, model_full_key=None):
-            return True, "## md", 100
+    llm_calls = []
+    monkeypatch.setattr("analysis.stock_analysis_suite.LLMAnalyzer", lambda: llm_calls.append("constructed"))
 
-    monkeypatch.setattr("analysis.stock_analysis_suite.LLMAnalyzer", lambda: _Fake())
-
-    # Prime cache
-    suite.get_full_payload("000001")
-    assert len(calls) == 1
-    # force_refresh should re-compute
-    suite.trigger_ai_interpretation("000001", name="x", force_refresh=True)
-    assert len(calls) == 2
+    out = suite.trigger_ai_interpretation("000001", name="x", force_refresh=True)
+    assert out["status"] == "disabled"
+    assert out["reason"] == "third_party_ai_judgment_disabled"
+    assert calls == []
+    assert llm_calls == []
 
 
 # --- M1 扩展测试 ---
@@ -757,12 +968,84 @@ def test_collect_chip_control_passes_through_chip_metrics():
     assert section["control_label"] == "高控"
 
 
+def test_collect_chip_control_prefers_supplier_snapshot_over_local_estimate():
+    """真实供应商快照可用时，不能被本地价量估算的早退分支挡住。"""
+    from analysis.institutional.base import ProviderResult
+
+    class _CyqProvider:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, ts_code, allow_fetch=True):
+            self.calls.append((ts_code, allow_fetch))
+            return ProviderResult(
+                data={
+                    "data_source": "eastmoney_stock_cyq_em",
+                    "as_of": "2026-12-04",
+                    "retrieved_at": "2026-12-04T18:00:00+08:00",
+                    "concentration_90_pct": 12.5,
+                    "concentration_70_pct": 7.5,
+                },
+                data_status="fresh",
+                last_updated="2026-12-04",
+            )
+
+    provider = _CyqProvider()
+    suite = StockAnalysisSuite(institutional_providers={"cyq": provider}, auto_fetch=False)
+    chip = {"details": {
+        "main_force_control": None,
+        "concentration_90": 14.0,
+        "price_volume_distribution_estimate": {
+            "available": True,
+            "as_of": "2026-12-04",
+            "data_source": "local_qfq_ohlcv",
+            "profit_ratio_estimate_pct": 55.0,
+            "cost_90_low_estimate": 8.0,
+            "cost_90_high_estimate": 12.0,
+            "average_traded_price_estimate": 10.0,
+        },
+    }}
+
+    section = suite._collect_chip_control("600460.SH", chip=chip)
+
+    assert provider.calls == [("600460.SH", False)]
+    assert section["data_status"] == "fresh"
+    assert section["cyq_distribution"]["data_source"] == "eastmoney_stock_cyq_em"
+    assert section["concentration_70"] == 7.5
+    assert section["control_degree"] is None
+
+
 def test_collect_chip_control_unavailable_without_chip():
     """无 chip 数据（如 cyq provider 也无）时仍降级为 unavailable，向后兼容。"""
     suite = StockAnalysisSuite()
     section = suite._collect_chip_control("000001", chip=None)
     assert section["data_status"] == "unavailable"
     assert section["control_degree"] is None
+
+
+def test_collect_chip_control_does_not_retry_failed_provider():
+    """缺少估算卡片时复用首次 provider 结果，不能对限流源重复请求。"""
+    from analysis.institutional.base import ProviderResult
+
+    class _UnavailableCyqProvider:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, ts_code, allow_fetch=True):
+            self.calls.append((ts_code, allow_fetch))
+            return ProviderResult.unavailable(reason="上游限流")
+
+    provider = _UnavailableCyqProvider()
+    suite = StockAnalysisSuite(institutional_providers={"cyq": provider}, auto_fetch=True)
+    section = suite._collect_chip_control(
+        "600460.SH",
+        chip={"details": {"main_force_control": None,
+                           "price_volume_distribution_estimate": {"available": False}}},
+    )
+
+    assert provider.calls == [("600460.SH", True)]
+    assert section["data_status"] == "unavailable"
+    assert section["reason"] == "上游限流"
 
 
 def test_collect_quant_matrix_from_local_models():
@@ -854,7 +1137,9 @@ def test_compute_full_payload_includes_panel(monkeypatch):
     assert len(panel["analysts"]) == 60
     assert len(panel["indicators"]) == 16
     assert len(panel["schools"]) == 7
-    assert panel["consensus"]["bull"] + panel["consensus"]["neutral"] + panel["consensus"]["bear"] == 60
+    consensus = panel["consensus"]
+    assert consensus["data_insufficient"] > 0
+    assert sum(consensus[key] for key in ("bull", "neutral", "bear", "data_insufficient")) == 60
 
 
 def test_collect_panel_degrades_on_failure(monkeypatch):
@@ -907,117 +1192,52 @@ def test_payload_includes_analysis_overlay_key_backward_compatible(monkeypatch):
     assert ov["reviewed"] is False
 
 
-def test_collect_analysis_overlay_reads_persisted_as_stale(monkeypatch):
+def test_collect_analysis_overlay_excludes_persisted_third_party_judgment(monkeypatch):
     from data_store import kv_repo
 
-    stored = {"data_status": "fresh", "reviewed": True, "tier": "deep",
-              "great_divide_override": {"punchline": "多头占优"}, "risks": ["x"],
-              "panel_insights": {"zhao": "进场"}, "buy_zones": {"value": [], "growth": [],
-              "technical": [], "youzi": []}, "narrative_override": None,
-              "last_updated": "2026-05-29T10:00:00", "reason": None}
-    monkeypatch.setattr(kv_repo, "get", lambda ns, key: (stored, 0.0))
+    monkeypatch.setattr(kv_repo, "get", lambda *a, **k: (_ for _ in ()).throw(AssertionError("historical AI cache read")))
 
     suite = StockAnalysisSuite()
     ov = suite._collect_analysis_overlay("000001")
-    assert ov["reviewed"] is True
-    assert ov["data_status"] == "stale"          # 读历史 → stale
-    assert ov["great_divide_override"]["punchline"] == "多头占优"
+    assert ov["reviewed"] is False
+    assert ov["data_status"] == "unavailable"
+    assert ov["reason"].startswith("third_party_ai_judgment_disabled")
 
 
-def test_trigger_panel_overlay_generates_and_persists(monkeypatch):
-    from analysis import stock_analysis_suite as mod
+def test_trigger_panel_overlay_is_disabled_before_llm_and_cache_write(monkeypatch):
+    from analysis.stock_analysis_suite import StockAnalysisSuite
     from data_store import kv_repo
 
-    saved = {}
-    monkeypatch.setattr(kv_repo, "set_", lambda ns, key, payload, ttl_seconds=0: saved.update({(ns, key): payload}))
-    monkeypatch.setattr(kv_repo, "get", lambda ns, key: None)
+    saved = []
+    calls = []
+    monkeypatch.setattr(kv_repo, "set_", lambda *a, **k: saved.append((a, k)))
+    suite = StockAnalysisSuite.__new__(StockAnalysisSuite)
+    suite.get_full_payload = lambda code: (_ for _ in ()).throw(AssertionError("data fetch before AI block"))
 
-    class _Chip:
-        def analyze(self, code, df):
-            return {"details": {"main_force_control": 70, "concentration_90": 15.9, "profit_ratio": 50}, "signals": []}
-
-    class _Cap:
-        def analyze(self, code, df):
-            return {"details": {"order_analysis": {"main_net_inflow": -1e6, "retail_net_inflow": 6e5},
-                                "positive_days_5d": 4}, "signals": []}
-
-    class _Fundam:
-        def __init__(self, code, minimal_api_mode=True): pass
-        def get_comprehensive_data(self):
-            return {"financial_indicators": {"pe": 4.8, "roe": 14.2}, "industry_comparison": {"pe_rank": 10.0}, "financial_reports": {"net_profit_yoy": 12.0}}
-
-    monkeypatch.setattr(mod, "ChipAnalyzer", _Chip)
-    monkeypatch.setattr(mod, "CapitalFlowAnalyzer", _Cap)
-    monkeypatch.setattr(mod, "FundamentalDataCollector", _Fundam)
-
-    suite = StockAnalysisSuite()
-    suite._load_ohlcv = lambda code: _fake_ohlcv(120)  # type: ignore[attr-defined]
-
-    # deep 质量门（P0-B）要求逐人覆盖大分歧两位头牌 —— 先取规则面板拿到其 id 再据此造 insight。
-    gd = suite.get_full_payload("000001")["panel"]["great_divide"]
-    bull_id, bear_id = gd["bull"]["id"], gd["bear"]["id"]
-
-    import json as _json
-    good = "```json\n" + _json.dumps({
-        "great_divide_override": {"punchline": "放量突破压制估值"},
-        "risks": ["估值", "解禁", "题材退潮"],
-        "panel_insights": {bull_id: "回调即买", bear_id: "估值偏贵需警惕"},
-        "buy_zones": {"value": ["12 以下"], "growth": [], "technical": [], "youzi": []},
-    }, ensure_ascii=False) + "\n```"
-
-    result = suite.trigger_panel_overlay("000001", tier="deep", llm_caller=lambda p: (True, good))
-    assert result["success"] is True
-    assert result["overlay"]["reviewed"] is True
-    assert result["overlay"]["quality"]["passed"] is True   # P0-B：完整 deep 覆盖过质量门
-    assert ("analysis_overlay", "000001") in saved          # 已落 kv
-    assert result["merged_panel"]["great_divide"]["punchline"] == "放量突破压制估值"
+    result = suite.trigger_panel_overlay("000001", tier="deep", llm_caller=lambda prompt: calls.append(prompt))
+    assert result["success"] is False
+    assert result["overlay"]["reason"] == "third_party_ai_judgment_disabled"
+    assert result["merged_panel"] == {}
+    assert calls == []
+    assert saved == []
 
 
-def test_trigger_panel_overlay_blocked_still_persists(monkeypatch):
-    """P0-B：deep 覆盖缺大分歧头牌逐人点评 → 质量门拦截（reviewed=False），但拦截 overlay 仍落 kv 供审计/重载红条复现（spec §8.1）。"""
-    from analysis import stock_analysis_suite as mod
+def test_trigger_panel_overlay_blocked_does_not_persist_external_judgment(monkeypatch):
+    from analysis.stock_analysis_suite import StockAnalysisSuite
     from data_store import kv_repo
 
-    saved = {}
-    monkeypatch.setattr(kv_repo, "set_", lambda ns, key, payload, ttl_seconds=0: saved.update({(ns, key): payload}))
-    monkeypatch.setattr(kv_repo, "get", lambda ns, key: None)
+    saved = []
+    calls = []
+    monkeypatch.setattr(kv_repo, "set_", lambda *a, **k: saved.append((a, k)))
+    suite = StockAnalysisSuite.__new__(StockAnalysisSuite)
+    suite.get_full_payload = lambda code: (_ for _ in ()).throw(AssertionError("data fetch before AI block"))
 
-    class _Chip:
-        def analyze(self, code, df):
-            return {"details": {"main_force_control": 70, "concentration_90": 15.9, "profit_ratio": 50}, "signals": []}
-
-    class _Cap:
-        def analyze(self, code, df):
-            return {"details": {"order_analysis": {"main_net_inflow": -1e6, "retail_net_inflow": 6e5},
-                                "positive_days_5d": 4}, "signals": []}
-
-    class _Fundam:
-        def __init__(self, code, minimal_api_mode=True): pass
-        def get_comprehensive_data(self):
-            return {"financial_indicators": {"pe": 4.8, "roe": 14.2}, "industry_comparison": {"pe_rank": 10.0}, "financial_reports": {"net_profit_yoy": 12.0}}
-
-    monkeypatch.setattr(mod, "ChipAnalyzer", _Chip)
-    monkeypatch.setattr(mod, "CapitalFlowAnalyzer", _Cap)
-    monkeypatch.setattr(mod, "FundamentalDataCollector", _Fundam)
-
-    suite = StockAnalysisSuite()
-    suite._load_ohlcv = lambda code: _fake_ohlcv(120)  # type: ignore[attr-defined]
-
-    import json as _json
-    # panel_insights 仅含一个绝非大分歧头牌的 id → 缺两位头牌逐人点评 → deep 逐人覆盖 critical
-    incomplete = "```json\n" + _json.dumps({
-        "great_divide_override": {"punchline": "放量突破压制估值"},
-        "risks": ["估值", "解禁", "题材退潮"],
-        "panel_insights": {"__nobody__": "市场情绪偏暖"},
-        "buy_zones": {"value": ["12 以下"], "growth": [], "technical": [], "youzi": []},
-    }, ensure_ascii=False) + "\n```"
-
-    result = suite.trigger_panel_overlay("000001", tier="deep", llm_caller=lambda p: (True, incomplete))
-    assert result["success"] is False                       # 被质量门拦截
+    result = suite.trigger_panel_overlay("000001", tier="deep", llm_caller=lambda prompt: calls.append(prompt))
+    assert result["success"] is False
     assert result["overlay"]["reviewed"] is False
-    assert result["overlay"]["quality"]["passed"] is False
-    assert any("头牌" in c for c in result["overlay"]["quality"]["criticals"])
-    assert ("analysis_overlay", "000001") in saved          # 拦截 overlay 仍落 kv（审计/重载红条）
+    assert result["overlay"]["reason"] == "third_party_ai_judgment_disabled"
+    assert calls == []
+    assert saved == []
 
 
 def test_trigger_panel_overlay_lite_returns_unavailable(monkeypatch):
@@ -1073,8 +1293,9 @@ def test_performance_survives_na_roe_string():
     }
     radar = suite._compute_radar(inputs)
     perf = radar["performance"]
-    assert perf["score"] is not None
-    assert "数据不足" not in perf["label"]
+    assert perf["score"] is None
+    assert perf["partial_score"] is not None
+    assert perf["input_coverage"]["available"] == 1
 
 
 def test_performance_still_missing_when_all_na():
@@ -1085,3 +1306,106 @@ def test_performance_still_missing_when_all_na():
     radar = suite._compute_radar(inputs)
     assert radar["performance"]["score"] is None
     assert "数据不足" in radar["performance"]["label"]
+
+
+
+def test_compute_risk_control_does_not_turn_missing_atr_into_zero_stop(monkeypatch):
+    from analysis import stock_analysis_suite as module
+
+    suite = StockAnalysisSuite()
+    df = _fake_ohlcv(120)
+    suite._load_ohlcv = lambda code: df  # type: ignore[attr-defined]
+    monkeypatch.setattr(module.TechnicalAnalysis, 'calculate_atr',
+                        lambda *args, **kwargs: pd.Series([np.nan] * len(df)))
+    result = suite.compute_risk_control('600460')
+    assert result['available'] is False
+    assert 'ATR(20)' in result['reason']
+
+
+def test_local_key_indicators_fill_fundamentals_with_pit_provenance(monkeypatch):
+    import json
+    import sqlite3
+    from contextlib import contextmanager
+
+    from analysis import stock_analysis_suite as module
+    from data_store import connection
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE financial_statement (code TEXT, statement_type TEXT, report_date TEXT, "
+        "source TEXT, items_json TEXT, created_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO financial_statement VALUES(?,?,?,?,?,?)",
+        (
+            "600460", "key_indicators", "2026-09-30", "eastmoney_f10_zyzb",
+            json.dumps({
+                "roe": 4.38, "revenue_yoy": 12.61, "net_profit_yoy": 52.91,
+                "published_at": "2026-10-31", "received_at": "2026-12-04T22:08:34+00:00",
+                "source_url": "https://data.eastmoney.com/bbsj/600460.html",
+            }),
+            "2026-12-04T20:15:55+00:00",
+        ),
+    )
+
+    @contextmanager
+    def _readonly_conn():
+        yield conn
+
+    monkeypatch.setattr(connection, "readonly_conn", _readonly_conn)
+    out = {"fundamental": {"pe": 54.01, "pb": 3.11}}
+    module.StockAnalysisSuite._augment_fundamental_from_local(
+        "600460", out, as_of_date="2026-12-04",
+    )
+
+    fundamental = out["fundamental"]
+    assert fundamental["roe"] == 4.38
+    assert fundamental["revenue_yoy"] == 12.61
+    assert fundamental["net_profit_yoy"] == 52.91
+    assert fundamental["report_period"] == "2026-09-30"
+    assert fundamental["field_provenance"]["net_profit_yoy"]["source"] == "eastmoney_f10_zyzb"
+    assert fundamental["field_provenance"]["net_profit_yoy"]["evidence_id"] == "financial_statement:1"
+    assert fundamental["evidence_ids"] == ["financial_statement:1"]
+    assert fundamental["source_ids"] == ["eastmoney_f10_zyzb"]
+    assert "pe_industry_rank" not in fundamental
+
+
+def test_local_key_indicators_reject_publication_after_review_cutoff(monkeypatch):
+    import json
+    import sqlite3
+    from contextlib import contextmanager
+
+    from analysis import stock_analysis_suite as module
+    from data_store import connection
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute(
+        "CREATE TABLE financial_statement (code TEXT, statement_type TEXT, report_date TEXT, "
+        "source TEXT, items_json TEXT, created_at TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO financial_statement VALUES(?,?,?,?,?,?)",
+        (
+            "600460", "key_indicators", "2026-09-30", "eastmoney_f10_zyzb",
+            json.dumps({
+                "roe": 4.38, "published_at": "2026-12-05",
+                "source_url": "https://data.eastmoney.com/bbsj/600460.html",
+            }),
+            "2026-12-05T00:00:00+00:00",
+        ),
+    )
+
+    @contextmanager
+    def _readonly_conn():
+        yield conn
+
+    monkeypatch.setattr(connection, "readonly_conn", _readonly_conn)
+    out = {"fundamental": {"pe": 54.01, "pb": 3.11}}
+    module.StockAnalysisSuite._augment_fundamental_from_local(
+        "600460", out, as_of_date="2026-12-04",
+    )
+
+    assert out["fundamental"].get("roe") is None
+    assert "field_provenance" not in out["fundamental"]

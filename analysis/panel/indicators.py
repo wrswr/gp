@@ -38,38 +38,150 @@ def _signed(group: str, key: str, label: str, value: Optional[float], *,
                 strength=min(1.0, abs(value) / scale) if scale else 0.0)
 
 
+def _capital_provenance(indicator: Dict[str, Any], f: Dict[str, Any]) -> Dict[str, Any]:
+    source = str(f.get("capital_flow_source") or "").strip()
+    data_as_of = str(f.get("capital_flow_data_as_of") or "").strip()
+    source_url = str(f.get("capital_flow_source_url") or "").strip() or None
+    basis = str(f.get("capital_flow_basis") or "").strip()
+    source_labels = {
+        "pingan_terminal": "平安证券",
+        "eastmoney_efinance": "东方财富",
+        "eastmoney": "东方财富",
+        "tushare": "Tushare",
+    }
+    basis_labels = {
+        "provider_order_size_net_proxy": "订单规模净额代理",
+        "large_order_net_proxy": "大单净额代理",
+    }
+    indicator.update({
+        "source_id": source or None,
+        "source_url": source_url,
+        "data_as_of": data_as_of or None,
+        "measure_semantics": "按来源报告的订单规模资金流代理；不识别交易者身份",
+        "flow_basis": basis or None,
+        "formal_usable_for_prediction": f.get("capital_flow_formal_usable") is True,
+    })
+    if source and data_as_of:
+        source_label = source_labels.get(source, source)
+        basis_label = basis_labels.get(basis, "订单规模代理")
+        indicator["value_text"] = f"{indicator['value_text']} · {source_label} {data_as_of} · {basis_label}"
+    elif indicator.get("data_status") != "unavailable":
+        indicator["data_status"] = "unverified"
+        indicator["value_text"] = f"{indicator['value_text']} · 来源/日期未核验"
+    return indicator
+
+
 def build_indicators(f: Dict[str, Any]) -> List[Dict[str, Any]]:
     inds: List[Dict[str, Any]] = []
 
     # ---- 资金面 (4) ----
     main = f.get("main_net_inflow")
-    inds.append(_unavailable("capital", "main_capital", "主力资金") if main is None
-                else _signed("capital", "main_capital", "主力资金", main,
-                             value_text=_amount_text(main), scale=2e8))
+    inds.append(_capital_provenance(
+        _unavailable("capital", "main_capital", "主力资金") if main is None
+        else _signed("capital", "main_capital", "主力资金", main,
+                     value_text=_amount_text(main), scale=2e8), f,
+    ))
     north = f.get("north_delta_30d")
     inds.append(_unavailable("capital", "north_capital", "北向资金") if north is None
                 else _signed("capital", "north_capital", "北向资金", north,
                              value_text=f"30 日持股比 {'+' if north >= 0 else ''}{north:.2f}%",
                              scale=1.0))
     elg = f.get("super_large_net")
-    inds.append(_unavailable("capital", "super_large", "超大单") if elg is None
-                else _signed("capital", "super_large", "超大单", elg,
-                             value_text=_amount_text(elg), scale=1.5e8))
+    inds.append(_capital_provenance(
+        _unavailable("capital", "super_large", "超大单") if elg is None
+        else _signed("capital", "super_large", "超大单", elg,
+                     value_text=_amount_text(elg), scale=1.5e8), f,
+    ))
     seats = f.get("quant_seat_appearances")
     lhb_net = f.get("lhb_net_inst_buy")
-    if seats is None and lhb_net is None:
-        inds.append(_unavailable("capital", "lhb_seat", "龙虎榜席位"))
+    if (f.get("dragon_tiger_data_status") == "verified_empty"
+            and f.get("dragon_tiger_has_records") is False
+            and f.get("dragon_tiger_query_complete") is True
+            and seats == 0 and lhb_net == 0):
+        start_day = f.get("dragon_tiger_window_start")
+        end_day = f.get("dragon_tiger_window_end")
+        window = f"{start_day} 至 {end_day}" if start_day and end_day else str(end_day or "窗口日期未知")
+        source_ids = f.get("dragon_tiger_source_ids") or []
+        source_names = {"eastmoney_lhb": "东方财富", "sina_lhb": "新浪财经"}
+        source_note = "、".join(source_names.get(str(source), str(source)) for source in source_ids)
+        value = f"{window} 完整榜单确认未上榜（量化席位0次 / 机构净买0元"
+        if source_note:
+            value += f"；来源：{source_note}"
+        value += "）"
+        indicator = _ind(
+            "capital", "lhb_seat", "龙虎榜席位", value_text=value,
+            signal="neutral", strength=0.0, data_status="verified_empty",
+        )
+        indicator["source_ids"] = source_ids
+        indicator["window_start"] = start_day
+        indicator["window_end"] = end_day
+        inds.append(indicator)
+    elif seats is None or lhb_net is None:
+        if f.get("dragon_tiger_data_status") == "verified_empty" and f.get("dragon_tiger_has_records") is False:
+            source_names = {
+                "eastmoney_lhb": "东方财富",
+                "sina_lhb": "新浪财经",
+            }
+            providers = f.get("dragon_tiger_provider_status") or []
+            provider_notes = []
+            for provider in providers:
+                if not isinstance(provider, dict):
+                    continue
+                source = source_names.get(str(provider.get("source_id") or ""), str(provider.get("source_id") or "数据源"))
+                meta = provider.get("metadata") or {}
+                if meta.get("query_complete"):
+                    provider_notes.append(f"{source}完整{meta.get('provider_rows', 0)}条")
+                elif provider.get("status") not in {"ready", "empty"}:
+                    provider_notes.append(f"{source}未完成")
+            start_day = f.get("dragon_tiger_window_start")
+            end_day = f.get("dragon_tiger_window_end")
+            window = f"{start_day} 至 {end_day}" if start_day and end_day else str(end_day or "窗口日期未知")
+            source_note = "；".join(provider_notes) or "至少一个来源完成查询"
+            indicator = _ind(
+                "capital", "lhb_seat", "龙虎榜席位",
+                value_text=f"{window} 完整榜单确认未上榜（{source_note}）",
+                signal="neutral", strength=0.0, data_status="verified_empty",
+            )
+            indicator["source_ids"] = f.get("dragon_tiger_source_ids") or []
+            indicator["window_start"] = start_day
+            indicator["window_end"] = end_day
+            inds.append(indicator)
+        else:
+            missing = []
+            if seats is None:
+                missing.append("量化席位次数")
+            if lhb_net is None:
+                missing.append("机构净买额")
+            source_names = {
+                "eastmoney_lhb": "东方财富",
+                "sina_lhb": "新浪财经",
+            }
+            provider_notes = []
+            for provider in f.get("dragon_tiger_provider_status") or []:
+                if not isinstance(provider, dict):
+                    continue
+                source = source_names.get(str(provider.get("source_id") or ""), str(provider.get("source_id") or "数据源"))
+                meta = provider.get("metadata") or {}
+                if meta.get("query_complete"):
+                    provider_notes.append(f"{source}完整返回{meta.get('provider_rows', 0)}条")
+                else:
+                    provider_notes.append(f"{source}{provider.get('status') or '未返回'}")
+            window_end = f.get("dragon_tiger_window_end")
+            source_note = (f"；来源状态：{'、'.join(provider_notes)}" if provider_notes else "")
+            date_note = f"；截至 {window_end}" if window_end else ""
+            inds.append(_unavailable(
+                "capital", "lhb_seat", "龙虎榜席位",
+                f"字段不完整：{'、'.join(missing)}；不把缺失值代成0{date_note}{source_note}",
+            ))
     else:
-        s = seats or 0
-        net = lhb_net or 0
-        if s >= 1 and net > 0:
-            sig, strg = "up", min(1.0, 0.4 + s * 0.2)
-        elif net < 0:
-            sig, strg = "down", min(1.0, abs(net) / 1e8)
+        if seats >= 1 and lhb_net > 0:
+            sig, strg = "up", min(1.0, 0.4 + seats * 0.2)
+        elif lhb_net < 0:
+            sig, strg = "down", min(1.0, abs(lhb_net) / 1e8)
         else:
             sig, strg = "neutral", 0.2
         inds.append(_ind("capital", "lhb_seat", "龙虎榜席位",
-                         value_text=f"量化席位 {int(s)} 次 / {_amount_text(net)}",
+                         value_text=f"量化席位 {int(seats)} 次 / {_amount_text(lhb_net)}",
                          signal=sig, strength=strg))
 
     # ---- 技术面 (6) ----
@@ -169,14 +281,16 @@ def build_indicators(f: Dict[str, Any]) -> List[Dict[str, Any]]:
     # ★ 回测胜率（Phase 3）：当前均线形态的历史 N 日前向胜率（纯 OHLCV）
     bw = f.get("backtest_winrate")
     if not bw or bw.get("winrate") is None:
-        inds.append(_unavailable("model", "backtest_winrate", "★回测胜率", "样本不足"))
+        inds.append(_unavailable("model", "backtest_winrate", "历史上涨频率", "样本不足"))
     else:
         wr = float(bw["winrate"])
-        sig = "up" if wr >= 0.55 else ("down" if wr <= 0.45 else "neutral")
+        sig = "neutral"  # Historical frequency is descriptive, not calibrated direction.
         state_txt = {"bull": "多头排列", "bear": "空头排列", "mixed": "均线交织"}.get(bw.get("state"), "全样本")
-        conf = "" if bw.get("confident") else " · 基准"
-        inds.append(_ind("model", "backtest_winrate", "★回测胜率",
-                         value_text=f"{state_txt} {int(bw.get('horizon', 5))}日胜率 {wr * 100:.0f}%（n={int(bw.get('sample', 0))}{conf}）",
-                         signal=sig, strength=min(1.0, abs(wr - 0.5) * 2)))
+        conf = " · 未校准" if bw.get("conditional") else " · 全样本基准 · 未校准"
+        if not bw.get("conditional"):
+            state_txt = "全样本"
+        inds.append(_ind("model", "backtest_winrate", "历史形态参考频率",
+                         value_text=f"{state_txt} {int(bw.get('horizon', 5))}日上涨频率 {wr * 100:.0f}%（n={int(bw.get('sample', 0))}{conf}）",
+                         signal=sig, strength=0.0, data_status="derived_unvalidated"))
 
     return inds

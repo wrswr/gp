@@ -26,6 +26,20 @@ def test_zhao_bull_on_quant_seats_and_inflow():
     assert any("量化席位" in r for r in v["reasons"])
 
 
+def test_index_regime_does_not_overclaim_macro_expansion_or_leverage():
+    caution_soros = RULES["soros"]({"market_regime": "caution"})
+    assert caution_soros["score"] == 50
+    assert any("谨慎区" in reason for reason in caution_soros["reasons"])
+
+    risk_on_soros = RULES["soros"]({"market_regime": "risk_on"})
+    assert risk_on_soros["score"] == 66
+    assert any("不等同于牛市或加杠杆" in reason for reason in risk_on_soros["reasons"])
+
+    risk_on_dalio = RULES["dalio"]({"market_regime": "risk_on"})
+    assert risk_on_dalio["score"] == 60
+    assert any("不代表经济周期扩张" in reason for reason in risk_on_dalio["reasons"])
+
+
 def test_technical_default_uses_indicators():
     bull = SCHOOL_DEFAULTS["D"]({"rsi": 28.0, "macd_hist": 0.3, "ma_alignment": "bull"})
     bear = SCHOOL_DEFAULTS["D"]({"rsi": 75.0, "macd_hist": -0.3, "ma_alignment": "bear"})

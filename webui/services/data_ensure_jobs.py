@@ -13,6 +13,11 @@ import threading
 from datetime import date
 from typing import Any, Callable
 
+from data_store.stock_universe import (
+    CURRENT_STOCK_UNIVERSE_LABEL,
+    current_stock_universe_rejection,
+)
+
 from webui.services.user_context import current_user_id
 
 _IDEMPOTENCY_LOCK = threading.RLock()
@@ -57,6 +62,12 @@ def normalize_request(payload: dict[str, Any]) -> dict[str, Any]:
     code = str(payload.get("instrument") or "").strip()
     if not _CODE_RE.fullmatch(code):
         raise DataEnsureRequestError("invalid_instrument", "instrument 必须是 6 位证券代码。")
+    if current_stock_universe_rejection(code):
+        raise DataEnsureRequestError(
+            "outside_current_stock_universe",
+            f"当前版本仅支持{CURRENT_STOCK_UNIVERSE_LABEL}；该代码不在当前下载范围内。",
+            422,
+        )
     start, end = _date(payload.get("start"), "start"), _date(payload.get("end"), "end")
     if start > end:
         raise DataEnsureRequestError("invalid_range", "start 不能晚于 end。")
@@ -126,7 +137,7 @@ def submit_data_ensure(
         params = {**request, "request_sha256": request_hash}
 
         def worker(job_id: str, job_params: dict[str, Any]) -> None:
-            from data_store.ohlcv_fetch import ensure_daily_with_meta
+            from data_store.market_data_service import ensure_daily_with_meta
 
             run = ensure_fn or ensure_daily_with_meta
             job_service.update(

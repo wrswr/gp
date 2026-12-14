@@ -77,7 +77,7 @@ rights gate 仅裁决已接入调用的权利元数据，不是全局网络拦�
 - 图表 K 线 API：`webui/services/kline_service.py`；当前显示缓存：`data_store/kline_cache_repo.py`。
 - 5 分钟模型：`mainboard-calibrated-forest-v2`，特征合同 `causal-endpoint-5m-v2`。
 - 多日研判：`70-20-10-short-heat-v9-research-only-until-oos-validation`，状态 `research_only`，不是经样本外验证的投资建议。
-- 证据规则：`review-evidence-v2-source-verification`。
+- 证据规则：`review-evidence-v3-direction-verified`；来源核验和方向核验都通过后才计入支持/反驳依据，聚合财报、单源资金代理和仅有标题的公告保留展示但不计数。
 - 模型/规则版本字段须随决策快照保存；本合同本身不能补造过去的版本或接收记录。
 
 ## 5. W0 验收判定及解除责任

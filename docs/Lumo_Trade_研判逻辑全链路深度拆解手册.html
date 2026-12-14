@@ -1,0 +1,1146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Lumo Trade 研判逻辑全链路深度拆解手册</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --surface: #ffffff;
+    --surface-2: #f1f5f9;
+    --border: #e2e8f0;
+    --text: #0f172a;
+    --text-muted: #475569;
+    --text-subtle: #64748b;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --accent-border: #bfdbfe;
+    --red: #dc2626;
+    --red-bg: #fef2f2;
+    --red-border: #fecaca;
+    --amber: #d97706;
+    --amber-bg: #fffbeb;
+    --amber-border: #fde68a;
+    --green: #15803d;
+    --green-bg: #f0fdf4;
+    --green-border: #bbf7d0;
+    --purple: #7c3aed;
+    --purple-bg: #f5f3ff;
+    --purple-border: #ddd6fe;
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --radius: 12px;
+    --sidebar-w: 280px;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0b1120;
+    --surface: #111827;
+    --surface-2: #1e293b;
+    --border: #263244;
+    --text: #f1f5f9;
+    --text-muted: #cbd5e1;
+    --text-subtle: #94a3b8;
+    --accent: #60a5fa;
+    --accent-soft: rgba(59, 130, 246, 0.14);
+    --accent-border: rgba(96, 165, 250, 0.35);
+    --red: #f87171;
+    --red-bg: rgba(239, 68, 68, 0.14);
+    --red-border: rgba(248, 113, 113, 0.35);
+    --amber: #fbbf24;
+    --amber-bg: rgba(245, 158, 11, 0.14);
+    --amber-border: rgba(251, 191, 36, 0.35);
+    --green: #4ade80;
+    --green-bg: rgba(34, 197, 94, 0.14);
+    --green-border: rgba(74, 222, 128, 0.35);
+    --purple: #a78bfa;
+    --purple-bg: rgba(139, 92, 246, 0.14);
+    --purple-border: rgba(167, 139, 250, 0.35);
+    --shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.68;
+    font-size: 15px;
+  }
+
+  /* Layout */
+  .layout {
+    display: flex;
+    min-height: 100vh;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: var(--sidebar-w);
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    z-index: 40;
+  }
+  .sidebar-header {
+    padding: 18px 18px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+    color: var(--text);
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 4px var(--accent-soft);
+  }
+  .brand-sub {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--text-subtle);
+  }
+  .search-box {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .search-box input {
+    width: 100%;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 13px;
+    outline: none;
+    transition: border-color .15s;
+  }
+  .search-box input:focus {
+    border-color: var(--accent);
+  }
+  .search-hint {
+    margin-top: 5px;
+    font-size: 11px;
+    color: var(--text-subtle);
+  }
+  .toc {
+    flex: 1;
+    overflow-y: auto;
+    padding: 10px 10px 24px;
+  }
+  .toc a {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    margin-bottom: 2px;
+    border-radius: 8px;
+    color: var(--text-muted);
+    text-decoration: none;
+    font-size: 13.5px;
+    transition: background .15s, color .15s;
+  }
+  .toc a:hover {
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .toc a.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .toc-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 22px;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    color: var(--text-subtle);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .toc a.active .toc-num {
+    background: var(--accent);
+    color: #fff;
+  }
+  .sidebar-footer {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    gap: 8px;
+  }
+  .btn {
+    flex: 1;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color .15s, background .15s;
+  }
+  .btn:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  /* Main content */
+  .main {
+    margin-left: var(--sidebar-w);
+    flex: 1;
+    padding: 28px 36px 80px;
+    max-width: calc(1080px + var(--sidebar-w));
+  }
+
+  /* Hero */
+  .hero {
+    background: linear-gradient(135deg, var(--surface) 0%, var(--accent-soft) 100%);
+    border: 1px solid var(--accent-border);
+    border-radius: 16px;
+    padding: 26px 30px;
+    margin-bottom: 24px;
+    box-shadow: var(--shadow);
+  }
+  .hero-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .hero h1 {
+    margin: 0 0 10px;
+    font-size: 26px;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+  }
+  .hero p {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: 14.5px;
+  }
+
+  /* Section cards */
+  section.card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 24px 28px;
+    margin-bottom: 22px;
+    box-shadow: var(--shadow);
+    scroll-margin-top: 20px;
+  }
+  section.card.search-dim {
+    opacity: 0.25;
+  }
+  section.card.search-hit {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .section-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 12px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .section-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    font-size: 19px;
+    font-weight: 700;
+  }
+  .layer-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid var(--accent-border);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .src-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .src-tag {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    color: var(--text-subtle);
+    border: 1px solid var(--border);
+  }
+
+  h3 {
+    margin: 18px 0 10px;
+    font-size: 15.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  p { margin: 8px 0; }
+  ul, ol { margin: 8px 0; padding-left: 22px; }
+  li { margin: 5px 0; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.88em;
+    padding: 1.5px 5px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    color: var(--accent);
+    border: 1px solid var(--border);
+  }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .badge-red { background: var(--red-bg); color: var(--red); border: 1px solid var(--red-border); }
+  .badge-amber { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-border); }
+  .badge-green { background: var(--green-bg); color: var(--green); border: 1px solid var(--green-border); }
+  .badge-blue { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
+  .badge-purple { background: var(--purple-bg); color: var(--purple); border: 1px solid var(--purple-border); }
+
+  /* Callouts */
+  .callout {
+    padding: 13px 16px;
+    border-radius: 10px;
+    margin: 14px 0;
+    font-size: 14px;
+    border-left: 4px solid var(--accent);
+    background: var(--accent-soft);
+  }
+  .callout-amber { border-left-color: var(--amber); background: var(--amber-bg); }
+  .callout-red { border-left-color: var(--red); background: var(--red-bg); }
+  .callout-green { border-left-color: var(--green); background: var(--green-bg); }
+  .callout strong { color: var(--text); }
+
+  /* 3 Principles Grid */
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin: 14px 0 18px;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+    margin: 14px 0;
+  }
+  .mini-card {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+  }
+  .mini-card-title {
+    font-weight: 700;
+    font-size: 14.5px;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .mini-card p {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--text-muted);
+  }
+
+  /* Pipeline Flow (Clickable 9-layer visual) */
+  .pipeline {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 14px;
+  }
+  .pipe-step {
+    position: relative;
+    display: block;
+    text-decoration: none;
+    color: inherit;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    transition: transform .15s, border-color .15s, box-shadow .15s;
+  }
+  .pipe-step:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent);
+    box-shadow: var(--shadow);
+  }
+  .pipe-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 5px;
+  }
+  .pipe-num {
+    font-size: 11px;
+    font-weight: 800;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .pipe-title {
+    font-weight: 700;
+    font-size: 14px;
+    margin-bottom: 4px;
+  }
+  .pipe-desc {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+
+  /* Tables */
+  .table-wrap {
+    overflow-x: auto;
+    margin: 12px 0;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+  }
+  th, td {
+    padding: 9px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    background: var(--surface-2);
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: var(--surface-2); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  /* Risk formula bar */
+  .formula-box {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    line-height: 1.8;
+    overflow-x: auto;
+  }
+
+  /* Q&A Details */
+  details.qa {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface-2);
+    padding: 12px 16px;
+    margin-bottom: 10px;
+  }
+  details.qa summary {
+    font-weight: 700;
+    cursor: pointer;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  details.qa summary::after {
+    content: "＋";
+    color: var(--accent);
+    font-weight: 700;
+  }
+  details.qa[open] summary::after { content: "－"; }
+  details.qa .qa-body {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    color: var(--text-muted);
+    font-size: 14px;
+  }
+
+  /* Mobile menu button */
+  .mobile-bar {
+    display: none;
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 16px;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  @media (max-width: 960px) {
+    .sidebar {
+      transform: translateX(-100%);
+      transition: transform .2s ease;
+    }
+    .sidebar.open { transform: translateX(0); }
+    .main { margin-left: 0; padding: 18px 16px 60px; }
+    .mobile-bar { display: flex; }
+    .grid-3, .pipeline { grid-template-columns: 1fr; }
+    .grid-2 { grid-template-columns: 1fr; }
+  }
+
+  @media print {
+    .sidebar, .mobile-bar { display: none !important; }
+    .main { margin-left: 0; padding: 0; max-width: 100%; }
+    section.card, .hero { box-shadow: none; break-inside: avoid; }
+    details.qa { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+  <div class="mobile-bar">
+    <strong>Lumo Trade 研判逻辑手册</strong>
+    <div style="display:flex;gap:8px;">
+      <button class="btn" onclick="toggleTheme()">深/浅色</button>
+      <button class="btn" onclick="document.getElementById('sidebar').classList.toggle('open')">目录</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="brand"><span class="brand-dot"></span>Lumo Trade 研判手册</div>
+        <div class="brand-sub">全链路 9 层逻辑 · 源码核对版 (2026-12-13)</div>
+      </div>
+      <div class="search-box">
+        <input id="searchInput" type="search" placeholder="搜索阈值 / 关键词，如 RSI、退潮、5000万..." />
+        <div class="search-hint" id="searchHint">共 11 个章节 · 支持关键词定位</div>
+      </div>
+      <nav class="toc" id="toc">
+        <a href="#sec-0" class="active"><span class="toc-num">0</span>三分钟全局总览</a>
+        <a href="#sec-1"><span class="toc-num">1</span>入口范围与前复权核验</a>
+        <a href="#sec-2"><span class="toc-num">2</span>多维数据采集与缺失合同</a>
+        <a href="#sec-3"><span class="toc-num">3</span>底层特征与共享规则 v25</a>
+        <a href="#sec-4"><span class="toc-num">4</span>结构因子 &amp; 因果筹码分布</a>
+        <a href="#sec-5"><span class="toc-num">5</span>短线热度与退潮风控</a>
+        <a href="#sec-6"><span class="toc-num">6</span>规则风险分与大盘周期</a>
+        <a href="#sec-7"><span class="toc-num">7</span>短线数据驱动引擎 (3层)</a>
+        <a href="#sec-8"><span class="toc-num">8</span>3日走势预测与筹码可视化</a>
+        <a href="#sec-9"><span class="toc-num">9</span>最终推荐准入 9 道闸门</a>
+        <a href="#sec-qa"><span class="toc-num">Q</span>对外讲解常见 Q&amp;A</a>
+      </nav>
+      <div class="sidebar-footer">
+        <button class="btn" onclick="toggleTheme()">切换深/浅色</button>
+        <button class="btn" onclick="window.print()">打印 / 存PDF</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="hero">
+        <div class="hero-meta">
+          <span class="badge badge-blue">源码 100% 核对</span>
+          <span class="badge badge-green">已移除纯涨幅硬拦截</span>
+          <span class="badge badge-purple">含 CYQ 筹码分布 &amp; Kronos-mini</span>
+          <span class="badge badge-amber">单股研判已豁免横截面排名</span>
+        </div>
+        <h1>Lumo Trade 研判逻辑全链路深度拆解手册</h1>
+        <p>逐层、逐阈值、逐公式拆解 <code>E:\lumo-trade</code> 线上正在运行的完整股票研判系统，所有数值、权重、优先级分支均直接核对自项目源码（截至 2026-12-13），可直接用于对外讲解、业务评审与团队交接。</p>
+      </header>
+
+      <!-- Section 0 -->
+      <section class="card" id="sec-0">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">总览</span>0. 三分钟全局总览（对外讲解一页纸）</h2>
+        </div>
+
+        <div class="grid-3">
+          <div class="mini-card">
+            <div class="mini-card-title">1. 风控与方向彻底解耦</div>
+            <p>短线规则引擎（热度 / 退潮 / 风险分 / 排雷红线）<strong>只管风控与排雷，不输出涨跌方向</strong>；方向预测与正式推荐归属独立模型与 9 道准入门禁。</p>
+          </div>
+          <div class="mini-card">
+            <div class="mini-card-title">2. 缺失即未知，绝不脑补</div>
+            <p>资金流、板块、公告、财报只要没采到或校验不过，直接标为 <code>unavailable</code> / 待核验，<strong>绝不偷偷补 50 分或当成“无利空”</strong>。</p>
+          </div>
+          <div class="mini-card">
+            <div class="mini-card-title">3. 看资金退潮，不按涨幅一刀切</div>
+            <p>已删除“单日 &gt;= 5%”与“3日 &gt;= 9% 且当日 &gt;= 3%”机械拦截，改为看<strong>价格、量能、模型、结构、筹码</strong>五组独立退潮证据是否共振。</p>
+          </div>
+        </div>
+
+        <h3>全链路 9 层执行流程图（点击任意卡片可直达对应章节）</h3>
+        <div class="pipeline">
+          <a class="pipe-step" href="#sec-1">
+            <div class="pipe-head"><span class="pipe-num">第 1 层</span><span class="badge badge-blue">入口门禁</span></div>
+            <div class="pipe-title">范围过滤与前复权核验</div>
+            <div class="pipe-desc">沪深主板 8 前缀非 ST + 方案 A 按需自动补采 + 至少 90 根前复权日线</div>
+          </a>
+          <a class="pipe-step" href="#sec-2">
+            <div class="pipe-head"><span class="pipe-num">第 2 层</span><span class="badge badge-blue">数据采集</span></div>
+            <div class="pipe-title">多维辅助数据与缺失合同</div>
+            <div class="pipe-desc">基本面/同报告期财报 + 公告研报新闻 + 资金/板块（缺则标未知，东财 502 熔断 5 分钟）</div>
+          </a>
+          <a class="pipe-step" href="#sec-3">
+            <div class="pipe-head"><span class="pipe-num">第 3 层</span><span class="badge badge-amber">底层特征</span></div>
+            <div class="pipe-title">10 维特征与共享规则 v25</div>
+            <div class="pipe-desc">计算 RSI / 量比 / 追高分 / 买卖信号（旧综合分已停用，不进正式准入）</div>
+          </a>
+          <a class="pipe-step" href="#sec-4">
+            <div class="pipe-head"><span class="pipe-num">第 4 层</span><span class="badge badge-purple">结构 + 筹码</span></div>
+            <div class="pipe-title">结构因子 &amp; 因果筹码分布</div>
+            <div class="pipe-desc">TPO 价值中枢 + 顶部九转 + 20 日前高缩量滞涨 + 120 日 CYQ 盈亏分布与高位派发</div>
+          </a>
+          <a class="pipe-step" href="#sec-5">
+            <div class="pipe-head"><span class="pipe-num">第 5 层</span><span class="badge badge-red">核心风控</span></div>
+            <div class="pipe-title">短线热度与退潮风控</div>
+            <div class="pipe-desc">3 项过热判定 + 5 组独立退潮线索 + 9 级状态优先级树（仅真退潮触发硬拦截）</div>
+          </a>
+          <a class="pipe-step" href="#sec-6">
+            <div class="pipe-head"><span class="pipe-num">第 6 层</span><span class="badge badge-amber">量化风险</span></div>
+            <div class="pipe-title">规则风险分 0~100 与大盘周期</div>
+            <div class="pipe-desc">基础 30 分 + 指标加分 + 退潮 +18 + 盘面 &lt;= 15 &rarr; 高(&gt;=65) / 中(40~64) / 低(&lt;40)</div>
+          </a>
+          <a class="pipe-step" href="#sec-7">
+            <div class="pipe-head"><span class="pipe-num">第 7 层</span><span class="badge badge-red">排雷 + 诊断</span></div>
+            <div class="pipe-title">短线数据驱动引擎 (3 层)</div>
+            <div class="pipe-desc">4 条硬红线 + 5 大正交面板 + 6 因子 60 日严格样本外 Rank-IC 诊断</div>
+          </a>
+          <a class="pipe-step" href="#sec-8">
+            <div class="pipe-head"><span class="pipe-num">第 8 层</span><span class="badge badge-purple">预测 + 可视化</span></div>
+            <div class="pipe-title">3 日走势预测与同轴筹码图</div>
+            <div class="pipe-desc">正式归档基线 B0（零漂移）vs 实时 Kronos-mini（240 日×10 次固定种子）+ 红绿筹码图</div>
+          </a>
+          <a class="pipe-step" href="#sec-9">
+            <div class="pipe-head"><span class="pipe-num">第 9 层</span><span class="badge badge-green">最终闸门</span></div>
+            <div class="pipe-title">正式推荐准入 9 道硬闸门</div>
+            <div class="pipe-desc">9 项全过才进推荐（单股已豁免横截面排名；当前因 T4 候选模型未配置故全拦截）</div>
+          </a>
+        </div>
+      </section>
+
+      <!-- Section 1 -->
+      <section class="card" id="sec-1">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 1 层</span>入口范围门禁与前复权行情核验</h2>
+          <div class="src-tags">
+            <span class="src-tag">data_store/stock_universe.py</span>
+            <span class="src-tag">data_store/review_qfq_fallback.py</span>
+            <span class="src-tag">webui/core.py</span>
+          </div>
+        </div>
+
+        <h3>1.1 股票池硬准入（不满足直接拒绝）</h3>
+        <ul>
+          <li><strong>允许代码前缀</strong>：仅沪深主板 A 股，精确匹配 8 个前缀：<code>000</code>、<code>001</code>、<code>002</code>、<code>003</code>、<code>600</code>、<code>601</code>、<code>603</code>、<code>605</code>。</li>
+          <li><strong>直接拒绝</strong>：
+            <ul>
+              <li>科创板（<code>688</code>）、创业板（<code>300</code> / <code>301</code>）、北交所（<code>8</code> / <code>4</code> / <code>920</code>）、B 股、指数 &rarr; <code>outside_sh_sz_mainboard</code></li>
+              <li>非 6 位数字代码 &rarr; <code>invalid_stock_code</code></li>
+              <li>名称匹配正则 <code>^(?:\*?ST|S\*ST|SST)</code>（不区分大小写） &rarr; <code>st_security</code></li>
+            </ul>
+          </li>
+        </ul>
+
+        <h3>1.2 行情前复权核验与“方案 A”按需补采</h3>
+        <ul>
+          <li><strong>复权口径</strong>：必须为<strong>已核验的前复权日线（<code>baostock-qfq-reconciled-v1</code>）</strong>，未确认复权基准的原始行情不能直接参与计算（防除权断层伪造涨跌幅）。</li>
+          <li><strong>方案 A 自动补采（<code>ensure_verified_qfq_for_review</code>）</strong>：手动单股/批量研判（非历史回溯 PIT 模式）时：
+            <ol>
+              <li>先查本地交易日历预期交易日；若本地已完整覆盖至最新交易日，直接返回 <code>already_complete</code>（<strong>0 网络请求</strong>）。</li>
+              <li>若缺失（例如首次输入任意主板股如 <code>002242</code>、<code>000001</code>），自动从 Baostock 拉取近 2 年前复权日线（约 486 根），核验一致性后落库并更新覆盖表。</li>
+            </ol>
+          </li>
+          <li><strong>最少 K 线底线</strong>：
+            <ul>
+              <li>短线数据驱动引擎要求 <code>MIN_HISTORY_BARS = 90</code> 根日线；不足 90 根则因子校准层降级为不可用。</li>
+              <li>Kronos-mini 实时 3 日预测使用最近 <code>240</code> 根日线（不足按可用根数截断）。</li>
+            </ul>
+          </li>
+        </ul>
+      </section>
+
+      <!-- Section 2 -->
+      <section class="card" id="sec-2">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 2 层</span>多维辅助数据采集与“缺失不伪造”合同</h2>
+          <div class="src-tags">
+            <span class="src-tag">analysis/opportunity_scorer.py</span>
+            <span class="src-tag">analysis/sector_api.py</span>
+            <span class="src-tag">analysis/financial_quality_assessment.py</span>
+          </div>
+        </div>
+        <ul>
+          <li><strong>可用判定（<code>_optional_score_is_available</code>）</strong>：要求分数为有限数字且 <code>available != False</code>、<code>degraded != True</code>、无 <code>error</code>、<code>status not in {"timeout", "unavailable", "error"}</code>。</li>
+          <li><strong>缺失处理</strong>：任一维度不可用时，其得分为 <code>None</code>（<strong>绝不补 50 分中性分</strong>），并在 <code>factor_status</code> 中如实记录原因。</li>
+          <li><strong>熔断保护</strong>：东财板块列表接口若返回 502 / 超时，触发 5 分钟熔断缓存（<code>_EASTMONEY_SECTOR_LIST_DOWN_UNTIL</code>），避免拖慢单股研判。</li>
+          <li><strong>财报背离核验（<code>assess_financial_quality</code>）</strong>：
+            <ul>
+              <li>必须<strong>同报告期</strong>（利润表报告期 == 现金流量表报告期）同时具备净利润与经营现金流净额。</li>
+              <li>若同期<strong>净利润 &gt; 0 但经营现金流净额 &lt; 0</strong>，标为 <code>status = "review"</code>（触发财务质量预警）。</li>
+            </ul>
+          </li>
+        </ul>
+      </section>
+
+      <!-- Section 3 -->
+      <section class="card" id="sec-3">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 3 层</span>底层多维特征与共享规则集（v25）</h2>
+          <div class="src-tags">
+            <span class="src-tag">analysis/opportunity_scorer.py</span>
+            <span class="src-tag">analysis/scoring_rules.py</span>
+          </div>
+        </div>
+
+        <div class="callout callout-amber">
+          <strong>讲解重点（非常容易混淆）</strong>：项目历史上有一套 10 维度打分系统（<code>OpportunityScorer</code> + <code>scoring_rules.py v25</code>）。<strong>它的“旧综合评分与评级”已从正式推荐准入中停用</strong>（页面标明“旧综合评分和同分历史样本链路已停用”）；但它的<strong>底层单维计算结果</strong>（涨跌幅、RSI、量比、追高分、买卖信号数、连阳天数、动量特征）依然作为特征输入给第 4~7 层的风控引擎。
+        </div>
+
+        <h3>3.1 历史 10 维度默认权重表（仅作底层参考，不决定推荐准入）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>维度</th><th class="num">权重</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td>位置与时机 (<code>momentum / position_timing</code>)</td><td class="num">22%</td><td>近期涨跌幅、均线偏离、追高风险</td></tr>
+              <tr><td>量能健康度 (<code>volume_health</code>)</td><td class="num">20%</td><td>量比、量价配合、缩量 / 放量状态</td></tr>
+              <tr><td>技术面 (<code>technical</code>)</td><td class="num">18%</td><td>RSI、MACD、KDJ、均线多头、布林等</td></tr>
+              <tr><td>量化模型 (<code>quantitative</code>)</td><td class="num">12%</td><td>多策略买入 / 卖出信号统计</td></tr>
+              <tr><td>板块强度 (<code>sector</code>)</td><td class="num">8%</td><td>所属板块涨跌幅与活跃度</td></tr>
+              <tr><td>流动性 (<code>liquidity</code>)</td><td class="num">8%</td><td>成交额与换手率</td></tr>
+              <tr><td>龙虎榜 (<code>dragon_tiger</code>)</td><td class="num">6%</td><td>游资 / 机构上榜情况</td></tr>
+              <tr><td>基本面 (<code>fundamental</code>)</td><td class="num">5%</td><td>估值与财报质量</td></tr>
+              <tr><td>事件催化 (<code>events</code>)</td><td class="num">4%</td><td>公告、研报、新闻正负面事件</td></tr>
+              <tr><td>市场情绪 (<code>sentiment</code>)</td><td class="num">2%</td><td>主力资金流与情绪反指标</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>3.2 共享规则集 <code>scoring_rules.py</code>（v25）完整阈值表</h3>
+        <p style="color:var(--text-subtle);font-size:13.5px;">注：v25 规则集用于底层特征归因和旧分修正，惩罚累计上限 <strong>30 分</strong>；评分甜蜜区（65~75 分）曾有 +5 分奖励，88 分以上扣 5 分（防过拟合）。</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>类别</th><th>触发条件（精确数值）</th><th class="num">规则分影响</th><th>说明</th></tr></thead>
+            <tbody>
+              <tr><td rowspan="7"><strong>RSI 超买/超卖</strong></td><td><code>RSI &gt;= 80</code></td><td class="num"><span class="badge badge-red">-10</span></td><td>严重超买</td></tr>
+              <tr><td><code>75 &lt;= RSI &lt; 80</code></td><td class="num"><span class="badge badge-red">-6</span></td><td>超买</td></tr>
+              <tr><td><code>70 &lt;= RSI &lt; 75</code></td><td class="num"><span class="badge badge-amber">-4</span></td><td>偏高</td></tr>
+              <tr><td><code>65 &lt;= RSI &lt; 70</code></td><td class="num"><span class="badge badge-amber">-2</span></td><td>轻度偏高</td></tr>
+              <tr><td><code>45 &lt;= RSI &lt; 65</code></td><td class="num"><span class="badge badge-green">+3</span></td><td>温和强势甜蜜区</td></tr>
+              <tr><td><code>35 &lt;= RSI &lt; 45</code></td><td class="num"><span class="badge badge-green">+4</span></td><td>偏低吸区</td></tr>
+              <tr><td><code>RSI &lt; 35</code></td><td class="num"><span class="badge badge-green">+6</span></td><td>深度超卖区</td></tr>
+
+              <tr><td rowspan="6"><strong>当日涨幅</strong></td><td><code>day_chg &gt;= 9.5%</code></td><td class="num"><span class="badge badge-red">-12</span></td><td>涨停板追高惩罚</td></tr>
+              <tr><td><code>7.0% &lt;= day_chg &lt; 9.5%</code></td><td class="num"><span class="badge badge-red">-8</span></td><td>大涨追高惩罚</td></tr>
+              <tr><td><code>5.0% &lt;= day_chg &lt; 7.0%</code></td><td class="num"><span class="badge badge-amber">-5</span></td><td>中大涨减分</td></tr>
+              <tr><td><code>3.0% &lt;= day_chg &lt; 5.0%</code></td><td class="num"><span class="badge badge-amber">-2</span></td><td>轻度减分</td></tr>
+              <tr><td><code>-3.0% &lt;= day_chg &lt;= 0%</code></td><td class="num"><span class="badge badge-green">+2</span></td><td>小幅回调低吸加分</td></tr>
+              <tr><td><code>day_chg &lt; -5.0%</code></td><td class="num"><span class="badge badge-amber">-3</span></td><td>急跌风险</td></tr>
+
+              <tr><td rowspan="7"><strong>累计涨幅</strong></td><td><code>chg5d &gt;= 15%</code></td><td class="num"><span class="badge badge-red">-10</span></td><td>5 日大涨</td></tr>
+              <tr><td><code>10% &lt;= chg5d &lt; 15%</code></td><td class="num"><span class="badge badge-red">-6</span></td><td>5 日偏热</td></tr>
+              <tr><td><code>5% &lt;= chg5d &lt; 10%</code></td><td class="num"><span class="badge badge-amber">-3</span></td><td>5 日温和上涨</td></tr>
+              <tr><td><code>chg5d &lt;= -10%</code></td><td class="num"><span class="badge badge-green">+5</span></td><td>5 日深度超跌</td></tr>
+              <tr><td><code>-10% &lt; chg5d &lt;= -5%</code></td><td class="num"><span class="badge badge-green">+3</span></td><td>5 日回调</td></tr>
+              <tr><td><code>chg3d &gt;= 12%</code></td><td class="num"><span class="badge badge-red">-6</span></td><td>3 日急涨</td></tr>
+              <tr><td><code>7% &lt;= chg3d &lt; 12%</code></td><td class="num"><span class="badge badge-amber">-3</span></td><td>3 日偏快</td></tr>
+
+              <tr><td rowspan="4"><strong>追高风险分 (<code>chase</code>)</strong></td><td><code>chase &gt;= 80</code></td><td class="num"><span class="badge badge-red">-10</span></td><td>极高追高风险</td></tr>
+              <tr><td><code>60 &lt;= chase &lt; 80</code></td><td class="num"><span class="badge badge-red">-6</span></td><td>高追高风险</td></tr>
+              <tr><td><code>40 &lt;= chase &lt; 60</code></td><td class="num"><span class="badge badge-amber">-3</span></td><td>中等追高风险</td></tr>
+              <tr><td><code>chase &lt;= 15</code></td><td class="num"><span class="badge badge-green">+3</span></td><td>低位安全区</td></tr>
+
+              <tr><td rowspan="3"><strong>组合过热惩罚</strong></td><td><code>RSI &gt;= 70 且 chg5d &gt;= 10%</code></td><td class="num"><span class="badge badge-red">-6</span></td><td>双重过热</td></tr>
+              <tr><td><code>day_chg &gt;= 5% 且 chase &gt;= 60</code></td><td class="num"><span class="badge badge-red">-5</span></td><td>追涨共振</td></tr>
+              <tr><td><code>sell_signals &gt; buy_signals</code></td><td class="num"><span class="badge badge-red">-5</span></td><td>卖出占优（回测胜率差）</td></tr>
+
+              <tr><td rowspan="3"><strong>量化信号</strong></td><td><code>quant_score &gt;= 85</code></td><td class="num"><span class="badge badge-green">+6</span></td><td>强量化共振</td></tr>
+              <tr><td><code>70 &lt;= quant_score &lt; 85</code></td><td class="num"><span class="badge badge-green">+3</span></td><td>偏强量化</td></tr>
+              <tr><td><code>quant_score &lt; 45</code></td><td class="num"><span class="badge badge-red">-6</span></td><td>量化走弱</td></tr>
+
+              <tr><td rowspan="3"><strong>资金流 / 板块</strong></td><td>主力大幅流出 (<code>main_outflow</code>)</td><td class="num"><span class="badge badge-red">-6</span></td><td>资金出逃</td></tr>
+              <tr><td>主力明显流入 (<code>main_inflow</code>)</td><td class="num"><span class="badge badge-green">+4</span></td><td>资金承接</td></tr>
+              <tr><td>板块过热 / 冰点 (<code>sector_hot / dead</code>)</td><td class="num"><span class="badge badge-amber">-3 / -4</span></td><td>板块极端状态</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Section 4 -->
+      <section class="card" id="sec-4">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 4 层</span>候选结构因子与因果筹码盈亏分布</h2>
+          <div class="src-tags">
+            <span class="src-tag">analysis/factors/daily_structure.py</span>
+            <span class="src-tag">analysis/chip_distribution.py</span>
+          </div>
+        </div>
+        <p>把传统量价升级为<strong>结构位置 + 筹码成本分布</strong>，全部严格满足 <strong>PIT（仅用截至当日历史数据，零未来函数）</strong>。</p>
+
+        <h3>4.1 候选结构因子（<code>daily-p1-structure-v1</code>）</h3>
+        <div class="grid-3">
+          <div class="mini-card">
+            <div class="mini-card-title">1. TPO 价值中枢（20日 / 60日）</div>
+            <p>区间均分 <strong>24 档</strong>，每根 K 线 <code>[low, high]</code> 计 1 次停留；停留最多为 <strong>POC</strong>，向两侧扩张覆盖 <strong>70%</strong> 停留次数为价值区 <code>VA_low ~ VA_high</code>；同时跟踪 20 日 <code>va_low</code> 相对 5 日前的抬升幅度。<em>仅作观察，不作硬过滤。</em></p>
+          </div>
+          <div class="mini-card">
+            <div class="mini-card-title">2. TD 九转 + MACD 背离钝化</div>
+            <p>至少 35 根 K 线。近 5 日内出现 <code>U9 (td_up &gt;= 9)</code> 且收盘新高但 DIF 未新高（顶背离）；未突破失效价且最新 K 线为<strong>阴线 + 跌破前日最低价 + 20 日量比 &gt;= 1.2</strong> &rarr; <code>structure_confirmed</code>（<strong>直接触发第 5 层退潮线索</strong>）。底部 D9 对称。</p>
+          </div>
+          <div class="mini-card">
+            <div class="mini-card-title">3. 20 日前高缩量滞涨 &amp; 下跌量能</div>
+            <p>收盘价距前 20 日最高价在 <strong><code>[-2.0%, +1.0%]</code></strong> 且 <strong>20 日量比 &lt; 0.85</strong> &rarr; <code>resistance_low_vol_stall = True</code>（<strong>直接触发第 5 层退潮线索</strong>）。单日跌 &lt;= -3% 时按量比 &lt;0.80 / &gt;1.50 区分缩量恐慌与放量派发。</p>
+          </div>
+        </div>
+
+        <h3>4.2 因果筹码盈亏分布（CYQ 近似）</h3>
+        <ul>
+          <li><strong>递推算法</strong>：取最近 <strong>120 根</strong>前复权日线，划分 <strong>60 个价格档位</strong>。逐日按换手衰减系数 <code>decay = clamp(volume / (avg_volume * 20), 0.015, 0.25)</code> 衰减历史筹码，并将当日成交量按三角形分布（重心在 <code>(O+H+L+C)/4</code>）注入 <code>[low, high]</code>。</li>
+          <li><strong>严格区分盈亏</strong>：以最新收盘价为界，<strong>价格 &lt;= 收盘价 = 盈利筹码（红）</strong>；<strong>价格 &gt; 收盘价 = 亏损筹码（绿）</strong>。</li>
+          <li><strong>4 种筹码状态（<code>regime</code>）</strong>：
+            <ol>
+              <li><span class="badge badge-red">高位筹码上移松动</span> <code>high_profit_distribution</code>：<strong><code>profit_ratio &gt;= 85%</code> 且 <code>peak_shift_5d_pct &gt;= +5.0%</code></strong> &rarr; <code>distribution_fade_risk = True</code></li>
+              <li><span class="badge badge-green">高位锁仓获利</span> <code>high_profit_locked</code>：<code>profit_ratio &gt;= 80%</code> 且 5 日主峰上移 &lt; +5%</li>
+              <li><span class="badge badge-amber">深套套牢区</span> <code>deep_trapped</code>：<code>profit_ratio &lt;= 20%</code></li>
+              <li><span class="badge badge-blue">多空换手平衡</span> <code>balanced</code>：其余情况</li>
+            </ol>
+          </li>
+        </ul>
+        <div class="callout callout-green">
+          <strong>为什么只把“高位筹码上移松动”接入风控，而不是拿 <code>profit_ratio</code> 当涨跌加分项？</strong><br />
+          经 60 只主板股、67 个截面日、3,017 个真实样本因果消融回测（<code>scripts/backtest_chip_distribution_ablation.py</code>）：单纯线性看 <code>profit_ratio</code>，5/10/20 日 Rank IC 为 <code>-0.033 / -0.044 / -0.027</code>（弱负相关）；而触发 <strong><code>profit_ratio &gt;= 85% 且 peak_shift_5d_pct &gt;= +5%</code></strong> 的样本，后续 5 / 10 / 20 日平均收益单调恶化：<strong><code>-1.09% / -3.48% / -6.52%</code></strong>。因此将其接入第 5 层作为第 5 组独立退潮线索 + <code>+8</code> 风险调整。
+        </div>
+      </section>
+
+      <!-- Section 5 -->
+      <section class="card" id="sec-5">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 5 层</span>短线热度与退潮风控（<code>assess_short_heat</code>）</h2>
+          <div class="src-tags"><span class="src-tag">analysis/short_heat_assessment.py</span></div>
+        </div>
+
+        <div class="callout callout-green">
+          <strong>重要变更说明（对外讲解必提）</strong>：旧版本中“单日涨幅 &gt;= +5.0% 直接拦截”和“3 日累计 &gt;= +9.0% 且当日 &gt;= +3.0% 直接拦截”的纯涨幅红线<strong>现已全部删除</strong>（前端 <code>isSuddenSpike</code> 强制降级也已移除）。现在<strong>单纯涨得猛绝不会被拦截，只有出现实质性资金退潮才会拦截</strong>。
+        </div>
+
+        <h3>5.1 什么叫“短线已热（<code>is_hot</code>）”？（满足任意 1 项即为 True）</h3>
+        <div class="grid-3">
+          <div class="mini-card">
+            <div class="mini-card-title">快速拉升 (<code>fast_runup</code>)</div>
+            <p><code>3日涨幅 &gt;= +10.0%</code> <strong>或</strong> <code>5日涨幅 &gt;= +15.0%</code></p>
+          </div>
+          <div class="mini-card">
+            <div class="mini-card-title">动量拥挤 (<code>crowded_momentum</code>)</div>
+            <p><code>追高风险分 chase &gt;= 70</code> <strong>或</strong> <code>连涨天数 &gt;= 3天</code> <strong>或</strong> <code>RSI &gt;= 75</code></p>
+          </div>
+          <div class="mini-card">
+            <div class="mini-card-title">极端暴涨 (<code>extreme_runup</code>)</div>
+            <p><code>3日涨幅 &gt;= +18.0%</code> <strong>或</strong> <code>5日涨幅 &gt;= +25.0%</code></p>
+          </div>
+        </div>
+
+        <h3>5.2 五组独立退潮线索（<code>fade_groups</code>，每组最多计 1 次防重复计数）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>组别 ID</th><th>组别名称</th><th>触发条件（精确阈值）</th><th class="num">盘面风险调整</th></tr></thead>
+            <tbody>
+              <tr><td><code>price</code></td><td>价格动能衰竭</td><td>出现<strong>冲高回落</strong>（<code>upper_shadow_fade</code>）、<strong>高开低走</strong>（<code>gap_up_fade</code>）或<strong>宽幅震荡</strong>（<code>wide_swing</code>）</td><td class="num">高开低走 +12 / 冲高回落 +10 / 宽幅震荡 +7</td></tr>
+              <tr><td><code>volume</code></td><td>量能背离 / 失速</td><td>量能健康度出现缩量滞涨、放量滞涨或高位天量派发信号</td><td class="num">+8（视盘面形态）</td></tr>
+              <tr><td><code>models</code></td><td>量化模型卖出压制</td><td>量化模型 <code>sell_signals &gt;= 2</code> 且 <code>sell_signals &gt;= buy_signals</code></td><td class="num">基础风险分 +12</td></tr>
+              <tr><td><code>structure</code></td><td>关键结构压制</td><td><code>resistance_low_vol_stall == True</code>（20 日前高 <code>[-2%,+1%]</code> 且量比 &lt; 0.85）<strong>或</strong> <code>top_structure_state == "structure_confirmed"</code>（顶部九转+背离+放量破位）</td><td class="num">+5</td></tr>
+              <tr><td><code>chip_distribution</code></td><td>筹码高位派发松动</td><td><code>profit_ratio &gt;= 85%</code> <strong>且</strong> <code>peak_shift_5d_pct &gt;= +5.0%</code>（高位获利盘极大且筹码主峰 5 日上移 &gt;= 5%）</td><td class="num">+8</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p><strong>反复派发硬触发（<code>repeated_gap_fade</code>）</strong>：近 3 个交易日内出现 <strong>&gt;= 2 次高开低走（<code>gap_up_fade_3d &gt;= 2</code>）</strong>，即使不满足 <code>is_hot</code> 也会直接进入拦截。</p>
+
+        <h3>5.3 9 级热度 / 退潮状态优先级树（自上而下，命中即停）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th class="num">优先级</th><th>状态 (<code>level</code>)</th><th>触发条件</th><th>是否拦截推荐</th></tr></thead>
+            <tbody>
+              <tr><td class="num">1</td><td><span class="badge badge-red">退潮高风险</span></td><td><strong><code>repeated_gap_fade</code>（3 日 &gt;= 2 次高开低走）</strong> <strong>或</strong> <strong><code>is_hot</code> 且 独立退潮线索 <code>&gt;= 2</code> 组</strong></td><td><span class="badge badge-red">是（硬拦截）</span></td></tr>
+              <tr><td class="num">2</td><td><span class="badge badge-amber">高位分歧</span></td><td><code>is_hot</code> 且 独立退潮线索 <code>== 1</code> 组</td><td>否（高预警）</td></tr>
+              <tr><td class="num">3</td><td><span class="badge badge-amber">高位加速</span></td><td><code>extreme_runup</code>（3 日 &gt;= 18% 或 5 日 &gt;= 25%）且无退潮线索</td><td>否（提示防追高）</td></tr>
+              <tr><td class="num">4</td><td><span class="badge badge-amber">短线偏热</span></td><td><code>fast_runup</code> 或 <code>crowded_momentum</code> 且无退潮线索</td><td>否（提示偏热）</td></tr>
+              <tr><td class="num">5</td><td><span class="badge badge-amber">盘面转弱</span></td><td>非 <code>is_hot</code>，但独立退潮线索 <code>&gt;= 2</code> 组</td><td>否（提示转弱）</td></tr>
+              <tr><td class="num">6</td><td><span class="badge badge-blue">高位震荡</span></td><td>非 <code>is_hot</code>，存在 <code>wide_swing</code>（宽幅震荡）</td><td>否</td></tr>
+              <tr><td class="num">7</td><td><span class="badge badge-blue">轻度分歧</span></td><td>非 <code>is_hot</code>，独立退潮线索 <code>== 1</code> 组</td><td>否</td></tr>
+              <tr><td class="num">8</td><td><span class="badge badge-green">低位温和</span></td><td>均线 / 涨跌幅温和且无退潮线索</td><td>否</td></tr>
+              <tr><td class="num">9</td><td><span class="badge badge-green">正常</span></td><td>默认状态</td><td>否</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Section 6 -->
+      <section class="card" id="sec-6">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 6 层</span>规则风险分（0~100）与大盘周期背景</h2>
+          <div class="src-tags">
+            <span class="src-tag">analysis/risk_opportunity_engine.py</span>
+            <span class="src-tag">analysis/review_context.py</span>
+          </div>
+        </div>
+
+        <h3>6.1 个股规则风险分精确公式</h3>
+        <div class="formula-box">
+risk_score = 30.0 (基础分)<br />
+&nbsp;&nbsp;+ (30 if RSI &gt;= 80 else 15 if RSI &gt;= 70 else 0)<br />
+&nbsp;&nbsp;+ (20 if chase &gt;= 80 else 10 if chase &gt;= 50 else 0)<br />
+&nbsp;&nbsp;+ (15 if chg_3d &gt;= 20% else 8 if chg_3d &gt;= 12% else 0)<br />
+&nbsp;&nbsp;+ (12 if sell_signals &gt;= 2 else 0)<br />
+&nbsp;&nbsp;+ (10 if quant_score &gt;= 90 else 0) &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;# 防极端过拟合/情绪过载<br />
+&nbsp;&nbsp;+ (10 if streak_up_days &gt;= 2 else 0)<br />
+&nbsp;&nbsp;+ (18 if short_heat == "退潮高风险" else 0)<br />
+&nbsp;&nbsp;+ min(15.0, price_action_risk_adjustment) # 盘面与筹码调整上限 +15<br />
+if ST or 停牌: risk_score = max(risk_score, 85.0)<br />
+risk_score = clamp(risk_score, 0.0, 100.0)
+        </div>
+
+        <div class="grid-3" style="margin-top:14px;">
+          <div class="mini-card" style="border-color:var(--red-border);background:var(--red-bg);">
+            <div class="mini-card-title" style="color:var(--red);">高风险（高）</div>
+            <p><code>risk_score &gt;= 65</code></p>
+          </div>
+          <div class="mini-card" style="border-color:var(--amber-border);background:var(--amber-bg);">
+            <div class="mini-card-title" style="color:var(--amber);">中风险（中）</div>
+            <p><code>40 &lt;= risk_score &lt; 65</code></p>
+          </div>
+          <div class="mini-card" style="border-color:var(--green-border);background:var(--green-bg);">
+            <div class="mini-card-title" style="color:var(--green);">低风险（低）</div>
+            <p><code>risk_score &lt; 40</code></p>
+          </div>
+        </div>
+
+        <h3>6.2 大盘市场周期 4 态（<code>market_pulse.regime</code>）</h3>
+        <p><code>bull</code>（多头/偏强）、<code>neutral</code>（震荡/均衡）、<code>cautious</code>（谨慎/偏弱）、<code>bear</code>（空头/防守）；无法获取大盘数据时标为 <code>unknown</code>（不伪造多头）。</p>
+      </section>
+
+      <!-- Section 7 -->
+      <section class="card" id="sec-7">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 7 层</span>短线数据驱动引擎（3 层架构）</h2>
+          <div class="src-tags"><span class="src-tag">analysis/short_term_data_driven_engine.py</span></div>
+        </div>
+        <p>模块契约：<code>role = "risk_observation_only"</code>、<code>directional_output = False</code>（<strong>只输出红线拦截与风险观察，绝不输出买卖方向</strong>）。</p>
+
+        <h3>Layer 1：4 条硬红线（任意一条 <code>block</code> 即触发 <code>风险红线拦截</code>）</h3>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>红线 ID</th><th>名称</th><th><code>block</code>（硬拦截）</th><th><code>warn</code>（预警）</th><th><code>pass</code>（通过）</th></tr></thead>
+            <tbody>
+              <tr><td><code>short_heat_fade</code></td><td>短线退潮红线</td><td>第 5 层 <code>block_recommendation == True</code>（<code>退潮高风险</code>）</td><td><code>高位分歧</code> / <code>高位加速</code> / <code>盘面转弱</code></td><td>其余状态</td></tr>
+              <tr><td><code>liquidity_floor</code></td><td>流动性底线</td><td>近 20 日均成交额 <strong><code>&lt; 5,000 万元</code></strong>（<code>5e7</code>）</td><td>成交额数据缺失</td><td><code>&gt;= 5,000 万元</code></td></tr>
+              <tr><td><code>unlock_supply</code></td><td>解禁供给冲击</td><td>未来解禁占流通股比例 <strong><code>&gt;= 2.0%</code></strong></td><td>解禁数据缺失</td><td>已核验 <code>&lt; 2.0%</code></td></tr>
+              <tr><td><code>fundamental_mine</code></td><td>基本面 / 财务排雷</td><td>ST / 退市警示标的</td><td>同报告期<strong>净利润 &gt; 0 且经营现金流 &lt; 0</strong>，或同期财报证据不完整</td><td>已核验同报告期利润与现金流且无背离</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Layer 2：5 大独立正交信号面板（互不混算）</h3>
+        <ol>
+          <li><strong>大盘周期状态</strong>（<code>regime</code>）</li>
+          <li><strong>订单规模资金流代理</strong>（<code>capital_flow</code>：主力净流入万元 + 精确日期与来源；缺失标“缺失不补中性分”）</li>
+          <li><strong>所属板块温度</strong>（<code>sector_state</code>：板块名 + 当日涨跌幅 + 来源；缺失标“不可用”）</li>
+          <li><strong>事件硬催化</strong>（<code>event_catalyst</code>：事件触发制——有偏多/偏空事件才 <code>triggered</code>；已核验材料无事件记 <code>idle_zero_weight</code> 0 权重；未核验记 <code>unavailable</code>）</li>
+          <li><strong>短线热度与筹码状态</strong>（来自第 4、5 层）</li>
+        </ol>
+
+        <h3>Layer 3：单股 6 因子 60 日严格样本外 Rank-IC 诊断（纯研究参考，不参与选股）</h3>
+        <ul>
+          <li><strong>前提条件</strong>：至少 <code>90</code> 根日线（<code>MIN_HISTORY_BARS = 90</code>），有效已实现样本至少 <code>60</code> 个（<code>MIN_REALIZED_SAMPLES = 60</code>）。</li>
+          <li><strong>6 个严格因果 PIT 因子</strong>：<code>ret_3d</code>（3 日收益）、<code>ret_5d</code>（5 日收益）、<code>ma20_dist</code>（相对 20 日均线偏离）、<code>vol_ratio_5_20</code>（5 日 / 20 日均量比）、<code>close_pos_20d</code>（20 日高低区间位置）、<code>atr14_ratio</code>（14 日 ATR / 收盘价）。</li>
+          <li><strong>筛选门槛</strong>：对 3 日与 5 日前瞻收益计算 Spearman Rank-IC 及 Newey-West HAC 稳健 t 统计量，仅保留 <strong><code>|Rank IC| &gt;= 0.03</code> 且 <code>|HAC t| &gt;= 1.0</code></strong> 的因子，在最近 <strong>60 个交易日（<code>OOS_WINDOW_DAYS = 60</code>）</strong> 做严格滚动样本外验证。</li>
+          <li><strong>用途声明</strong>：仅用于诊断该股票自身历史量价规律是否稳定，<strong>明确不作为上涨概率、不进入正式推荐准入</strong>。</li>
+        </ul>
+      </section>
+
+      <!-- Section 8 -->
+      <section class="card" id="sec-8">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 8 层</span>3 日走势预测与可视化（两条链路并存）</h2>
+          <div class="src-tags">
+            <span class="src-tag">webui/robyn_app.py</span>
+            <span class="src-tag">webui/services/daily_forecast_preview_service.py</span>
+            <span class="src-tag">webui/templates/stock_analysis_home.html</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>维度</th><th>正式归档基线（<code>B0 / zero-return-b0-v1</code>）</th><th>实时视觉预测预览（<code>KRONOS / Kronos-mini</code>）</th></tr></thead>
+            <tbody>
+              <tr><td><strong>模型本质</strong></td><td>零漂移基准（未来 3 天预测收益恒为 <code>0.00%</code>）</td><td>本地 SHA-256 校验的 <code>Kronos-mini</code> + <code>Kronos-Tokenizer-2k</code> 金融时序 Transformer</td></tr>
+              <tr><td><strong>启动方式</strong></td><td>随研判批次自动归档</td><td>服务启动时后台守护线程自动加载（CPU 约 2.6 秒，顶部绿灯 <code>Kronos模型已加载</code>）</td></tr>
+              <tr><td><strong>输入数据</strong></td><td>仅最新收盘价</td><td>最近 <strong>240 根</strong>已核验前复权 OHLCV 日线 + 官方交易日历 ISO 目标日期</td></tr>
+              <tr><td><strong>推理与复现</strong></td><td>恒定 0 漂移</td><td><code>sample_count = 10</code> 次蒙特卡洛采样取均值；通过 <code>sha256(code:last_day:len)</code> 固定 <code>torch.manual_seed</code>，<strong>同股同日多次点开结果 100% 稳定一致</strong></td></tr>
+              <tr><td><strong>定位与声明</strong></td><td>正式评估对照基线</td><td>实时视觉参考（<code>effect_status = not_confirmed</code>，尚未完成大样本前瞻校准，不直接解锁正式推荐）</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout">
+          <strong>页面同轴红绿筹码分布图</strong>：在 3 日预测 SVG 图右侧共享同一价格纵轴（Y 轴），叠加渲染第 4.2 节的 60 档 CYQ 筹码柱状图——<strong style="color:var(--red);">红色柱 = 盈利盘（&lt;= 最新收盘价）</strong>、<strong style="color:var(--green);">绿色柱 = 亏损盘（&gt; 最新收盘价）</strong>、<strong>橙色虚线 = 筹码主峰价格</strong>，图下同步展示第 4 张筹码指标卡（盈利/亏损占比、主峰价、5 日主峰位移与状态）。
+        </div>
+      </section>
+
+      <!-- Section 9 -->
+      <section class="card" id="sec-9">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">第 9 层</span>最终推荐准入 9 道硬闸门（<code>assess_review_admission</code>）</h2>
+          <div class="src-tags"><span class="src-tag">webui/services/stock_push_service.py</span></div>
+        </div>
+        <p>契约版本：<code>kg-p0-t4-cross-sectional-admission-v1</code>。<strong>只有同时通过以下全部 9 道闸门（<code>admitted = True</code>），股票才会进入“推荐名单”</strong>；任意 1 道未过则归入“观察名单”并明文列出全部未通过原因。</p>
+
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th class="num">#</th><th>闸门 ID</th><th>准入条件（必须同时满足）</th><th>当前状态 / 说明</th></tr></thead>
+            <tbody>
+              <tr><td class="num">1</td><td><code>market_data_verified</code></td><td>本地行情为已核验前复权，且无覆盖 / 基准冲突</td><td><span class="badge badge-green">已打通</span> 方案 A 任意主板股自动通过</td></tr>
+              <tr><td class="num">2</td><td><code>short_heat_not_blocked</code></td><td>第 5 层 <code>block_recommendation == False</code>（未触发 <code>退潮高风险</code>）</td><td><span class="badge badge-green">已优化</span> 仅拦截真退潮，不按纯涨幅拦截</td></tr>
+              <tr><td class="num">3</td><td><code>redline_not_blocked</code></td><td>第 7 层 4 条硬红线均无 <code>block</code>（非 ST、流动性 &gt;= 5000 万、解禁 &lt; 2%、无退潮）</td><td><span class="badge badge-green">正常生效</span> 活跃主板股可通过</td></tr>
+              <tr><td class="num">4</td><td><code>candidate_model_configured</code></td><td><strong>T4 候选预测模型已配置并加载</strong></td><td><span class="badge badge-red">当前卡点</span> <code>candidate_model_not_supplied</code></td></tr>
+              <tr><td class="num">5</td><td><code>candidate_model_effect_confirmed</code></td><td>候选模型已完成前瞻效果确认（<code>effect_status == "confirmed"</code>）</td><td><span class="badge badge-amber">待验证</span> 依赖第 4 项与前瞻账本</td></tr>
+              <tr><td class="num">6</td><td><code>candidate_model_fresh</code></td><td>候选模型快照未过期、与当前股票 / 交易日对齐</td><td><span class="badge badge-amber">待接入</span> 依赖第 4 项</td></tr>
+              <tr><td class="num">7</td><td><code>predicted_return_positive</code></td><td>候选模型预测目标收益 <code>&gt; 0</code> 且为有限值</td><td><span class="badge badge-amber">待接入</span> 依赖第 4 项</td></tr>
+              <tr><td class="num">8</td><td><code>cross_sectional_rank</code></td><td><strong>批量有横截面排名时</strong>：百分位有效、在 <code>[0, 100]</code> 内且 <code>&gt;= min_rank_percentile</code>；<strong>单股或无排名时直接豁免通过</strong></td><td><span class="badge badge-green">已改造</span> 不再要求 <code>eligible_count &gt;= 20</code></td></tr>
+              <tr><td class="num">9</td><td><code>risk_band_acceptable</code></td><td>第 6 层规则风险分未触发不可接受极高风险阻断</td><td><span class="badge badge-green">正常生效</span> 与风险档位联动</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Section Q&A -->
+      <section class="card" id="sec-qa">
+        <div class="section-head">
+          <h2 class="section-title"><span class="layer-pill">附录</span>对外讲解常见 Q&amp;A（直接拿去回答别人）</h2>
+        </div>
+
+        <details class="qa" open>
+          <summary>Q1：为什么像“九阳股份”这样走势很好的股票，目前还是进了观察名单而不是推荐名单？</summary>
+          <div class="qa-body">
+            不是它走势不好，也不是被涨幅或单股排名卡住了（这两项已经按交易逻辑优化放开）。真正卡住它的是<strong>第 9 层的第 4~7 号闸门</strong>：系统为了防止“拿未经前瞻统计验证的模型乱推股票”，把正式推荐名单的准入资格锁死在“已完成前瞻效果确认的 T4 候选模型”上。目前正式归档链路仍是零漂移基线 <code>B0</code>，实时预览的 <code>Kronos-mini</code> 处于研究预览阶段。因此当前系统定位是<strong>“全链路风控排雷 + 筹码 / 结构 / 热度体检 + Kronos 视觉辅助”</strong>，在 T4 完成前瞻验证前刻意保持 0 误推（Fail-Closed）。
+          </div>
+        </details>
+
+        <details class="qa" open>
+          <summary>Q2：你们怎么防追高？不是把“涨超 5% 拦截”删了吗？</summary>
+          <div class="qa-body">
+            删掉“单日 &gt;= 5%”是因为强势主升浪经常单日大涨，机械按涨幅切一刀会把真正的主升龙头误杀。我们换成了更贴合实战的<strong>“过热 + 资金退潮共振”机制</strong>：只有同时满足<strong>短线已热</strong>（3 日 &gt;= 10% / 5 日 &gt;= 15% / RSI &gt;= 75 / 连涨 &gt;= 3 天）<strong>且</strong>出现至少 <strong>2 组独立退潮证据</strong>（高开低走/冲高回落、量能背离、模型卖出压制、前高缩量滞涨/顶部九转破位、筹码获利盘 &gt;= 85% 且 5 日主峰上移 &gt;= 5% 派发），或者 3 天内出现 <strong>&gt;= 2 次高开低走</strong>，才会触发硬拦截。
+          </div>
+        </details>
+
+        <details class="qa" open>
+          <summary>Q3：系统目前有哪些已知的真实数据边界？（主动讲清楚反而更显专业）</summary>
+          <div class="qa-body">
+            <ol>
+              <li><strong>TuShare 免费配额限制</strong>：<code>daily_basic</code>（换手率 / 市值）每小时限调 1 次；<code>moneyflow_dc</code>（东财资金流）返回无权限（40203）。</li>
+              <li><strong>容器网络限制</strong>：东财 <code>push2</code> 实时板块接口在容器内返回 HTTP 502（已做 5 分钟熔断，不卡页面）。</li>
+              <li><strong>公告 / 研报 PIT 边界</strong>：历史补采公告缺少“首次入库时间戳”，系统严格区分实时观察与历史回测，不拿无时间戳的历史公告冒充前瞻信号。</li>
+              <li><strong>模型状态</strong>：<code>Kronos-mini</code> 已实现自动加载与可复现 3 日实时推理，但尚未完成大样本前瞻收益率校准；正式 T4 候选模型待接入。</li>
+            </ol>
+          </div>
+        </details>
+      </section>
+    </main>
+  </div>
+
+<script>
+  // Theme toggle
+  function toggleTheme() {
+    const html = document.documentElement;
+    const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    html.setAttribute('data-theme', next);
+    try { localStorage.setItem('lumo-doc-theme', next); } catch (e) {}
+  }
+  (function initTheme() {
+    try {
+      const saved = localStorage.getItem('lumo-doc-theme');
+      if (saved === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+    } catch (e) {}
+  })();
+
+  // Active TOC highlight on scroll
+  const sections = Array.from(document.querySelectorAll('section.card'));
+  const tocLinks = Array.from(document.querySelectorAll('#toc a'));
+  const linkById = new Map(tocLinks.map(a => [a.getAttribute('href').slice(1), a]));
+
+  const observer = new IntersectionObserver((entries) => {
+    entries.forEach(entry => {
+      if (entry.isIntersecting) {
+        tocLinks.forEach(a => a.classList.remove('active'));
+        const active = linkById.get(entry.target.id);
+        if (active) active.classList.add('active');
+      }
+    });
+  }, { rootMargin: '-15% 0px -70% 0px', threshold: 0 });
+  sections.forEach(sec => observer.observe(sec));
+
+  // Instant keyword filter across sections
+  const searchInput = document.getElementById('searchInput');
+  const searchHint = document.getElementById('searchHint');
+  searchInput.addEventListener('input', () => {
+    const q = searchInput.value.trim().toLowerCase();
+    if (!q) {
+      sections.forEach(s => { s.classList.remove('search-dim', 'search-hit'); });
+      searchHint.textContent = '共 11 个章节 · 支持关键词定位';
+      return;
+    }
+    let hits = 0;
+    let firstHit = null;
+    sections.forEach(s => {
+      const match = s.textContent.toLowerCase().includes(q);
+      s.classList.toggle('search-hit', match);
+      s.classList.toggle('search-dim', !match);
+      if (match) {
+        hits++;
+        if (!firstHit) firstHit = s;
+      }
+    });
+    searchHint.textContent = hits ? `命中 ${hits} 个章节` : '未找到匹配内容';
+    if (firstHit) firstHit.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  // Close mobile sidebar after clicking link
+  tocLinks.forEach(a => a.addEventListener('click', () => {
+    document.getElementById('sidebar').classList.remove('open');
+  }));
+</script>
+</body>
+</html>

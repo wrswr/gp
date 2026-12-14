@@ -11,7 +11,7 @@ from .service import (
     ForecastRunPersistenceError, ForecastRunReadError, ForecastSnapshotReadError,
     KnowledgeGraphResearchService,
 )
-from .store import StorageBoundaryError
+from .store import KnowledgeGraphStore, StorageBoundaryError
 
 
 def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_request: Callable[[], bool]):
@@ -29,7 +29,6 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
         raise RuntimeError("Flask is required only when enabling the main-directory research API") from exc
 
     blueprint = Blueprint("lumo_research_knowledge", __name__, url_prefix="/api/research/knowledge")
-
     @blueprint.before_request
     def _authorize():
         try:
@@ -235,6 +234,57 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
             return jsonify({"status": "unavailable", "reason": "forecast_request_invalid"}), 400
         return jsonify(result), 200
 
+    @blueprint.post("/market/daily-snapshot/import")
+    def import_daily_snapshot():
+        from datetime import date
+        import re
+
+        from data_store.eod_history_reader import _snapshot_root
+        from .source_adapter import OHLCVProfile
+
+        body = request.get_json(silent=True)
+        keys = ("snapshot_id", "trade_date", "code", "exchange", "instrument_id",
+                "source_id", "license_scope")
+        if (not isinstance(body, dict) or set(body) != set(keys)
+                or any(not isinstance(body[key], str) or not body[key].strip() for key in keys)
+                or re.fullmatch(r"[0-9a-f]{64}", body["snapshot_id"]) is None
+                or re.fullmatch(r"[0-9]{6}", body["code"]) is None):
+            return jsonify({"status": "unavailable", "reason": "scheduled_snapshot_request_invalid"}), 400
+        try:
+            exchange_codes = {
+                "SH": ("SSE", "SH"), "SSE": ("SSE", "SH"),
+                "SZ": ("SZSE", "SZ"), "SZSE": ("SZSE", "SZ"),
+            }
+            if body["exchange"] not in exchange_codes:
+                raise ValueError("scheduled_snapshot_exchange_invalid")
+            exchange, suffix = exchange_codes[body["exchange"]]
+            day = date.fromisoformat(body["trade_date"]).strftime("%Y%m%d")
+            root = _snapshot_root().resolve()
+            manifest = (root / day / body["snapshot_id"] / "manifest.json").resolve()
+            if not manifest.is_relative_to(root):
+                raise ValueError("scheduled_snapshot_path_invalid")
+            if not manifest.is_file():
+                return jsonify({"status": "unavailable", "reason": "scheduled_snapshot_not_found"}), 404
+            fields = {key: key for key in ("trade_date", "open", "high", "low", "close", "volume", "amount")}
+            fields.update(code="ts_code", pct_change="pct_chg")
+            profile = OHLCVProfile(
+                source_id=body["source_id"], exchange=exchange, field_map=fields,
+                date_format="%Y%m%d", volume_unit="shares", amount_unit="CNY",
+                price_basis="raw", adjustment_version="unadjusted",
+                volume_scale_to_shares=1, amount_scale_to_cny=1,
+                pct_change_unit="percent", traded_only_feed=True,
+            )
+            result = service.import_scheduled_daily_snapshot(
+                manifest, profile=profile, instrument_id=body["instrument_id"],
+                code_map={
+                    body["code"]: body["code"],
+                    f'{body["code"]}.{suffix}': body["code"],
+                }, license_scope=body["license_scope"],
+            )
+        except (KeyError, TypeError, ValueError, OSError, StorageBoundaryError):
+            return jsonify({"status": "unavailable", "reason": "scheduled_snapshot_import_rejected"}), 422
+        return jsonify(result)
+
     @blueprint.post("/forecast/daily-candidate")
     def daily_candidate_forecast():
         """Run the main-directory P0/B0/B1/C1 research assembly on a supplied P1 snapshot."""
@@ -302,6 +352,89 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
         if len(evaluation_id) != 64 or any(char not in "0123456789abcdef" for char in evaluation_id):
             return jsonify({"status": "unavailable", "reason": "evaluation_id_invalid"}), 400
         return jsonify(service.get_factor_promotion_evidence(evaluation_id)), 200
+
+    @blueprint.post("/evaluations/<evaluation_id>/promotion-approval")
+    def record_promotion_approval(evaluation_id: str):
+        if len(evaluation_id) != 64 or any(char not in "0123456789abcdef" for char in evaluation_id):
+            return jsonify({"status": "unavailable", "reason": "evaluation_id_invalid"}), 400
+        payload = request.get_json(silent=True)
+        if (not isinstance(payload, dict)
+                or set(payload) != {"reviewer_ref", "reason"}
+                or not isinstance(payload.get("reviewer_ref"), str)
+                or not payload["reviewer_ref"].strip()
+                or len(payload["reviewer_ref"].strip()) > 200
+                or not isinstance(payload.get("reason"), str)
+                or not payload["reason"].strip()
+                or len(payload["reason"].strip()) > 2000):
+            return jsonify({"status": "unavailable", "reason": "promotion_approval_request_invalid"}), 400
+        result = service.record_factor_promotion_approval(
+            evaluation_id, reviewer_ref=payload["reviewer_ref"].strip(),
+            reason=payload["reason"].strip(),
+        )
+        status_code = 201 if result.get("status") == "approved" else 409
+        return jsonify({**result, "formal_scoring_applied": False}), status_code
+
+    @blueprint.get("/factor-release")
+    def get_factor_release():
+        """Read the release head for the host application's formal adapter."""
+        return jsonify(service.get_daily_factor_release()), 200
+
+    @blueprint.post("/factor-release")
+    def change_factor_release():
+        """Append an approved release or rollback; scoring remains separately gated."""
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"status": "unavailable", "reason": "factor_release_request_invalid"}), 400
+        base_fields = {"expected_revision", "operator_ref", "reason"}
+        operation_fields = {"approval_id", "rollback_to"}
+        if (not base_fields.issubset(payload)
+                or payload.keys() - base_fields - operation_fields
+                or ("approval_id" in payload) == ("rollback_to" in payload)
+                or isinstance(payload.get("expected_revision"), bool)
+                or not isinstance(payload.get("expected_revision"), int)
+                or payload["expected_revision"] < 0
+                or not isinstance(payload.get("operator_ref"), str)
+                or not payload["operator_ref"].strip()
+                or len(payload["operator_ref"].strip()) > 200
+                or not isinstance(payload.get("reason"), str)
+                or not payload["reason"].strip()
+                or len(payload["reason"].strip()) > 2000):
+            return jsonify({"status": "unavailable", "reason": "factor_release_request_invalid"}), 400
+        approval_id = payload.get("approval_id")
+        rollback_to = payload.get("rollback_to")
+        if approval_id is not None and (
+            not isinstance(approval_id, str)
+            or len(approval_id) != 64
+            or any(character not in "0123456789abcdef" for character in approval_id)
+        ):
+            return jsonify({"status": "unavailable", "reason": "factor_release_approval_id_invalid"}), 400
+        if rollback_to is not None and (
+            isinstance(rollback_to, bool) or not isinstance(rollback_to, int) or rollback_to < 0
+        ):
+            return jsonify({"status": "unavailable", "reason": "factor_release_rollback_revision_invalid"}), 400
+        result = service.change_daily_factor_release(
+            expected_revision=payload["expected_revision"],
+            operator_ref=payload["operator_ref"].strip(),
+            reason=payload["reason"].strip(),
+            approval_id=approval_id, rollback_to=rollback_to,
+        )
+        status_code = 201 if result.get("status") == "recorded" else (409 if result.get("status") == "conflict" else 422)
+        return jsonify({**result, "formal_scoring_applied": False}), status_code
+
+    @blueprint.get("/candidate-model-snapshots/<snapshot_id>")
+    def get_candidate_model_snapshot(snapshot_id: str):
+        """Load one configured candidate model only after ledger and PIT checks."""
+        anchor_at = request.args.get("anchor_at")
+        if (len(snapshot_id) != 64
+                or any(character not in "0123456789abcdef" for character in snapshot_id)
+                or not isinstance(anchor_at, str) or not anchor_at.strip()):
+            return jsonify({"status": "unavailable", "reason": "candidate_model_snapshot_request_invalid"}), 400
+        result = service.get_candidate_model_snapshot(snapshot_id, anchor_at=anchor_at)
+        if result.get("status") == "available":
+            return jsonify(result), 200
+        reason = result.get("reason")
+        status_code = 404 if reason == "candidate_model_snapshot_not_found" else 503
+        return jsonify({"status": "unavailable", "reason": reason or "candidate_model_snapshot_unavailable"}), status_code
 
     @blueprint.get("/forecast/<snapshot_id>")
     def get_forecast(snapshot_id: str):
@@ -453,33 +586,84 @@ def create_blueprint(service: KnowledgeGraphResearchService, *, authorize_reques
 
     @blueprint.post("/evaluate/paired-probability")
     def evaluate_paired_probability_route():
-        """Run the M0/M1 descriptive evaluator without persisting or publishing."""
+        """Evaluate only an append-only KG cohort and post-run ledger index."""
         payload = request.get_json(silent=True)
-        required = ("paired_experiment_id", "trial_version_id", "target_version", "rows", "sampling_seed", "created_at")
-        if (not isinstance(payload, dict)
-                or any(not isinstance(payload.get(field), str) or not payload[field].strip() for field in required if field != "rows" and field != "sampling_seed")
-                or not isinstance(payload.get("rows"), list)
-                or isinstance(payload.get("sampling_seed"), bool)
-                or not isinstance(payload.get("sampling_seed"), int)
-                or any(not isinstance(row, dict) for row in payload["rows"])):
-            return jsonify({"status": "not_evaluable", "reason": "paired_probability_request_contract_invalid", "formal_chain_touched": False}), 400
-        method_versions = payload.get("method_versions", {})
-        if (not isinstance(method_versions, dict)
-                or any(not isinstance(key, str) or not key.strip() or not isinstance(value, str) or not value.strip() for key, value in method_versions.items())):
-            return jsonify({"status": "not_evaluable", "reason": "paired_probability_method_versions_invalid", "formal_chain_touched": False}), 400
+        if (not isinstance(payload, dict) or set(payload) != {"cohort_id"}
+                or not isinstance(payload.get("cohort_id"), str) or not payload["cohort_id"].strip()):
+            return jsonify({"status": "not_evaluable", "reason": "persisted_cohort_id_required",
+                            "metrics": {"requested_slots": None}, "formal_chain_touched": False,
+                            "persisted": False}), 400
+        bundle = service.get_paired_evaluation_bundle(payload["cohort_id"])
+        if bundle.get("status") == "missing":
+            return jsonify({"status": "not_evaluable", "reason": "paired_cohort_missing",
+                            "metrics": {"requested_slots": None}, "formal_chain_touched": False,
+                            "persisted": False}), 409
+        cohort_row = bundle.get("cohort_row")
+        cohort = cohort_row.get("payload", {}) if isinstance(cohort_row, dict) else {}
+        slots = cohort.get("slots", [])
+        placeholders = [{"slot_id": slot.get("slot_id"), "scored": False} for slot in slots]
+        if bundle.get("status") != "available":
+            reason = "paired_ledger_index_missing" if bundle.get("status") == "index_missing" else "paired_ledger_bundle_invalid"
+            return jsonify({"status": "not_evaluable", "reason": reason,
+                            "metrics": {"requested_slots": len(slots), "paired_scored_rows": 0},
+                            "paired_rows": placeholders, "formal_chain_touched": False,
+                            "persisted": False}), 200
         try:
+            from analysis.research.paired_ledger_assembler import assemble_paired_ledger_rows
             from analysis.research.paired_probability_evaluator import evaluate_paired_probability
-            result = evaluate_paired_probability(
-                paired_experiment_id=payload["paired_experiment_id"],
-                trial_version_id=payload["trial_version_id"], target_version=payload["target_version"],
-                rows=payload["rows"], sampling_seed=payload["sampling_seed"], created_at=payload["created_at"],
-                method_versions=method_versions or None,
-                paired_manifest_sha256=payload.get("paired_manifest_sha256"),
-                trial_spec_sha256=payload.get("trial_spec_sha256"),
-                universe_roster_sha256=payload.get("universe_roster_sha256"),
+            server_time = service._now()
+            index_row = bundle["index_row"]
+            index = index_row["payload"]
+            trial_ref = cohort["m1_trial_ref"]
+            trial_row = service.store.get_record("trial_spec", trial_ref["record_id"], revision=trial_ref["revision"])
+            if (trial_row is None or not KnowledgeGraphStore.record_ledger_integrity(trial_row)[0]
+                    or trial_row["payload_sha256"] != trial_ref["payload_sha256"]):
+                raise ValueError("paired_m1_trial_reference_invalid")
+            assembly = assemble_paired_ledger_rows(
+                service.store, cohort=cohort, expected_sha256=cohort_row["payload_sha256"],
+                ledger_index=index["ledger_index"],
+                expected_index_sha256=index["ledger_index_sha256"], as_of=server_time,
             )
-        except (KeyError, TypeError, ValueError):
-            return jsonify({"status": "not_evaluable", "reason": "paired_probability_request_invalid", "formal_chain_touched": False}), 400
-        return jsonify({**result, "formal_chain_touched": False, "persisted": False}), 200
+            requested_rows = assembly["rows"]
+            paired_index_ref = service._paired_record_ref(index_row)
+            result = evaluate_paired_probability(
+                paired_experiment_id=cohort["paired_experiment_id"],
+                trial_version_id=trial_ref["record_id"], target_version=cohort["target_version"],
+                rows=requested_rows, sampling_seed=trial_row["payload"]["random_seed"], created_at=server_time,
+                paired_manifest_sha256=cohort_row["payload_sha256"],
+                trial_spec_sha256=cohort["m1"]["trial_spec_sha256"],
+                paired_ledger_index_ref=paired_index_ref,
+                paired_ledger_index_sha256=index["ledger_index_sha256"],
+            )
+        except (KeyError, TypeError, ValueError, OSError, sqlite3.Error):
+            return jsonify({"status": "not_evaluable", "reason": "server_registered_evidence_invalid",
+                            "metrics": {"requested_slots": len(slots), "paired_scored_rows": 0},
+                            "paired_rows": [{"slot_id": slot.get("slot_id"), "scored": False} for slot in slots],
+                            "formal_chain_touched": False, "persisted": False}), 409
+        if not isinstance(result.get("evaluation_record"), dict):
+            return jsonify({**result, "formal_chain_touched": False, "persisted": False}), 200
+        persisted = service.persist_paired_probability_evaluation(
+            result, requested_rows=requested_rows,
+            paired_ledger_index_ref=paired_index_ref,
+            paired_ledger_index_sha256=index["ledger_index_sha256"],
+        )
+        if persisted.get("status") == "conflict":
+            return jsonify({**persisted, "formal_chain_touched": False}), 409
+        if persisted.get("status") == "unavailable":
+            return jsonify({**persisted, "formal_chain_touched": False}), 503
+        if not persisted.get("persisted"):
+            return jsonify({**persisted, "formal_chain_touched": False}), 422
+        return jsonify(persisted), 200
+
+    @blueprint.get("/evaluations/<evaluation_id>/paired-probability")
+    def get_paired_probability_evaluation_route(evaluation_id: str):
+        if (len(evaluation_id) != 64
+                or any(char not in "0123456789abcdef" for char in evaluation_id)):
+            return jsonify({"status": "unavailable", "reason": "evaluation_id_invalid"}), 400
+        result = service.get_paired_probability_evaluation(evaluation_id)
+        if result.get("status") == "unavailable":
+            status_code = 404 if result.get("reason") == "paired_probability_evaluation_missing" else 503
+            return jsonify(result), status_code
+        return jsonify(result), 200
 
     return blueprint

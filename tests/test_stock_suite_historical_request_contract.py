@@ -117,3 +117,18 @@ def test_historical_stock_suite_request_never_falls_back_to_live_quote(
         assert len(suite_calls) == 1
         assert suite_calls[0][0] == "002617"
         assert suite_calls[0][1]["current_price"] == 5.99
+
+
+def test_online_st_identity_blocks_local_price_fallback(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    def forbidden_read(*args, **kwargs):
+        pytest.fail("ST security must be rejected before reading local history")
+
+    monkeypatch.setattr(robyn_module.webui_core.WATCHLIST_SERVICE, "quotes",
+                        lambda codes: {codes[0]: {"name": "*ST 示例"}})
+    monkeypatch.setattr("webui.services.first_screen_history_reader.read_local_history", forbidden_read)
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/stock-analysis-suite/600460", query_params={"contract": "2"})
+    assert response.status_code == 422
+    assert response.json()["universe_reason"] == "st_security"

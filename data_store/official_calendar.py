@@ -3,16 +3,34 @@
 No provider call, paid token, or national compensatory workday calendar.
 Unsupported years and conflicting records remain unresolved.
 """
-from datetime import date,timedelta
+from datetime import date,datetime,time,timedelta
 from pathlib import Path
+from functools import lru_cache
 import hashlib
 import json
+from zoneinfo import ZoneInfo
 
 SCHEDULE = Path(__file__).resolve().parents[1] / 'config/official_exchange_calendar.json'
 
 
+@lru_cache(maxsize=4)
+def _load_schedule_cached(path: str, modified_ns: int, size_bytes: int):
+    """Read the small reviewed calendar once per file revision.
+
+    PIT replay validates many rows against the same static calendar. Re-reading
+    and JSON-decoding the file for every row adds avoidable seconds to reviews.
+    The mtime and size are part of the cache key so an edited schedule reloads.
+    """
+    del modified_ns, size_bytes  # cache-key inputs intentionally track file revisions
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
 def calendar_rows(start, end, *, schedule=None):
-    data = schedule or json.loads(SCHEDULE.read_text(encoding='utf-8'))
+    if schedule:
+        data = schedule
+    else:
+        stat = SCHEDULE.stat()
+        data = _load_schedule_cached(str(SCHEDULE.resolve()), stat.st_mtime_ns, stat.st_size)
     first=date.fromisoformat(start); last=date.fromisoformat(end)
     if first>last: raise ValueError('calendar start after end')
     required=range(first.year,last.year+1)
@@ -26,6 +44,58 @@ def calendar_rows(start, end, *, schedule=None):
         result.append((day.strftime('%Y%m%d'),int(day.weekday()<5 and not holiday)))
         day+=timedelta(days=1)
     return result,data
+
+
+def latest_completed_session(moment=None, *, close_cutoff=time(15, 5)):
+    """Return the latest official session whose close cutoff has passed.
+
+    This uses only the reviewed local exchange calendar. It does not infer
+    sessions from weekdays or from whichever stock table was most recently
+    updated.
+    """
+    shanghai = ZoneInfo("Asia/Shanghai")
+    current = moment if moment is not None else datetime.now(shanghai)
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise ValueError("moment must be timezone-aware")
+    local = current.astimezone(shanghai)
+    start = (local.date() - timedelta(days=30)).isoformat()
+    end = local.date().isoformat()
+    rows, _ = calendar_rows(start, end)
+    if not rows:
+        return None
+    completed = [day for day, is_open in rows if int(is_open) == 1]
+    if (completed and completed[-1] == local.date().strftime("%Y%m%d")
+            and local.time().replace(tzinfo=None) < close_cutoff):
+        completed.pop()
+    return (
+        f"{completed[-1][:4]}-{completed[-1][4:6]}-{completed[-1][6:8]}"
+        if completed else None
+    )
+
+
+def prospective_target_session(moment, *, after_date=None):
+    """First session that has not closed at the request time in Shanghai.
+
+    Pre-open and intraday (before 15:00 Asia/Shanghai) on a trading day are
+    treated identically: today's session has not closed yet, so the anchor is
+    the latest completed prior session and the first predicted session is
+    today. Only after 15:00 Asia/Shanghai (market close) does the target
+    advance to the next trading session after today.
+    """
+    from datetime import time
+    from zoneinfo import ZoneInfo
+
+    local = moment.astimezone(ZoneInfo("Asia/Shanghai"))
+    start = (date.fromisoformat(after_date) + timedelta(days=1) if after_date
+             else local.date() + timedelta(days=int(local.time() >= time(15, 0))))
+    for offset in range(21):
+        day = (start + timedelta(days=offset)).isoformat()
+        rows, _ = calendar_rows(day, day)
+        if not rows:
+            return None
+        if rows[0][1]:
+            return day
+    return None
 
 
 def ensure_official_calendar(start, end):

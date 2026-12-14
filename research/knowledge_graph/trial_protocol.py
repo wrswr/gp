@@ -165,6 +165,11 @@ def validate_preregistration(metadata: Any, *, frozen_at: str, fit_data_cutoff: 
     if registration["label_version"] != "next_3_valid_stock_bars_v1":
         raise ValueError("unsupported_label_version")
     registration["candidate_direction_rule"] = validate_candidate_direction_rule(registration["candidate_direction_rule"])
+    if "formal_score_mapping" in registration:
+        from analysis.formal_factor_mapping import validate_score_mapping
+        registration["formal_score_mapping"] = validate_score_mapping(registration["formal_score_mapping"])
+        if registration["formal_score_mapping"]["center"] != registration["candidate_direction_rule"]["threshold"]:
+            raise ValueError("formal_score_mapping_direction_center_mismatch")
     for field in ("source_lock_sha256", "embedding_model_sha256", "index_snapshot_sha256", "candidate_code_sha256"):
         value = registration[field]
         if not isinstance(value, str) or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):

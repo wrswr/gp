@@ -125,7 +125,38 @@ def _geographic_revenue(code: str) -> dict[str, Any]:
     prior_rows = rows[rows["_date"] == prior_date]
     prior = summarize(prior_rows, prior_date) if not prior_rows.empty else None
     if latest is None:
-        return {"available": False, "reason": "最新地区构成中没有明确标注外销/境外收入的项目。"}
+        domestic_parts = []
+        for _, r in latest_rows.iterrows():
+            nm = _text(r.get("主营构成"))
+            sh = _float(r.get("收入比例"))
+            if nm and sh is not None:
+                pct = sh * 100 if abs(sh) <= 1.0001 else sh
+                domestic_parts.append(f"{nm} {pct:.2f}%")
+        prod_rows = frame[frame["分类类型"].astype(str).str.contains("产品", na=False)].copy()
+        prod_parts = []
+        if not prod_rows.empty:
+            prod_rows["_date"] = prod_rows["报告日期"].astype(str).str.slice(0, 10)
+            p_latest = prod_rows[prod_rows["_date"] == prod_rows["_date"].max()]
+            for _, r in p_latest.head(3).iterrows():
+                nm = _text(r.get("主营构成"))
+                sh = _float(r.get("收入比例"))
+                if nm and sh is not None:
+                    pct = sh * 100 if abs(sh) <= 1.0001 else sh
+                    prod_parts.append(f"{nm} {pct:.2f}%")
+        dom_txt = "、".join(domestic_parts[:3]) if domestic_parts else ""
+        prod_txt = f"；主要产品构成：{'、'.join(prod_parts)}" if prod_parts else ""
+        reason = (
+            f"定期报告（{period}）地区构成：{dom_txt}（未单列外销/境外收入分部，不代表境外收入为零）{prod_txt}。"
+            if dom_txt
+            else f"最新定期报告（{period}）地区构成中未单列外销/境外收入分部（不代表境外收入为零）{prod_txt}。"
+        )
+        return {
+            "available": False,
+            "report_date": period,
+            "domestic_summary": dom_txt,
+            "product_summary": "、".join(prod_parts),
+            "reason": reason,
+        }
     latest["year_over_year_share_change_pp"] = (
         round(latest["overseas_revenue_share_pct"] - prior["overseas_revenue_share_pct"], 2)
         if prior and latest["overseas_revenue_share_pct"] is not None

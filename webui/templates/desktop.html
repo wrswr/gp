@@ -46,7 +46,7 @@
         <header class="topbar">
           <div>
             <h1>{{ page_title }}</h1>
-            <p>{{ '本地报告与模块运行状态' if active_page == 'reports' else page_subtitle }}</p>
+            <p>{{ '历史回测表现与本地研判报告' if active_page == 'reports' else page_subtitle }}</p>
           </div>
 	          <div class="toolbar">
 	            <button id="sidebarToggleBtn" class="button secondary shell-button" type="button" title="收起/展开菜单">菜单</button>
@@ -1093,28 +1093,19 @@
         {% if active_page == 'reports' %}
         <section class="panel" style="margin-bottom: 14px;">
           <div class="panel-header">
-            <section class="panel" style="margin-bottom: 14px;"><div class="panel-header"><h2 class="panel-title">W0–W7 实施状态与发布门</h2><span id="implementationStatusMeta" class="panel-meta">读取中</span></div><div id="implementationStatusBody" class="panel-body" aria-live="polite"><p class="muted">正在读取工程与运营边界…</p></div></section><section class="panel" style="margin-bottom: 14px;"><div class="panel-header"><h2 class="panel-title">评分健康度</h2>
+            <h2 class="panel-title">历史回测表现</h2>
             <span id="scoringHealthMeta" class="panel-meta">读取中</span>
           </div>
           <div id="scoringHealthBody" class="panel-body">
             <p class="muted">正在读取回测健康度…</p>
           </div>
         </section>
-        <section class="grid two">
-          <div class="panel">
-            <div class="panel-header">
-              <h2 class="panel-title">报告库</h2>
-              <span class="panel-meta">本地生成</span>
-            </div>
-            <div id="reportList" class="panel-body list"></div>
+        <section class="panel">
+          <div class="panel-header">
+            <h2 class="panel-title">研判报告库</h2>
+            <span class="panel-meta">本地生成</span>
           </div>
-          <div class="panel">
-            <div class="panel-header">
-              <h2 class="panel-title">模块健康</h2>
-              <span class="panel-meta">导入检查</span>
-            </div>
-            <div id="moduleList" class="panel-body list"></div>
-          </div>
+          <div id="reportList" class="panel-body list"></div>
         </section>
         {% endif %}
 
@@ -1579,7 +1570,7 @@
             <button data-suite-tab="quick"               class="suite-tab active" type="button">快速信息</button>
             <button data-suite-tab="overview"            class="suite-tab" type="button">综合总览</button>
             <button data-suite-tab="market_cycle"        class="suite-tab" type="button">市场周期</button>
-            <button data-suite-tab="main_force_phase"    class="suite-tab" type="button">主力阶段</button>
+            <button data-suite-tab="main_force_phase"    class="suite-tab" type="button">控盘/连续资金流</button>
             <button data-suite-tab="volume_price_game"   class="suite-tab" type="button">量价博弈</button>
             <button data-suite-tab="chip_structure"      class="suite-tab" type="button">筹码结构</button>
             <button data-suite-tab="performance"         class="suite-tab" type="button">业绩预期</button>
@@ -1592,7 +1583,7 @@
             <button data-suite-tab="chip_radar"          class="suite-tab" type="button">筹码·控盘雷达</button>
             <button data-suite-tab="institutional_holdings" class="suite-tab" type="button">机构持仓</button>
             <button data-suite-tab="panel"               class="suite-tab" type="button">多空评审团</button>
-            <button data-suite-tab="ai_interpretation"   class="suite-tab" type="button">AI 解读</button>
+            <button data-suite-tab="ai_interpretation"   class="suite-tab" type="button">AI 解读（已停用）</button>
             <button data-suite-tab="financials"          class="suite-tab" type="button">财务三大表</button>
             <button data-suite-tab="pattern_backtest"    class="suite-tab" type="button">形态回测</button>
             <button data-suite-tab="related_news"        class="suite-tab" type="button">关联热点</button>
@@ -1815,10 +1806,10 @@
     {% endif %}
     <script src="/static/lumo_operations.js?v={{ asset_v('lumo_operations.js') }}"></script>
     <script src="/static/lumo_chip_supply.js?v={{ asset_v('lumo_chip_supply.js') }}"></script>
+    <script src="/static/lumo_risk_scenarios.js?v={{ asset_v('lumo_risk_scenarios.js') }}"></script>
     <script src="/static/lumo_research_semantics.js?v={{ asset_v('lumo_research_semantics.js') }}"></script>
     <script src="/static/lumo_quant_sector_clicks.js?v={{ asset_v('lumo_quant_sector_clicks.js') }}"></script>
     <script src="/static/lumo_market_cloud.js?v={{ asset_v('lumo_market_cloud.js') }}"></script>
-    {% if active_page == 'reports' %}<script src="/static/lumo_implementation_status.js?v={{ asset_v('lumo_implementation_status.js') }}"></script>{% endif %}
     {% if active_page == 'settings' %}<script src="/static/lumo_source_access_settings.js?v={{ asset_v('lumo_source_access_settings.js') }}"></script>{% endif %}
   </body>
 </html>

@@ -47,6 +47,8 @@ def _stored_row(markers_payload, run_date="2026-07-28"):
             "rsi": 62.0,
             "markers": markers_payload["markers"],
             "constitution": markers_payload["constitution"],
+            "marker_inputs_complete": markers_payload.get("inputs_complete"),
+            "marker_missing_factors": markers_payload.get("missing_factors") or [],
             "marker_description": markers_payload["description"],
             "markers_version": markers_payload["version"],
         }, ensure_ascii=False),
@@ -56,7 +58,8 @@ def _stored_row(markers_payload, run_date="2026-07-28"):
 class TestReuseStoredMarkers:
     def test_prefers_stored_markers_from_last_selection(self, suite):
         from analysis.outcome_markers import marker_payload
-        payload = marker_payload({"tech_score": 70, "sector_score": 45, "sell_signals": 0})
+        payload = marker_payload({"tech_score": 70, "sector_score": 45, "rsi": 62,
+                                      "chase_risk": 20, "sell_signals": 0, "change_5d": 2})
         with patch("data_store.opportunity_repo.latest_item_for_code",
                    return_value=_stored_row(payload)):
             out = suite._collect_outcome_markers("600000", inputs={})
@@ -83,7 +86,8 @@ class TestCurrentAlongsideStored:
 
     def _out(self, suite, ohlcv, inputs=None, run_date="2026-07-28"):
         from analysis.outcome_markers import marker_payload
-        payload = marker_payload({"tech_score": 70, "sector_score": 45, "sell_signals": 0})
+        payload = marker_payload({"tech_score": 70, "sector_score": 45, "rsi": 62,
+                                      "chase_risk": 20, "sell_signals": 0, "change_5d": 2})
         with patch("data_store.opportunity_repo.latest_item_for_code",
                    return_value=_stored_row(payload, run_date=run_date)):
             return suite._collect_outcome_markers("600000", inputs=inputs or {"ohlcv": ohlcv})
@@ -121,7 +125,8 @@ class TestCurrentAlongsideStored:
     def test_stored_top_level_unchanged_by_current(self, suite, ohlcv):
         """顶层仍是入选当天口径，与机会挖掘报告逐字一致。"""
         from analysis.outcome_markers import marker_payload
-        payload = marker_payload({"tech_score": 70, "sector_score": 45, "sell_signals": 0})
+        payload = marker_payload({"tech_score": 70, "sector_score": 45, "rsi": 62,
+                                      "chase_risk": 20, "sell_signals": 0, "change_5d": 2})
         out = self._out(suite, ohlcv)
         assert out["markers"] == payload["markers"]
         assert out["description"] == payload["description"]
@@ -280,7 +285,8 @@ class TestSkipsSameDaySelection:
     @staticmethod
     def _payload():
         from analysis.outcome_markers import marker_payload
-        return marker_payload({"tech_score": 70, "sector_score": 45, "sell_signals": 0})
+        return marker_payload({"tech_score": 70, "sector_score": 45, "rsi": 62,
+                                      "chase_risk": 20, "sell_signals": 0, "change_5d": 2})
 
     @staticmethod
     def _days(ohlcv):

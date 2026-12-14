@@ -15,8 +15,8 @@ from typing import Any, Iterable, Mapping, Sequence
 
 EOD_SNAPSHOT_SCHEMA_VERSION = "eod-snapshot-v1"
 REQUEST_LEDGER_SCHEMA_VERSION = "eod-request-ledger-v1"
-KNOWN_ROSTER_STATUSES = frozenset({"active", "tradable", "normal", "suspended", "delisted", "not_listed", "unknown"})
-KNOWN_EXCLUDED_STATUSES = frozenset({"suspended", "delisted", "not_listed"})
+KNOWN_ROSTER_STATUSES = frozenset({"active", "tradable", "normal", "suspended", "delisted", "not_listed", "st_excluded", "unknown"})
+KNOWN_EXCLUDED_STATUSES = frozenset({"suspended", "delisted", "not_listed", "st_excluded"})
 ACTIVE_STATUSES = frozenset({"active", "tradable", "normal"})
 VALID_COVERAGE_STATUSES = frozenset({"ready", "partial", "not_ready", "blocked_data"})
 
@@ -96,8 +96,25 @@ def _normalize_expected(record: Any) -> dict[str, Any]:
     status = str(_field(record, "status", "list_status", "security_status") or "unknown").strip().lower()
     if status not in KNOWN_ROSTER_STATUSES:
         status = "unknown"
-    status_at = _field(record, "status_available_at", "status_asof", "asof")
-    return {"ts_code": code, "status": status, "status_available_at": str(status_at or "")}
+    evidence_at = _field(record, "received_at")
+    evidence_day = _field(record, "identity_as_of")
+    try:
+        evidence_day = _compact_date(evidence_day) if evidence_day else ""
+    except EODSnapshotError:
+        evidence_day = ""
+    return {
+        "ts_code": code,
+        "status": status,
+        "status_available_at": str(evidence_at or ""),
+        "status_source": str(_field(record, "status_source", "source_id", "source") or "").strip(),
+        "status_contract_id": str(_field(record, "status_contract_id", "source_contract_id") or "").strip(),
+        "status_evidence_ts_code": str(_field(record, "status_evidence_ts_code", "evidence_ts_code", "ts_code", "code") or "").strip().upper(),
+        "status_evidence_sha256": str(_field(record, "status_evidence_sha256", "response_sha256") or "").strip().lower(),
+        "identity_as_of": evidence_day,
+        "identity_status": str(_field(record, "identity_status", "evidence_status", "status") or "").strip().lower(),
+        "is_st": str(_field(record, "is_st") or "").strip(),
+        "security_status": str(_field(record, "security_status") or "").strip().lower(),
+    }
 
 
 def _normalize_observed(record: Any, anchor_date: str) -> dict[str, Any]:
@@ -124,6 +141,7 @@ def validate_expected_roster(
     *,
     anchor_date: str,
     batch_cutoff_at: Any,
+    identity_evidence: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """按点时股票池和证券状态验证 EOD 批次，不使用固定行数阈值。
 
@@ -133,12 +151,18 @@ def validate_expected_roster(
     day = _compact_date(anchor_date)
     cutoff = _iso_utc(batch_cutoff_at)
     expected = [_normalize_expected(row) for row in expected_roster]
-    expected_by_code: dict[str, dict[str, Any]] = {}
-    duplicate_expected: list[str] = []
-    for row in expected:
-        if row["ts_code"] in expected_by_code:
-            duplicate_expected.append(row["ts_code"])
-        expected_by_code[row["ts_code"]] = row
+    evidence_by_code: dict[str, Mapping[str, Any]] = {}
+    duplicate_identity_evidence: list[str] = []
+    for evidence in identity_evidence or ():
+        if not isinstance(evidence, Mapping):
+            continue
+        try:
+            code = normalize_code(_field(evidence, "ts_code", "code", "symbol"))
+        except EODSnapshotError:
+            continue
+        if code in evidence_by_code:
+            duplicate_identity_evidence.append(code)
+        evidence_by_code[code] = evidence
 
     observed = [_normalize_observed(row, day) for row in observed_rows]
     observed_by_code: dict[str, list[dict[str, Any]]] = {}
@@ -148,9 +172,108 @@ def validate_expected_roster(
         if row["trade_date"] != day:
             invalid_date.append(row["ts_code"])
 
+    identity_evidence_errors_by_code: dict[str, list[str]] = {}
+    for row in expected:
+        code = row["ts_code"]
+        supplied = evidence_by_code.get(code)
+        if supplied is None and row.get("identity_as_of"):
+            supplied = row
+        if supplied is None:
+            identity_evidence_errors_by_code[code] = ["identity_evidence_missing"]
+            row["status"] = "unknown"
+            continue
+        evidence_record = dict(supplied)
+        # ``expected`` has already been normalized; translate its normalized
+        # evidence names back to the adapter input contract before validating.
+        evidence_record.setdefault("received_at", evidence_record.get("status_available_at"))
+        evidence_record.setdefault("response_sha256", evidence_record.get("status_evidence_sha256"))
+        evidence_record.setdefault("source_contract_id", evidence_record.get("status_contract_id"))
+        if not any(key in evidence_record for key in ("status_source", "source_id", "source")):
+            evidence_record["source_id"] = evidence_record.get("status_source")
+        evidence = _normalize_expected({
+            **evidence_record,
+            "ts_code": _field(supplied, "ts_code", "code", "symbol") or code,
+        })
+        issues: list[str] = []
+        if evidence["status_evidence_ts_code"] != code:
+            issues.append("identity_evidence_code_mismatch")
+        if evidence["identity_as_of"] != day:
+            issues.append("identity_evidence_date_mismatch")
+        if not evidence["status_source"]:
+            issues.append("identity_evidence_source_missing")
+        if not evidence["status_contract_id"]:
+            issues.append("identity_evidence_contract_missing")
+        digest = evidence["status_evidence_sha256"]
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            issues.append("identity_evidence_hash_invalid")
+        try:
+            received_at = _iso_utc(evidence["status_available_at"])
+            if _dt.datetime.fromisoformat(received_at.replace("Z", "+00:00")) > _dt.datetime.fromisoformat(cutoff.replace("Z", "+00:00")):
+                issues.append("identity_evidence_received_after_cutoff")
+        except (EODSnapshotError, TypeError, ValueError):
+            issues.append("identity_evidence_received_at_missing_or_invalid")
+
+        identity_status = str(evidence.get("identity_status") or "").strip().lower()
+        is_st = str(evidence.get("is_st") or "").strip()
+        security_status = str(evidence.get("security_status") or "").strip().lower()
+        if identity_status == "excluded_st" and is_st == "1":
+            derived_status = "st_excluded"
+        elif identity_status == "verified_non_st" and is_st == "0" and code in observed_by_code:
+            derived_status = "active"
+        elif security_status in {"active", "tradable", "normal", "suspended", "delisted", "not_listed"}:
+            derived_status = security_status
+        else:
+            derived_status = "unknown"
+            if not identity_status or identity_status == "unknown":
+                issues.append("identity_evidence_status_unverified")
+            elif identity_status == "verified_non_st" and code not in observed_by_code:
+                issues.append("security_state_unresolved_without_daily_bar")
+            elif identity_status == "excluded_st" and is_st != "1":
+                issues.append("identity_st_flag_conflict")
+        if issues:
+            identity_evidence_errors_by_code[code] = sorted(set(issues))
+            row["status"] = "unknown"
+        else:
+            row["status"] = derived_status
+            row["status_available_at"] = evidence["status_available_at"]
+            row["status_source"] = evidence["status_source"]
+            row["status_contract_id"] = evidence["status_contract_id"]
+            row["status_evidence_sha256"] = evidence["status_evidence_sha256"]
+            row["identity_as_of"] = evidence["identity_as_of"]
+
+    # Keep recovery guidance per security so a blocked 51-code batch can be
+    # resumed precisely. This is diagnostic only: it does not change status or
+    # admit any row. Evidence that arrived after a frozen cutoff requires a
+    # new, explicitly later batch; it must never be patched into this snapshot.
+    retryable_evidence_reasons = {
+        "identity_evidence_missing",
+        "identity_evidence_source_missing",
+        "identity_evidence_contract_missing",
+        "identity_evidence_received_at_missing_or_invalid",
+        "identity_evidence_received_after_cutoff",
+        "identity_evidence_status_unverified",
+        "security_state_unresolved_without_daily_bar",
+    }
+    identity_evidence_retryability_by_code = {}
+    for code, issues in sorted(identity_evidence_errors_by_code.items()):
+        retryable_reasons = sorted(set(issues) & retryable_evidence_reasons)
+        integrity_reasons = sorted(set(issues) - retryable_evidence_reasons)
+        identity_evidence_retryability_by_code[code] = {
+            "retryable_with_new_batch": bool(retryable_reasons) and not integrity_reasons,
+            "retryable_reasons": retryable_reasons,
+            "integrity_reasons": integrity_reasons,
+        }
+
+    expected_by_code: dict[str, dict[str, Any]] = {}
+    duplicate_expected: list[str] = []
+    for row in expected:
+        if row["ts_code"] in expected_by_code:
+            duplicate_expected.append(row["ts_code"])
+        expected_by_code[row["ts_code"]] = row
+
     active_codes = {code for code, row in expected_by_code.items() if row["status"] in ACTIVE_STATUSES}
     excluded_codes = {code for code, row in expected_by_code.items() if row["status"] in KNOWN_EXCLUDED_STATUSES}
-    unknown_codes = {code for code, row in expected_by_code.items() if row["status"] == "unknown" or not row["status_available_at"]}
+    unknown_codes = {code for code, row in expected_by_code.items() if row["status"] == "unknown"}
     missing_active = sorted(code for code in active_codes if code not in observed_by_code)
     duplicate_observed = sorted(code for code, rows in observed_by_code.items() if len(rows) > 1)
     unexpected = sorted(code for code in observed_by_code if code not in expected_by_code)
@@ -160,6 +283,8 @@ def validate_expected_roster(
     errors: list[str] = []
     if duplicate_expected:
         errors.append("duplicate_expected_roster")
+    if duplicate_identity_evidence:
+        errors.append("duplicate_identity_evidence")
     if invalid_date:
         errors.append("observed_trade_date_mismatch")
     if duplicate_observed:
@@ -170,8 +295,10 @@ def validate_expected_roster(
         errors.append("observed_known_excluded_code")
     if unknown_codes:
         errors.append("unknown_or_undated_status")
+    if identity_evidence_errors_by_code:
+        errors.append("identity_evidence_invalid")
 
-    if errors and any(item in errors for item in ("duplicate_expected_roster", "observed_trade_date_mismatch", "duplicate_observed_code", "unknown_or_undated_status")):
+    if errors and any(item in errors for item in ("duplicate_expected_roster", "duplicate_identity_evidence", "observed_trade_date_mismatch", "duplicate_observed_code", "unknown_or_undated_status", "identity_evidence_invalid")):
         status = "blocked_data"
     elif missing_active or unexpected:
         status = "partial"
@@ -192,11 +319,16 @@ def validate_expected_roster(
         "missing_active_n": len(missing_active),
         "known_excluded_n": len(excluded_codes),
         "unknown_status_n": len(unknown_codes),
+        "identity_evidence_valid_n": sum(1 for row in expected_by_code.values() if row["status"] != "unknown"),
+        "identity_evidence_missing_or_invalid_n": len(identity_evidence_errors_by_code),
         "duplicate_expected_n": len(duplicate_expected),
         "duplicate_observed_n": len(duplicate_observed),
         "unexpected_n": len(unexpected),
         "missing_active_codes": missing_active,
         "unknown_status_codes": sorted(unknown_codes),
+        "identity_evidence_errors_by_code": identity_evidence_errors_by_code,
+        "identity_evidence_retryability_by_code": identity_evidence_retryability_by_code,
+        "duplicate_identity_evidence_codes": sorted(set(duplicate_identity_evidence)),
         "duplicate_observed_codes": duplicate_observed,
         "unexpected_codes": unexpected,
         "errors": errors,
@@ -240,12 +372,22 @@ def build_request_record(
         "raw_path": str(raw_path or ""),
         "source_contract_id": str(source_contract_id or ""),
     }
-    record["request_key"] = sha256_json({key: record[key] for key in ("provider", "endpoint", "params_sha256", "source_contract_id")})
+    # A provider request can legitimately be retried with the same endpoint,
+    # parameters, and contract. Keep retries append-only instead of treating
+    # their different attempt timestamps/status/response hashes as conflicting
+    # edits to one request. Include both timestamps because a retry path may
+    # reuse a request start time while completing later. Replaying the exact
+    # same attempt remains idempotent.
+    record["request_key"] = sha256_json({
+        key: record[key] for key in (
+            "provider", "endpoint", "params_sha256", "source_contract_id", "started_at", "finished_at",
+        )
+    })
     return record
 
 
 def append_request_record(path: str | Path, record: Mapping[str, Any]) -> bool:
-    """追加请求台账；同 request_key 同内容幂等，不同内容拒绝覆盖。"""
+    """追加采集尝试台账；同一次尝试同内容幂等，不同内容拒绝覆盖。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     key = str(record.get("request_key") or "")
@@ -295,16 +437,23 @@ def build_eod_manifest(
     for name, digest in (("calendar_sha256", calendar_sha256), ("expected_roster_sha256", expected_roster_sha256), ("input_sha256", input_sha256)):
         if digest and (len(str(digest)) != 64 or any(ch not in "0123456789abcdef" for ch in str(digest).lower())):
             raise EODSnapshotError(f"invalid {name}")
+    if not calendar_sha256 or set(str(calendar_sha256).lower()) == {"0"}:
+        raise EODSnapshotError("calendar_sha256_missing_or_placeholder")
     coverage_status = str(coverage.get("status") or "not_ready")
     if coverage_status not in VALID_COVERAGE_STATUSES:
         raise EODSnapshotError(f"invalid coverage status: {coverage_status}")
     permission = str(permission_status or "unknown")
-    if permission != "verified":
+    if permission in {"blocked", "denied", "blocked_permission"}:
         status = "blocked_permission"
     elif required_fields_status != "ready":
+        # Missing identity, provider rows or required columns are data blockers.
+        # Do not label an empty batch as a permission failure merely because no
+        # provider request reached the point where an allow decision was recorded.
         status = "blocked_data"
     elif coverage_status != "ready":
         status = coverage_status
+    elif permission != "verified":
+        status = "blocked_permission"
     else:
         status = "ready"
     core = {
@@ -371,6 +520,9 @@ def read_manifest(path: str | Path) -> dict[str, Any]:
         raise EODSnapshotError(f"unsupported or mutable manifest: {target}")
     if not manifest.get("snapshot_id") or manifest.get("formal_chain_touched"):
         raise EODSnapshotError(f"invalid manifest guard: {target}")
+    calendar_sha256 = str(manifest.get("calendar_sha256") or "").lower()
+    if len(calendar_sha256) != 64 or any(ch not in "0123456789abcdef" for ch in calendar_sha256) or set(calendar_sha256) == {"0"}:
+        raise EODSnapshotError(f"calendar fingerprint missing or invalid: {target}")
     return manifest
 
 

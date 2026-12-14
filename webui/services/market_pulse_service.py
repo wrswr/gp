@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, List, Optional
@@ -61,12 +62,21 @@ class MarketPulseService:
             return default, True
 
     # ------------------------------------------------------------ 指数
-    def _build_indices(self) -> Dict[str, Any]:
+    def _build_indices(self, as_of: Optional[str] = None) -> Dict[str, Any]:
         symbols = [s for s, _, _ in ip.DISPLAY_INDEXES + ip.STYLE_INDEXES]
-        bars_by_symbol, deg_index = self._safe(
-            lambda: self._index_bars(symbols, datalen=self._datalen) or {}, {})
-        quotes, deg_quote = self._safe(
-            lambda: self._index_quotes(symbols) or {}, {})
+        if as_of:
+            bars_by_symbol, deg_index = self._safe(
+                lambda: self._index_bars(
+                    symbols, datalen=self._datalen, as_of=as_of
+                ) or {}, {})
+            # An as-of review is historical by definition; do not overlay a
+            # quote from the current session onto its closed-session bars.
+            quotes, deg_quote = {}, False
+        else:
+            bars_by_symbol, deg_index = self._safe(
+                lambda: self._index_bars(symbols, datalen=self._datalen) or {}, {})
+            quotes, deg_quote = self._safe(
+                lambda: self._index_quotes(symbols) or {}, {})
 
         metrics_by_symbol: Dict[str, Dict[str, Any]] = {}
         realtime_by_symbol: Dict[str, bool] = {}
@@ -107,21 +117,52 @@ class MarketPulseService:
             })
 
         style = ip.style_axis(metrics_by_symbol.get("sh000300"),
-                              metrics_by_symbol.get("sh000852"))
-        levels = [_PULSE_TO_LEVEL.get(c["pulse"], "unknown") for c in cards]
+                              metrics_by_symbol.get("sh000852"),
+                              metrics_by_symbol.get("sz399303"))
+        risk_symbols = ip.DISPLAY_INDEXES + ip.STYLE_INDEXES
+        risk_indices = []
+        for symbol, ts_code, name in risk_symbols:
+            metrics = metrics_by_symbol.get(symbol) or {}
+            pulse = ip.classify_pulse(metrics)
+            risk_indices.append({
+                "symbol": symbol, "ts_code": ts_code, "name": name,
+                "pulse": pulse, "pulse_label": ip.PULSE_LABELS[pulse],
+                "as_of": dates_by_symbol.get(symbol) or None,
+                "chg_5d": metrics.get("chg_5d"),
+                "chg_20d": metrics.get("chg_20d"),
+            })
+        risk_dates = {item["as_of"] for item in risk_indices if item["as_of"]}
+        requested_index_date = str(as_of or "")[:10]
+        index_date_aligned = (
+            not requested_index_date
+            or risk_dates == {requested_index_date}
+        )
+        required_style_ready = all(
+            metrics_by_symbol.get(symbol, {}).get("chg_5d") is not None
+            and metrics_by_symbol.get(symbol, {}).get("chg_20d") is not None
+            for symbol, _, _ in ip.STYLE_INDEXES
+        )
+        risk_ready = (
+            required_style_ready
+            and index_date_aligned
+            and len(risk_dates) == 1
+            and len(risk_indices) == len(ip.DISPLAY_INDEXES + ip.STYLE_INDEXES)
+            and all(item["as_of"] for item in risk_indices)
+        )
+        levels = [_PULSE_TO_LEVEL.get(item["pulse"], "unknown")
+                  for item in risk_indices]
         known = [lv for lv in levels if lv in _LEVEL_SEVERITY]
-        level = (_LEVEL_SEVERITY[min(_LEVEL_SEVERITY.index(lv) for lv in known)]
-                 if known else "unknown")
-        as_of = None
-        for symbol, _, _ in ip.DISPLAY_INDEXES:
-            bars = bars_by_symbol.get(symbol) or []
-            if bars:
-                as_of = dates_by_symbol[symbol]
-                break
-        return {"indices": cards, "style": style, "level": level,
+        level = (
+            _LEVEL_SEVERITY[min(_LEVEL_SEVERITY.index(lv) for lv in known)]
+            if risk_ready and known else "unknown"
+        )
+        as_of = min(risk_dates) if risk_dates else None
+        return {"indices": cards, "risk_indices": risk_indices,
+                "style": style, "level": level,
                 "position_advice": position_advice(level), "as_of": as_of,
                 "benchmark": metrics_by_symbol.get("sh000300") or {},
-                "degraded_index": deg_index, "degraded_quote": deg_quote or not quotes}
+                "degraded_index": deg_index or not risk_ready,
+                "degraded_quote": deg_quote or (not quotes and not as_of)}
 
     # ------------------------------------------------------------ 板块
     def _build_sectors(self, as_of: Optional[str]) -> Dict[str, Any]:
@@ -180,12 +221,19 @@ class MarketPulseService:
                     and now - cached["ts"] < self._ttl):
                 return cached["payload"]
 
-        index_part = self._build_indices()
-        sector_part = self._build_sectors(as_of)
+        # Index and sector snapshots are independent reads. Fetch/build them in
+        # parallel so after-close reviews do not pay both source latencies in
+        # series; each builder already has its own explicit degraded status.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="market-pulse") as pool:
+            index_future = pool.submit(self._build_indices, as_of=as_of)
+            sector_future = pool.submit(self._build_sectors, as_of)
+            index_part = index_future.result()
+            sector_part = sector_future.result()
         result = {
             "as_of": {"index": index_part["as_of"], "sector": sector_part["as_of"],
                       "provisional": sector_part["provisional"]},
             "indices": index_part["indices"],
+            "risk_indices": index_part.get("risk_indices", []),
             "style": index_part["style"],
             "level": index_part["level"],
             "position_advice": index_part["position_advice"],

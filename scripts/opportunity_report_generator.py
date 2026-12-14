@@ -2239,8 +2239,9 @@ class OpportunityReportGenerator:
             except Exception as e:
                 logger.warning(f"生成资金流向Markdown失败: {e}")
 
-            # 添加LLM智能分析结果
-            llm_stocks = [s for s in top_20[:20] if s.get('llm_analysis')]
+            # Legacy third-party judgments stay in source records for audit;
+            # do not replay them into a newly generated report.
+            llm_stocks = []
             if llm_stocks:
                 lines.append("\n---\n")
                 lines.append("## 🤖 AI智能分析结果\n")
@@ -4796,6 +4797,9 @@ class OpportunityReportGenerator:
 
     def _build_ai_brief_for_table(self, stock: Dict) -> str:
         """为TOP表格生成AI简短分析（一行展示）"""
+        # Historical vendor judgments remain in their original records but are
+        # not allowed into newly generated stock reports.
+        return ''
         llm_result = stock.get('llm_analysis')
         if not llm_result:
             return ''
@@ -4864,6 +4868,8 @@ class OpportunityReportGenerator:
 
     def _build_ai_analysis_for_card(self, stock: Dict) -> str:
         """为股票卡片生成AI分析详情展示"""
+        # Do not replay cached third-party direction/risk/action claims.
+        return ''
         llm_result = stock.get('llm_analysis')
         if not llm_result:
             return ''
@@ -5087,6 +5093,8 @@ class OpportunityReportGenerator:
         Returns:
             LLM分析版块的HTML字符串
         """
+        # Legacy external judgments are retained for historical audit only.
+        return ''
         # 筛选有LLM分析结果的股票
         llm_stocks = [s for s in stocks if s.get('llm_analysis')]
         if not llm_stocks:

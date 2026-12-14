@@ -33,7 +33,7 @@ _FIELD_ALIASES = {
     "volume": ("volume", "vol"),
     "amount": ("amount", "turnover"),
 }
-_MODEL_IDS = {"zero-return-b0-v1", "legacy-drift-b1-v1"}
+_MODEL_IDS = {"zero-return-b0-v1", "legacy-drift-b1-v1", "asym-shrink-b2-v1"}
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -285,6 +285,28 @@ def _validated_input(
     rows = input_snapshot.get("records")
     if not isinstance(rows, list) or not rows:
         raise ValueError("daily_records_missing")
+    evidence_ref = contract.get("price_adjustment_evidence_ref")
+    if source == "eod_snapshot":
+        evidence_basis = contract.get("price_adjustment_evidence")
+        evidence_payload = (
+            {key: value for key, value in evidence_ref.items() if key != "evidence_sha256"}
+            if isinstance(evidence_ref, dict) else None
+        )
+        evidence_days = {
+            item.get("trade_date") for item in evidence_ref.get("rows", [])
+            if isinstance(item, dict)
+        } if isinstance(evidence_ref, dict) and isinstance(evidence_ref.get("rows"), list) else set()
+        input_days = {_bar_date(row) for row in rows if isinstance(row, dict)}
+        if (adjustment not in {"raw", "qfq", "hfq"}
+                or not isinstance(evidence_basis, str) or not evidence_basis.strip()
+                or not isinstance(evidence_payload, dict)
+                or evidence_ref.get("schema_version") != "eod-adjustment-evidence-v1"
+                or evidence_ref.get("status") != "verified"
+                or evidence_ref.get("price_adjustment") != adjustment
+                or evidence_ref.get("basis_reference") != evidence_basis
+                or not evidence_days or evidence_days != input_days
+                or evidence_ref.get("evidence_sha256") != _sha256(evidence_payload)):
+            raise ValueError("input_price_adjustment_evidence_unavailable")
     record_count = contract.get("record_count")
     if isinstance(record_count, bool) or not isinstance(record_count, int):
         raise ValueError("input_record_count_invalid")
@@ -309,6 +331,20 @@ def _validated_input(
             if value <= 0:
                 raise ValueError(f"daily_bar_{key}_not_positive")
             bar[key] = value
+        # Keep only observed, finite optional values in the immutable normalized
+        # input.  P1's source hash still covers the original row (including a
+        # missing/invalid optional field); this copy is the exact usable input
+        # offered to downstream models.  Never synthesize a replacement value.
+        for key in ("volume", "amount"):
+            raw_value = _field_value(raw, key)
+            if raw_value in (None, ""):
+                continue
+            try:
+                value = _finite_number(raw_value, f"daily_bar_{key}_invalid")
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if value >= 0:
+                bar[key] = value
         if not bar["low"] <= bar["open"] <= bar["high"]:
             raise ValueError("daily_bar_ohlc_relationship_invalid")
         if not bar["low"] <= bar["close"] <= bar["high"]:
@@ -340,6 +376,65 @@ def _validated_input(
     if recomputed_hash != supplied_hash:
         raise ValueError("input_contract_hash_mismatch")
 
+    market_input_ref = input_snapshot.get("market_input_ref")
+    if market_input_ref is not None:
+        expected_market_fields = {
+            "code", "source", "trade_date", "adjustment_mode", "basis_reference_status",
+            "basis_reference", "data_as_of", "input_sha256", "observation_cutoff_at",
+            "observation_batch_refs",
+        }
+        if (not isinstance(market_input_ref, dict)
+                or set(market_input_ref) != expected_market_fields
+                or market_input_ref.get("code") != code
+                or market_input_ref.get("source") != source
+                or market_input_ref.get("trade_date") != anchor_date
+                or market_input_ref.get("data_as_of") != anchor_date
+                or market_input_ref.get("adjustment_mode") != "qfq"
+                or adjustment != "qfq"
+                or market_input_ref.get("basis_reference_status") != "known"
+                or market_input_ref.get("basis_reference") != f"front_adjusted_as_of_{anchor_date}"
+                or not isinstance(market_input_ref.get("input_sha256"), str)
+                or not _HASH_RE.fullmatch(market_input_ref["input_sha256"])):
+            raise ValueError("batch_market_input_ref_invalid")
+        try:
+            cutoff = datetime.fromisoformat(
+                str(market_input_ref.get("observation_cutoff_at") or "").replace("Z", "+00:00")
+            )
+            if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+                raise ValueError("batch_market_input_cutoff_invalid")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("batch_market_input_cutoff_invalid") from exc
+        refs = market_input_ref.get("observation_batch_refs")
+        if not isinstance(refs, list) or not refs:
+            raise ValueError("batch_market_input_observation_refs_missing")
+        for ref in refs:
+            if (not isinstance(ref, dict) or ref.get("code") != code
+                    or ref.get("source") != source
+                    or not isinstance(ref.get("batch_id"), str) or not ref["batch_id"].strip()
+                    or not isinstance(ref.get("payload_sha256"), str)
+                    or not _HASH_RE.fullmatch(ref["payload_sha256"])):
+                raise ValueError("batch_market_input_observation_ref_invalid")
+            try:
+                received = datetime.fromisoformat(
+                    str(ref.get("received_at") or "").replace("Z", "+00:00")
+                )
+                if received.tzinfo is None or received.utcoffset() is None:
+                    raise ValueError
+            except (TypeError, ValueError) as exc:
+                raise ValueError("batch_market_input_received_at_invalid") from exc
+            if received.astimezone(timezone.utc) > cutoff.astimezone(timezone.utc):
+                raise ValueError("batch_market_input_observation_after_cutoff")
+        try:
+            import pandas as pd
+            from data_store.data_coverage_repo import payload_sha256
+            market_frame = pd.DataFrame(rows)
+            if "date" in market_frame.columns and "timestamps" not in market_frame.columns:
+                market_frame = market_frame.rename(columns={"date": "timestamps"})
+            if payload_sha256(market_frame) != market_input_ref["input_sha256"]:
+                raise ValueError("batch_market_input_hash_mismatch")
+        except (TypeError, KeyError, OverflowError) as exc:
+            raise ValueError("batch_market_input_hash_invalid") from exc
+
     raw_as_of = input_snapshot.get("analysis_as_of")
     if raw_as_of in (None, ""):
         raw_as_of = contract.get("data_as_of")
@@ -350,6 +445,41 @@ def _validated_input(
     else:
         analysis_as_of = _analysis_cutoff(raw_as_of)
 
+    frozen_input_ref = {
+        "schema_version": contract["schema_version"],
+        "frequency": "1d",
+        "input_hash": supplied_hash,
+        "record_count": record_count,
+        "source": source,
+        "source_label": (
+            contract.get("source_label")
+            if isinstance(contract.get("source_label"), str)
+            else None
+        ),
+        "price_adjustment": adjustment,
+        "price_adjustment_evidence": (
+            contract.get("price_adjustment_evidence")
+            if isinstance(contract.get("price_adjustment_evidence"), str)
+            else None
+        ),
+        "price_adjustment_evidence_ref": (
+            evidence_ref if source == "eod_snapshot" and isinstance(evidence_ref, dict) else None
+        ),
+        "last_bar_at": last_bar,
+        "data_as_of": (
+            contract.get("data_as_of")
+            if isinstance(contract.get("data_as_of"), str)
+            else None
+        ),
+        "analysis_allowed": contract.get("analysis_allowed"),
+        "completeness": contract.get("completeness"),
+        "data_status": _p1_text_field(contract, "data_status"),
+        "reason_codes": _p1_reason_codes(contract.get("reason_codes")),
+        "purpose": _p1_text_field(contract, "purpose"),
+        "analysis_scope": _p1_text_field(contract, "analysis_scope"),
+    }
+    if isinstance(market_input_ref, dict):
+        frozen_input_ref["market_input_ref"] = dict(market_input_ref)
     return {
         "bars": normalized,
         "contract": contract,
@@ -359,36 +489,7 @@ def _validated_input(
         "origin_mode": origin_mode,
         "analysis_as_of": analysis_as_of,
         "input_hash": supplied_hash,
-        "input_ref": {
-            "schema_version": contract["schema_version"],
-            "frequency": "1d",
-            "input_hash": supplied_hash,
-            "record_count": record_count,
-            "source": source,
-            "source_label": (
-                contract.get("source_label")
-                if isinstance(contract.get("source_label"), str)
-                else None
-            ),
-            "price_adjustment": adjustment,
-            "price_adjustment_evidence": (
-                contract.get("price_adjustment_evidence")
-                if isinstance(contract.get("price_adjustment_evidence"), str)
-                else None
-            ),
-            "last_bar_at": last_bar,
-            "data_as_of": (
-                contract.get("data_as_of")
-                if isinstance(contract.get("data_as_of"), str)
-                else None
-            ),
-            "analysis_allowed": contract.get("analysis_allowed"),
-            "completeness": contract.get("completeness"),
-            "data_status": _p1_text_field(contract, "data_status"),
-            "reason_codes": _p1_reason_codes(contract.get("reason_codes")),
-            "purpose": _p1_text_field(contract, "purpose"),
-            "analysis_scope": _p1_text_field(contract, "analysis_scope"),
-        },
+        "input_ref": frozen_input_ref,
     }
 
 
@@ -418,6 +519,42 @@ def _model_descriptor(model_ref: Any) -> tuple[str, dict[str, Any]]:
         ),
     }
     return model_id, descriptor
+
+
+def _model_input_feature_audit(model_id: str, bars: list[dict[str, Any]]) -> dict[str, Any]:
+    """Describe fields present in the admitted input and those each baseline uses."""
+    fields = ("open", "high", "low", "close", "volume", "amount")
+    available = [
+        field for field in fields
+        if bars and all(field in bar and isinstance(bar[field], (int, float))
+                        and math.isfinite(float(bar[field])) for bar in bars)
+    ]
+    if model_id == "zero-return-b0-v1":
+        point_features = ["close"]
+        interval_features: list[str] = []
+    elif model_id in {"legacy-drift-b1-v1", "asym-shrink-b2-v1"}:
+        point_features = ["close"]
+        interval_features = ["close", "high", "low"]
+    else:
+        point_features, interval_features = [], []
+    used = list(dict.fromkeys(point_features + interval_features))
+    excluded_context = ["index", "sector", "news", "money_flow"]
+    return {
+        "schema": "daily-forecast-feature-audit-v1",
+        "model_id": model_id,
+        "available_in_input": available,
+        "unavailable_in_input": [field for field in ("volume", "amount") if field not in available],
+        "used": used,
+        "used_for_point_estimate": point_features,
+        "used_for_uncertainty": interval_features,
+        "unused_available": [field for field in available if field not in used],
+        "not_in_model_input": excluded_context,
+        "excluded": {
+            **{field: "available_but_not_consumed_by_model_formula"
+               for field in available if field not in used},
+            **{field: "not_in_forecast_input_contract" for field in excluded_context},
+        },
+    }
 
 
 def _calendar_targets(calendar_ref: Any, exchange: str, anchor_date: str,
@@ -515,6 +652,31 @@ def _b1_parameters(bars: list[dict[str, Any]]) -> tuple[float, float]:
     return drift, sigma_band
 
 
+def _b2_asym_parameters(bars: list[dict[str, Any]]) -> tuple[float, float]:
+    """Research-only asymmetric shrinkage candidate (asym-shrink-b2-v1).
+
+    The previously cited broad walk-forward result was not independently
+    validated for point-in-time inputs and an untouched holdout. Keep this
+    formula available for explicit comparison; it is not a confirmed model.
+    """
+    b1_drift, sigma_band = _b1_parameters(bars)
+    closes = [bar["close"] for bar in bars]
+    returns = [closes[index] / closes[index - 1] - 1.0 for index in range(1, len(closes))]
+    last5 = returns[-5:]
+    last20 = returns[-20:]
+    mean5 = math.fsum(last5) / len(last5)
+    mean20 = math.fsum(last20) / len(last20)
+    variance = math.fsum((value - mean20) ** 2 for value in last20) / (len(last20) - 1)
+    sigma_close = math.sqrt(max(variance, 0.0))
+
+    ret5_pct = (closes[-1] / closes[-6] - 1.0) * 100.0 if len(closes) >= 6 and closes[-6] > 0 else 0.0
+    if ret5_pct >= 5.0:
+        drift = min(max(-0.20 * mean5, -0.25 * sigma_close), 0.25 * sigma_close)
+    else:
+        drift = 0.25 * b1_drift
+    return drift, sigma_band
+
+
 def _unavailable(
     *, request_id: str | None, generated_at: str | None, input_snapshot: Any,
     model_ref: Any, reasons: list[str], calendar_ref: Any = None,
@@ -558,6 +720,12 @@ def _unavailable(
         ),
         "source": _p1_text_field(contract, "source"),
         "price_adjustment": _p1_text_field(contract, "price_adjustment"),
+        "price_adjustment_evidence": _p1_text_field(contract, "price_adjustment_evidence"),
+        "price_adjustment_evidence_ref": (
+            contract.get("price_adjustment_evidence_ref")
+            if isinstance(contract, dict) and isinstance(contract.get("price_adjustment_evidence_ref"), dict)
+            else None
+        ),
         "last_bar_at": _p1_text_field(contract, "last_bar_at"),
         "data_as_of": _p1_text_field(contract, "data_as_of"),
         "analysis_allowed": (
@@ -706,9 +874,11 @@ class DailyForecastService:
                 model_ref=model_descriptor, reasons=[str(exc)], calendar_ref=calendar_ref,
             )
         bars = context["bars"]
+        model_descriptor["input_feature_audit"] = _model_input_feature_audit(model_id, bars)
         horizon_window_diagnostics = build_horizon_window_diagnostics(
             bars,
             anchor_date=anchor_date,
+            model_id=model_id,
         )
         # Keep the exact normalized rows consumed by the forecast with the
         # immutable result.  The raw P1 input hash remains the source-contract
@@ -726,6 +896,8 @@ class DailyForecastService:
         try:
             if model_id == "zero-return-b0-v1":
                 drift, sigma_band = 0.0, None
+            elif model_id == "asym-shrink-b2-v1":
+                drift, sigma_band = _b2_asym_parameters(bars)
             else:
                 drift, sigma_band = _b1_parameters(bars)
         except (ValueError, OverflowError, ZeroDivisionError) as exc:
@@ -740,6 +912,18 @@ class DailyForecastService:
         )
         if calendar_reason:
             reasons.append(calendar_reason)
+        if targets and context["origin_mode"] == "prospective":
+            from data_store.official_calendar import prospective_target_session
+
+            requested_target = prospective_target_session(generated_dt)
+            if requested_target is None or targets[0] != requested_target:
+                unavailable = _unavailable(
+                    request_id=request, generated_at=generated_iso, input_snapshot=input_snapshot,
+                    model_ref=model_descriptor, reasons=["prospective_forecast_anchor_out_of_date"],
+                    calendar_ref=calendar_ref,
+                )
+                unavailable["forecast_target_session"] = requested_target
+                return unavailable
         target_dates = targets or [None, None, None]
         if context["origin_mode"] == "retrospective_reconstruction":
             reasons.append("retrospective_reconstruction_not_prospective")

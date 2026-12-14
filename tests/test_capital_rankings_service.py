@@ -22,9 +22,13 @@ def conn(tmp_path, monkeypatch):
 
     _getter = lambda: c  # noqa: E731
     from data_store import (
-        connection, moneyflow_repo, dragon_tiger_list_repo, dragon_tiger_repo, sync_log_repo,
+        connection, moneyflow_repo, dragon_tiger_list_repo, dragon_tiger_repo,
+        dragon_tiger_coverage_repo, sync_log_repo,
     )
-    for mod in (connection, moneyflow_repo, dragon_tiger_list_repo, dragon_tiger_repo, sync_log_repo):
+    for mod in (
+        connection, moneyflow_repo, dragon_tiger_list_repo, dragon_tiger_repo,
+        dragon_tiger_coverage_repo, sync_log_repo,
+    ):
         monkeypatch.setattr(mod, "get_conn", _getter)
     yield c
 
@@ -47,6 +51,25 @@ def _seed_dragon_tiger(rows):
 def _seed_dragon_tiger_inst(rows):
     from data_store import dragon_tiger_repo
     dragon_tiger_repo.upsert_rows(rows)
+
+
+def _seed_verified_empty_lhb(
+    code="600460", start="2026-11-20", end="2026-12-04",
+    retrieved_at="2026-12-06T16:54:33+08:00",
+):
+    from data_store import dragon_tiger_coverage_repo
+    return dragon_tiger_coverage_repo.save_query_result(code, {
+        "data_status": "verified_empty",
+        "records": [],
+        "query_start": start,
+        "query_end": end,
+        "retrieved_at": retrieved_at,
+        "provider_status": [{
+            "source_id": "eastmoney_lhb",
+            "status": "empty",
+            "metadata": {"query_complete": True, "provider_rows": 952},
+        }],
+    })
 
 
 # ---------- 主力净流入榜 ----------
@@ -81,14 +104,24 @@ def test_moneyflow_ranking_aggregate_has_list_count(conn):
     assert top["list_count"] == 2
 
 
-def test_stock_capital_summary_combines_moneyflow_and_dragon_tiger(conn):
+def test_stock_capital_summary_combines_moneyflow_and_dragon_tiger(conn, monkeypatch):
+    from data_store import calendar_repo
+    monkeypatch.setattr(calendar_repo, "open_days", lambda: [
+        "20260603", "20260604", "20261204",
+    ])
     _seed_moneyflow([
         {"trade_date": "2026-06-03", "ts_code": "000001.SZ", "name": "甲",
-         "net_amount": 1e7, "buy_elg_amount": 2e7, "buy_lg_amount": 2e7},
+         "net_amount": 1e7, "buy_elg_amount": 2e7, "buy_lg_amount": 2e7,
+         "source": "test_provider", "source_contract_version": "test-flow-v1",
+         "detail_level": "order_buckets", "amount_unit": "万元"},
         {"trade_date": "2026-06-04", "ts_code": "000001.SZ", "name": "甲",
-         "net_amount": 2e7, "buy_elg_amount": 3e7, "buy_lg_amount": 3e7},
+         "net_amount": 2e7, "buy_elg_amount": 3e7, "buy_lg_amount": 3e7,
+         "source": "test_provider", "source_contract_version": "test-flow-v1",
+         "detail_level": "order_buckets", "amount_unit": "万元"},
         {"trade_date": "2026-06-04", "ts_code": "000002.SZ", "name": "乙",
-         "net_amount": 9e7, "buy_elg_amount": 8e7, "buy_lg_amount": 8e7},
+         "net_amount": 9e7, "buy_elg_amount": 8e7, "buy_lg_amount": 8e7,
+         "source": "test_provider", "source_contract_version": "test-flow-v1",
+         "detail_level": "order_buckets", "amount_unit": "万元"},
     ])
     _seed_dragon_tiger([
         {"trade_date": "2026-06-04", "ts_code": "000001.SZ", "name": "甲",
@@ -102,7 +135,8 @@ def test_stock_capital_summary_combines_moneyflow_and_dragon_tiger(conn):
 
     res = _svc().stock_capital_summary("000001", date="2026-06-04", days=2)
 
-    assert res["data_status"] == "fresh"
+    assert res["data_status"] == "historical"
+    assert res["moneyflow"]["source_comparability_status"] == "comparable"
     assert res["moneyflow"]["row"]["rank"] == 2
     assert res["moneyflow"]["row"]["main_buy_amount"] == pytest.approx(1e8)
     dt_row = res["dragon_tiger"]["row"]
@@ -111,14 +145,24 @@ def test_stock_capital_summary_combines_moneyflow_and_dragon_tiger(conn):
     assert dt_row["institution_rows"][0]["inst_name"] == "机构专用"
 
 
-def test_stock_capital_summary_supports_explicit_range(conn):
+def test_stock_capital_summary_supports_explicit_range(conn, monkeypatch):
+    from data_store import calendar_repo
+    monkeypatch.setattr(calendar_repo, "open_days", lambda: [
+        "20260601", "20260602", "20260603",
+    ])
     _seed_moneyflow([
         {"trade_date": "2026-06-01", "ts_code": "000001.SZ", "name": "甲",
-         "net_amount": 8e7, "buy_elg_amount": 8e7},
+         "net_amount": 8e7, "buy_elg_amount": 8e7, "source": "test_provider",
+         "source_contract_version": "test-flow-v1", "detail_level": "order_buckets",
+         "amount_unit": "万元"},
         {"trade_date": "2026-06-02", "ts_code": "000001.SZ", "name": "甲",
-         "net_amount": 2e7, "buy_elg_amount": 2e7},
+         "net_amount": 2e7, "buy_elg_amount": 2e7, "source": "test_provider",
+         "source_contract_version": "test-flow-v1", "detail_level": "order_buckets",
+         "amount_unit": "万元"},
         {"trade_date": "2026-06-03", "ts_code": "000001.SZ", "name": "甲",
-         "net_amount": 3e7, "buy_lg_amount": 3e7},
+         "net_amount": 3e7, "buy_lg_amount": 3e7, "source": "test_provider",
+         "source_contract_version": "test-flow-v1", "detail_level": "order_buckets",
+         "amount_unit": "万元"},
     ])
 
     res = _svc().stock_capital_summary(
@@ -132,6 +176,180 @@ def test_stock_capital_summary_supports_explicit_range(conn):
     assert res["moneyflow"]["row"]["first_date"] == "2026-06-02"
     assert res["moneyflow"]["row"]["last_date"] == "2026-06-03"
     assert res["moneyflow"]["row"]["list_count"] == 2
+
+
+def test_stock_capital_summary_uses_verified_empty_lhb_coverage(conn, monkeypatch):
+    from data_store import calendar_repo
+
+    monkeypatch.setattr(calendar_repo, "open_days", lambda: [
+        "20261130", "20261201", "20261202", "20261203", "20261204",
+    ])
+    _seed_verified_empty_lhb()
+
+    result = _svc().stock_capital_summary(
+        "600460", date="2026-12-04", days=5, allow_backfill=False,
+        include_market_rank=False,
+    )
+
+    lhb = result["dragon_tiger"]
+    assert result["data_status"] == "partial"  # LHB verified empty; moneyflow is unavailable.
+    assert lhb["data_status"] == "verified_empty"
+    assert lhb["count"] == 0 and lhb["row"] is None and lhb["rows"] == []
+    assert lhb["start_date"] == "2026-11-30" and lhb["end_date"] == "2026-12-04"
+    assert lhb["source_ids"] == ["eastmoney_lhb"]
+    assert lhb["query_complete"] is True
+    assert "完整龙虎榜查询已核验该窗口未上榜" in lhb["reason"]
+    assert "资金流暂无" not in (result["reason"] or "")
+
+
+def test_stock_capital_summary_rejects_lhb_coverage_narrower_than_requested(conn, monkeypatch):
+    from data_store import calendar_repo
+
+    monkeypatch.setattr(calendar_repo, "open_days", lambda: [
+        "20261130", "20261201", "20261202", "20261203", "20261204",
+    ])
+    _seed_verified_empty_lhb(start="2026-12-02")
+
+    result = _svc().stock_capital_summary(
+        "600460", date="2026-12-04", days=5, allow_backfill=False,
+        include_market_rank=False,
+    )
+
+    assert result["dragon_tiger"]["data_status"] == "unavailable"
+    assert result["dragon_tiger"]["query_complete"] is False
+    assert "覆盖完整的已核验空榜记录" in result["dragon_tiger"]["reason"]
+
+
+def test_stock_capital_summary_default_lhb_uses_latest_completed_coverage(conn, monkeypatch):
+    from data_store import calendar_repo
+    from webui.services import capital_rankings_service
+
+    sessions = [
+        "20261130", "20261201", "20261202", "20261203", "20261204",
+        "20261207", "20261208",
+    ]
+    monkeypatch.setattr(calendar_repo, "open_days", lambda: sessions)
+    monkeypatch.setattr(
+        capital_rankings_service, "_latest_completed_moneyflow_session",
+        lambda now=None: "2026-12-08",
+    )
+    _seed_verified_empty_lhb(
+        start="2026-11-18", end="2026-12-08",
+        retrieved_at="2026-12-08T20:44:54+08:00",
+    )
+
+    result = _svc().stock_capital_summary(
+        "600460", days=5, allow_backfill=False, include_market_rank=False,
+    )
+
+    lhb = result["dragon_tiger"]
+    assert lhb["data_status"] == "verified_empty"
+    assert lhb["start_date"] == "2026-12-02"
+    assert lhb["end_date"] == "2026-12-08"
+    assert lhb["latest_date"] == "2026-12-08"
+    assert lhb["expected_latest_date"] == "2026-12-08"
+    assert lhb["stale_sessions"] == 0
+
+
+def test_stock_capital_summary_does_not_promote_old_lhb_empty_coverage(conn, monkeypatch):
+    from data_store import calendar_repo
+    from webui.services import capital_rankings_service
+
+    monkeypatch.setattr(calendar_repo, "open_days", lambda: [
+        "20261130", "20261201", "20261202", "20261203", "20261204",
+        "20261207", "20261208",
+    ])
+    monkeypatch.setattr(
+        capital_rankings_service, "_latest_completed_moneyflow_session",
+        lambda now=None: "2026-12-08",
+    )
+    _seed_verified_empty_lhb(start="2026-11-20", end="2026-12-04")
+
+    result = _svc().stock_capital_summary(
+        "600460", days=5, allow_backfill=False, include_market_rank=False,
+    )
+
+    lhb = result["dragon_tiger"]
+    assert lhb["data_status"] == "unavailable"
+    assert lhb["end_date"] == "2026-12-08"
+    assert lhb["query_complete"] is False
+    assert "覆盖完整的已核验空榜记录" in lhb["reason"]
+
+
+def test_stock_moneyflow_summary_marks_sparse_five_session_window_partial(conn, monkeypatch):
+    from data_store import calendar_repo
+
+    monkeypatch.setattr(calendar_repo, "open_days", lambda: [
+        "20261130", "20261201", "20261202", "20261203", "20261204",
+    ])
+    _seed_moneyflow([
+        {"trade_date": day, "ts_code": "600460.SH", "name": "士兰微",
+         "net_amount": 10.0, "amount_unit": "万元", "source": "test_provider",
+         "source_contract_version": "test-flow-v1", "detail_level": "order_buckets"}
+        for day in ("2026-11-18", "2026-11-19", "2026-11-20", "2026-11-23", "2026-12-04")
+    ])
+
+    result = _svc().stock_capital_summary(
+        "600460", date="2026-12-04", days=5, allow_backfill=False,
+        include_market_rank=False,
+    )
+
+    flow = result["moneyflow"]
+    assert flow["data_status"] == "partial"
+    assert flow["window_completeness_status"] == "incomplete"
+    assert flow["window_missing_sessions"] == [
+        "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03",
+    ]
+    assert flow["row"]["net_amount"] is None
+    assert len(flow["row"]["detail_rows"]) == 5  # preserve dated source observations for diagnosis
+    assert result["data_status"] == "partial"
+
+
+def test_stock_moneyflow_summary_suppresses_mixed_sources_without_losing_daily_rows(conn):
+    _seed_moneyflow([
+        {"trade_date": "2026-06-03", "ts_code": "600460.SH", "name": "士兰微",
+         "net_amount": 120.0, "buy_lg_amount": 120.0, "amount_unit": "万元",
+         "source": "eastmoney", "source_contract_version": "eastmoney-flow-v1",
+         "detail_level": "large_plus_superlarge"},
+        {"trade_date": "2026-06-04", "ts_code": "600460.SH", "name": "士兰微",
+         "net_amount": -30.0, "buy_lg_amount": -30.0, "amount_unit": "万元",
+         "source": "pingan_terminal", "terminal_main_flow_basis": "large_order_net_proxy",
+         "detail_level": "large_mid_small; super_large_unavailable"},
+    ])
+
+    result = _svc().stock_capital_summary(
+        "600460", date="2026-06-04", days=2, allow_backfill=False,
+        include_market_rank=False,
+    )
+
+    flow = result["moneyflow"]
+    assert result["data_status"] == "unknown"
+    assert flow["data_status"] == "unknown"
+    assert flow["source_comparability_status"] == "incomparable"
+    assert flow["source_set"] == ["eastmoney", "pingan_terminal"]
+    assert flow["row"]["net_amount"] is None
+    assert flow["row"]["buy_lg_amount"] is None
+    assert flow["row"]["list_count"] == 2
+    assert [detail["source"] for detail in flow["row"]["detail_rows"]] == [
+        "eastmoney", "pingan_terminal",
+    ]
+    assert [detail["net_amount"] for detail in flow["row"]["detail_rows"]] == [120.0, -30.0]
+
+
+def test_stock_moneyflow_summary_rejects_missing_source_lineage(conn):
+    _seed_moneyflow([
+        {"trade_date": "2026-06-04", "ts_code": "600460.SH", "name": "士兰微",
+         "net_amount": 90.0, "amount_unit": "万元"},
+    ])
+
+    flow = _svc().stock_capital_summary(
+        "600460", date="2026-06-04", days=1, allow_backfill=False,
+        include_market_rank=False,
+    )["moneyflow"]
+
+    assert flow["source_comparability_status"] == "unknown"
+    assert flow["row"]["net_amount"] is None
+    assert "来源或统计口径元数据缺失" in flow["reason"]
 
 
 def test_moneyflow_ranking_exposes_all_fields_and_5_30_day_windows(conn):
@@ -440,6 +658,27 @@ def test_backfill_persists_both_kinds(conn):
     assert dragon_tiger_list_repo.count() == 2
     assert summary["moneyflow"]["rows"] == 2
     assert summary["dragon_tiger"]["rows"] == 2
+
+
+def test_default_tushare_moneyflow_backfill_persists_source_contract(conn):
+    import json
+    from types import SimpleNamespace
+    from data_store import moneyflow_repo
+
+    provider = SimpleNamespace(moneyflow_dc=lambda **kwargs: pd.DataFrame([{
+        "trade_date": kwargs["trade_date"], "ts_code": "600460.SH", "name": "士兰微",
+        "net_amount": 12.0,
+    }]))
+
+    result = _svc()._backfill_moneyflow(["20260604"], fetcher=None, pro=provider)
+    stored = moneyflow_repo.get_ranking("2026-06-04", limit=10, snapshot_top_n=0)
+    lineage = json.loads(stored.iloc[0]["raw_json"])
+
+    assert result["rows"] == 1
+    assert lineage["source"] == "tushare"
+    assert lineage["source_contract_version"] == "tushare-pro-moneyflow_dc-moneyflow-v1"
+    assert lineage["detail_level"] == "provider_reported_order_bucket_flow"
+    assert lineage["amount_unit"] == "万元"
 
 
 def test_backfill_persists_dragon_tiger_institution_rows(conn):

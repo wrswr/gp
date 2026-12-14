@@ -125,7 +125,7 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
         self.assertEqual(result["status"], "unavailable")
         self.assertIn("daily_forecast_model_not_enabled_in_p3", result["reasons"])
 
-    def test_kronos_archive_fails_before_resolver_without_server_model_identity(self):
+    def test_kronos_formal_archive_fails_closed_without_model_admission(self):
         calls = []
         result = run_formal_daily_forecast(
             code="600000.SH", requested_start="2026-10-01", requested_end="2026-11-03",
@@ -134,64 +134,23 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
             user_data_root=Path("unused"), kronos_runner=lambda *_args: ([], {}),
         )
         self.assertEqual(result["status"], "unavailable")
-        self.assertIn("kronos_model_identity_unavailable", result["reasons"])
+        self.assertIn("kronos_not_admitted_for_formal_forecast", result["reasons"])
         self.assertEqual(calls, [])
 
-    def test_admitted_kronos_input_is_archived_with_frozen_model_and_output_hashes(self):
-        records = []
-        for day in range(1, 22):
-            close = 10.0 + day / 10
-            records.append({"date": f"2026-10-{day:02d}", "open": close,
-                            "high": close * 1.02, "low": close * .98, "close": close})
-        records.append({"date": "2026-11-03", "open": 13.0, "high": 13.2,
-                        "low": 12.8, "close": 13.0})
-        candidate = {"data_as_of": "2026-11-03", "input_sha256": "a" * 64,
-                     "source_id": "fixture-source", "received_at": "2026-11-03T08:00:00+08:00",
-                     "price_adjustment": "qfq"}
-        read_result = {"admission": {"admitted": True, "status": "input_ready_not_accuracy_confirmed",
-                                      "reasons": [], "forecast_accuracy_confirmed": False},
-                       "candidate": candidate, "records": records, "request_id": "fetch-kronos-1",
-                       "source_contract_version": "fixture-contract-v1",
-                       "storage_schema_version": "daily-ohlcv-v1"}
-        targets = ["2026-11-04", "2026-11-05", "2026-11-06"]
-        sessions = [row["date"] for row in records] + targets
-        evidence = {"identity_context_verified": True,
-                    "decision_cutoff": "2026-11-03T10:00:00Z",
-                    "target_calendar": {"verified": True, "session_dates": targets,
-                                        "calendar_sha256": hashlib.sha256(json.dumps(
-                                            targets, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(),
-                                        "evidence_ref": "fixture-calendar-v1",
-                                        "calendar_ref": _calendar_ref(sessions)},
-                    "target_dates": targets}
-        model_ref = {"model_id": "northwind9898/Kronos-small", "version": "content-pinned",
-                     "model_version": "content-pinned", "weights_sha256": "b" * 64,
-                     "tokenizer_sha256": "c" * 64, "context_length": 512}
-
-        with TemporaryDirectory() as tmp:
-            with user_scope("test-user", base_root=Path(tmp)):
-                result = run_formal_daily_forecast(
-                    code="600000.SH", requested_start="2026-10-01", requested_end="2026-11-03",
-                    model="KRONOS", evidence_resolver=lambda **_kwargs: evidence,
-                    connection_factory=lambda: object(), user_data_root=Path(tmp),
-                    input_reader=lambda *_args, **_kwargs: read_result,
-                    kronos_model_ref=model_ref,
-                    kronos_runner=lambda *_args: ([{"close": 13.1}, {"close": 12.9}, {"close": 13.4}],
-                                                   {**model_ref, "prediction_parameters": {"sample_count": 1}}),
-                    clock=_clock_values("2026-11-03T10:00:01Z", "2026-11-03T10:00:02Z"),
-                )
-            self.assertTrue(result["success"], result)
-            archived = DailyForecastRepository(Path(tmp) / "data").get_snapshot(
-                result["forecast"]["forecast_id"])
-            self.assertEqual(archived["model_ref"]["version"], "content-pinned")
-            self.assertEqual(archived["target_contract"]["calendar_ref"],
-                             _calendar_ref(sessions))
-            self.assertEqual(archived["horizon_results"][0]["point_price"], 13.1)
-            self.assertEqual(len(archived["model_ref"]["prediction_output_sha256"]), 64)
-            self.assertEqual(archived["generated_at"], "2026-11-03T10:00:02+00:00")
-            self.assertGreater(
-                datetime.fromisoformat(archived["generated_at"]),
-                datetime.fromisoformat(evidence["decision_cutoff"].replace("Z", "+00:00")),
-            )
+    def test_kronos_input_and_artifact_identity_do_not_replace_model_admission(self):
+        calls = []
+        model_ref = {"model_id": "NeoQuasar/Kronos-mini", "weights_sha256": "b" * 64,
+                     "tokenizer_sha256": "c" * 64}
+        result = run_formal_daily_forecast(
+            code="600000.SH", requested_start="2026-10-01", requested_end="2026-11-03",
+            model="KRONOS", evidence_resolver=lambda **kwargs: calls.append(kwargs),
+            connection_factory=lambda: (_ for _ in ()).throw(AssertionError("DB must stay closed")),
+            user_data_root=Path("unused"), kronos_model_ref=model_ref,
+            kronos_runner=lambda *_args: ([{"close": 13.1}] * 3, model_ref),
+        )
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["reasons"], ["kronos_not_admitted_for_formal_forecast"])
+        self.assertEqual(calls, [])
 
     def test_missing_request_identity_blocks_before_resolver_or_database(self):
         calls = []

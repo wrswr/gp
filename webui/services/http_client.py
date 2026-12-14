@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ssl
 import time
 from typing import Any
 
@@ -22,6 +23,19 @@ DEFAULT_HEADERS = {
 
 def _request_headers(headers: dict[str, str] | None) -> dict[str, str]:
     return dict(headers or DEFAULT_HEADERS)
+
+
+def _verified_ssl_context() -> ssl.SSLContext:
+    """Build a verified context without implicitly opening SSLKEYLOGFILE.
+
+    Python's default context honors SSLKEYLOGFILE. In containerized runs that
+    variable can point at a host-only path, making every HTTPS request fail
+    before connecting. Use the OS trust store explicitly and keep certificate
+    and hostname verification enabled.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_default_certs()
+    return context
 
 
 def request_text(
@@ -44,7 +58,10 @@ def request_text(
 
     for attempt in range(max(1, retries)):
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=True, trust_env=trust_env) as client:
+            with httpx.Client(
+                timeout=timeout, follow_redirects=True, trust_env=trust_env,
+                verify=_verified_ssl_context(),
+            ) as client:
                 response = client.get(url, headers=request_headers)
                 response.raise_for_status()
                 return response.content.decode(encoding, errors=errors)
@@ -92,7 +109,10 @@ def request_json_post(
 
     for attempt in range(max(1, retries)):
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            with httpx.Client(
+                timeout=timeout, follow_redirects=True,
+                verify=_verified_ssl_context(),
+            ) as client:
                 response = client.post(url, headers=request_headers, json=json_body)
                 response.raise_for_status()
                 return response.json()
@@ -119,7 +139,10 @@ def request_form_json(
 
     for attempt in range(max(1, retries)):
         try:
-            with httpx.Client(timeout=timeout, follow_redirects=True) as client:
+            with httpx.Client(
+                timeout=timeout, follow_redirects=True,
+                verify=_verified_ssl_context(),
+            ) as client:
                 response = client.post(url, headers=request_headers, data=form_data)
                 response.raise_for_status()
                 return response.json()
@@ -147,7 +170,10 @@ async def async_request_text(
 
     for attempt in range(max(1, retries)):
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            async with httpx.AsyncClient(
+                timeout=timeout, follow_redirects=True,
+                verify=_verified_ssl_context(),
+            ) as client:
                 response = await client.get(url, headers=request_headers)
                 response.raise_for_status()
                 return response.content.decode(encoding, errors=errors)

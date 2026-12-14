@@ -189,6 +189,13 @@ def _request(**overrides):
     return value
 
 
+def test_omitted_model_uses_zero_return_baseline():
+    request = _request()
+    request.pop("model_id")
+    parsed = ReviewOrchestrationService._parse_request(request)
+    assert parsed["model_id"] == "zero-return-b0-v1"
+
+
 def test_current_forces_fresh_review_fetch_and_shares_exact_p1_input():
     payload = _payload()
     fetch_calls, factor_inputs = [], []
@@ -302,6 +309,21 @@ def test_current_p1_gate_block_stops_factors_and_forecast_and_preserves_reason()
     assert factors == [] and forecast.calls == repo.created == []
 
 
+def test_unknown_price_adjustment_returns_reason_without_formal_forecast_snapshot():
+    payload = _payload(price_adjustment="unknown")
+    forecast, repo = _Forecast(), _Repo()
+
+    result = _service(
+        lambda *_args, **_kwargs: (payload, None), forecast=forecast, repo=repo,
+    ).analyze(_request())
+
+    assert result["daily_forecast"] is None
+    assert "price_adjustment_unknown" in result["reason_codes"]
+    assert "forecast_input_not_applicable" in result["reason_codes"]
+    assert result["validation_status"] == "unavailable"
+    assert forecast.calls == repo.created == []
+
+
 def test_source_failure_does_not_run_factors_forecast_or_return_old_conclusion():
     factors, forecast, repo = [], _Forecast(), _Repo()
     old_id = "dfv1-" + "b" * 64
@@ -337,6 +359,8 @@ def test_historical_slices_future_bars_and_rebuilds_p1_identity():
     ).analyze(_request(mode="historical", anchor_date=anchor))
 
     p3_input = forecast.calls[0][0]
+    assert forecast.calls[0][1]["model_id"] == "legacy-drift-b1-v1"
+    assert len(forecast.calls[0][1]["implementation_hash"]) == 64
     assert result["success"] is True
     assert result["origin_mode"] == "retrospective_reconstruction"
     assert result["reconstructed"] is True

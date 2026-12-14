@@ -304,7 +304,8 @@ def persist_index_bars(symbol: str, bars: List[Dict[str, Any]]) -> int:
         return 0
 
 
-def load_index_bars_from_db(symbol: str, limit: int = 160) -> List[Dict[str, Any]]:
+def load_index_bars_from_db(symbol: str, limit: int = 160,
+                            as_of: Optional[str] = None) -> List[Dict[str, Any]]:
     """从 market_daily 读指数日 K(抓取失败时的离线回退)。"""
     mapping = INDEX_SYMBOLS.get(symbol)
     if not mapping:
@@ -312,11 +313,17 @@ def load_index_bars_from_db(symbol: str, limit: int = 160) -> List[Dict[str, Any
     try:
         from data_store.connection import get_conn
 
-        rows = get_conn().execute(
+        sql = (
             "SELECT trade_date, open, high, low, close, vol, amount FROM market_daily "
-            "WHERE ts_code=? ORDER BY trade_date DESC LIMIT ?",
-            (mapping[0], int(limit)),
-        ).fetchall()
+            "WHERE ts_code=?"
+        )
+        params: tuple = (mapping[0],)
+        if as_of:
+            sql += " AND trade_date<=?"
+            params += (str(as_of).replace("-", "")[:8],)
+        sql += " ORDER BY trade_date DESC LIMIT ?"
+        params += (int(limit),)
+        rows = get_conn().execute(sql, params).fetchall()
     except Exception as exc:  # noqa: BLE001 — 无库上下文时静默
         logger.debug("load_index_bars_from_db(%s) 失败: %s", symbol, exc)
         return []
@@ -329,10 +336,120 @@ def load_index_bars_from_db(symbol: str, limit: int = 160) -> List[Dict[str, Any
     return bars
 
 
-def get_index_bars(symbols: Iterable[str], datalen: int = 160) -> Dict[str, List[Dict[str, Any]]]:
+def load_index_bars_from_observations(
+    symbol: str, *, limit: int = 160, as_of: str,
+    purpose: str = "current_review",
+) -> List[Dict[str, Any]]:
+    """Read source-labelled index bars up to ``as_of``.
+
+    Index bars are kept in ``market_index_daily`` observations so they cannot be
+    silently mixed with the legacy ``market_daily`` series. TDX is authoritative
+    on dates it has; PingAn terminal exports fill only dates missing from TDX.
+    Current-review Sina/Tencent pairs fill dates missing from both terminals.
+    Conflicting observations are logged and retained without deleting either.
+    """
+    mapping = INDEX_SYMBOLS.get(symbol)
+    if not mapping:
+        return []
+    from data_store.connection import readonly_conn
+    from data_store.source_rights_gate import SourceRightsBlocked, require_source_rights
+
+    sources = []
+    try:
+        require_source_rights("tongdaxin_terminal", "ohlcv", purpose, frequency="1d")
+        sources.append(("tongdaxin_terminal", "tdx-vipdoc-index-day-v1"))
+    except SourceRightsBlocked as exc:
+        logger.debug("TDX index observations unavailable by access policy: %s", exc)
+    try:
+        require_source_rights(
+            "pingan_terminal", "ohlcv", purpose, frequency="1d",
+            requested_source_contract_version="pingan-terminal-index-export-v1",
+        )
+        sources.append(("pingan_terminal", "pingan-terminal-index-export-v1"))
+    except SourceRightsBlocked as exc:  # TDX history remains usable without PingAn access
+        logger.debug("PingAn index observations unavailable by access policy: %s", exc)
+    from data_store.ohlcv_fetch import _to_iso_date
+
+    if purpose == "current_review":
+        from data_store.review_index_fallback import CONTRACT_VERSION
+
+        try:
+            for source in ("sina", "tencent"):
+                require_source_rights(source, "ohlcv", purpose, frequency="1d")
+            sources.extend((source, CONTRACT_VERSION) for source in ("sina", "tencent"))
+        except SourceRightsBlocked as exc:
+            logger.debug("Current index observations unavailable by access policy: %s", exc)
+        try:
+            for source in ("sina", "eastmoney"):
+                require_source_rights(source, "ohlcv", purpose, frequency="1d")
+            legacy_contract = "sina-eastmoney-index-ohlc-v1"
+            sources.extend((source, legacy_contract) for source in ("sina", "eastmoney"))
+        except SourceRightsBlocked as exc:
+            logger.debug("Legacy index observations unavailable by access policy: %s", exc)
+    end_at = _to_iso_date(as_of) + " 23:59:59"
+    by_day: Dict[str, Dict[str, Any]] = {}
+    try:
+        with readonly_conn() as conn:
+            if conn is None:
+                return []
+            for source_id, contract_version in sources:
+                rows = conn.execute(
+                    """SELECT event_at,open,high,low,close,volume,amount,payload_hash
+                       FROM market_data_observation
+                       WHERE dataset='market_index_daily' AND instrument=?
+                         AND frequency='1d' AND source_id=?
+                         AND adjustment_basis='not_applicable_index'
+                         AND source_contract_version=? AND event_at<=?
+                       ORDER BY event_at DESC,received_at DESC,payload_hash LIMIT ?""",
+                    (mapping[0], source_id, contract_version, end_at, max(1, int(limit))),
+                ).fetchall()
+                for event_at, open_, high, low, close, volume, amount, payload_hash in rows:
+                    day = str(event_at)[:10]
+                    bar = {
+                        "day": day, "open": open_, "high": high, "low": low,
+                        "close": close, "volume": volume, "amount": amount,
+                        "source": source_id,
+                        "payload_hash": payload_hash,
+                        "adjustment_basis": "not_applicable_index",
+                    }
+                    existing = by_day.get(day)
+                    if existing is None:
+                        by_day[day] = bar
+                        continue
+                    if any(
+                        existing.get(key) is not None and bar.get(key) is not None
+                        and abs(float(existing[key]) - float(bar[key])) > 0.011
+                        for key in ("open", "high", "low", "close")
+                    ):
+                        existing["source_conflict"] = True
+                        logger.warning(
+                            "index OHLC conflict for %s on %s; retaining %s and preserving %s",
+                            symbol, day, existing.get("source"), source_id,
+                        )
+    except Exception as exc:  # noqa: BLE001 — missing local index data stays explicit
+        logger.debug("load_index_bars_from_observations(%s) failed: %s", symbol, exc)
+        return []
+    return [by_day[day] for day in sorted(by_day)[-max(1, int(limit)):]]
+
+
+def get_index_bars(
+    symbols: Iterable[str], datalen: int = 160, *,
+    as_of: Optional[str] = None, purpose: str = "current_review",
+) -> Dict[str, List[Dict[str, Any]]]:
     """批量取指数日 K: 新浪抓取 → 落库;失败回退读库。空结果的 symbol 不返回。"""
     result: Dict[str, List[Dict[str, Any]]] = {}
     for symbol in symbols:
+        if as_of:
+            # Historical/after-close assessments are bounded to a completed
+            # session and must never fetch or overlay today's quote.
+            bars = load_index_bars_from_observations(
+                symbol, limit=datalen, as_of=as_of, purpose=purpose
+            )
+            if not bars:
+                bars = load_index_bars_from_db(symbol, limit=datalen, as_of=as_of)
+            if bars:
+                result[symbol] = bars
+            continue
         bars = fetch_index_daily(symbol, datalen=datalen)
         if bars:
             persist_index_bars(symbol, bars)

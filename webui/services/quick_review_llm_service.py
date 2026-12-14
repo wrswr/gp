@@ -28,7 +28,7 @@ MAX_PROMPT_CHARS = 3800
 MAX_COMPLETION_TOKENS = 400
 _SNAPSHOT_PRIORITY = {
     "股票": 100,
-    "原筛选结果": 98,
+    "当前推荐准入状态": 98,
     "当前门槛未通过原因": 96,
     "规则风险因子": 94,
     "规则风险分/等级": 92,
@@ -72,10 +72,23 @@ def _make_facts(stock: dict) -> list[dict]:
     code = _text(stock.get("code"), 12)
     as_of = _text((stock.get("evidence") or {}).get("as_of"), 40)
     _add_fact(facts, "股票", f"{_text(stock.get('name'), 60)}（{code}）", date=as_of)
-    _add_fact(facts, "原筛选结果", f"{_text(stock.get('filter_status'), 30)}；{_text(stock.get('filter_reason'), 180)}", date=as_of)
-    _add_fact(facts, "规则研判分（未校准）", stock.get("decision_score"), date=as_of)
-    _add_fact(facts, "信息情绪分", stock.get("information_score"), date=as_of)
-    _add_fact(facts, "技术分", stock.get("technical_score"), date=as_of)
+    admission = stock.get("admission") or {}
+    if isinstance(admission, dict) and admission:
+        admission_label = _text(admission.get("label"), 80)
+        if not admission_label:
+            eligible = admission.get("eligible")
+            if eligible is True:
+                admission_label = "当前推荐准入通过"
+            elif eligible is False:
+                admission_label = "当前推荐准入未通过"
+        if admission_label:
+            _add_fact(facts, "当前推荐准入状态", admission_label, date=as_of)
+    short_review = stock.get("short_term_data_driven") or {}
+    if isinstance(short_review, dict):
+        action = short_review.get("action_summary") or {}
+        if isinstance(action, dict):
+            _add_fact(facts, "1-5日研判状态", action.get("label"), date=as_of)
+            _add_fact(facts, "1-5日研判说明", action.get("note"), date=as_of)
     _add_fact(facts, "规则风险分/等级", f"{stock.get('risk')} / {_text(stock.get('risk_band'), 30)}" if stock.get("risk") is not None else None, date=as_of)
     _add_fact(facts, "数据覆盖率", stock.get("coverage"), date=as_of)
     _add_fact(facts, "市场周期", f"{_text(stock.get('market_regime'), 40)}；{_text(stock.get('market_cycle_detail'), 180)}", date=as_of)
@@ -89,15 +102,16 @@ def _make_facts(stock: dict) -> list[dict]:
 
     sector = stock.get("sector_context") or {}
     if isinstance(sector, dict) and sector.get("available"):
-        _add_fact(facts, "板块快照", f"{_text(sector.get('name'), 60)}；评分 {sector.get('score')}；涨跌 {sector.get('change_pct')}%；来源 {_text(sector.get('source'), 60)}", date=as_of)
+        _add_fact(facts, "板块快照", f"{_text(sector.get('name'), 60)}；涨跌 {sector.get('change_pct')}%；来源 {_text(sector.get('source'), 60)}", date=as_of)
         leader = sector.get("leader") or {}
         if leader.get("name"):
             _add_fact(facts, "板块代表股快照", f"{_text(leader.get('name'), 60)}（{_text(leader.get('code'), 12)}）涨跌 {leader.get('change_pct')}%", date=as_of)
 
-    for key, value in list((stock.get("technical_breakdown") or {}).items())[:8]:
-        _add_fact(facts, f"技术分项/{_text(key, 60)}", json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else value, date=as_of)
-    for index, note in enumerate((stock.get("technical_audit_notes") or [])[:5], 1):
-        _add_fact(facts, f"技术审查提示{index}", note, date=as_of)
+    factor_rows = ((short_review.get("calibration") or {}).get(
+        (short_review.get("calibration") or {}).get("primary_horizon") or "", {}
+    ) or {}).get("factors", []) if isinstance(short_review, dict) else []
+    for factor in [item for item in factor_rows if isinstance(item, dict)][:8]:
+        _add_fact(facts, f"短线因子/{_text(factor.get('label'), 60)}", factor.get("current_raw"), date=as_of)
 
     health = stock.get("health_indicators") or {}
     if isinstance(health, dict):
@@ -338,6 +352,8 @@ class QuickReviewLLMService:
         code = _text(stock.get("code"), 12)
         if not _CODE_RE.fullmatch(code):
             raise ValueError("股票代码无效")
+        from data_store.stock_universe import require_current_stock_universe
+        require_current_stock_universe(code, stock.get("name") or "")
         facts = _make_facts(stock)
         if not facts:
             raise ValueError("本次快照没有可供模型整理的事实或数据")

@@ -152,7 +152,8 @@ class _StubQuoteFallback:
 
     def fetch_index_quote(self, code):
         self.index_calls.append(code)
-        return {"current": 3000.0, "change_pct": 1.23, "name": f"指数{code}", "source": "tencent"}
+        return {"current": 3000.0, "change_pct": 1.23, "name": f"指数{code}",
+                "source": "tencent", "data_as_of": "2026-05-31"}
 
 
 def test_overall_market_sentiment_uses_direct_http_when_primary_sources_fail(monkeypatch):
@@ -255,9 +256,8 @@ class _StubStockQuoteFallback:
                 "name": "测试股份", "source": "tencent"}
 
 
-def test_sector_fallback_uses_direct_http_stock_quote_for_real_change(monkeypatch):
-    """板块主源失败回退时，_get_sector_info_fallback 应调用 fetch_stock_quote
-    取真实个股涨跌幅并据此算情绪分，替代硬编码 change_pct='N/A' / sentiment_score=50。"""
+def test_sector_fallback_does_not_substitute_stock_or_market_quote(monkeypatch):
+    """个股涨跌和大盘涨跌不能冒充行业指数观测。"""
     import analysis.investor_sentiment as ism
 
     class _EmptyResp:
@@ -279,8 +279,8 @@ def test_sector_fallback_uses_direct_http_stock_quote_for_real_change(monkeypatc
 
     result = analyzer._get_sector_info_fallback()
 
-    assert stub.stock_calls, "板块回退时应调用直连个股行情兜底"
+    assert not stub.stock_calls, "行业回退不得调用个股行情代替行业行情"
     ss = result["sector_sentiment"]
-    assert ss["change_pct"] == "2.83", "应透出真实个股涨跌幅，而非 N/A"
-    expected = analyzer._calculate_sentiment_from_change("2.83")
-    assert ss["sentiment_score"] == expected, "情绪分应据真实涨跌计算，而非硬编码 50"
+    assert ss["available"] is False
+    assert ss["change_pct"] is None
+    assert ss["sentiment_score"] is None

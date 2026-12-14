@@ -36,6 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from scripts.hot_stocks_fetcher import HotStocksFetcher
 from scripts.stock_filter_utils import filter_st_stocks
 from scripts.stock_filter_utils import load_tushare_token
+from data_store.stock_universe import is_current_stock_universe_member
 from analysis.opportunity_scorer import OpportunityScorer
 from analysis.opportunity_filter import OpportunityFilter
 from scripts.opportunity_report_generator import OpportunityReportGenerator
@@ -889,11 +890,18 @@ class OpportunityDiscovery:
         return trimmed
 
     def _filter_st_candidates(self, stocks: List[Dict], context: str) -> List[Dict]:
-        """统一过滤 ST/退市候选，避免不同候选来源漏过。"""
-        filtered, removed = filter_st_stocks(stocks)
-        if removed:
-            logger.info(f"{context}: 过滤ST/退市股票 {len(removed)} 只: {', '.join(removed)}")
-            logger.info(f"{context}: 过滤后剩余 {len(filtered)} 只股票")
+        """统一收敛候选到沪深主板非 ST 股票池，避免候选源漏板。"""
+        mainboard = [row for row in stocks or [] if isinstance(row, dict)
+                     and is_current_stock_universe_member(
+                         row.get('code') or row.get('ts_code'), row.get('name') or row.get('stock_name')
+                     )]
+        filtered, removed = filter_st_stocks(mainboard)
+        excluded = len(stocks or []) - len(mainboard)
+        if excluded or removed:
+            logger.info(
+                f"{context}: 当前范围为沪深主板非 ST，排除范围外 {excluded} 只、ST/退市 {len(removed)} 只；"
+                f"剩余 {len(filtered)} 只"
+            )
         return filtered
 
     def _fetch_oversold_rebound_stocks(self, limit: int = 30) -> List[Dict]:
@@ -1802,84 +1810,9 @@ class OpportunityDiscovery:
             logger.warning(f"热榜话题采集异常: {e}")
             hot_news_title = "🔥 热门话题精选（按热门板块）"
 
-        # 步骤3.5: LLM深度分析 (B级及以上股票)
-        logger.info(f"\n步骤3.5: 对优质股票进行LLM深度分析...")
+        logger.info("\\n跳过第三方 AI 个股判断（Lumo 自有规则继续运行）")
         self._emit('stage_start', stage='llm')
-
-        try:
-            skip_llm = os.environ.get('KRONOS_SKIP_LLM', '').strip().lower() in ('1', 'true', 'yes', 'on')
-            if skip_llm:
-                logger.info("⏭️ KRONOS_SKIP_LLM=1，跳过LLM深度分析")
-                self._emit('stage_skip', stage='llm', detail='KRONOS_SKIP_LLM=1')
-            else:
-                llm_config = LLMConfig()
-                if llm_config.is_configured():
-                    llm_analyzer = LLMAnalyzer(llm_config)
-
-                    # v8.0: 所有股票都通过（无淘汰），按分数降序选Top进行LLM分析
-                    passed_stocks = [
-                        r for r in filter_results
-                        if (
-                            r.get('scoring_result', {}).get('total_score', 0) >= 65 or
-                            (r.get('scoring_result', {}).get('total_score', 0) >= 60 and
-                             r.get('scoring_result', {}).get('momentum_pattern', []))
-                        ) and
-                        '超大市值过滤' not in r.get('scoring_result', {}).get('exclusion_flags', [])
-                    ]
-                    # 按分数降序排序
-                    passed_stocks.sort(key=lambda x: x.get('scoring_result', {}).get('total_score', 0), reverse=True)
-
-                    # 【优化3】自适应调整LLM分析数量
-                    # 基于分数差距自动降低不必要的LLM调用
-                    if len(passed_stocks) > 15:
-                        # 大量通过的情况：只分析Top8，避免成本过高
-                        high_grade_stocks = passed_stocks[:8]
-                        logger.info(f"通过股票过多({len(passed_stocks)}只)，为控制成本仅分析Top8")
-                    elif len(passed_stocks) > 10:
-                        # 中等数量：分析Top10，正常情况
-                        high_grade_stocks = passed_stocks[:10]
-                        logger.info(f"识别{len(passed_stocks)}只通过股票，分析Top10")
-                    else:
-                        # 数量较少：全部分析
-                        high_grade_stocks = passed_stocks[:len(passed_stocks)]
-                        logger.info(f"仅{len(passed_stocks)}只通过股票，全部进行LLM分析")
-
-                    if high_grade_stocks:
-                        logger.info(f"发现 {len(high_grade_stocks)} 只高分股票(≥60分, Top10)，准备进行LLM并发分析...")
-
-                        llm_analyzed_count = 0
-                        # 【优化3】动态调整并发数：股票数量少时降低并发，避免资源浪费
-                        max_workers = min(5, max(2, len(high_grade_stocks) // 2))  # 2-5之间动态调整
-                        logger.info(f"  LLM并发数: {max_workers} (根据股票数量动态调整)")
-                        
-                        # 使用线程池并发执行，限制并发数避免API限流
-                        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                            future_to_stock = {
-                                executor.submit(self._process_single_llm_task, llm_analyzer, stock): stock 
-                                for stock in high_grade_stocks
-                            }
-                            
-                            for future in as_completed(future_to_stock):
-                                try:
-                                    if future.result():
-                                        llm_analyzed_count += 1
-                                except Exception as e:
-                                    logger.error(f"LLM并发任务异常: {e}")
-
-                        logger.info(f"✓ LLM深度分析完成: {llm_analyzed_count}/{len(high_grade_stocks)} 只股票")
-
-                        # 输出LLM分析汇总表格
-                        if llm_analyzed_count > 0:
-                            self._print_llm_summary_table(high_grade_stocks)
-                    else:
-                        logger.info("无符合条件(≥60分)的股票，跳过LLM分析")
-                else:
-                    logger.info("⏭️ LLM未配置，跳过深度分析")
-                    self._emit('stage_skip', stage='llm', detail='LLM未配置')
-                    logger.info("💡 可在GUI中配置通义千问或DeepSeek API以启用AI智能分析")
-
-        except Exception as e:
-            logger.warning(f"LLM深度分析流程失败: {e}")
+        self._emit('stage_skip', stage='llm', detail='third_party_ai_judgment_disabled')
         self._emit('stage_done', stage='llm')
 
         # 额外步骤：为Top10股票补充具体新闻/入选原因
@@ -2389,6 +2322,7 @@ class OpportunityDiscovery:
             self._emit('stock_done', code=str(stock_code), ok=outcome_ok)
 
     def _process_single_llm_task(self, llm_analyzer: LLMAnalyzer, stock_result: Dict) -> bool:
+        return False  # blocked before config access or any provider invocation
         """
         处理单只股票的LLM分析任务（用于并发执行）
         支持多模型并发分析

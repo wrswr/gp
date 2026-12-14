@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import json
 import re
 import threading
 import time
@@ -24,25 +25,75 @@ _TAG_RE = re.compile(r"<[^>]+>")
 _SOURCES: tuple[dict[str, str], ...] = (
     {
         "key": "gov_cn", "name": "中国政府网", "tier": "中央政府官网 · 一级原文",
-        "url": "https://www.gov.cn/zhengce/zuixin/", "kind": "政策原文",
-        # Restrict matches to the policy section; the homepage contains old
-        # legal notices and social-media links that are not current policies.
+        "url": "https://www.gov.cn/zhengce/zuixin/", "feed_url": "https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json",
+        "format": "json", "kind": "正式政策文件",
+        "record_type": "policy", "record_label": "正式政策",
+        "allowed_domain": "gov.cn", "require_date": "true",
         "pattern": r"/zhengce/(?:[^/?#]+/)*content_[^/?#]+\.htm(?:l)?(?:[?#]|$)",
     },
     {
+        "key": "gov_cn_economic_meetings", "name": "中国政府网·经济会议", "tier": "中央政府官网 · 会议通报",
+        "url": "https://www.gov.cn/yaowen/liebiao/", "feed_url": "https://www.gov.cn/yaowen/liebiao/YAOWENLIEBIAO.json",
+        "format": "json", "kind": "中央经济会议通报",
+        "record_type": "macro_meeting", "record_label": "经济会议通报 · 宏观背景",
+        "allowed_domain": "gov.cn", "require_date": "true",
+        "pattern": r"/yaowen/liebiao/(?:[^/?#]+/)*content_[^/?#]+\.htm(?:l)?(?:[?#]|$)",
+        "title_pattern": r"中央经济工作会议|中央政治局.*(?:经济|形势)|国务院.*常务会议|中央财经委员会|宏观经济|国民经济运行",
+    },
+    {
         "key": "ndrc", "name": "国家发展改革委", "tier": "行业主管部门官网 · 一级原文",
-        "url": "https://zfxxgk.ndrc.gov.cn/web/dirlist.jsp", "kind": "政策原文",
+        "url": "https://zfxxgk.ndrc.gov.cn/web/dirlist.jsp", "kind": "发展改革政策",
+        "record_type": "policy", "record_label": "发展改革政策",
+        "allowed_domain": "ndrc.gov.cn",
         "pattern": r"(?:iteminfo\.jsp\?id=|/xxgk/zcfb/)",
     },
     {
         "key": "miit", "name": "工业和信息化部", "tier": "行业主管部门官网 · 一级原文",
-        "url": "https://www.miit.gov.cn/zwgk/index.html", "kind": "政策原文",
+        "url": "https://www.miit.gov.cn/zwgk/index.html", "kind": "产业与制造业政策",
+        "record_type": "policy", "record_label": "产业政策",
+        "allowed_domain": "miit.gov.cn",
         "pattern": r"/zwgk/(?:zcwj|wjgs)/.*(?:\.html|\.shtml)(?:[?#]|$)",
     },
     {
         "key": "csrc", "name": "中国证监会", "tier": "资本市场监管官网 · 一级原文",
-        "url": "https://www.csrc.gov.cn/csrc/c100028/common_list.shtml", "kind": "监管政策/公告",
+        "url": "https://www.csrc.gov.cn/csrc/c100028/common_list.shtml", "kind": "资本市场监管政策/公告",
+        "record_type": "policy", "record_label": "资本市场监管",
+        "allowed_domain": "csrc.gov.cn",
         "pattern": r"/csrc/c\d+/c\d+/content\.shtml(?:[?#]|$)",
+    },
+    {
+        "key": "nbs_economic_releases", "name": "国家统计局·经济数据发布", "tier": "国家统计数据官方发布",
+        "url": "https://www.stats.gov.cn/sj/zxfb/", "kind": "宏观经济统计数据发布",
+        "record_type": "macro_data", "record_label": "宏观统计数据 · 背景",
+        "allowed_domain": "stats.gov.cn",
+        "pattern": r"/sj/zxfb/(?:[^/?#]+/)*t\d{8}_\d+\.html(?:[?#]|$)",
+        "title_pattern": r"国民经济|经济运行|国内生产总值|GDP|采购经理指数|工业生产|工业增加值|固定资产投资|社会消费品零售|居民消费价格|生产者价格|进出口|能源生产|规模以上工业企业",
+        "require_date": "true",
+    },
+    {
+        "key": "pbc_monetary_meetings", "name": "中国人民银行·货币政策委员会", "tier": "中央银行官网 · 货币政策委员会",
+        "url": "https://www.pbc.gov.cn/zhengcehuobisi/125207/3870933/3870936/index.html", "kind": "货币政策委员会例会通报",
+        "record_type": "macro_meeting", "record_label": "货币政策会议 · 宏观背景",
+        "allowed_domain": "pbc.gov.cn",
+        "pattern": r"/zhengcehuobisi/.+/(?:index\.html|\d+\.html)(?:[?#]|$)",
+        "title_pattern": r"货币政策委员会.*(?:例会|会议)|(?:例会|会议).*货币政策委员会",
+        "require_date": "true",
+    },
+    {
+        "key": "mof_policy", "name": "财政部·政策发布", "tier": "国务院组成部门官网 · 财政政策原文",
+        "url": "https://www.mof.gov.cn/zhengwuxinxi/zhengcefabu/", "kind": "财政政策与财税文件",
+        "record_type": "policy", "record_label": "财政与财税政策",
+        "allowed_domain": "mof.gov.cn",
+        "pattern": r"/(?:[^/?#]+/)*[^/?#]+\.html?(?:[?#]|$)",
+        "require_date": "true",
+    },
+    {
+        "key": "mofcom_policy", "name": "商务部·政策发布", "tier": "国务院组成部门官网 · 商贸政策原文",
+        "url": "https://www.mofcom.gov.cn/zcfb/", "kind": "内外贸与产业贸易政策",
+        "record_type": "policy", "record_label": "商务与贸易政策",
+        "allowed_domain": "mofcom.gov.cn",
+        "pattern": r"/(?:[^/?#]+/)*[^/?#]+\.html?(?:[?#]|$)",
+        "require_date": "true",
     },
 )
 _NAV_TITLES = {"首页", "网站首页", "更多", "下一页", "上一页", "English", "无障碍", "适老版"}
@@ -128,46 +179,86 @@ class OfficialPolicyService:
             "status": "unavailable", "checked_at": checked_at, "error": "",
         }
         try:
+            fetch_url = source.get("feed_url", source["url"])
+            is_json = source.get("format") == "json"
             page = request_text(
-                source["url"], headers={"User-Agent": _UA, "Accept": "text/html,*/*"},
+                fetch_url,
+                headers={"User-Agent": _UA, "Accept": "application/json,text/html,*/*" if is_json else "text/html,*/*"},
                 timeout=8, encoding="utf-8", errors="replace", retries=1,
             )
-            parser = _AnchorParser()
-            parser.feed(page)
-            # Keep the raw character offsets: anchor positions were measured
-            # against this uncollapsed stream. Collapsing whitespace first can
-            # shift the slice into a neighboring list row and mislabel dates.
-            flat_text = "".join(parser.flow)
+            flat_text = ""
+            if is_json:
+                records = json.loads(page)
+                if not isinstance(records, list):
+                    raise ValueError("official JSON feed is not a list")
+                anchors = [
+                    {"href": str(row.get("URL") or ""), "title": [str(row.get("TITLE") or "")],
+                     "published": str(row.get("DOCRELPUBTIME") or ""), "position": 0}
+                    for row in records if isinstance(row, dict)
+                ]
+            else:
+                parser = _AnchorParser()
+                parser.feed(page)
+                # Keep raw offsets: collapsing whitespace would shift dates into neighboring rows.
+                flat_text = "".join(parser.flow)
+                anchors = parser.anchors
             items: list[dict[str, Any]] = []
-            seen: set[str] = set()
+            seen_urls: set[str] = set()
             parsed_url = urlparse(source["url"])
-            for anchor in parser.anchors:
-                title = _clean_title(str(anchor.get("title") or ""))
+            for anchor in anchors:
+                raw_title = anchor.get("title") or ""
+                if isinstance(raw_title, list):
+                    raw_title = "".join(str(part) for part in raw_title)
+                title = _clean_title(str(raw_title))
                 href = str(anchor.get("href") or "").strip()
                 if len(title) < 9 or title in _NAV_TITLES or not href or href.lower().startswith(("javascript:", "mailto:")):
                     continue
                 absolute = urljoin(source["url"], href)
                 target = urlparse(absolute)
-                if target.scheme not in {"http", "https"} or target.netloc.lower() != parsed_url.netloc.lower():
+                target_host = (target.hostname or "").lower()
+                allowed_domain = source.get("allowed_domain", (parsed_url.hostname or "")).lower()
+                if target.scheme not in {"http", "https"} or not (target_host == allowed_domain or target_host.endswith("." + allowed_domain)):
                     continue
-                if not re.search(source["pattern"], target.path + ("?" + target.query if target.query else ""), re.I):
+                target_ref = target.path + ("?" + target.query if target.query else "")
+                if not re.search(source["pattern"], target_ref, re.I):
                     continue
-                if title in seen:
+                title_pattern = source.get("title_pattern")
+                if title_pattern and not re.search(title_pattern, title, re.I):
                     continue
-                seen.add(title)
+                dedupe_url = target._replace(fragment="").geturl().rstrip("/")
+                if dedupe_url in seen_urls:
+                    continue
                 position = int(anchor.get("position") or 0)
+                following = " ".join(flat_text[position:position + 120].split())
                 nearby = " ".join(flat_text[max(0, position - 120):position + 180].split())
-                published = _normalize_date(nearby)
-                stage, stage_basis = _policy_stage(title)
+                published = (
+                    _normalize_date(str(anchor.get("published") or ""))
+                    or _normalize_date(following)
+                    or _normalize_date(nearby)
+                )
+                if source.get("require_date") == "true" and not published:
+                    continue
+                seen_urls.add(dedupe_url)
+                record_type = source.get("record_type", "policy")
+                if record_type == "macro_meeting":
+                    stage, stage_basis = "会议通报/宏观方向线索", "官方会议目录标题线索；不等于正式政策文件或已生效措施"
+                elif record_type == "macro_data":
+                    stage, stage_basis = "宏观统计数据发布", "统计发布元数据；需阅读原文核对口径、时期及修订，不直接映射个股涨跌"
+                else:
+                    stage, stage_basis = _policy_stage(title)
+                verification = "官方列表原始链接；会议/数据分类按官方栏目与标题识别"
+                if record_type == "policy":
+                    verification = "官网列表原始链接；政策效力及适用范围待阅读原文"
                 items.append({
                     "id": f"{source['key']}:{target.path}:{target.query}",
                     "title": title[:220], "summary": "",
                     "platform": source["name"], "source": source["name"],
                     "source_tier": source["tier"], "source_kind": source["kind"],
+                    "record_type": record_type, "record_label": source.get("record_label", source["kind"]),
+                    "source_scope": "macro_context" if record_type in {"macro_meeting", "macro_data"} else "official_policy",
                     "url": absolute, "publish_date": published,
                     "collected_at": checked_at, "stage": stage,
-                    "stage_basis": stage_basis,
-                    "verification": "官网列表原始链接；政策效力及适用范围待阅读原文",
+                    "stage_basis": stage_basis, "verification": verification,
                     "is_official_original": True,
                 })
                 if len(items) >= self.per_source_limit:
@@ -175,7 +266,7 @@ class OfficialPolicyService:
             meta["count"] = len(items)
             meta["status"] = "ok" if items else "empty"
             return items, meta
-        except Exception as exc:  # network source failures are surfaced, not represented as zero records
+        except Exception as exc:  # network/source failures are surfaced, not represented as zero records
             meta["error"] = str(exc)[:240]
             return [], meta
 
@@ -197,7 +288,7 @@ class OfficialPolicyService:
             "items": items, "sources": statuses,
             "total_count": len(items),
             "official_link_count": sum(1 for item in items if item.get("is_official_original")),
-            "note": "条数是本次从各官网列表页实际提取的记录数；不代表该官网总发布量。阶段由标题规则初标，需以原文核实。",
+            "note": "条数是本次从各官网列表页实际提取的记录数，不代表官网总发布量。经济会议仅作宏观方向线索，统计发布需核对数据时期和口径；两者都不会自动作为个股利好/利空依据。正式政策的适用范围与生效时间仍需核对原文。",
         }
         with self._lock:
             self._cache = {"ts": now, "payload": payload}

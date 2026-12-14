@@ -24,6 +24,14 @@ def _number(value: Any) -> float | None:
     return result if math.isfinite(result) else None
 
 
+def _amount_valid_for_volume(amount: Any, volume: Any) -> bool:
+    """A traded bar needs positive turnover; a zero-volume bar needs zero turnover."""
+    amount_value, volume_value = _number(amount), _number(volume)
+    if amount_value is None or volume_value is None or amount_value < 0 or volume_value < 0:
+        return False
+    return (amount_value > 0 and volume_value > 0) or (amount_value == 0 and volume_value == 0)
+
+
 def _basis_key(row: Mapping[str, Any]) -> tuple[str, str] | None:
     contract = row.get("adjustment_contract")
     if not isinstance(contract, Mapping):
@@ -107,6 +115,21 @@ def reconcile_daily_candidates(
         row["timestamps"] = f"{day[:4]}-{day[4:6]}-{day[6:]} 00:00:00"
         row["volume"] = _number(row.get("volume"))
         row["amount"] = _number(row.get("amount"))
+        if row["amount"] == 0 and row["volume"] is not None and row["volume"] > 0:
+            # Preserve the raw zero in the immutable provider observation, but
+            # do not treat it as turnover for a bar that traded shares. This
+            # lets an agreeing source fill the optional field without replacing
+            # valid OHLCV or manufacturing a numeric estimate.
+            row["field_quality"] = {
+                **(row.get("field_quality") if isinstance(row.get("field_quality"), dict) else {}),
+                "amount": {
+                    "status": "invalid_observation",
+                    "observed_value": 0,
+                    "reason": "zero_amount_with_positive_volume",
+                    "source_id": source,
+                },
+            }
+            row["amount"] = None
         # Logical providers (e.g. direct Eastmoney and efinance) contribute
         # at most one candidate. Preserve the latest received row per source.
         source_rows = grouped.setdefault((code, day), {})

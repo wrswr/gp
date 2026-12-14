@@ -69,6 +69,9 @@ def _number_text(value: Any) -> Optional[str]:
 def _canonical_rows(frame: pd.DataFrame) -> list[list[Optional[str]]]:
     if frame is None or frame.empty:
         return []
+    from data_store.ohlcv_validation import validate_ohlcv_frame
+
+    validate_ohlcv_frame(frame)
     if "timestamps" not in frame.columns:
         raise ValueError("OHLCV frame is missing timestamps")
     work = frame.copy()
@@ -187,6 +190,16 @@ def _ensure_tables(conn=None):
             FOREIGN KEY(batch_id) REFERENCES ohlcv_observation_batch(batch_id)
         )"""
     )
+    # Most current-review reads start from one stock's immutable observation
+    # batches. Without this index SQLite scans the entire append-only batch
+    # table before joining bars, holding a shared lock while collectors write.
+    conn.execute(
+        """CREATE INDEX IF NOT EXISTS idx_ohlcv_observation_batch_code_recent
+           ON ohlcv_observation_batch(
+               code, frequency, fetch_status, received_at DESC, batch_id DESC,
+               adjustment_contract_id
+           )"""
+    )
     conn.execute(
         """CREATE TABLE IF NOT EXISTS ohlcv_canonical_basis (
             code TEXT NOT NULL,
@@ -284,10 +297,27 @@ def record_observation_and_merge(
                 "SELECT COUNT(*) FROM ohlcv WHERE code=? AND frequency=?", (code, frequency)
             ).fetchone()[0]
             current_basis = conn.execute(
-                """SELECT adjustment_contract_id, adjustment_contract_status
+                """SELECT adjustment_contract_id, adjustment_contract_status,
+                          adjustment_contract_json
                    FROM ohlcv_canonical_basis WHERE code=? AND frequency=?""",
                 (code, frequency),
             ).fetchone()
+
+            def _is_compatible_unadjusted_raw(existing_json: Any, incoming: dict[str, Any]) -> bool:
+                try:
+                    existing = json.loads(existing_json) if isinstance(existing_json, str) else {}
+                except (TypeError, ValueError):
+                    return False
+                if not isinstance(existing, dict) or not isinstance(incoming, dict):
+                    return False
+                return (
+                    existing.get("adjustment_mode") == "raw"
+                    and existing.get("basis_reference") == "unadjusted"
+                    and existing.get("basis_reference_status") == "known"
+                    and incoming.get("adjustment_mode") == "raw"
+                    and incoming.get("basis_reference") == "unadjusted"
+                    and incoming.get("basis_reference_status") == "known"
+                )
 
             if canonical_count and current_basis is None:
                 persist_status = "blocked_basis_unknown"
@@ -297,7 +327,11 @@ def record_observation_and_merge(
             ):
                 persist_status = "blocked_basis_unknown"
                 status_to_raise = persist_status
-            elif canonical_count and current_basis[0] != contract_id:
+            elif (
+                canonical_count
+                and current_basis[0] != contract_id
+                and not _is_compatible_unadjusted_raw(current_basis[2], contract)
+            ):
                 persist_status = "blocked_basis_conflict"
                 status_to_raise = persist_status
             else:

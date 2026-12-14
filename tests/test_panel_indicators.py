@@ -40,6 +40,29 @@ def test_main_capital_up_on_inflow():
     assert inds_out["main_capital"]["signal"] == "down"
 
 
+def test_capital_indicators_show_source_date_and_proxy_semantics():
+    inds = {it["key"]: it for it in build_indicators(_features(
+        capital_flow_source="eastmoney_efinance",
+        capital_flow_data_as_of="2026-12-08",
+        capital_flow_source_url="https://data.eastmoney.com/zjlx/600460.html",
+        capital_flow_basis="provider_order_size_net_proxy",
+    ))}
+    item = inds["super_large"]
+    assert item["source_id"] == "eastmoney_efinance"
+    assert item["data_as_of"] == "2026-12-08"
+    assert item["formal_usable_for_prediction"] is False
+    assert "东方财富 2026-12-08" in item["value_text"]
+    assert "订单规模净额代理" in item["value_text"]
+    assert item["measure_semantics"].endswith("不识别交易者身份")
+
+
+def test_capital_amount_without_source_date_is_not_marked_fresh():
+    inds = {it["key"]: it for it in build_indicators(_features())}
+    item = inds["super_large"]
+    assert item["data_status"] == "unverified"
+    assert "来源/日期未核验" in item["value_text"]
+
+
 def test_rsi_oversold_is_up_overbought_is_down():
     up = {it["key"]: it for it in build_indicators(_features(rsi=25.0))}
     down = {it["key"]: it for it in build_indicators(_features(rsi=78.0))}
@@ -58,6 +81,21 @@ def test_missing_feature_degrades_to_unavailable_neutral():
     inds = {it["key"]: it for it in build_indicators(_features(main_net_inflow=None))}
     assert inds["main_capital"]["data_status"] == "unavailable"
     assert inds["main_capital"]["signal"] == "neutral"
+
+
+def test_verified_empty_lhb_is_zero_with_explicit_provenance():
+    inds = {it["key"]: it for it in build_indicators(_features(
+        quant_seat_appearances=0, lhb_net_inst_buy=0,
+        dragon_tiger_data_status="verified_empty", dragon_tiger_has_records=False,
+        dragon_tiger_query_complete=True, dragon_tiger_source_ids=["eastmoney_lhb"],
+        dragon_tiger_window_start="2026-09-05", dragon_tiger_window_end="2026-12-04",
+    ))}
+    lhb = inds["lhb_seat"]
+    assert lhb["data_status"] == "verified_empty"
+    assert lhb["signal"] == "neutral"
+    assert "量化席位0次" in lhb["value_text"]
+    assert "机构净买0元" in lhb["value_text"]
+    assert "东方财富" in lhb["value_text"]
 
 
 def test_fund_hold_falls_back_to_count_when_no_trend():

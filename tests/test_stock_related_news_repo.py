@@ -35,3 +35,11 @@ def test_latest_for_unknown_code_returns_empty(conn):
     from data_store import stock_related_news_repo as repo
     snap = repo.latest_for_code("000000")
     assert snap == {"items": [], "fetched_at": None}
+
+
+def test_latest_for_code_uses_max_fetch_time_not_first_tier_row(conn):
+    from data_store import stock_related_news_repo as repo
+    repo.merge_for_code("601702", [_item("old")], "2026-06-20T10:00:00+00:00")
+    repo.merge_for_code("601702", [_item("new")], "2026-06-20T11:00:00+00:00")
+    snap = repo.latest_for_code("601702")
+    assert snap["fetched_at"] == "2026-06-20T11:00:00+00:00"

@@ -32,6 +32,27 @@ def builder():
     return function
 
 
+@pytest.fixture(autouse=True)
+def isolated_kline_cache_db(tmp_path, monkeypatch):
+    """Prevent any provider-cache test in this module from touching a real DB."""
+    from data_store import connection
+
+    db_path = tmp_path / "kline-cache.sqlite"
+    connection_key = str(db_path.resolve())
+    monkeypatch.setenv("KRONOS_SQLITE_PATH", str(db_path))
+    assert connection.db_path().resolve() == db_path.resolve()
+    try:
+        yield db_path
+    finally:
+        # Close only this fixture's connection. reset_for_testing() closes every
+        # cached connection in the pytest process, which may include unrelated DBs.
+        connections = getattr(connection._local, "connections", {})
+        isolated_connection = connections.pop(connection_key, None)
+        if isolated_connection is not None:
+            isolated_connection.close()
+        connection._schema_applied.discard(connection_key)
+
+
 def _bar(day="2026-10-26", *, opened=10, high=11, low=9, close=10.5, **extra):
     return {
         "date": day, "open": opened, "high": high, "low": low, "close": close,
@@ -336,14 +357,13 @@ def test_c14_unknown_completeness_is_separate_from_row_validity(builder):
 
 
 def test_c15_all_reachable_nonempty_service_payload_exits_attach_contract(builder, monkeypatch):
-    from webui.services import kline_service as service_module
-    from webui.services.kline_service import StockKlineService
+    from webui.services import capture_kline_service as service_module
+    from webui.services.capture_kline_service import StockKlineService
     from data_store import kline_range_contract
     from data_store.kline_range_contract import RangeProviderCapability, TrustedBarTimeline
 
     rows = [_bar("2026-10-24"), _bar("2026-10-26", close=10.6)]
     monkeypatch.setattr(service_module, "analyze_operations", lambda *_a, **_k: {})
-    monkeypatch.setattr(service_module.kline_cache_repo, "set_range_coverage", lambda *_a, **_k: None)
     monkeypatch.setattr(kline_range_contract, "w0_source_policy", lambda _request: True)
 
     timeline = TrustedBarTimeline(("2026-10-27 10:00:00",), "trusted_test_calendar", "v1", True)
@@ -450,8 +470,288 @@ def test_c15_all_reachable_nonempty_service_payload_exits_attach_contract(builde
     # the no-online-rows return precedes the local-file lookup in _get_payload_impl.
 
 
+def test_range_coverage_round_trips_without_changing_bar_payload_or_ttl():
+    from data_store import kline_cache_repo
+    from data_store.connection import get_conn
+
+    bars = [_bar("2026-10-26")]
+    provenance = {"2026-10-26": "batch-sina-1"}
+    original = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": bars, "provenance_by_timestamp": provenance,
+        "range_coverage": {"complete": True, "legacy_inline": True},
+    }
+    kline_cache_repo.set_("600000", "5", original, source="sina")
+    main_key = kline_cache_repo._cache_key("600000", "5", "sina")
+    before = get_conn().execute(
+        "SELECT payload, updated_at, ttl_seconds FROM kv_cache WHERE namespace=? AND key=?",
+        (kline_cache_repo._NAMESPACE, main_key),
+    ).fetchone()
+    coverage = {
+        "timeline_trusted": True, "coverage_status": "complete", "complete": True,
+        "persisted": True, "coverage_record_persisted": True,
+    }
+
+    kline_cache_repo.set_range_coverage(
+        "600000", "5", coverage, source="sina", expected_payload=original,
+    )
+
+    read_payload, read_at = kline_cache_repo.get("600000", "5", source="sina")
+    after = get_conn().execute(
+        "SELECT payload, updated_at, ttl_seconds FROM kv_cache WHERE namespace=? AND key=?",
+        (kline_cache_repo._NAMESPACE, main_key),
+    ).fetchone()
+    assert kline_cache_repo.get_range_coverage("600000", "5", source="sina") == coverage
+    assert read_payload["range_coverage"] == coverage
+    assert read_payload["records"] == bars
+    assert read_payload["provenance_by_timestamp"] == provenance
+    assert read_at is not None
+    assert tuple(before) == tuple(after)
+    assert after["ttl_seconds"] == 0
+    raw = json.loads(after["payload"])
+    assert raw == original
+
+
+def test_new_bar_payload_invalidates_old_coverage_then_range_fill_stores_new_coverage():
+    from data_store import kline_cache_repo
+
+    old_rows = [_bar("2026-10-26", close=10.5)]
+    new_rows = [_bar("2026-10-27", close=11.2)]
+    old_payload = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": old_rows, "provenance_by_timestamp": {"2026-10-26": "old-batch"},
+        "range_coverage": {"complete": True, "contract_version": "old"},
+    }
+    old_coverage = {
+        "complete": True, "coverage_status": "complete", "contract_version": "old",
+    }
+    kline_cache_repo.set_("600000", "5", old_payload, source="sina")
+    kline_cache_repo.set_range_coverage(
+        "600000", "5", old_coverage, source="sina", expected_payload=old_payload,
+    )
+    assert kline_cache_repo.get("600000", "5", "sina")[0]["range_coverage"]["contract_version"] == "old"
+
+    new_payload = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": new_rows, "provenance_by_timestamp": {"2026-10-27": "new-batch"},
+        "range_coverage": {"complete": True, "contract_version": "old"},
+    }
+    kline_cache_repo.set_("600000", "5", new_payload, source="sina")
+    after_bar_refresh, _ = kline_cache_repo.get("600000", "5", "sina")
+
+    assert after_bar_refresh["records"] == new_rows
+    assert after_bar_refresh["provenance_by_timestamp"] == {"2026-10-27": "new-batch"}
+    assert "range_coverage" not in after_bar_refresh
+    assert kline_cache_repo.get_range_coverage("600000", "5", "sina") is None
+
+    # Range-fill commits bars first and writes coverage only for those new bars.
+    new_coverage = {
+        "complete": True, "coverage_status": "complete", "contract_version": "new",
+    }
+    kline_cache_repo.set_range_coverage(
+        "600000", "5", new_coverage, source="sina", expected_payload=new_payload,
+    )
+    after_range_fill, _ = kline_cache_repo.get("600000", "5", "sina")
+    assert after_range_fill["range_coverage"]["contract_version"] == "new"
+
+
+def test_failed_bar_update_rolls_back_coverage_invalidation(monkeypatch):
+    from data_store import kline_cache_repo
+
+    old_payload = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": [_bar("2026-10-26")],
+        "provenance_by_timestamp": {"2026-10-26": "stable-batch"},
+    }
+    coverage = {"complete": True, "coverage_status": "complete"}
+    kline_cache_repo.set_("600000", "5", old_payload, source="sina")
+    kline_cache_repo.set_range_coverage(
+        "600000", "5", coverage, source="sina", expected_payload=old_payload,
+    )
+    real_set = kline_cache_repo.kv_repo.set_
+    bar_key = kline_cache_repo._cache_key("600000", "5", "sina")
+
+    def fail_bar_write(namespace, key, payload, ttl_seconds=0):
+        if namespace == kline_cache_repo._NAMESPACE and key == bar_key:
+            raise OSError("isolated bar-cache write failure")
+        return real_set(namespace, key, payload, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(kline_cache_repo.kv_repo, "set_", fail_bar_write)
+    with pytest.raises(OSError, match="isolated bar-cache write failure"):
+        kline_cache_repo.set_(
+            "600000", "5", {**old_payload, "records": [_bar("2026-10-27")]}, source="sina",
+        )
+
+    cached, _ = kline_cache_repo.get("600000", "5", "sina")
+    assert cached["records"] == old_payload["records"]
+    assert kline_cache_repo.get_range_coverage("600000", "5", "sina")["complete"] is True
+
+
+def test_stale_range_fill_coverage_cannot_attach_after_newer_bar_update():
+    from data_store import kline_cache_repo
+
+    bars_a = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": [_bar("2026-10-26", close=10.5)],
+        "provenance_by_timestamp": {"2026-10-26": "batch-a"},
+    }
+    bars_b = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": [_bar("2026-10-27", close=11.2)],
+        "provenance_by_timestamp": {"2026-10-27": "batch-b"},
+        "range_coverage": {"complete": True, "contract_version": "stale-inline-a"},
+    }
+    coverage_a = {
+        "complete": True, "coverage_status": "complete", "contract_version": "a",
+    }
+
+    # Interleave A's range-fill with B's ordinary refresh before A writes coverage.
+    kline_cache_repo.set_("600000", "5", bars_a, source="sina")
+    kline_cache_repo.set_("600000", "5", bars_b, source="sina")
+    with pytest.raises(RuntimeError, match="payload revision no longer matches"):
+        kline_cache_repo.set_range_coverage(
+            "600000", "5", coverage_a, source="sina", expected_payload=bars_a,
+        )
+
+    assert coverage_a["complete"] is False
+    assert coverage_a["coverage_record_persisted"] is False
+    cached_b, _ = kline_cache_repo.get("600000", "5", "sina")
+    assert cached_b["records"] == bars_b["records"]
+    assert cached_b["provenance_by_timestamp"] == bars_b["provenance_by_timestamp"]
+    assert "range_coverage" not in cached_b
+    assert kline_cache_repo.get_range_coverage("600000", "5", "sina") is None
+
+
+def test_get_rejects_coverage_bound_to_a_different_payload_revision():
+    from data_store import kline_cache_repo, kv_repo
+
+    bars_a = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": [_bar("2026-10-26", close=10.5)],
+        "provenance_by_timestamp": {"2026-10-26": "batch-a"},
+    }
+    bars_b = {
+        "schema_version": 1, "source": "sina", "interval": "5",
+        "records": [_bar("2026-10-27", close=11.2)],
+        "provenance_by_timestamp": {"2026-10-27": "batch-b"},
+    }
+    kline_cache_repo.set_("600000", "5", bars_a, source="sina")
+    kline_cache_repo.set_range_coverage(
+        "600000", "5", {"complete": True, "coverage_status": "complete"},
+        source="sina", expected_payload=bars_a,
+    )
+
+    # Simulate a stale row surviving outside the repository's normal set_ path.
+    kv_repo.set_(
+        kline_cache_repo._NAMESPACE,
+        kline_cache_repo._cache_key("600000", "5", "sina"),
+        bars_b,
+        ttl_seconds=0,
+    )
+    cached_b, _ = kline_cache_repo.get("600000", "5", "sina")
+
+    assert cached_b["records"] == bars_b["records"]
+    assert "range_coverage" not in cached_b
+    assert kline_cache_repo.get_range_coverage(
+        "600000", "5", "sina", expected_payload=bars_b,
+    ) is None
+
+
+def test_range_coverage_isolated_by_source_normalized_code_and_interval():
+    from data_store import kline_cache_repo
+
+    entries = [
+        ("600000", "5", "sina", {"tag": "sina"}),
+        ("600000", "5", "efinance", {"tag": "efinance"}),
+        ("000001", "5", "sina", {"tag": "other-code"}),
+        ("600000", "15", "sina", {"tag": "other-interval"}),
+    ]
+    for code, interval, source, coverage in entries:
+        kline_cache_repo.set_range_coverage(code, interval, coverage, source=source)
+
+    assert kline_cache_repo.get_range_coverage("600000", "5", "sina") == {
+        "tag": "sina", "coverage_record_persisted": True,
+    }
+    assert kline_cache_repo.get_range_coverage("600000", "5", "efinance") == {
+        "tag": "efinance", "coverage_record_persisted": True,
+    }
+    assert kline_cache_repo.get_range_coverage("1", " 5 ", "SINA") == {
+        "tag": "other-code", "coverage_record_persisted": True,
+    }
+    assert kline_cache_repo.get_range_coverage("600000", "15", "sina") == {
+        "tag": "other-interval", "coverage_record_persisted": True,
+    }
+
+
+def test_blocked_current_review_persists_unknown_coverage_without_claiming_data():
+    from data_store import kline_cache_repo
+    from webui.services.capture_kline_service import StockKlineService
+
+    payload, error = StockKlineService("unused").get_payload(
+        "600000", period="5m", purpose="current_review",
+    )
+
+    assert error is None
+    assert payload["available"] is False
+    assert payload["range_coverage"]["coverage_status"] == "unknown"
+    assert payload["range_coverage"]["complete"] is False
+    assert payload["range_coverage"]["persisted"] is False
+    assert payload["range_coverage"]["coverage_record_persisted"] is True
+    stored = kline_cache_repo.get_range_coverage("600000", "5", source="none")
+    assert stored == payload["range_coverage"]
+
+
+def test_range_coverage_write_failure_is_fail_closed_and_legacy_inline_is_not_trusted(monkeypatch):
+    from data_store import kline_cache_repo, kv_repo, kline_range_contract
+    from data_store.kline_range_contract import RangeProviderCapability, TrustedBarTimeline
+    from webui.services.capture_kline_service import StockKlineService
+
+    timeline = TrustedBarTimeline(
+        ("2026-10-27 10:00:00",), "trusted_test_calendar", "v1", True,
+        as_of="2026-10-27 10:00:00",
+    )
+    capability = RangeProviderCapability(
+        source="sina", periods=("5m",), supports_time_range=True,
+        supports_pagination=True, max_page_bars=10, contract_version="v1",
+    )
+    service = StockKlineService(
+        "unused", source_policy=lambda _request: True,
+        bar_timeline_provider=lambda *_a: timeline,
+        range_provider_capability=capability,
+        range_fetcher=lambda **_kwargs: [
+            _bar("2026-10-27 10:00:00", close=10.5),
+        ],
+    )
+    monkeypatch.setattr(kline_range_contract, "w0_source_policy", lambda _request: True)
+    monkeypatch.setattr(service, "_record_kline_fetch", lambda *_a, **_k: {
+        "fetch_status": "success", "persisted": True, "batch_id": "isolated-test-batch",
+    })
+    real_kv_set = kv_repo.set_
+
+    def fail_only_coverage_write(namespace, key, payload, ttl_seconds=0):
+        if str(key).startswith("range_coverage:"):
+            raise OSError("isolated coverage-store failure")
+        return real_kv_set(namespace, key, payload, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(kv_repo, "set_", fail_only_coverage_write)
+    result, error = service.get_payload(
+        "600000", period="5m", purpose="current_review",
+    )
+
+    assert error is None
+    assert result["available"] is False
+    assert result["range_coverage"]["complete"] is False
+    assert result["range_coverage"]["coverage_status"] == "incomplete"
+    assert result["range_coverage"]["coverage_record_persisted"] is False
+    assert result["range_coverage"]["persisted"] is False
+    assert result["range_fill_persisted"] is False
+    cached, _ = kline_cache_repo.get("600000", "5", source="sina")
+    assert cached is not None
+    assert "range_coverage" not in cached
+
+
 def test_c16_existing_payload_fields_and_invalid_code_tuple_protocol_remain_compatible(monkeypatch):
-    from webui.services.kline_service import StockKlineService
+    from webui.services.capture_kline_service import StockKlineService
 
     service = StockKlineService("unused")
     payload, error = service.get_payload("not-a-stock-code")
@@ -462,7 +762,7 @@ def test_c16_existing_payload_fields_and_invalid_code_tuple_protocol_remain_comp
 
 def test_c17_current_review_rights_gate_precedes_realtime_quote_overlay(monkeypatch):
     from data_store import kline_range_contract
-    from webui.services.kline_service import StockKlineService
+    from webui.services.capture_kline_service import StockKlineService
 
     monkeypatch.setattr(kline_range_contract, "w0_source_policy", lambda _request: False)
     service = StockKlineService(
@@ -490,8 +790,8 @@ def test_c17_current_review_rights_gate_precedes_realtime_quote_overlay(monkeypa
 
 def test_c17_daily_quote_overlay_is_hashed_as_returned_bars_not_quote_metadata(builder, monkeypatch):
     from data_store import kline_range_contract
-    from webui.services import kline_service as service_module
-    from webui.services.kline_service import StockKlineService
+    from webui.services import capture_kline_service as service_module
+    from webui.services.capture_kline_service import StockKlineService
 
     monkeypatch.setattr(kline_range_contract, "w0_source_policy", lambda _request: True)
     monkeypatch.setattr(service_module, "analyze_operations", lambda *_a, **_k: {})

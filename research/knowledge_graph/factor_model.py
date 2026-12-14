@@ -476,6 +476,7 @@ def fit_logistic_candidate(
             "target_version": spec["target_version"],
             "calibration_status": "unknown", "probability_status": "uncalibrated",
             "candidate_direction_rule": direction_rule,
+            "formal_score_mapping": registration.get("formal_score_mapping"),
             "direction_threshold": direction_rule["threshold"], "denominator": denominator,
         },
     }

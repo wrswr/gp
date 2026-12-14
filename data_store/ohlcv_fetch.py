@@ -1,38 +1,47 @@
 """Forward daily-OHLCV fetcher (sqlite-native).
 
+Analysis standard: forward-adjusted daily prices (qfq) only. Raw prices are
+reserved for source verification and must never be mixed into an analysis or
+prediction price series. Do not switch this standard to backward-adjusted data.
+
 Fetches daily candlesticks for A-share codes and upserts them into the
 ``ohlcv`` table (frequency ``'1d'``), so downstream code (e.g. the backtest
 return-calculator) can read post-recommendation prices that the prediction
 pipeline never stored.
 
-Daily source candidates are ordered by each user's preference (default:
-Eastmoney → Sina → BaoStock → TuShare Pro). Eastmoney direct and efinance are
+    Daily source candidates are ordered by each user's preference (default:
+    Eastmoney → Tencent → Sina → BaoStock → TuShare Pro). Eastmoney direct and efinance are
 one upstream source/rank; efinance is only an alternate client path, not an
 independent market-data provider. Every provider still passes the W0 rights gate.
 
-Eastmoney, BaoStock (adjustflag=2), TuShare, and efinance are requested as
-前复权 (qfq) bars; Sina returns unadjusted daily bars. The response contract
-keeps adjustment basis/reference provenance explicit rather than assuming
-cross-provider equality. BaoStock's synchronous SDK has no timeout argument;
-its W0 scope is pending until written evidence is recorded, and its adapter is
-not called while that gate blocks the source.
+Analysis requests select qfq adapters only. The response contract records the
+adjustment basis and reference instead of assuming cross-provider equality.
+Raw-only sources remain available to the independent verification path.
+BaoStock's synchronous SDK has no timeout argument; its W0 scope is pending
+until written evidence is recorded, and its adapter is not called while that
+gate blocks the source.
 """
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import math
 import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from utils.ssl_environment import disable_unavailable_ssl_keylogfile
 from data_store.efinance_fallback import fetch_efinance_ohlcv
 from data_store.pingan_terminal_source import fetch_daily_pingan_terminal
+from data_store.tdxaidata_source import fetch_daily_tdxaidata
 from data_store import calendar_repo, ohlcv_repo
 from data_store.kline_range_contract import source_is_allowed, validate_purpose
 from data_store.ohlcv_range_contract import RangeRequest, assess_range
@@ -51,6 +60,8 @@ _BROWSER_UA = (
 # Canonical OHLCV units expected by ohlcv_repo.upsert_df / load_dataframe:
 # volume is shares; amount is CNY. Provider adapters must convert explicitly.
 _CANON = ["timestamps", "open", "high", "low", "close", "volume", "amount"]
+# Single price basis for analysis, prediction, and five-session outcome inputs.
+ANALYSIS_ADJUSTMENT_BASIS = "qfq"
 _DAILY_COLUMN_ALIASES = {
     "timestamps": {"timestamps", "timestamp", "datetime", "date", "day", "trade_date", "tradedate", "日期", "交易日期", "交易日", "时间"},
     "open": {"open", "开盘", "开盘价"},
@@ -97,6 +108,8 @@ def _canonicalize_daily_frame(payload, *, source: str = "unknown") -> pd.DataFra
         logger.warning("%s daily payload has unsupported container type", source)
         return empty
     if frame.empty:
+        if isinstance(payload, pd.DataFrame):
+            empty.attrs.update(payload.attrs)
         return empty
 
     def normalized_name(value) -> str:
@@ -174,7 +187,15 @@ def _canonicalize_daily_frame(payload, *, source: str = "unknown") -> pd.DataFra
             float(value) if is_valid and pd.notna(value) else None
             for value, is_valid in zip(frame[column].tolist(), optional_valid.tolist())
         ]
-    frame = frame.sort_values("timestamps").drop_duplicates("timestamps", keep="last").reset_index(drop=True)
+    # Equivalent repeated rows are harmless. Conflicting bars for one session
+    # cannot be resolved by the order in which the provider returned them.
+    frame = frame.drop_duplicates(subset=_CANON)
+    conflicting_dates = frame.loc[frame["timestamps"].duplicated(keep=False), "timestamps"].unique()
+    if len(conflicting_dates):
+        logger.warning("%s daily payload has %d conflicting session(s)", source, len(conflicting_dates))
+        empty.attrs["conflicting_session_count"] = len(conflicting_dates)
+        return empty
+    frame = frame.sort_values("timestamps").reset_index(drop=True)
     frame["timestamps"] = frame["timestamps"].dt.strftime("%Y-%m-%d 00:00:00")
     return frame[_CANON]
 
@@ -233,7 +254,7 @@ def _to_iso_date(value) -> str:
 
 def _http_get_sina_json(
     params: dict, *, purpose: str = "display_history", deadline_at: float | None = None,
-) -> Optional[list]:
+) -> tuple[Optional[list], dict]:
     """GET 新浪 K 线接口。返回 JSON 列表（可能为空）；失败 → None。
 
     新浪 `CN_MarketData.getKLineData` 返回的是**非标准 JSON**（裸数组/键名裸奔），
@@ -252,14 +273,24 @@ def _http_get_sina_json(
             headers={"User-Agent": _BROWSER_UA, "Referer": "https://finance.sina.com.cn/"},
         )
         opener = urlreq.build_opener(urlreq.ProxyHandler({}))
-        raw = opener.open(req, timeout=_bounded_timeout(deadline_at, 12.0)).read().decode("utf-8", errors="ignore")
+        raw_bytes = opener.open(req, timeout=_bounded_timeout(deadline_at, 12.0)).read()
+        raw = raw_bytes.decode("utf-8", errors="ignore")
     except Exception as exc:  # noqa: BLE001
         logger.debug("sina kline fetch failed: %s", exc)
         if purpose == 'current_review':
             raise ProviderTransportError(f'sina:{type(exc).__name__}') from exc
-        return None
+        return None, {}
     if not raw:
-        return None
+        return None, {
+            "provider_endpoint": _SINA_KLINE_URL,
+            "provider_response_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "transport": "urllib",
+        }
+    observation = {
+        "provider_endpoint": _SINA_KLINE_URL,
+        "provider_response_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "transport": "urllib",
+    }
     # 新浪接口偶发在数组前后带 JS 赋值壳（var xxx=...;），剥离后解析
     text = raw.strip()
     if "=" in text:
@@ -275,10 +306,10 @@ def _http_get_sina_json(
             fixed = re.sub(r"([{,])\s*([A-Za-z_][A-Za-z0-9_]*)\s*:", r'\1"\2":', text)
             payload = json.loads(fixed)
         except (TypeError, ValueError, json.JSONDecodeError):
-            return None
+            return None, observation
     if isinstance(payload, dict):
         payload = payload.get("data") or payload.get("result") or []
-    return payload if isinstance(payload, list) else None
+    return (payload if isinstance(payload, list) else None), observation
 
 
 def fetch_daily_sina(
@@ -298,12 +329,23 @@ def fetch_daily_sina(
     }
     from data_store.source_rights_gate import require_source_rights
     require_source_rights("sina", "ohlcv", purpose, frequency="1d")
-    rows_raw = _http_get_sina_json(params, purpose=purpose, deadline_at=deadline_at)
+    rows_raw, provider_observation = _http_get_sina_json(
+        params, purpose=purpose, deadline_at=deadline_at,
+    )
     if not rows_raw:
-        return pd.DataFrame(columns=_CANON)
+        empty = pd.DataFrame(columns=_CANON)
+        empty.attrs["provider_observation"] = {
+            **provider_observation,
+            "provider_contract_version": "sina-cn-marketdata-kline-v1",
+            "provider_latest_date": None,
+        }
+        return empty
     observed_dates = sorted(str(item.get('day') or item.get('date') or '').replace('/', '-')
                             for item in rows_raw if isinstance(item, dict) and (item.get('day') or item.get('date')))
-    observation = {'provider_rows': len(rows_raw),
+    observation = {**provider_observation,
+                   'provider_contract_version': 'sina-cn-marketdata-kline-v1',
+                   'provider_latest_date': observed_dates[-1] if observed_dates else None,
+                   'provider_rows': len(rows_raw),
                    'observed_start': observed_dates[0] if observed_dates else None,
                    'observed_end': observed_dates[-1] if observed_dates else None}
     # start/end 可能是 YYYYMMDD 或 YYYY-MM-DD；统一转 ISO 再与新浪的 day 比较
@@ -357,6 +399,7 @@ def fetch_daily_sina(
     df["timestamps"] = pd.to_datetime(df["timestamps"], errors="coerce")
     df = df.dropna(subset=["timestamps"]).sort_values("timestamps").reset_index(drop=True)
     df["timestamps"] = df["timestamps"].dt.strftime("%Y-%m-%d 00:00:00")
+    df.attrs["provider_observation"] = observation
     return df
 
 
@@ -372,6 +415,7 @@ def _http_get_json(
     require_source_rights(
         "eastmoney", "ohlcv", purpose, frequency="1d",
     )
+    disable_unavailable_ssl_keylogfile()
     full = f"{_EM_KLINE_URL}?{urlencode(params)}"
 
     # 1) curl_cffi — browser TLS fingerprint; does not read the macOS sysconf proxy.
@@ -383,7 +427,14 @@ def _http_get_json(
             proxies={},
         )
         if resp.status_code == 200:
-            return resp.json()
+            payload = resp.json()
+            if isinstance(payload, dict):
+                payload["_lumo_provider_observation"] = {
+                    "provider_endpoint": _EM_KLINE_URL,
+                    "provider_response_sha256": hashlib.sha256(bytes(resp.content)).hexdigest(),
+                    "transport": "curl_cffi",
+                }
+            return payload
         logger.debug("eastmoney curl_cffi status %s", resp.status_code)
     except Exception as exc:  # noqa: BLE001 — fall through to urllib
         logger.debug("eastmoney curl_cffi failed: %s", exc)
@@ -401,7 +452,14 @@ def _http_get_json(
         raw = opener.open(
             req, timeout=_bounded_timeout(deadline_at, _MAX_PROVIDER_REQUEST_SECONDS),
         ).read()
-        return json.loads(raw)
+        payload = json.loads(raw)
+        if isinstance(payload, dict):
+            payload["_lumo_provider_observation"] = {
+                "provider_endpoint": _EM_KLINE_URL,
+                "provider_response_sha256": hashlib.sha256(raw).hexdigest(),
+                "transport": "urllib",
+            }
+        return payload
     except Exception as exc:  # noqa: BLE001
         logger.debug("eastmoney urllib failed: %s", exc)
         if purpose == 'current_review':
@@ -447,35 +505,77 @@ def fetch_daily_eastmoney(
         "klt": "101",   # daily
         "fqt": "1",     # qfq (前复权)
         "secid": _em_secid(code),
-        "beg": start,
-        "end": end,
+        "beg": _to_iso_date(start).replace("-", ""),
+        "end": _to_iso_date(end).replace("-", ""),
     }
     from data_store.source_rights_gate import require_source_rights
     require_source_rights("eastmoney", "ohlcv", purpose, frequency="1d")
-    payload = _http_get_json(params, purpose=purpose, deadline_at=deadline_at)
+    payload = None
+    transport_retries = 0
+    max_attempts = 2 if purpose == "current_review" else 1
+    for attempt in range(max_attempts):
+        try:
+            payload = _http_get_json(params, purpose=purpose, deadline_at=deadline_at)
+            break
+        except ProviderTransportError:
+            # Eastmoney can fail transiently at the transport layer. Retry once
+            # inside the same total deadline before spending time on slower
+            # adapters; valid empty payloads are not retried.
+            if attempt + 1 >= max_attempts or _remaining_seconds(deadline_at) == 0:
+                raise
+            transport_retries += 1
     if not payload:
         return pd.DataFrame(columns=_CANON)
-    return _parse_em_klines(payload)
+    frame = _parse_em_klines(payload)
+    observation = dict(payload.get("_lumo_provider_observation") or {})
+    if observation:
+        observation["provider_contract_version"] = "eastmoney-push2his-kline-v1"
+        observation["provider_latest_date"] = (
+            str(frame["timestamps"].max())[:10] if not frame.empty else None
+        )
+        observation["transport_retries"] = transport_retries
+        frame.attrs["provider_observation"] = observation
+    return frame
 
 
 def _tushare_token() -> str:
+    placeholder = "your_tushare_token_here"
+    token = ""
     try:
         from scripts.stock_filter_utils import load_tushare_token
-        return load_tushare_token()
+        token = str(load_tushare_token() or "").strip()
     except Exception:  # noqa: BLE001
-        tok = os.environ.get("TUSHARE_TOKEN", "").strip()
-        if tok:
-            return tok
+        pass
+    if token and token != placeholder:
+        return token
+
+    token = str(os.environ.get("TUSHARE_TOKEN", "")).strip()
+    if token and token != placeholder:
+        return token
+
+    # Packaged/container installs keep provider settings under the user data
+    # directory, not necessarily in the source checkout's config/ directory.
+    # This is the same account-scoped path used by the reserve data adapter.
+    config_paths = []
+    try:
+        from data_store.source_access_settings import settings_path
+        settings = settings_path()
+        if settings is not None:
+            config_paths.append(settings.parent / "tushare_config.json")
+    except Exception:  # noqa: BLE001 — continue to the development config
+        pass
+    config_paths.append(
+        Path(__file__).resolve().parents[1] / "config" / "tushare_config.json"
+    )
+    for cfg_path in config_paths:
         try:
-            cfg_path = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                "config", "tushare_config.json",
-            )
-            with open(cfg_path, "r", encoding="utf-8") as fh:
-                cfg = json.load(fh)
-            return str((cfg.get("tushare") or {}).get("token") or "").strip()
-        except Exception:  # noqa: BLE001
-            return ""
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            candidate = str((cfg.get("tushare") or {}).get("token") or cfg.get("token") or "").strip()
+            if candidate and candidate != placeholder:
+                return candidate
+        except (OSError, UnicodeError, ValueError, TypeError, AttributeError):
+            continue
+    return ""
 
 
 def fetch_daily_tushare(
@@ -598,7 +698,18 @@ def fetch_daily_baostock(
             rows.append(result.get_row_data())
         if not rows:
             return pd.DataFrame(columns=_CANON)
-        return _canonicalize_daily_frame(pd.DataFrame(rows, columns=fields), source="baostock")
+        provider_rows = pd.DataFrame(rows, columns=fields)
+        payload_bytes = json.dumps(
+            {"fields": fields, "rows": rows}, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+        frame = _canonicalize_daily_frame(provider_rows, source="baostock")
+        frame.attrs["provider_observation"] = {
+            "provider_contract_version": "baostock-query-history-qfq-v1",
+            "provider_payload_sha256": hashlib.sha256(payload_bytes).hexdigest(),
+            "provider_latest_date": str(frame["timestamps"].max())[:10] if not frame.empty else None,
+            "transport": "baostock_sdk",
+        }
+        return frame
     except FetchDeadlineExceeded:
         raise
     except Exception as exc:  # noqa: BLE001 — preserve source-chain fallback
@@ -612,6 +723,173 @@ def fetch_daily_baostock(
                 logger.debug("baostock logout failed: %s", exc)
 
 
+def _qfq_raw_anchor(code: str, trade_day: str, purpose: str) -> tuple[dict, dict] | None:
+    """Resolve an exact-day raw bar locally, by batch, then via Sina's adapter."""
+    from data_store.tencent_qfq_source import _fetch_sina_raw_anchor, _local_raw_anchor
+
+    anchor = _local_raw_anchor(code, trade_day, purpose)
+    if anchor is not None:
+        return anchor
+    try:
+        from data_store.reserve_daily_sources import fetch_tushare_daily_market_batch
+
+        batch, metadata = fetch_tushare_daily_market_batch(
+            trade_day.replace("-", ""), purpose=purpose,
+        )
+    except Exception as exc:  # noqa: BLE001 — another QFQ provider may still work
+        logger.debug("raw QFQ anchor batch unavailable for %s %s: %s", code, trade_day, type(exc).__name__)
+        return _fetch_sina_raw_anchor(code, trade_day, purpose)
+    if metadata.get("status") != "returned" or batch is None or batch.empty or "ts_code" not in batch:
+        return _fetch_sina_raw_anchor(code, trade_day, purpose)
+    digits = str(code).strip().zfill(6)
+    suffix = "SH" if digits.startswith(("5", "6", "9")) else "SZ"
+    matches = batch.loc[batch["ts_code"].astype(str).eq(f"{digits}.{suffix}")]
+    if len(matches) != 1:
+        return _fetch_sina_raw_anchor(code, trade_day, purpose)
+    row = matches.iloc[0]
+    raw_day = str(row.get("trade_date") or row.get("timestamps") or "").replace("-", "")[:8]
+    if raw_day != trade_day.replace("-", ""):
+        return _fetch_sina_raw_anchor(code, trade_day, purpose)
+    try:
+        raw = {key: float(row[key]) for key in ("open", "high", "low", "close", "volume", "amount")}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return _fetch_sina_raw_anchor(code, trade_day, purpose)
+    return raw, {
+        "source": "tushare_pro_daily",
+        "source_id": "tushare_pro",
+        "batch_id": None,
+        "payload_sha256": None,
+        "provider_response_sha256": metadata.get("response_sha256"),
+        "provider_endpoint": metadata.get("endpoint"),
+        "received_at": metadata.get("received_at"),
+        "trade_date": trade_day,
+        "local_observation": False,
+    }
+
+
+def _verify_single_day_qfq_anchor(
+    source: str, code: str, start: str, end: str, frame: pd.DataFrame, *, purpose: str,
+    provider_observation: dict | None = None,
+) -> tuple[pd.DataFrame, dict, dict] | None:
+    """Certify a single completed QFQ bar against a stored same-day raw bar.
+
+    Daily vendor adapters identify the adjustment *method*, but do not always
+    identify the reference session. For current-review single-session requests,
+    require an exact-day raw anchor, compare all four prices, and take turnover
+    units/values from that raw observation. Multi-session QFQ series are deliberately
+    left unverified here; a one-day comparison cannot certify a whole series.
+    """
+    if purpose != "current_review" or source not in {"eastmoney", "efinance", "baostock", "tushare"}:
+        return None
+    contract_source = "eastmoney" if source == "efinance" else source
+    start_day, end_day = _to_iso_date(start), _to_iso_date(end)
+    if not start_day or start_day != end_day:
+        return None
+    # A same-day raw close can anchor only a completed past session, never a
+    # daily bar that may still be forming today.
+    shanghai_now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today = shanghai_now.date().isoformat()
+    if end_day > today or (end_day == today and (shanghai_now.hour, shanghai_now.minute) < (15, 5)):
+        return None
+    if frame is None or len(frame) != 1:
+        return None
+    row_day = _to_iso_date(str(frame.iloc[0].get("timestamps") or "")[:10])
+    if row_day != end_day:
+        return None
+
+    anchor = _qfq_raw_anchor(str(code).strip().zfill(6), end_day, purpose)
+    if anchor is None:
+        return None
+    raw, raw_meta = anchor
+    try:
+        observed = {name: float(frame.iloc[0][name]) for name in ("open", "high", "low", "close")}
+        reference = {name: float(raw[name]) for name in ("open", "high", "low", "close")}
+        if not all(math.isfinite(value) and value > 0 for value in (*observed.values(), *reference.values())):
+            return None
+        differences = {name: round(observed[name] - reference[name], 8) for name in observed}
+        if max(abs(value) for value in differences.values()) > 0.00101:
+            return None
+        volume = float(raw["volume"])
+        amount = raw.get("amount")
+        amount = float(amount) if amount is not None else None
+        if not math.isfinite(volume) or volume <= 0:
+            return None
+        if amount is not None and (not math.isfinite(amount) or amount <= 0):
+            amount = None
+    except (KeyError, TypeError, ValueError, OverflowError, IndexError):
+        return None
+
+    verification = f"{contract_source}-qfq-reconciled-v1"
+    params = {
+        "frequency": "1d",
+        "adjustment_anchor_date": end_day,
+        "included_completed_session": end_day,
+        "verification": verification,
+        "raw_anchor_source": raw_meta.get("source"),
+        "raw_anchor_source_id": raw_meta.get("source_id"),
+        "raw_anchor_batch_id": raw_meta.get("batch_id"),
+        "raw_anchor_payload_sha256": raw_meta.get("payload_sha256"),
+        "raw_anchor_payload_hash_kind": raw_meta.get("payload_hash_kind"),
+        "raw_anchor_provider_response_sha256": raw_meta.get("provider_response_sha256"),
+        "raw_anchor_provider_endpoint": raw_meta.get("provider_endpoint"),
+        "raw_anchor_received_at": raw_meta.get("received_at"),
+        "raw_anchor_local_observation": bool(raw_meta.get("local_observation")),
+        "raw_anchor_trade_date": end_day,
+        "raw_anchor_price_match": True,
+        "price_differences": differences,
+        "turnover_source": raw_meta.get("source") if amount is not None else None,
+        "amount_status": "available" if amount is not None else "missing_optional_field",
+        "turnover_unit": {"volume": "shares", "amount": "CNY"},
+    }
+    if provider_observation:
+        for key in (
+            "provider_endpoint", "provider_response_sha256", "provider_payload_sha256",
+            "provider_contract_version", "transport",
+        ):
+            if provider_observation.get(key) is not None:
+                params[key] = provider_observation[key]
+    if contract_source == "eastmoney":
+        params.update({"klt": "101", "fqt": "1"})
+        params["transport"] = "efinance" if source == "efinance" else "direct_http"
+        provider = "eastmoney"
+    elif contract_source == "baostock":
+        params.update({"frequency": "1d", "adjustflag": "2"})
+        provider = "baostock"
+    else:
+        params.update({"freq": "D", "adj": "qfq"})
+        provider = "tushare_pro_bar"
+    contract = {
+        "provider": provider,
+        "source": contract_source,
+        "adjustment_mode": "qfq",
+        "basis_reference_status": "known",
+        "basis_reference": f"front_adjusted_as_of_{end_day}",
+        "parameters": params,
+    }
+    verified = frame.copy()
+    verified.loc[:, "volume"] = volume
+    verified.loc[:, "amount"] = amount
+    evidence = {
+        "verification": verification,
+        "trade_date": end_day,
+        "price_differences": differences,
+        "raw_anchor_source": raw_meta.get("source"),
+        "raw_anchor_batch_id": raw_meta.get("batch_id"),
+        "raw_anchor_payload_sha256": raw_meta.get("payload_sha256"),
+        "raw_anchor_provider_response_sha256": raw_meta.get("provider_response_sha256"),
+        "raw_anchor_provider_endpoint": raw_meta.get("provider_endpoint"),
+        "raw_anchor_received_at": raw_meta.get("received_at"),
+        "raw_anchor_local_observation": bool(raw_meta.get("local_observation")),
+        "turnover_source": raw_meta.get("source") if amount is not None else None,
+        "provider_endpoint": (provider_observation or {}).get("provider_endpoint"),
+        "provider_response_sha256": (provider_observation or {}).get("provider_response_sha256"),
+        "provider_payload_sha256": (provider_observation or {}).get("provider_payload_sha256"),
+        "provider_contract_version": (provider_observation or {}).get("provider_contract_version"),
+        "transport": (provider_observation or {}).get("transport"),
+    }
+    return verified, contract, evidence
+
+
 def _fetch_daily_with_provenance(
     code: str, start: str, end: str, throttle: float = 0.0, *,
     source_policy=None, purpose: str = "display_history", require_policy: bool = False,
@@ -619,11 +897,13 @@ def _fetch_daily_with_provenance(
 ) -> tuple[pd.DataFrame, dict]:
     """Fetch one daily batch and identify the exact successful provider path.
 
-    Adjustment anchors are marked unknown unless the response/API contract gives
-    a verifiable reference. A local receipt timestamp is never used as an
-    adjustment anchor.
+    A single completed QFQ session can be marked known after same-date raw OHLC
+    reconciliation. Multi-session series remain unknown unless their provider
+    contract proves its adjustment reference; receipt time is never an anchor.
     """
+    disable_unavailable_ssl_keylogfile()
     from data_store.reserve_daily_sources import fetch_reserve_daily
+    from data_store.tencent_qfq_source import fetch_daily_tencent
     def reserve_frame(source, c, a, b, **kwargs):
         frame, _meta=fetch_reserve_daily(source,c,a,b,purpose=purpose)
         return frame
@@ -638,22 +918,31 @@ def _fetch_daily_with_provenance(
             "eastmoney",
         ),
         (
+            "tencent",
+            fetch_daily_tencent,
+            "qfq",
+            {"klt": "101", "fq": "qfq", "verification": "tencent-ifzq-qfqday-reconciled-v1"},
+            "known",
+            "verified_front_adjusted_anchor",
+            "tencent_ifzq_qfqday",
+        ),
+        (
             "tushare",
-            (lambda c,a,b,**kw: reserve_frame("tushare",c,a,b,**kw)) if purpose=="current_review" else fetch_daily_tushare,
-            "raw" if purpose=="current_review" else "qfq",
-            {'api':'daily','adjustment':'raw'} if purpose=="current_review" else {"freq": "D", "adj": "qfq"},
-            "known" if purpose=="current_review" else "unknown",
-            "unadjusted" if purpose=="current_review" else None,
-            "tushare_daily_raw" if purpose=="current_review" else "tushare_pro_bar",
+            fetch_daily_tushare,
+            ANALYSIS_ADJUSTMENT_BASIS,
+            {"freq": "D", "adj": ANALYSIS_ADJUSTMENT_BASIS},
+            "unknown",
+            None,
+            "tushare_pro_bar",
         ),
         (
             "baostock",
-            (lambda c,a,b,**kw: reserve_frame("baostock",c,a,b,**kw)) if purpose=="current_review" else fetch_daily_baostock,
-            "raw" if purpose=="current_review" else "qfq",
-            {'frequency':'d','adjustflag':'3'} if purpose=="current_review" else {"frequency": "d", "adjustflag": "2"},
-            "known" if purpose=="current_review" else "unknown",
-            "unadjusted" if purpose=="current_review" else None,
-            "baostock_daily_raw" if purpose=="current_review" else "baostock_query_history_k_data_plus",
+            fetch_daily_baostock,
+            ANALYSIS_ADJUSTMENT_BASIS,
+            {"frequency": "d", "adjustflag": "2"},
+            "unknown",
+            None,
+            "baostock_query_history_k_data_plus",
         ),
         (
             "sina",
@@ -663,6 +952,15 @@ def _fetch_daily_with_provenance(
             "known",
             "unadjusted",
             "sina_daily_kline",
+        ),
+        (
+            "tdx_aidata",
+            fetch_daily_tdxaidata,
+            "raw",
+            {"period": "1d", "dividend_type": "none", "adjustment": "unadjusted"},
+            "known",
+            "unadjusted",
+            "tdxaidata_get_market_data",
         ),
         (
             "pingan_terminal",
@@ -699,7 +997,8 @@ def _fetch_daily_with_provenance(
     providers = tuple(sorted(
         (
             item for item in providers
-            if item[0] in source_rank or (item[0] == "efinance" and "eastmoney" in source_rank)
+            if (item[0] in source_rank or (item[0] == "efinance" and "eastmoney" in source_rank))
+            and (purpose != "current_review" or item[2] == ANALYSIS_ADJUSTMENT_BASIS)
         ),
         key=lambda item: (source_rank.get("eastmoney" if item[0] == "efinance" else item[0], len(source_rank)),
                           item[0] == "efinance"),
@@ -707,7 +1006,7 @@ def _fetch_daily_with_provenance(
     empty = pd.DataFrame(columns=_CANON)
     attempted_sources: list[str] = []
     skipped_sources: list[str] = []
-    source_attempts: list[dict[str, str | int]] = []
+    source_attempts: list[dict] = []
     for source, fetcher, mode, params, reference_status, reference, provider in providers:
         _check_deadline(deadline_at)
         if require_policy and not source_is_allowed(
@@ -724,7 +1023,10 @@ def _fetch_daily_with_provenance(
                 )
             else:
                 try:
-                    df = fetcher(code, start, end, purpose=purpose, deadline_at=deadline_at)
+                    fetch_kwargs = {"purpose": purpose, "deadline_at": deadline_at}
+                    if source == "tencent":
+                        fetch_kwargs["source_policy"] = source_policy
+                    df = fetcher(code, start, end, **fetch_kwargs)
                 except TypeError as exc:
                     # Preserve compatibility with deterministic three-argument
                     # provider doubles used by offline contract tests.
@@ -751,25 +1053,78 @@ def _fetch_daily_with_provenance(
                 "source": source, "status": "normalization_error", "error_type": type(exc).__name__, "row_count": 0,
             })
             continue
+        conflicting_sessions = df.attrs.get("conflicting_session_count", 0)
+        if conflicting_sessions:
+            source_attempts.append({"source": source, "status": "conflicting_sessions",
+                                    "conflicting_session_count": conflicting_sessions,
+                                    "row_count": int(len(df))})
+            continue
         if df.empty:
             source_attempts.append({"source": source, "status": "empty_or_invalid", "row_count": 0,
                                    **observation})
             continue
         df = df.sort_values("timestamps").reset_index(drop=True)
-        source_attempts.append({"source": source, "status": "returned", "row_count": int(len(df))})
+        qfq_verification = None
+        if source in {"eastmoney", "efinance", "baostock", "tushare"}:
+            reconciled = _verify_single_day_qfq_anchor(
+                source, code, start, end, df, purpose=purpose,
+                provider_observation=observation,
+            )
+            if reconciled is not None:
+                df, verified_contract, qfq_verification = reconciled
+            elif purpose == "current_review" and _to_iso_date(start) == _to_iso_date(end):
+                source_attempts.append({
+                    "source": source,
+                    "status": "qfq_anchor_unverified",
+                    "row_count": int(len(df)),
+                    "trade_date": _to_iso_date(end),
+                })
+                continue
+        attempt = {"source": source, "status": "returned", "row_count": int(len(df))}
+        if qfq_verification is not None:
+            attempt.update({"status": "verified_qfq_anchor", **qfq_verification})
+        for key in (
+            "provider_contract_version", "provider_endpoint", "provider_response_sha256",
+            "provider_payload_sha256", "provider_latest_date", "transport",
+            "transport_retries",
+        ):
+            if key in observation and key not in attempt:
+                attempt[key] = observation[key]
+        if source == "tencent":
+            for key in (
+                "provider_contract_version", "endpoint", "response_sha256",
+                "provider_latest_date", "trade_date", "anchor_verification",
+                "price_differences", "volume_rounding_difference_shares",
+                "raw_anchor_source", "raw_anchor_source_id", "raw_anchor_batch_id",
+                "raw_anchor_payload_sha256", "raw_anchor_received_at",
+                "raw_anchor_local_observation", "amount_source",
+                "tushare_response_sha256", "tushare_received_at",
+            ):
+                if key in observation:
+                    attempt[key] = observation[key]
+        source_attempts.append(attempt)
         received_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        adjustment_contract = {
+            "provider": provider,
+            "adjustment_mode": mode,
+            "parameters": params,
+            "basis_reference_status": reference_status,
+            "basis_reference": reference,
+        }
+        if qfq_verification is not None:
+            adjustment_contract = verified_contract
+        if source == "tencent":
+            observed_contract = observation.get("adjustment_contract")
+            if not isinstance(observed_contract, dict):
+                source_attempts[-1]["status"] = "unverified_contract"
+                continue
+            adjustment_contract = observed_contract
         provenance = {
-            "source": source,
+            "source": (verified_contract.get("source") if qfq_verification is not None else source),
             "source_attempts": source_attempts,
             "attempted_sources": attempted_sources,
             "skipped_sources": skipped_sources,
-            "adjustment_contract": {
-                "provider": provider,
-                "adjustment_mode": mode,
-                "parameters": params,
-                "basis_reference_status": reference_status,
-                "basis_reference": reference,
-            },
+            "adjustment_contract": adjustment_contract,
             "requested_start": start,
             "requested_end": end,
             "observed_start": str(df["timestamps"].min()),
@@ -777,6 +1132,10 @@ def _fetch_daily_with_provenance(
             "row_count": int(len(df)),
             "received_at": received_at,
         }
+        if source == "tencent":
+            provenance["source_contract_version"] = observation.get("provider_contract_version")
+        elif qfq_verification is not None:
+            provenance["source_contract_version"] = qfq_verification["verification"]
         if throttle:
             remaining = _remaining_seconds(deadline_at)
             if remaining is not None and throttle >= remaining:
@@ -827,6 +1186,14 @@ def fetch_daily(
 
 class DailyRangeUnavailableError(RuntimeError):
     """A current-review range could not be proven fresh and complete."""
+
+
+class LatestCompletedDailyBarMissingError(DailyRangeUnavailableError):
+    """The most recent completed exchange session has no verified daily bar."""
+
+    def __init__(self, message: str, *, provenance: dict | None = None):
+        super().__init__(message)
+        self.provenance = provenance or {}
 
 
 def _daily_calendar_days(start: str, end: str) -> tuple[list[str], bool]:
@@ -953,6 +1320,7 @@ def ensure_daily_with_meta(
     freshly_persisted_days: set[str] = set()
     fresh_frames: list[pd.DataFrame] = []
     observation_batch_ids: list[str] = []
+    adjustment_basis_sources: list[dict] = []
     for gap_start, gap_end in missing_runs:
         try:
             _check_deadline(deadline_at)
@@ -1006,11 +1374,21 @@ def ensure_daily_with_meta(
         try:
             from data_store import data_coverage_repo
             from data_store.data_coverage_repo import AdjustmentBasisConflictError
+            basis_record = None
             if purpose == "current_review":
-                _, basis_status = data_coverage_repo._normalise_contract(
+                normalized_contract, basis_status = data_coverage_repo._normalise_contract(
                     provenance.get("source", "unknown"), provenance.get("adjustment_contract") or {})
-                if basis_status != "known":
-                    raise DailyRangeUnavailableError("本次线上日K线的复权口径无法确认，已停止研判。")
+                # Current review may use this provider's internally consistent stream even
+                # when its adjustment basis is undocumented. Persist the complete batch as
+                # an immutable observation; never merge an unknown basis into canonical
+                # OHLCV or admit it to historical/OOS evaluation.
+                basis_record = {
+                    "source": normalized_contract["source"],
+                    "provider": normalized_contract["provider"],
+                    "adjustment_mode": normalized_contract["adjustment_mode"],
+                    "basis_reference_status": normalized_contract["basis_reference_status"],
+                    "status": basis_status,
+                }
             batch_id = data_coverage_repo.record_observation_and_merge(
                 code=code, frequency="1d", source=provenance.get("source", "unknown"),
                 adjustment_contract=provenance.get("adjustment_contract") or {},
@@ -1027,6 +1405,8 @@ def ensure_daily_with_meta(
             )
             persisted = True
             observation_batch_ids.append(batch_id)
+            if basis_record is not None:
+                adjustment_basis_sources.append({**basis_record, "observation_batch_id": batch_id})
         except FetchDeadlineExceeded as exc:
             raise DailyRangeUnavailableError(
                 "OHLCV 总截止时间已到；持久化事务已回滚，未写入本轮结果。"
@@ -1099,8 +1479,21 @@ def ensure_daily_with_meta(
         fill_status = "unfilled"
     else:
         fill_status = "gaps_filled"
+    basis_states = {item["status"] for item in adjustment_basis_sources}
+    if not basis_states:
+        adjustment_basis_status = "not_reported"
+    elif basis_states == {"known"}:
+        adjustment_basis_status = "known"
+    elif basis_states == {"unknown"}:
+        adjustment_basis_status = "unknown"
+    else:
+        adjustment_basis_status = "mixed"
     metadata = {
         "purpose": purpose,
+        "adjustment_basis": {
+            "status": adjustment_basis_status,
+            "source_contracts": adjustment_basis_sources,
+        },
         "requested_start": start_iso,
         "requested_end": end_iso,
         "calendar_coverage_known": calendar_complete,
@@ -1179,7 +1572,7 @@ def _compat_fetch_provider(fetcher, code: str, start: str, end: str) -> pd.DataF
 
 def fetch_daily_result(
     code: str, start: str, end: str, throttle: float = 0.0,
-    *, adjustment_basis: str | None = None,
+    *, adjustment_basis: str | None = ANALYSIS_ADJUSTMENT_BASIS,
 ) -> DailyFetchResult:
     """Return one provider result with explicit source attempts.
 
@@ -1208,7 +1601,10 @@ def fetch_daily_result(
         try:
             frame = _compat_fetch_provider(fetcher, str(code), start, end)
             frame = _canonicalize_daily_frame(frame, source=source)
-            status = "returned" if not frame.empty else "empty_or_unavailable"
+            if frame.attrs.get("conflicting_session_count"):
+                status = "conflicting_sessions"
+            else:
+                status = "returned" if not frame.empty else "empty_or_unavailable"
         except Exception as exc:  # noqa: BLE001 - retain fallback evidence
             frame = pd.DataFrame(columns=_CANON)
             status = "error"
@@ -1240,7 +1636,7 @@ def fetch_daily_result(
 
 def ensure_daily_result(
     code: str, start: str, end: str, throttle: float = 0.0,
-    *, adjustment_basis: str | None = None, use_recent_cache: bool = True,
+    *, adjustment_basis: str | None = ANALYSIS_ADJUSTMENT_BASIS, use_recent_cache: bool = True,
     cache_ttl_seconds: int = 300, use_persisted_historical_cache: bool = True,
 ) -> DailyFetchResult:
     """Persist/reuse an exact source-aware range for research tooling."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -31,8 +32,8 @@ class JobStore:
         conn = sqlite3.connect(self.db_path, timeout=30)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA synchronous=NORMAL")
             yield conn
             conn.commit()
         except Exception:
@@ -41,8 +42,29 @@ class JobStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def _read_connection(self):
+        """Open a query-only connection without resetting the database journal mode."""
+        conn = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            requested_mode = os.environ.get("KRONOS_SQLITE_JOURNAL_MODE", "WAL").strip().upper()
+            if requested_mode not in {"WAL", "DELETE"}:
+                requested_mode = "WAL"
+            try:
+                conn.execute(f"PRAGMA journal_mode={requested_mode}")
+            except sqlite3.OperationalError:
+                if requested_mode != "WAL":
+                    raise
+                conn.execute("PRAGMA journal_mode=DELETE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS webui_jobs (
@@ -78,6 +100,10 @@ class JobStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_webui_jobs_created_at "
                 "ON webui_jobs(created_at DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_webui_jobs_scope_created "
+                "ON webui_jobs(scope_id, created_at DESC)"
             )
 
     @staticmethod
@@ -385,6 +411,57 @@ class JobStore:
                 params,
             ).fetchall()
         return [self._row_to_job(row) for row in rows]
+
+    def list_recent_summaries(self, limit: int = 20, *, scope_id: str | None = None) -> list[dict[str, Any]]:
+        """List task progress without reading multi-megabyte result_json blobs."""
+        where = ""
+        params: list[Any] = []
+        if scope_id is not None:
+            if scope_id == "anonymous":
+                where = " WHERE (scope_id = ? OR scope_id IS NULL)"
+                params.append(scope_id)
+            else:
+                where = " WHERE scope_id = ?"
+                params.append(scope_id)
+        params.append(limit)
+        with self._lock, self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, type, status, created_at, started_at, finished_at, "
+                "params_json, progress_json, logs_json FROM webui_jobs"
+                + where + " ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        summaries = []
+        for row in rows:
+            params_value = self._json_loads(row["params_json"], {})
+            if not isinstance(params_value, dict):
+                params_value = {}
+            params_value = {
+                "manual_scan": bool(params_value.get("manual_scan")),
+                "market_expansion_code_count": len(params_value.get("market_expansion_codes") or []),
+                "scan_scope": str(params_value.get("scan_scope") or ""),
+                "market_scan": params_value.get("market_scan") if isinstance(params_value.get("market_scan"), dict) else None,
+            }
+            progress_value = self._json_loads(row["progress_json"], None)
+            if not isinstance(progress_value, dict):
+                progress_value = None
+            logs = self._json_loads(row["logs_json"], [])
+            if not isinstance(logs, list):
+                logs = []
+            summaries.append({
+                "id": row["id"],
+                "type": row["type"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "started_at": row["started_at"],
+                "finished_at": row["finished_at"],
+                "params": params_value,
+                "progress": progress_value,
+                "logs": logs[-30:],
+                "result": None,
+                "error": None,
+            })
+        return summaries
 
     def list_by_status(self, statuses: list[str] | tuple[str, ...], limit: int = 100,
                        *, scope_id: str | None = None) -> list[dict[str, Any]]:

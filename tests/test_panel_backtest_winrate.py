@@ -24,7 +24,8 @@ def test_rising_series_full_winrate():
     assert r is not None
     assert r["winrate"] == 1.0
     assert r["state"] == "bull"
-    assert r["confident"] is True
+    assert r["confident"] is False
+    assert r["calibrated"] is False
 
 
 def test_falling_series_zero_winrate():
@@ -49,9 +50,9 @@ def test_indicator_renders_winrate_up():
         "winrate": 0.62, "sample": 40, "horizon": 5, "state": "bull", "confident": True}})
     bw = next(i for i in inds if i["key"] == "backtest_winrate")
     assert bw["data_status"] == "fresh"
-    assert bw["signal"] == "up"
+    assert bw["signal"] == "neutral"
     assert "62%" in bw["value_text"]
-    assert "多头排列" in bw["value_text"]
+    assert "全样本" in bw["value_text"]
 
 
 def test_indicator_unavailable_without_winrate():

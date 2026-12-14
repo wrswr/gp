@@ -439,7 +439,13 @@ class WatchlistService:
     # ------------------------------------------------------------------
     # 实时行情
     # ------------------------------------------------------------------
-    def quotes(self, codes: list[str]) -> dict[str, dict[str, Any]]:
+    def quotes(
+        self,
+        codes: list[str],
+        *,
+        purpose: str | None = None,
+        allowed_sources: list[str] | tuple[str, ...] | set[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         valid: list[str] = []
         seen: set[str] = set()
         for raw in codes or []:
@@ -449,17 +455,61 @@ class WatchlistService:
                 valid.append(code)
         if not valid:
             return {}
+        eligible_sources = {"eastmoney", "tencent"}
+        if purpose is not None:
+            # A review request must check each provider separately; fallback
+            # access is not inherited from approval of the primary provider.
+            from data_store.source_rights_gate import check_source_rights
+
+            explicitly_allowed = set(allowed_sources) if allowed_sources is not None else None
+            eligible_sources = set()
+            for source_id in ("eastmoney", "tencent"):
+                decision = check_source_rights(
+                    source_id=source_id,
+                    dataset="quote",
+                    purpose=purpose,
+                    frequency="realtime",
+                )
+                if decision.allowed and (
+                    explicitly_allowed is None or source_id in explicitly_allowed
+                ):
+                    eligible_sources.add(source_id)
+            if not eligible_sources:
+                return {}
         # 东财 ulist.np 字段最全（含主力净流入），但在部分网络/本机会被直接断开；
         # 取不到时回退腾讯行情（qt.gtimg.cn，无主力净流入字段），保证自选行情可用。
-        try:
-            out = self._quotes_eastmoney(valid)
-        except Exception:  # noqa: BLE001 — 行情失败时降级，不应阻断自选列表
+        eastmoney_error_type = None
+        if "eastmoney" in eligible_sources:
+            try:
+                out = self._quotes_eastmoney(valid)
+            except Exception as exc:  # noqa: BLE001 — 行情失败时降级，不应阻断自选列表
+                eastmoney_error_type = type(exc).__name__
+                logger.warning(
+                    "Eastmoney quote source unavailable; trying Tencent fallback (%s)",
+                    eastmoney_error_type,
+                )
+                out = {}
+        else:
+            eastmoney_error_type = "source_rights_blocked"
             out = {}
         missing = [code for code in valid if code not in out]
-        try:
-            fallback = self._quotes_tencent(missing) if missing else {}
-        except Exception:  # noqa: BLE001
+        if missing and "tencent" in eligible_sources:
+            try:
+                fallback = self._quotes_tencent(missing)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Tencent quote fallback unavailable (%s)", type(exc).__name__)
+                fallback = {}
+        else:
             fallback = {}
+        for code, quote in fallback.items():
+            if not isinstance(quote, dict):
+                continue
+            quote["fallback_reason"] = (
+                "eastmoney_source_rights_blocked"
+                if eastmoney_error_type == "source_rights_blocked"
+                else f"eastmoney_request_failed:{eastmoney_error_type}"
+                if eastmoney_error_type else "eastmoney_quote_missing_code"
+            )
         return {**out, **fallback}
 
     def _quotes_eastmoney(self, valid: list[str]) -> dict[str, dict[str, Any]]:
@@ -479,11 +529,16 @@ class WatchlistService:
             if not code:
                 continue
             quote_date = None
+            provider_published_at = None
             try:
                 from zoneinfo import ZoneInfo
                 stamp = _safe_float(row.get("f124"))
                 if stamp and stamp > 0:
-                    quote_date = datetime.datetime.fromtimestamp(stamp, ZoneInfo("Asia/Shanghai")).date().isoformat()
+                    published_at = datetime.datetime.fromtimestamp(
+                        stamp, ZoneInfo("Asia/Shanghai")
+                    )
+                    quote_date = published_at.date().isoformat()
+                    provider_published_at = published_at.isoformat(timespec="seconds")
             except (ValueError, OSError, OverflowError):
                 pass
             out[code] = {
@@ -493,6 +548,8 @@ class WatchlistService:
                 "change_amount": _safe_float(row.get("f4")),
                 "main_net_inflow": _safe_float(row.get("f62")),
                 "quote_date": quote_date,
+                "quote_time": provider_published_at,
+                "provider_published_at": provider_published_at,
                 "source": "eastmoney",
             }
         return out
@@ -521,14 +578,29 @@ class WatchlistService:
             code = (fields[2] or "").strip()
             if not code:
                 continue
+            raw_quote_time = (fields[30] or "").strip()
+            quote_date = (
+                f"{raw_quote_time[:4]}-{raw_quote_time[4:6]}-{raw_quote_time[6:8]}"
+                if len(raw_quote_time) >= 8 and raw_quote_time[:8].isdigit() else None
+            )
+            provider_published_at = None
+            if len(raw_quote_time) == 14 and raw_quote_time.isdigit():
+                try:
+                    from zoneinfo import ZoneInfo
+                    provider_published_at = datetime.datetime.strptime(
+                        raw_quote_time, "%Y%m%d%H%M%S"
+                    ).replace(tzinfo=ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")
+                except ValueError:
+                    provider_published_at = None
             out[code] = {
                 "name": (fields[1] or "").strip(),
                 "price": _safe_float(fields[3]),
                 "change_pct": round(_safe_float(fields[32]) or 0.0, 2),
                 "change_amount": _safe_float(fields[31]),
                 "main_net_inflow": None,  # 腾讯基础行情不含主力净流入
-                "quote_date": (f"{fields[30][:4]}-{fields[30][4:6]}-{fields[30][6:8]}"
-                               if len(fields[30]) >= 8 and fields[30][:8].isdigit() else None),
+                "quote_date": quote_date,
+                "quote_time": provider_published_at,
+                "provider_published_at": provider_published_at,
                 "source": "tencent",
             }
         return out

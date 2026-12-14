@@ -1,0 +1,54 @@
+{
+  "schema_version": "data-source-adapters-v1",
+  "datasets": {
+    "daily_basic": {
+      "source_order": [
+        "tushare_daily_basic"
+      ],
+      "strategy": "first_usable"
+    },
+    "capital_flow": {
+      "source_order": [
+        "pingan_terminal",
+        "eastmoney_efinance"
+      ],
+      "strategy": "merge_all"
+    },
+    "stock_related_news": {
+      "source_order": [
+        "public_news"
+      ],
+      "strategy": "merge_all"
+    },
+    "security_identity": {
+      "source_order": [
+        "eastmoney",
+        "tushare",
+        "sina",
+        "tencent"
+      ],
+      "strategy": "fill_missing_codes"
+    },
+    "stock_sentiment": {
+      "source_order": [
+        "investor_sentiment"
+      ],
+      "strategy": "first_usable"
+    },
+    "dragon_tiger": {
+      "source_order": [
+        "eastmoney_lhb",
+        "sina_lhb"
+      ],
+      "strategy": "merge_all"
+    }
+  },
+  "collection": {
+    "eod_news_enabled_env": "EOD_NEWS_COLLECTION_ENABLED",
+    "eod_news_max_stocks_env": "EOD_NEWS_MAX_STOCKS",
+    "eod_news_max_stocks_default": 10,
+    "eod_news_per_source_limit": 8,
+    "eod_auxiliary_flow_codes": []
+  },
+  "note": "Add or reprioritize sources here; provider-specific parsing stays in dataset adapters."
+}

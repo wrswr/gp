@@ -6,6 +6,10 @@ import re
 from datetime import datetime
 from typing import Any
 
+from data_store.stock_universe import (
+    current_stock_universe_rejection,
+)
+
 
 def safe_int(value: Any, default: int | None, minimum: int | None = None, maximum: int | None = None) -> int | None:
     try:
@@ -73,11 +77,21 @@ class AnalysisJobRequestParser:
         if source not in self.allowed_opportunity_sources:
             return None, 'Unsupported source, use multi / heat / moneyflow_dc / sector_hot'
 
+        submitted_codes = _raw_stock_code_requests(payload.get('stock_codes'))
+        stock_codes = normalize_stock_codes(payload.get('stock_codes'))
+        if submitted_codes and not stock_codes:
+            return None, '请输入有效的六位股票代码'
+        rejected = [code for code in stock_codes if current_stock_universe_rejection(code)]
+        rejected_set = set(rejected)
+        stock_codes = [code for code in stock_codes if code not in rejected_set]
+        if submitted_codes and not stock_codes:
+            return None, '暂无此股票信息（非沪深主板或 ST）'
         return {
             'limit': safe_int(payload.get('limit'), self.opportunity_cli_defaults['limit'], minimum=5, maximum=500),
             'workers': safe_int(payload.get('workers'), self.opportunity_cli_defaults['workers'], minimum=1, maximum=32),
             'source': source,
-            'stock_codes': normalize_stock_codes(payload.get('stock_codes')),
+            'stock_codes': stock_codes,
+            'excluded_stock_codes': rejected,
         }, None
 
     def batch_params(self, payload: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
@@ -85,6 +99,11 @@ class AnalysisJobRequestParser:
         stock_codes = normalize_stock_codes(submitted_codes)
         if not stock_codes:
             return None, 'Please provide at least one 6-digit stock code'
+        rejected = [code for code in stock_codes if current_stock_universe_rejection(code)]
+        rejected_set = set(rejected)
+        stock_codes = [code for code in stock_codes if code not in rejected_set]
+        if not stock_codes:
+            return None, '暂无此股票信息（非沪深主板或 ST）'
 
         requested_types = payload.get('data_types') or ['comprehensive']
         if isinstance(requested_types, str):
@@ -121,11 +140,12 @@ class AnalysisJobRequestParser:
         return {
             'stock_codes': stock_codes[:100],
             # Portfolio research uses the exact query-and-save request as its
-            # cohort. Keep its complete raw roster separately from the legacy
-            # analysis cap and the normalized execution list.
+            # cohort. Keep the submitted roster for audit, and use the eligible
+            # normalized roster for daily review and recommendation work.
             'candidate_requested_codes_raw': submitted_codes,
             'candidate_requested_codes_normalized': list(stock_codes),
             'candidate_roster_complete': True,
+            'excluded_stock_codes': rejected,
             'candidate_query_received_at': datetime.now().astimezone().isoformat(timespec='microseconds'),
             'candidate_analysis_cap': 100,
             'data_types': data_types,

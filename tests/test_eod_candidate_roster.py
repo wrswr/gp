@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import sqlite3
 
 from data_store.multi_day_decision_repo import latest_collection_candidates
@@ -57,7 +58,7 @@ def test_resolve_expected_roster_uses_manual_override_then_daily_candidate_fallb
     )
     conn.execute("INSERT INTO multi_day_decision_member VALUES (?,?,?)", ("batch", "600001", 1))
     monkeypatch.setattr(eod_control_state, "read_expected_roster", lambda: [])
-    monkeypatch.setattr("data_store.connection.get_conn", lambda: conn)
+    monkeypatch.setattr("data_store.connection.readonly_conn", lambda: nullcontext(conn))
 
     rows, metadata = eod_control_state.resolve_expected_roster("20261112")
 

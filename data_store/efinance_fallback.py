@@ -28,8 +28,8 @@ _session_lock = threading.Lock()
 _session_is_bounded = False
 _bounded_session: Any | None = None
 _request_context = threading.local()
-_flow_cache: dict[str, tuple[float, pd.DataFrame]] = {}
-_flow_failures: dict[str, float] = {}
+_flow_cache: dict[tuple[str, str], tuple[float, pd.DataFrame]] = {}
+_flow_failures: dict[tuple[str, str], float] = {}
 
 
 def _empty_frame() -> pd.DataFrame:
@@ -245,7 +245,12 @@ def fetch_efinance_ohlcv(
     return data.copy() if isinstance(data, pd.DataFrame) else _empty_frame()
 
 
-def fetch_efinance_moneyflow_history(code: str, limit: int = 20) -> pd.DataFrame:
+def fetch_efinance_moneyflow_history(
+    code: str,
+    limit: int = 20,
+    *,
+    purpose: str = "current_review",
+) -> pd.DataFrame:
     """Fetch a single stock's historical money-flow rows from efinance.
 
     efinance exposes this as a per-stock query, not a full-market money-flow
@@ -260,19 +265,40 @@ def fetch_efinance_moneyflow_history(code: str, limit: int = 20) -> pd.DataFrame
     # Money-flow observations feed the sentiment/fund-flow analysis path.
     # Check rights before even consulting process-local cached rows.
     from data_store.source_rights_gate import require_source_rights
-    require_source_rights("eastmoney", "sentiment", "current_review")
+    # The registered EastMoney sentiment scope uses the snapshot frequency.
+    # This provider returns a short, current-review history window, but its
+    # access classification is registered as a snapshot in the rights registry.
+    require_source_rights("eastmoney", "sentiment", purpose, frequency="snapshot")
+
+    def with_status(
+        frame: pd.DataFrame,
+        status: str,
+        reason: str | None = None,
+        error_type: str | None = None,
+    ) -> pd.DataFrame:
+        result = frame.copy()
+        result.attrs["source_fetch_status"] = status
+        if reason:
+            result.attrs["source_reason_code"] = reason
+        if error_type:
+            result.attrs["source_error_type"] = error_type
+        result.attrs["source_id"] = "eastmoney_efinance"
+        return result
 
     now = time.monotonic()
+    # Current-review and historical-research permissions/results must not be
+    # interchangeable. Keep their caches and negative-cache windows separate.
+    cache_key = (normalized_code, purpose)
     with _cache_lock:
-        cached = _flow_cache.get(normalized_code)
+        cached = _flow_cache.get(cache_key)
         if cached and now - cached[0] < CACHE_TTL_SECONDS:
-            return cached[1].tail(max(1, int(limit))).copy().reset_index(drop=True)
-        if _flow_failures.get(normalized_code, 0.0) > now:
-            return pd.DataFrame()
-        _flow_failures.pop(normalized_code, None)
+            return with_status(cached[1].tail(max(1, int(limit))).reset_index(drop=True), "ready")
+        if _flow_failures.get(cache_key, 0.0) > now:
+            return with_status(pd.DataFrame(), "unavailable", "provider_recent_failure_cache")
+        _flow_failures.pop(cache_key, None)
 
     if not _request_lock.acquire(blocking=False):
-        return pd.DataFrame()
+        return with_status(pd.DataFrame(), "unavailable", "provider_adapter_busy")
 
     result: dict[str, Any] = {}
 
@@ -283,13 +309,17 @@ def fetch_efinance_moneyflow_history(code: str, limit: int = 20) -> pd.DataFrame
             _bound_efinance_http()
             raw = ef.stock.get_history_bill(normalized_code)
             if not isinstance(raw, pd.DataFrame) or raw.empty:
-                result["data"] = pd.DataFrame()
+                result["data"] = with_status(pd.DataFrame(), "empty", "provider_response_empty")
                 return
             aliases = {
                 "date": ("date", "日期"),
                 "code": ("code", "股票代码", "代码"),
                 "name": ("name", "股票名称", "名称"),
                 "net_amount": ("net_amount", "主力净流入"),
+                "super_large_net": ("super_large_net", "超大单净流入"),
+                "large_net": ("large_net", "大单净流入"),
+                "medium_net": ("medium_net", "中单净流入"),
+                "small_net": ("small_net", "小单净流入"),
                 "pct_change": ("pct_change", "涨跌幅"),
                 "close": ("close", "收盘价", "收盘"),
             }
@@ -302,7 +332,7 @@ def fetch_efinance_moneyflow_history(code: str, limit: int = 20) -> pd.DataFrame
             required = ("date", "net_amount")
             if not all(column in frame.columns for column in required):
                 logger.warning("efinance money-flow columns missing for %s: %s", normalized_code, list(raw.columns))
-                result["data"] = pd.DataFrame()
+                result["data"] = with_status(pd.DataFrame(), "error", "provider_schema_unrecognized")
                 return
             frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.strftime("%Y-%m-%d")
             if "code" in frame.columns:
@@ -313,26 +343,53 @@ def fetch_efinance_moneyflow_history(code: str, limit: int = 20) -> pd.DataFrame
                 frame["name"] = frame["name"].fillna("").astype(str)
             else:
                 frame["name"] = ""
-            for column in ("net_amount", "pct_change", "close"):
+            for column in (
+                "net_amount", "super_large_net", "large_net", "medium_net", "small_net",
+                "pct_change", "close",
+            ):
                 if column not in frame.columns:
                     frame[column] = None
                 frame[column] = pd.to_numeric(frame[column], errors="coerce")
             frame = frame.dropna(subset=["date", "net_amount"])
             frame = frame[frame["code"] == normalized_code]
             frame = frame.sort_values("date").drop_duplicates("date", keep="last")
-            frame = frame[["date", "code", "name", "net_amount", "pct_change", "close"]].reset_index(drop=True)
+            frame = frame[[
+                "date", "code", "name", "net_amount", "super_large_net", "large_net",
+                "medium_net", "small_net", "pct_change", "close",
+            ]].reset_index(drop=True)
+            if frame.empty:
+                result["data"] = with_status(frame, "error", "provider_code_or_date_mismatch")
+                return
+            frame.attrs["source_fetch_status"] = "ready"
+            frame.attrs["source_id"] = "eastmoney_efinance"
             result["data"] = frame
             with _cache_lock:
                 if not frame.empty:
-                    _flow_cache[normalized_code] = (time.monotonic(), frame.copy())
-                    _flow_failures.pop(normalized_code, None)
+                    _flow_cache[cache_key] = (time.monotonic(), frame.copy())
+                    _flow_failures.pop(cache_key, None)
                 else:
-                    _flow_failures[normalized_code] = time.monotonic() + FAILURE_TTL_SECONDS
+                    _flow_failures[cache_key] = time.monotonic() + FAILURE_TTL_SECONDS
         except Exception as exc:  # noqa: BLE001 — provider failure must not break the primary source
             logger.info("efinance money-flow fallback unavailable for %s: %s", normalized_code, exc)
-            result["data"] = pd.DataFrame()
+            try:
+                import requests
+                if isinstance(exc, requests.exceptions.ProxyError):
+                    reason = "provider_proxy_unavailable"
+                elif isinstance(exc, requests.exceptions.Timeout):
+                    reason = "provider_request_timeout"
+                elif type(exc).__name__ == "JSONDecodeError":
+                    reason = "provider_response_invalid_json"
+                else:
+                    reason = "provider_request_failed"
+            except ImportError:
+                reason = "provider_request_failed"
+            if isinstance(exc, ModuleNotFoundError):
+                reason = "provider_dependency_missing"
+            result["data"] = with_status(
+                pd.DataFrame(), "unavailable", reason, type(exc).__name__,
+            )
             with _cache_lock:
-                _flow_failures[normalized_code] = time.monotonic() + FAILURE_TTL_SECONDS
+                _flow_failures[cache_key] = time.monotonic() + FAILURE_TTL_SECONDS
         finally:
             _request_lock.release()
 
@@ -341,6 +398,10 @@ def fetch_efinance_moneyflow_history(code: str, limit: int = 20) -> pd.DataFrame
     thread.join(REQUEST_WAIT_SECONDS)
     if thread.is_alive():
         logger.info("efinance money-flow fallback exceeded %.1fs for %s", REQUEST_WAIT_SECONDS, normalized_code)
-        return pd.DataFrame()
+        return with_status(pd.DataFrame(), "unavailable", "provider_request_timeout")
     frame = result.get("data")
-    return frame.tail(max(1, int(limit))).copy().reset_index(drop=True) if isinstance(frame, pd.DataFrame) else pd.DataFrame()
+    if not isinstance(frame, pd.DataFrame):
+        return with_status(pd.DataFrame(), "unavailable", "provider_result_invalid")
+    output = frame.tail(max(1, int(limit))).copy().reset_index(drop=True)
+    output.attrs.update(frame.attrs)
+    return output

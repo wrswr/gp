@@ -61,6 +61,7 @@ def build_contract_v2_response(
     quote_error: str | None = None,
     suite: Mapping[str, Any] | None = None,
     historical: Mapping[str, Any] | None = None,
+    auxiliary_capital_flow: Mapping[str, Any] | None = None,
     refresh_requested: bool = False,
 ) -> dict[str, Any]:
     """Build a stable response without inventing historical or live values.
@@ -90,7 +91,10 @@ def build_contract_v2_response(
     elif normalized_mode in {"auto", "historical"} and isinstance(historical, Mapping):
         history_status = str(historical.get("status") or "unavailable")
         if history_status == "ready":
-            status = "ready"
+            # A price-history read alone does not mean a full stock analysis
+            # was produced. Keep the nested history status ready while the
+            # overall response remains partial when ``analysis`` is absent.
+            status = "ready" if suite_ready else "partial"
         elif history_status == "not_confirmed":
             status = "not_confirmed"
         else:
@@ -98,6 +102,8 @@ def build_contract_v2_response(
         analysis_mode = "historical"
         reason_codes = (["realtime_quote_unavailable"] if normalized_mode == "auto" else [])
         reason_codes.extend(str(item) for item in historical.get("reason_codes", []) if item)
+        if history_status == "ready" and not suite_ready:
+            reason_codes.append("historical_price_history_only")
         status_code = 200
     elif normalized_mode == "historical":
         status = "unavailable"
@@ -118,6 +124,17 @@ def build_contract_v2_response(
         and isinstance(historical, Mapping)
         and analysis_mode == "historical"
     )
+    evidence_sections = build_evidence_sections_v1(
+        suite_payload, quote=quote if has_quote else None,
+        historical=historical if is_historical else None,
+        auxiliary_capital_flow=auxiliary_capital_flow,
+    )
+    if status == "ready" and any(
+        evidence_sections[name]["status"] != "ready"
+        for name in ("technical", "capital_flow", "fundamental", "market_cycle")
+    ):
+        status = "partial"
+        reason_codes.append("required_evidence_incomplete")
     return {
         "success": status not in {"unavailable"},
         "contract_version": CONTRACT_VERSION,
@@ -135,9 +152,7 @@ def build_contract_v2_response(
         "reason_codes": reason_codes,
         "refresh": {"status": refresh_status, "job_id": None},
         "stock": {"code": str(code), "name": str(name or "")},
-        "evidence_sections_v1": build_evidence_sections_v1(
-            suite_payload, quote=quote if has_quote else None, historical=historical if is_historical else None,
-        ),
+        "evidence_sections_v1": evidence_sections,
         "analysis": suite_payload,
         "history": dict(historical) if is_historical else None,
         "status_code": status_code,

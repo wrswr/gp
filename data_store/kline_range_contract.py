@@ -16,7 +16,8 @@ W1 integration contract:
   source/code/period/start/end/expected_keys/limit and returns bar dictionaries.
   It must return the declared timestamp/adjustment basis; pagination is driven
   by bounded slices of expected_keys, never by guessed wall-clock intervals.
-  W0 authorization still precedes cache/provider access and every range fetch.
+  W0 source/use policy (including the narrow development daily-display scope)
+  still precedes cache/provider access and every range fetch.
   Successful pages are immutable observations; same-source cache rows retain
   batch IDs and contract version. Coverage has a separate durable KV record.
   A current_review also refreshes the latest expected bar and requires complete
@@ -40,6 +41,7 @@ _RIGHTS_SOURCE_IDS = {
     "eastmoney": "eastmoney", "efinance": "eastmoney",
     "sina": "sina", "sina_daily_kline": "sina",
     "tushare": "tushare_pro", "tushare_pro": "tushare_pro",
+    "tushare_batch": "tushare_pro",
     "baostock": "baostock", "licensed_data_package": "licensed_data_package",
 }
 
@@ -132,6 +134,7 @@ def w0_source_policy(request: dict[str, Any]) -> bool:
         frequency=frequency,
         purpose=purpose,
         requested_source_contract_version=request.get("source_contract_version"),
+        development_use=request.get("use"),
     )
     return bool(decision.allowed)
 
@@ -155,8 +158,9 @@ def source_is_allowed(
     if source_contract_version is not None:
         request["source_contract_version"] = str(source_contract_version)
     try:
-        # W0 is the hard gate. An injected callback may narrow an approved
-        # request for a specific caller, but never override a project-gate denial.
+        # W0 is the project gate; its owner-directed development display scope
+        # remains explicit and narrow. An injected callback may narrow a request
+        # for a specific caller, but cannot widen the W0 decision.
         if not w0_source_policy(request):
             return False
         if policy is None:

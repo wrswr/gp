@@ -264,6 +264,8 @@ def build_items(filter_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "marker_description": markers.get("description") or "",
                 "marker_narrative": markers.get("narrative") or "",
                 "markers_version": markers.get("version"),
+                "marker_inputs_complete": markers.get("inputs_complete"),
+                "marker_missing_factors": markers.get("missing_factors") or [],
             },
         })
     return out

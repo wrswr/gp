@@ -66,6 +66,8 @@ _SCHEMA = {
     "factor_release": ({"schema_version","revision","release_id","approval_id","rollback_to","operator_ref","reason","created_at"},set(),"release_id"),
     "candidate_unit": ({"schema_version","revision","candidate_unit_id","cohort_id","instrument_id","anchor_at","target_version","candidate_model_snapshot_id","created_at"},{"trial_version_id","trial_spec_sha256","candidate_method_version","code_sha256","candidate_model_payload_sha256","metadata"},"candidate_unit_id"),
     "candidate_attempt": ({"schema_version","revision","attempt_id","candidate_unit_id","retry_of","status","started_at","created_at","reason_codes"},{"forecast_snapshot_id","forecast_snapshot_revision","forecast_snapshot_payload_sha256","forecast_run_id"},"attempt_id"),
+    "paired_cohort": ({"schema_version","revision","cohort_id","paired_experiment_id","frozen_at","decision_cutoff_at","anchor_at","target_version","horizon","m0_trial_ref","m1_trial_ref","m0","m1","paired_manifest","paired_manifest_sha256","m0_roster_ref","m1_roster_ref","universe_roster_sha256","slot_count","slots"},set(),"cohort_id"),
+    "paired_ledger_index": ({"schema_version","revision","index_id","cohort_id","cohort_revision","cohort_payload_sha256","created_at","slot_count","slots","ledger_index","ledger_index_sha256"},set(),"index_id"),
 }
 _ENUMS = {
     ("source_document","time_precision"): {"instant","date","unknown"}, ("source_document","capture_status"): {"captured","missing","failed","retracted","unknown"}, ("source_document","license_scope"): {"unknown","internal_research","internal_display","redistribution"},
@@ -634,6 +636,98 @@ def validate_record(record_type: str, payload: Any) -> dict[str, Any]:
                 raise ContractError("invalid_candidate_attempt_snapshot_ref", "forecast_snapshot_revision")
             if not isinstance(payload.get("forecast_snapshot_payload_sha256"), str) or not _SHA256.fullmatch(payload["forecast_snapshot_payload_sha256"]):
                 raise ContractError("invalid_candidate_attempt_snapshot_ref", "forecast_snapshot_payload_sha256")
+    if record_type in {"paired_cohort", "paired_ledger_index"}:
+        def require_ref(ref, expected_type, field):
+            if (not isinstance(ref, dict) or set(ref) != {"record_type", "record_id", "revision", "payload_sha256"}
+                    or ref.get("record_type") != expected_type
+                    or not isinstance(ref.get("record_id"), str) or not ref["record_id"].strip()
+                    or type(ref.get("revision")) is not int or ref["revision"] < 1
+                    or not isinstance(ref.get("payload_sha256"), str) or not _SHA256.fullmatch(ref["payload_sha256"])):
+                raise ContractError("invalid_paired_ledger_ref", field)
+
+        if record_type == "paired_cohort":
+            if (not isinstance(payload["paired_experiment_id"], str) or not payload["paired_experiment_id"].strip()
+                    or not isinstance(payload["target_version"], str) or not payload["target_version"].strip()):
+                raise ContractError("invalid_paired_cohort_identity", "experiment and target are required")
+            if type(payload["horizon"]) is not int or payload["horizon"] != 3:
+                raise ContractError("invalid_paired_cohort_horizon", "paired v1 requires horizon 3")
+            if (not isinstance(_parse_time(payload["frozen_at"], "frozen_at"), datetime)
+                    or not isinstance(_parse_time(payload["decision_cutoff_at"], "decision_cutoff_at"), datetime)
+                    or not isinstance(_parse_time(payload["anchor_at"], "anchor_at"), datetime)
+                    or not _parse_time(payload["frozen_at"], "frozen_at") <= _parse_time(payload["decision_cutoff_at"], "decision_cutoff_at") <= _parse_time(payload["anchor_at"], "anchor_at")):
+                raise ContractError("invalid_paired_cohort_time_order", "freeze <= cutoff <= anchor is required")
+            for field in ("paired_manifest_sha256", "universe_roster_sha256"):
+                if not isinstance(payload[field], str) or not _SHA256.fullmatch(payload[field]):
+                    raise ContractError("invalid_hash", field)
+            manifest = payload["paired_manifest"]
+            if (not isinstance(manifest, dict) or manifest.get("manifest_sha256") != payload["paired_manifest_sha256"]
+                    or sha256_json({key: value for key, value in manifest.items() if key not in {"status", "manifest_sha256"}}) != payload["paired_manifest_sha256"]):
+                raise ContractError("invalid_paired_manifest", "embedded frozen manifest hash mismatch")
+            require_ref(payload["m0_trial_ref"], "trial_spec", "m0_trial_ref")
+            require_ref(payload["m1_trial_ref"], "trial_spec", "m1_trial_ref")
+            require_ref(payload["m0_roster_ref"], "universe_roster", "m0_roster_ref")
+            require_ref(payload["m1_roster_ref"], "universe_roster", "m1_roster_ref")
+            for side in ("m0", "m1"):
+                binding = payload[side]
+                if (not isinstance(binding, dict) or set(binding) != {"model_version", "factor_set_version", "trial_spec_sha256"}
+                        or any(not isinstance(binding.get(key), str) or not binding[key].strip()
+                               for key in ("model_version", "factor_set_version"))
+                        or not isinstance(binding.get("trial_spec_sha256"), str)
+                        or not _SHA256.fullmatch(binding["trial_spec_sha256"])):
+                    raise ContractError("invalid_paired_trial_binding", side)
+            slots = payload["slots"]
+            if type(payload["slot_count"]) is not int or payload["slot_count"] < 1 or not isinstance(slots, list) or len(slots) != payload["slot_count"]:
+                raise ContractError("invalid_paired_cohort_slots", "slot_count must equal a non-empty complete slot list")
+            slot_ids = []
+            for slot in slots:
+                if (not isinstance(slot, dict) or set(slot) != {"slot_id", "instrument_id", "anchor_at", "cutoff_at", "target_version", "horizon", "universe_roster_sha256"}
+                        or not isinstance(slot.get("slot_id"), str) or not slot["slot_id"].strip()
+                        or not isinstance(slot.get("instrument_id"), str) or not slot["instrument_id"].strip()
+                        or slot.get("anchor_at") != payload["anchor_at"] or slot.get("cutoff_at") != payload["decision_cutoff_at"]
+                        or slot.get("target_version") != payload["target_version"] or slot.get("horizon") != payload["horizon"]
+                        or slot.get("universe_roster_sha256") != payload["universe_roster_sha256"]):
+                    raise ContractError("invalid_paired_cohort_slot", "slot must bind the complete frozen cohort identity")
+                slot_ids.append(slot["slot_id"])
+            if len(slot_ids) != len(set(slot_ids)):
+                raise ContractError("invalid_paired_cohort_slot", "duplicate slot id")
+            if payload["cohort_id"] != sha256_json({key: value for key, value in payload.items() if key != "cohort_id"}):
+                raise ContractError("invalid_paired_cohort_id", "cohort id must hash the full frozen payload")
+        else:
+            if (not isinstance(payload["cohort_id"], str) or not payload["cohort_id"].strip()
+                    or type(payload["cohort_revision"]) is not int or payload["cohort_revision"] < 1
+                    or not isinstance(_parse_time(payload["created_at"], "created_at"), datetime)):
+                raise ContractError("invalid_paired_index_identity", "cohort reference or created_at invalid")
+            for field in ("cohort_payload_sha256", "ledger_index_sha256"):
+                if not isinstance(payload[field], str) or not _SHA256.fullmatch(payload[field]):
+                    raise ContractError("invalid_hash", field)
+            if sha256_json(payload["ledger_index"]) != payload["ledger_index_sha256"]:
+                raise ContractError("invalid_paired_index_hash", "post-run index digest mismatch")
+            if not isinstance(payload["ledger_index"], dict):
+                raise ContractError("invalid_paired_index", "ledger_index must be an object")
+            rows = payload["slots"]
+            if type(payload["slot_count"]) is not int or payload["slot_count"] < 1 or not isinstance(rows, list) or len(rows) != payload["slot_count"]:
+                raise ContractError("invalid_paired_index_slots", "index must preserve the full non-empty cohort denominator")
+            slot_ids = []
+            for row in rows:
+                if (not isinstance(row, dict) or set(row) != {"slot_id", "m0_attempt_ref", "m1_attempt_ref"}
+                        or not isinstance(row.get("slot_id"), str) or not row["slot_id"].strip()):
+                    raise ContractError("invalid_paired_index_slot", "one attempt-reference row is required per frozen slot")
+                slot_ids.append(row["slot_id"])
+                for side in ("m0", "m1"):
+                    ref = row[side + "_attempt_ref"]
+                    if ref is not None:
+                        require_ref(ref, "candidate_attempt", side + "_attempt_ref")
+            if len(slot_ids) != len(set(slot_ids)) or set(payload["ledger_index"]) - set(slot_ids):
+                raise ContractError("invalid_paired_index_denominator", "duplicate or extra slot")
+            for slot_id, pair in payload["ledger_index"].items():
+                if not isinstance(pair, dict) or pair.keys() - {"m0", "m1", "m0_label", "m1_label"}:
+                    raise ContractError("invalid_paired_index_entry", "unsupported ledger index entry")
+                for key in ("m0", "m1"):
+                    if key in pair:
+                        require_ref(pair[key], "forecast_snapshot", key)
+                for key in ("m0_label", "m1_label"):
+                    if key in pair:
+                        require_ref(pair[key], "label_event", key)
     if record_type == "evaluation_run":
         if isinstance(payload["sampling_seed"], bool) or not isinstance(payload["sampling_seed"], int):
             raise ContractError("invalid_sampling_seed", "sampling_seed must be an integer")

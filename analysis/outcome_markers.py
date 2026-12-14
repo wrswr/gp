@@ -55,6 +55,20 @@ from typing import Any, Dict, Iterable, List, NamedTuple, Optional
 
 MARKERS_VERSION = 'm1'
 
+MARKER_FACTOR_LABELS = (
+    ("tech_score", "技术分"),
+    ("sector_score", "板块情绪分"),
+    ("rsi", "RSI"),
+    ("chase_risk", "追高风险"),
+    ("sell_signals", "卖出信号"),
+    ("change_5d", "5日涨幅"),
+)
+
+def _missing_marker_factors(factors: Dict[str, Any]) -> List[str]:
+    """Required current marker inputs; unknown fields must not become no-hit evidence."""
+    factors = factors or {}
+    return [label for key, label in MARKER_FACTOR_LABELS if _num(factors.get(key)) is None]
+
 # 回溯样本基线(全部实证数字的分母, 写死以便描述可自证)
 BASELINE: Dict[str, Any] = {
     'sample_n': 1896,
@@ -495,13 +509,14 @@ def _trend_sentence(context: Dict[str, Any]) -> str:
         elif volume_ratio <= 0.7:
             bits.append(f"成交缩量（量比 {volume_ratio:.1f}）")
 
-    # 评分链路给的是裸值(如 '多头排列'/'金叉'/'一般'/'等待回调'), 单独摆进句子里
+    # 评分链路给的是裸值(如 '多头排列'/'金叉'/'一般'), 单独摆进句子里
     # 读不出说的是哪个维度, 这里补上维度名; '中性'/'一般' 这类无信息量的直接跳过。
+    # entry_timing 属于机会筛选链的规则提示，不是本模块验证过的准入或投资建议，
+    # 不放进当前走势叙述，避免“可买入”与正式准入未通过同时出现。
     for key, label, skip in (
         ('ma_status', '均线', ('中性',)),
         ('macd_status', 'MACD ', ('中性',)),
         ('vol_price_status', '量价', ('一般',)),
-        ('entry_timing', '入场时机：', ()),
     ):
         value = context.get(key)
         if not isinstance(value, str):
@@ -553,16 +568,23 @@ def narrate(factors: Dict[str, Any],
     if downside:
         paragraphs.append('【风险特征】' + '；'.join(
             f"{h.label}（{h.detail}）—— {h.summary}" for h in downside) + '。')
+    missing = _missing_marker_factors(factors)
+    missing_text = '、'.join(missing)
     if not upside and not downside:
-        paragraphs.append('【特征判定】正向特征与风险特征均未触发，'
-                          '当前形态没有明显偏向。')
+        if missing:
+            paragraphs.append(f'【特征判定】数据不完整，缺少{missing_text}；不能判定为无风险或中性。')
+        else:
+            paragraphs.append('【特征判定】正向特征与风险特征均未触发，当前形态没有明显偏向。')
 
-    tier = constitution(hits)
     actions = []
     for hit in hits:
         if hit.action not in actions:
             actions.append(hit.action)
-    conclusion = f"【结论】{tier['grade']}：{tier['summary']}，{tier['advice']}"
+    if missing:
+        conclusion = f'【结论】体质评级不可用：缺少{missing_text}，本次只展示已取得因子触发的标记'
+    else:
+        tier = constitution(hits)
+        conclusion = f"【结论】{tier['grade']}：{tier['summary']}，{tier['advice']}"
     if actions:
         conclusion += '。具体到操作：' + '；'.join(actions[:3])
     paragraphs.append(conclusion + '。')
@@ -707,9 +729,24 @@ def marker_payload(factors: Dict[str, Any],
     ``description`` 是标记逐条的状态判断; ``narrative`` 是把标记放回这只票自己的
     走势里讲的深度描述(给了 context 才有实质内容)。两者都不复述回测数字。
     """
+    factors = factors or {}
     hits = evaluate_markers(factors)
+    missing = _missing_marker_factors(factors)
+    if missing:
+        missing_text = '、'.join(missing)
+        tier = {
+            'available': False, 'status': 'incomplete', 'grade': None,
+            'reason': 'required_marker_factors_missing', 'missing_factors': missing,
+        }
+        description = (describe_markers(hits) + f'；其余标记因子缺失：{missing_text}，不能确认未触发风险。'
+                       if hits else f'标记判定不可用：缺少{missing_text}，不能判定为无风险或中性。')
+    else:
+        tier = {'available': True, 'status': 'complete', **constitution(hits)}
+        description = describe_markers(hits)
     return {
         'version': MARKERS_VERSION,
+        'inputs_complete': not missing,
+        'missing_factors': missing,
         'markers': [
             {
                 'key': h.key,
@@ -724,7 +761,7 @@ def marker_payload(factors: Dict[str, Any],
             }
             for h in hits
         ],
-        'constitution': constitution(hits),
-        'description': describe_markers(hits),
+        'constitution': tier,
+        'description': description,
         'narrative': narrate(factors, context, hits),
     }

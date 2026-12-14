@@ -105,6 +105,8 @@ def evaluate_paired_probability(
     paired_manifest_sha256: str | None = None,
     trial_spec_sha256: str | None = None,
     universe_roster_sha256: str | None = None,
+    paired_ledger_index_ref: Mapping[str, Any] | None = None,
+    paired_ledger_index_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate exact paired ledger rows descriptively and retain all denominators."""
     raw_rows = [dict(item) for item in rows]
@@ -115,6 +117,21 @@ def evaluate_paired_probability(
         "universe_roster_sha256": universe_roster_sha256,
     }
     invalid_refs = [name for name, value in identity_refs.items() if value is not None and not _hash_ok(value)]
+    if paired_ledger_index_ref is not None:
+        if (not isinstance(paired_ledger_index_ref, Mapping)
+                or set(paired_ledger_index_ref) != {"record_type", "record_id", "revision", "payload_sha256"}
+                or paired_ledger_index_ref.get("record_type") != "paired_ledger_index"
+                or not isinstance(paired_ledger_index_ref.get("record_id"), str)
+                or not paired_ledger_index_ref.get("record_id")
+                or isinstance(paired_ledger_index_ref.get("revision"), bool)
+                or not isinstance(paired_ledger_index_ref.get("revision"), int)
+                or paired_ledger_index_ref["revision"] < 1
+                or not _hash_ok(paired_ledger_index_ref.get("payload_sha256"))):
+            invalid_refs.append("paired_ledger_index_ref")
+        if not _hash_ok(paired_ledger_index_sha256):
+            invalid_refs.append("paired_ledger_index_sha256")
+    elif paired_ledger_index_sha256 is not None:
+        invalid_refs.append("paired_ledger_index_ref")
     if invalid_refs:
         return {
             "schema_version": SCHEMA_VERSION,
@@ -263,7 +280,15 @@ def evaluate_paired_probability(
     }
     report_sha = sha256_json(report_body)
     status = "descriptive_only" if scored_n else "not_evaluable"
-    evaluation_id = sha256_json({"paired_experiment_id": _text(paired_experiment_id), "trial_version_id": _text(trial_version_id), "report_sha256": report_sha, "sampling_seed": sampling_seed})
+    index_ref = dict(paired_ledger_index_ref) if isinstance(paired_ledger_index_ref, Mapping) else None
+    evaluation_id = sha256_json({
+        "paired_experiment_id": _text(paired_experiment_id),
+        "trial_version_id": _text(trial_version_id),
+        "report_sha256": report_sha,
+        "sampling_seed": sampling_seed,
+        "paired_ledger_index_ref": index_ref,
+        "paired_ledger_index_sha256": paired_ledger_index_sha256,
+    })
     limitations = [
         "p_eval is an uncalibrated evaluation-only sigmoid of raw_score",
         "No confirmatory inference or confidence-bound claim",
@@ -290,6 +315,10 @@ def evaluate_paired_probability(
             "paired_manifest_sha256": paired_manifest_sha256,
             "trial_spec_sha256": trial_spec_sha256,
             "universe_roster_sha256": universe_roster_sha256,
+            "paired_ledger_index_ref": index_ref,
+            "paired_ledger_index_id": index_ref.get("record_id") if index_ref else None,
+            "paired_ledger_index_sha256": paired_ledger_index_sha256,
+            "ledger_index_sha256": paired_ledger_index_sha256,
             "method_versions": methods,
             "paired_rowset_sha256_by_anchor": paired_rowset_hashes,
             "denominators": metrics,

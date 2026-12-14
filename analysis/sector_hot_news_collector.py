@@ -74,7 +74,7 @@ class SectorNewsCollector:
                         'title': it.get('title', ''),
                         'url': it.get('url', ''),
                         'source': it.get('source', '东方财富网'),
-                        'publish_time': it.get('date', it.get('publish_time', '')) or datetime.now().strftime('%Y-%m-%d %H:%M'),
+                        'publish_time': it.get('date', it.get('publish_time', '')) or '',
                         'heat': heat,
                         'rank': rank,  # 临时rank，后续按合并排序重赋
                         'sector_name': sector

@@ -62,6 +62,7 @@ _LITE_BUILD_REQUIREMENTS = (
     ("efinance", "efinance==0.5.9"),
     ("akshare", "akshare>=1.16.0"),
     ("baostock", "baostock"),
+    ("tdxaidata", "tdxaidata==1.3.1"),
     ("robyn", "robyn>=0.84.0,<1.0"),
     ("jinja2", "jinja2>=3.1.0"),
     ("plotly", "plotly>=5.20.0"),

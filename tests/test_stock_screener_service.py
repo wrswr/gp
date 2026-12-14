@@ -14,9 +14,9 @@ def _market_rows():
     return [
         {"code": "600000", "name": "浦发银行", "price": 10.0, "change_pct": 2.5,
          "turnover_rate": 3.0, "industry": "银行"},
-        {"code": "300005", "name": "探路者", "price": 12.0, "change_pct": 6.0,
+        {"code": "000002", "name": "万科A", "price": 12.0, "change_pct": 6.0,
          "turnover_rate": 12.0, "industry": "纺织服装"},
-        {"code": "688981", "name": "中芯国际", "price": 90.0, "change_pct": -1.0,
+        {"code": "600036", "name": "招商银行", "price": 90.0, "change_pct": -1.0,
          "turnover_rate": 1.5, "industry": "半导体"},
         {"code": "000001", "name": "ST平安", "price": 5.0, "change_pct": 9.9,
          "turnover_rate": 8.0, "industry": "银行"},
@@ -28,13 +28,16 @@ def _flow_rows():
     for date, net in [("2026-07-14", 500), ("2026-07-15", 800), ("2026-07-16", 1200)]:
         rows.append({"trade_date": date, "ts_code": "600000.SH", "name": "浦发银行",
                      "net_amount": net, "net_amount_rate": 5.0, "close": 10.0,
-                     "pct_change": 2.5})
-    rows.append({"trade_date": "2026-07-15", "ts_code": "300005.SZ", "name": "探路者",
+                     "pct_change": 2.5, "amount_unit": "万元", "source": "test_provider",
+                     "source_contract_version": "test-flow-v1", "detail_level": "order_buckets"})
+    rows.append({"trade_date": "2026-07-15", "ts_code": "000002.SZ", "name": "万科A",
                  "net_amount": -300, "net_amount_rate": -2.0, "close": 12.0,
-                 "pct_change": 6.0})
-    rows.append({"trade_date": "2026-07-16", "ts_code": "300005.SZ", "name": "探路者",
+                 "pct_change": 6.0, "amount_unit": "万元", "source": "test_provider",
+                 "source_contract_version": "test-flow-v1", "detail_level": "order_buckets"})
+    rows.append({"trade_date": "2026-07-16", "ts_code": "000002.SZ", "name": "万科A",
                  "net_amount": 2000, "net_amount_rate": 8.0, "close": 12.0,
-                 "pct_change": 6.0})
+                 "pct_change": 6.0, "amount_unit": "万元", "source": "test_provider",
+                 "source_contract_version": "test-flow-v1", "detail_level": "order_buckets"})
     return rows
 
 
@@ -42,7 +45,7 @@ def _radar_rows():
     return [
         {"code": "600000", "trade_date": "2026-07-16", "activity": 55, "level": "活跃",
          "direction": "拉抬", "changes_total": 12, "industry": "银行"},
-        {"code": "300005", "trade_date": "2026-07-16", "activity": 80, "level": "高危",
+        {"code": "000002", "trade_date": "2026-07-16", "activity": 80, "level": "高危",
          "direction": "砸盘", "changes_total": 30, "industry": "纺织服装"},
     ]
 
@@ -65,11 +68,11 @@ def _screen(cond, **overrides):
             {"code": "600000", "score": 72, "qualified": True, "accum_days": 25,
              "total_net_wan": 68000}]},
         dragon_fn=lambda days: [
-            {"ts_code": "300005.SZ", "net_amount": 8.6e7, "list_count": 2}],
-        quant_seats_fn=lambda days: {"300005": True},
+            {"ts_code": "000002.SZ", "net_amount": 8.6e7, "list_count": 2}],
+        quant_seats_fn=lambda days: {"000002": True},
         opportunity_fn=lambda: {"date": "2026-07-16", "by_code": {
             "600000": {"score": 81.5, "tier": "A"},
-            "688981": {"score": 66.0, "tier": "B"}}},
+            "600036": {"score": 66.0, "tier": "B"}}},
         kline_fetcher=lambda code, limit: _bars(up=(code == "600000")),
     )
     kwargs.update(overrides)
@@ -82,14 +85,32 @@ def test_build_flow_map_streak_and_units():
     m = sc.build_flow_map(_flow_rows())
     assert m["600000"]["streak"] == 3
     assert m["600000"]["main_net_wan"] == 1200
-    assert m["300005"]["streak"] == 1  # 前一日为流出,连续中断
+    assert m["000002"]["streak"] == 1  # 前一日为流出,连续中断
     assert m["600000"]["date"] == "2026-07-16"
 
 
+def test_build_flow_map_skips_mixed_source_streaks():
+    rows = _flow_rows()
+    rows[1]["source"] = "other_provider"
+    rows[1]["source_contract_version"] = "other-flow-v1"
+    result = sc.build_flow_map(rows)
+    assert "600000" not in result
+    assert result["000002"]["streak"] == 1
+
+
+def test_build_accum_map_does_not_invent_missing_score_or_qualification():
+    result = sc.build_accum_map({"stocks": [
+        {"code": "600000", "score": None, "qualified": True},
+        {"code": "600001", "score": 0.0},
+        {"code": "600002", "score": 72, "qualified": True},
+    ]})
+    assert set(result) == {"600002"}
+
+
 def test_build_dragon_map_converts_yuan_to_wan():
-    m = sc.build_dragon_map([{"ts_code": "300005.SZ", "net_amount": 8.6e7, "list_count": 2}])
-    assert m["300005"]["net_wan"] == 8600.0
-    assert m["300005"]["days"] == 2
+    m = sc.build_dragon_map([{"ts_code": "000002.SZ", "net_amount": 8.6e7, "list_count": 2}])
+    assert m["000002"]["net_wan"] == 8600.0
+    assert m["000002"]["days"] == 2
 
 
 def test_code6_normalizes_variants():
@@ -106,23 +127,23 @@ def test_no_conditions_returns_all_base_sorted():
     payload = _screen({})
     assert payload["ok"] is True
     assert payload["applied"] == []
-    assert payload["base_count"] == 4
-    assert payload["total_matched"] == 4
-    # 默认按主力净流入降序:探路者2000 > 浦发1200 > 无资金数据沉底
-    assert [s["code"] for s in payload["stocks"][:2]] == ["300005", "600000"]
+    assert payload["base_count"] == 3
+    assert payload["total_matched"] == 3
+    # 默认按主力净流入降序:万科A2000 > 浦发1200 > 无资金数据沉底
+    assert [s["code"] for s in payload["stocks"][:2]] == ["000002", "600000"]
 
 
 def test_market_conditions_filter_pct_st_board():
     payload = _screen({"market": {"pct_min": 0, "exclude_st": True, "boards": ["main", "chinext"]}})
     codes = {s["code"] for s in payload["stocks"]}
-    assert codes == {"600000", "300005"}  # 688981 负涨幅+科创板, ST平安被排除
+    assert codes == {"600000", "000002"}  # 600036 涨幅为负, ST 平安被排除
     payload2 = _screen({"market": {"pct_max": 3}})
-    assert {s["code"] for s in payload2["stocks"]} == {"600000", "688981"}
+    assert {s["code"] for s in payload2["stocks"]} == {"600000", "600036"}
 
 
 def test_flow_conditions_main_net_and_streak():
     payload = _screen({"flow": {"main_net_min": 1000}})
-    assert {s["code"] for s in payload["stocks"]} == {"600000", "300005"}
+    assert {s["code"] for s in payload["stocks"]} == {"600000", "000002"}
     payload2 = _screen({"flow": {"streak_days": 2}})
     assert {s["code"] for s in payload2["stocks"]} == {"600000"}
     assert "连续净流入3日" in payload2["stocks"][0]["hits"][1]
@@ -132,7 +153,7 @@ def test_radar_condition_activity_and_direction():
     payload = _screen({"radar": {"activity_min": 50, "direction": "排除砸盘"}})
     assert {s["code"] for s in payload["stocks"]} == {"600000"}
     payload2 = _screen({"radar": {"direction": "砸盘"}})
-    assert {s["code"] for s in payload2["stocks"]} == {"300005"}
+    assert {s["code"] for s in payload2["stocks"]} == {"000002"}
 
 
 def test_accum_condition_score_min():
@@ -145,7 +166,7 @@ def test_accum_condition_score_min():
 
 def test_dragon_condition_net_and_quant_seat():
     payload = _screen({"dragon": {"net_min_wan": 5000, "quant_seat": True}})
-    assert {s["code"] for s in payload["stocks"]} == {"300005"}
+    assert {s["code"] for s in payload["stocks"]} == {"000002"}
     assert payload["stocks"][0]["quant_seat"] is True
 
 
@@ -157,7 +178,7 @@ def test_opportunity_condition_score_min():
 
 def test_tech_condition_uses_kline_features():
     payload = _screen({"tech": {"above_ma20": True, "ma_bull": True}})
-    assert {s["code"] for s in payload["stocks"]} == {"600000"}  # 300005 注入下跌K线
+    assert {s["code"] for s in payload["stocks"]} == {"600000"}  # 000002 注入下跌K线
     assert "均线多头" in payload["stocks"][0]["hits"]
 
 
@@ -193,35 +214,35 @@ def test_tech_cap_limits_candidates_with_note(monkeypatch):
 
     payload = _screen({"tech": {"above_ma20": True}}, kline_fetcher=fetcher)
     assert len(calls) == 1
-    assert calls[0] == "300005"  # 主力净流入最高者优先评估
+    assert calls[0] == "000002"  # 主力净流入最高者优先评估
     assert any("前 1 只" in n for n in payload["notes"])
 
 
 def test_sort_key_and_limit():
     payload = _screen({"sort": "change_pct", "limit": 2})
     assert payload["returned"] == 2
-    assert payload["total_matched"] == 4
-    assert payload["stocks"][0]["code"] == "000001"  # 9.9%
+    assert payload["total_matched"] == 3
+    assert payload["stocks"][0]["code"] == "000002"  # 6.0%
 
 
 def test_snapshot_capture_keeps_full_matches_separate_from_display_limit():
     payload = _screen({"sort": "change_pct", "limit": 2}, include_full_matches_for_snapshot=True)
     assert payload["returned"] == 2
-    assert payload["total_matched"] == 4
-    assert [row["code"] for row in payload["stocks"]] == ["000001", "300005"]
+    assert payload["total_matched"] == 3
+    assert [row["code"] for row in payload["stocks"]] == ["000002", "600000"]
     assert [row["symbol"] for row in payload["_c6_snapshot_members"]] == [
-        "600000", "300005", "688981", "000001",
+        "600000", "000002", "600036",
     ]
     assert all(row["disposition"] == "included" for row in payload["_c6_snapshot_members"])
 
 
 def test_snapshot_records_each_base_member_excluded_by_active_filter():
-    payload = _screen({"market": {"exclude_st": True}}, include_full_matches_for_snapshot=True)
+    payload = _screen({"market": {"pct_min": 4}}, include_full_matches_for_snapshot=True)
     members = {item["symbol"]: item for item in payload["_c6_snapshot_members"]}
-    assert len(members) == payload["base_count"] == 4
-    assert members["000001"]["disposition"] == "excluded"
-    assert members["000001"]["reason"].startswith("market_")
-    assert sum(item["disposition"] == "included" for item in members.values()) == 3
+    assert len(members) == payload["base_count"] == 3
+    assert members["000002"]["disposition"] == "included"
+    assert members["600000"]["disposition"] == "excluded"
+    assert sum(item["disposition"] == "included" for item in members.values()) == 1
 
 
 def test_active_technical_filter_fails_closed_without_kline_reader():
@@ -229,7 +250,7 @@ def test_active_technical_filter_fails_closed_without_kline_reader():
                       include_full_matches_for_snapshot=True)
     assert payload["stocks"] == []
     members = payload["_c6_snapshot_members"]
-    assert len(members) == payload["base_count"] == 4
+    assert len(members) == payload["base_count"] == 3
     assert all(item["disposition"] == "not_evaluated" for item in members)
     assert {item["reason"] for item in members} == {"technical_data_unavailable"}
 
@@ -280,8 +301,8 @@ def test_tech_condition_rsi_and_golden_cross_filters():
 
 
 def test_quant_dimension_filters_by_model_votes(monkeypatch):
-    votes = {"600000": {"buy": 9, "sell": 0}, "300005": {"buy": 3, "sell": 4},
-             "688981": {"buy": 6, "sell": 1}, "000001": None}
+    votes = {"600000": {"buy": 9, "sell": 0}, "000002": {"buy": 3, "sell": 4},
+             "600036": {"buy": 6, "sell": 1}, "000001": None}
     fetched = {}
 
     def fake_signals(bars):
@@ -306,7 +327,7 @@ def test_quant_signals_real_pipeline_smoke():
 
 def test_limit_absent_returns_all_matches():
     payload = _screen({})
-    assert payload["total_matched"] == 4
-    assert payload["returned"] == 4  # 不再默认截断
+    assert payload["total_matched"] == 3
+    assert payload["returned"] == 3  # 当前目标范围中的股票数
     payload2 = _screen({"limit": 2})
-    assert payload2["returned"] == 2 and payload2["total_matched"] == 4
+    assert payload2["returned"] == 2 and payload2["total_matched"] == 3

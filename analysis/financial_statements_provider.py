@@ -137,6 +137,72 @@ def _fetch_em(code: str) -> Dict[str, List[Dict[str, Any]]]:
     return result
 
 
+def _fetch_em_recent(code: str, limit: int = 8) -> Dict[str, List[Dict[str, Any]]]:
+    """Fetch only the newest report periods instead of paging through all history.
+
+    AkShare's three-report helpers first fetch every available report date and
+    then request every date in groups of five.  This project only stores the
+    newest eight periods, so those extra requests add latency without adding
+    usable rows.  Keep the same Eastmoney endpoints and AkShare field mapping,
+    but request the date list followed by at most two data pages per statement.
+    The existing AkShare helper remains the fallback if this bounded path is
+    unavailable or returns no usable rows.
+    """
+    import pandas as pd
+    import requests
+    try:
+        # AkShare >= 1.20 moved this helper out of ``stock_feature``.
+        from akshare.stock.finance.stock_three_report_em import (
+            _stock_balance_sheet_by_report_ctype_em,
+        )
+    except ImportError:  # compatibility with older AkShare layouts
+        from akshare.stock_feature.stock_three_report_em import (
+            _stock_balance_sheet_by_report_ctype_em,
+        )
+
+    symbol = _em_symbol(code)
+    company_type = _stock_balance_sheet_by_report_ctype_em(symbol=symbol)
+    base = "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/"
+    endpoints = {
+        "balance": ("zcfzbDateAjaxNew", "zcfzbAjaxNew"),
+        "income": ("lrbDateAjaxNew", "lrbAjaxNew"),
+        "cashflow": ("xjllbDateAjaxNew", "xjllbAjaxNew"),
+    }
+    result: Dict[str, List[Dict[str, Any]]] = {}
+    params = {"companyType": company_type, "reportDateType": "0", "code": symbol}
+    with requests.Session() as session:
+        for stype, (date_endpoint, rows_endpoint) in endpoints.items():
+            try:
+                date_response = session.get(base + date_endpoint, params=params, timeout=15)
+                date_response.raise_for_status()
+                date_payload = date_response.json()
+                date_rows = date_payload.get("data") or []
+                report_dates = [
+                    str(row.get("REPORT_DATE") or "")[:10]
+                    for row in date_rows
+                    if isinstance(row, dict) and row.get("REPORT_DATE")
+                ][:max(1, int(limit))]
+                frames = []
+                for offset in range(0, len(report_dates), 5):
+                    page_params = {
+                        **params,
+                        "reportType": "1",
+                        "dates": ",".join(report_dates[offset:offset + 5]),
+                    }
+                    page_response = session.get(base + rows_endpoint, params=page_params, timeout=15)
+                    page_response.raise_for_status()
+                    page_payload = page_response.json()
+                    rows = page_payload.get("data") or []
+                    if rows:
+                        frames.append(pd.DataFrame(rows))
+                frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+                result[stype] = _normalize_em(frame, _EM_FIELDS[stype], limit=limit)
+            except Exception as exc:  # one unavailable statement must not hide the others
+                logger.info("bounded akshare EM %s %s failed: %s", stype, symbol, exc)
+                result[stype] = []
+    return result
+
+
 def _normalize_ts(df, field_map, limit=8) -> List[Dict[str, Any]]:
     if df is None or getattr(df, "empty", True):
         return []
@@ -176,7 +242,7 @@ def _fetch_tushare(code: str) -> Dict[str, List[Dict[str, Any]]]:
     return result
 
 
-def fetch_three_statements(code: str) -> Dict[str, Any]:
+def fetch_three_statements(code: str, limit: int = 8) -> Dict[str, Any]:
     """免费(akshare EM)优先,失败/全空再付费(Tushare)兜底。
 
     返回 {balance:[...], income:[...], cashflow:[...], source, partial}。
@@ -186,7 +252,9 @@ def fetch_three_statements(code: str) -> Dict[str, Any]:
         return {"balance": [], "income": [], "cashflow": [], "source": None, "partial": True}
     source = "akshare"
     try:
-        data = _fetch_em(code)
+        data = _fetch_em_recent(code, limit=limit)
+        if not any(data.get(s) for s in ("balance", "income", "cashflow")):
+            data = _fetch_em(code)
     except Exception as exc:
         logger.info("akshare EM 整体失败 %s: %s", code, exc)
         data = {"balance": [], "income": [], "cashflow": []}

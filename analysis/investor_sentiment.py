@@ -7,13 +7,12 @@
 
 import os
 import pandas as pd
-import numpy as np
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import requests
-from bs4 import BeautifulSoup
 import json
 import time
 import random
+import logging
 from pathlib import Path
 import sys
 import re
@@ -25,14 +24,14 @@ sys.path.insert(0, str(project_root))
 
 from analysis.dynamic_crawler import DynamicCrawler
 from analysis.sector_api import (
-    get_stock_sector_info,
-    get_sector_sentiment,
     get_stock_sector_info_multi_source,  # 多数据源版本
     get_sector_sentiment_multi_source    # 多数据源版本
 )
 from analysis.sentiment_cache_manager import get_sentiment_cache
 import threading
 import math
+
+logger = logging.getLogger(__name__)
 
 # 【优化】全局请求锁字典，避免并发重复查询同一股票
 _request_locks = {}
@@ -90,40 +89,37 @@ class InvestorSentimentAnalyzer:
 
     # === 缓存与备用源工具方法 ===
     def _get_data_via_curl(self, url, params):
-        """使用curl命令行工具获取数据（作为requests的fallback）"""
-        import subprocess
-        import time
-        
+        """HTTP fallback; keep the legacy method name for existing callers.
+
+        The Docker runtime does not require a separate curl executable. Requests
+        retries the same provider URL with the fallback User-Agent and lets the
+        HTTP client encode query parameters safely.
+        """
         max_retries = 3
+        last_error = None
+        fallback_headers = {
+            'User-Agent': 'curl/8.6.0',
+            'Accept': 'application/json, text/plain, */*',
+            'Referer': self.headers.get('Referer', 'http://quote.eastmoney.com/'),
+        }
         for attempt in range(max_retries):
             try:
-                # 构建完整的URL参数
-                query_string = "&".join([f"{k}={v}" for k, v in params.items()])
-                full_url = f"{url}?{query_string}"
-                
-                cmd = ['curl', '-s', full_url, '-H', 'User-Agent: curl/8.6.0']
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-                
-                if result.returncode == 0:
-                    try:
-                        return json.loads(result.stdout)
-                    except json.JSONDecodeError:
-                        if attempt < max_retries - 1:
-                            time.sleep(1)
-                            continue
-                        return None
-                else:
-                    if attempt < max_retries - 1:
-                        time.sleep(1)
-                        continue
-                    print(f"   ⚠️  Curl请求失败: {result.stderr}")
-                    return None
-            except Exception as e:
+                response = requests.get(
+                    url, params=params, headers=fallback_headers, timeout=10,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                return payload if isinstance(payload, dict) else None
+            except Exception as exc:
+                last_error = exc
+                # A refused local proxy is a deterministic environment failure;
+                # repeating the same request only stalls every stock review.
+                if isinstance(exc, requests.exceptions.ProxyError):
+                    break
                 if attempt < max_retries - 1:
-                    time.sleep(1)
-                    continue
-                print(f"   ⚠️  Curl执行出错: {e}")
-                return None
+                    time.sleep(0.25)
+        if last_error is not None:
+            logger.warning("Fallback HTTP request failed: %s", type(last_error).__name__)
         return None
 
     def _cache_path(self, key: str) -> Path:
@@ -201,8 +197,8 @@ class InvestorSentimentAnalyzer:
             # 新浪返回通常为 GBK 编码
             try:
                 resp.encoding = resp.encoding or 'gbk'
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.warning("investor_sentiment.py:200 non-fatal exception: %s", _exc)
             text = resp.text or ''
             m = re.search(r'="([^"]+)"', text)
             if not m:
@@ -221,237 +217,332 @@ class InvestorSentimentAnalyzer:
         except Exception:
             return None
 
-    def get_capital_flow(self):
+    @staticmethod
+    def _parse_source_day(value):
+        """Parse source dates used for point-in-time review filtering."""
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        raw = str(value or "").strip()[:10]
+        if not raw or raw == "N/A":
+            return None
+        for fmt in ("%Y-%m-%d", "%Y%m%d", "%Y/%m/%d"):
+            try:
+                return datetime.strptime(raw, fmt).date()
+            except ValueError:
+                continue
+        return None
+
+    def _get_capital_flow_from_adapters(self, anchor, max_age_days: int):
+        """Use the canonical PingAn-first provider chain when the legacy route fails."""
+        try:
+            import math
+            from data_store.market_data_service import acquire_dataset
+            from data_store.security_identity_adapter import _normalize_ts_code
+
+            target_code = _normalize_ts_code(self.stock_code)
+            if not target_code:
+                return None
+
+            bundle = acquire_dataset(
+                "capital_flow",
+                {"code": self.stock_code, "ts_codes": [target_code],
+                 "trade_date": anchor.isoformat()},
+                strategy="fill_missing_codes",
+            )
+            adapter_records = bundle.get("records") or []
+            from data_store.external_moneyflow_repo import append_efinance_observations
+            archived = append_efinance_observations(adapter_records)
+            conflict_keys = {
+                (item["source_id"], item["trade_date"], item["ts_code"])
+                for item in archived.get("conflicts", [])
+            }
+            if archived.get("inserted") or archived.get("conflicts"):
+                logger.info(
+                    "External flow archive source=%s inserted=%s identical=%s conflicts=%s",
+                    "eastmoney_efinance", archived.get("inserted", 0),
+                    archived.get("identical_existing", 0), len(conflict_keys),
+                )
+            cutoff = anchor - timedelta(days=max_age_days)
+            candidates = []
+            for row in adapter_records:
+                if not isinstance(row, dict):
+                    continue
+                # PingAn adapter batches are market-wide; never let another
+                # ticker's flow become this stock's sentiment input.
+                if _normalize_ts_code(row.get("ts_code")) != target_code:
+                    continue
+                source_id = str(row.get("source_id") or "").strip()
+                if source_id not in {"pingan_terminal", "eastmoney_efinance"}:
+                    continue
+                row_day = self._parse_source_day(row.get("trade_date"))
+                try:
+                    amount = float(row.get("net_flow_amount_cny"))
+                except (TypeError, ValueError):
+                    continue
+                row_key = (source_id, row_day.isoformat() if row_day else "",
+                           str(row.get("ts_code") or ""))
+                if (row_day is None or not cutoff <= row_day <= anchor
+                        or not math.isfinite(amount) or row_key in conflict_keys):
+                    continue
+                source_priority = 1 if source_id == "pingan_terminal" else 0
+                candidates.append((row_day, source_priority, row, amount))
+            if not candidates:
+                # A main-flow archive conflict must not hide a separately
+                # validated order-size observation or overwrite the old row.
+                from data_store.external_moneyflow_repo import get_eastmoney_order_size_observation
+
+                archived = get_eastmoney_order_size_observation(
+                    target_code, anchor.isoformat(), max_age_days=max_age_days
+                )
+                if archived:
+                    row_day = self._parse_source_day(archived.get("data_as_of") or archived.get("trade_date"))
+                    try:
+                        amount = float(archived.get("main_net_cny"))
+                    except (TypeError, ValueError, OverflowError):
+                        amount = math.nan
+                    if (row_day is not None and row_day <= anchor
+                            and (anchor - row_day).days <= max_age_days
+                            and math.isfinite(amount)):
+                        row = {
+                            "source_id": archived.get("source_id") or "eastmoney_efinance",
+                            "ts_code": target_code,
+                            "trade_date": row_day.isoformat(),
+                            "net_flow_amount_cny": amount,
+                            "buy_super_large_net_cny": archived.get("super_large_net_cny"),
+                            "buy_large_net_cny": archived.get("large_net_cny"),
+                            "buy_medium_net_cny": archived.get("medium_net_cny"),
+                            "buy_small_net_cny": archived.get("small_net_cny"),
+                            "flow_basis": archived.get("method"),
+                            "source_url": archived.get("source_url"),
+                            "provider_published_at": archived.get("provider_published_at"),
+                            "captured_at": archived.get("captured_at"),
+                            "schema_version": "capital-flow-observation-v1",
+                            "raw_record": {"raw_row_sha256": archived.get("raw_row_sha256")},
+                        }
+                        candidates.append((row_day, 0, row, amount))
+            if not candidates:
+                return None
+
+            row_day, _priority, row, amount = max(candidates, key=lambda item: (item[0], item[1]))
+            flow = {
+                "date": row_day.isoformat(),
+                "data_source": row.get("source_id"),
+                "source_id": row.get("source_id"),
+                "source_url": row.get("source_url"),
+                "provider_published_at": row.get("provider_published_at"),
+                "retrieved_at": row.get("captured_at") or bundle.get("captured_at"),
+                "data_status": "available",
+                "freshness_status": "source_date_available",
+                "amount_unit": "CNY",
+                "flow_basis": row.get("flow_basis"),
+                "measure_semantics": (
+                    "按来源报告的订单规模资金流代理；不识别交易者身份"
+                ),
+                "investor_identity_observed": False,
+                "main_inflow": amount,
+                "retail_inflow": (
+                    row.get("buy_medium_net_cny") + row.get("buy_small_net_cny")
+                    if isinstance(row.get("buy_medium_net_cny"), (int, float))
+                    and isinstance(row.get("buy_small_net_cny"), (int, float)) else None
+                ),
+                "retail_inflow_semantics": "medium_plus_small_order_size_proxy_not_retail_identity",
+                "main_inflow_rate": None,
+                "super_large_inflow": row.get("buy_super_large_net_cny"),
+                "large_inflow": row.get("buy_large_net_cny"),
+                "medium_inflow": row.get("buy_medium_net_cny"),
+                "small_inflow": row.get("buy_small_net_cny"),
+                "order_size_basis": (
+                    "provider_order_size_net_proxy"
+                    if all(row.get(key) is not None for key in (
+                        "buy_super_large_net_cny", "buy_large_net_cny",
+                        "buy_medium_net_cny", "buy_small_net_cny",
+                    )) else None
+                ),
+                "formal_usable_for_prediction": False,
+                "trend": "流入" if amount > 0 else "流出" if amount < 0 else "持平",
+                "strength": self._classify_capital_strength(0, amount),
+                "adapter_schema_version": row.get("schema_version"),
+                "raw_record": row.get("raw_record"),
+            }
+            self.global_cache.set_capital_flow(self.stock_code, flow)
+            return flow
+        except Exception as exc:  # noqa: BLE001 — keep the existing analysis path available
+            logger.warning(
+                "Canonical capital-flow adapter fallback failed for %s: %s",
+                self.stock_code, type(exc).__name__,
+            )
+            return None
+
+    def get_capital_flow(self, *, review_day=None, max_age_days: int = 15):
         """
-        获取资金流向数据
+        通过统一适配器获取资金流向数据。
 
         Returns:
             dict: 资金流向数据
         """
-        # 1. 尝试全局缓存
+        anchor = self._parse_source_day(review_day) if review_day else datetime.now().date()
+        if anchor is None or max_age_days < 0:
+            return self._get_default_capital_flow()
+
+        # Adapter acquisition is the only network path. It checks source rights,
+        # preserves provider provenance, and archives external observations.
+        # Prefer a newly acquired observation over the older sentiment cache so
+        # the page does not keep showing (for example) a 12/04 row when an
+        # adapter can verify 12/07. PingAn local exports remain first in the
+        # configured adapter chain; Eastmoney efinance is the online fallback.
+        adapted = self._get_capital_flow_from_adapters(anchor, max_age_days)
+        if adapted is not None:
+            return adapted
+
+        # Only reuse cache entries that came through the canonical adapter
+        # contract. Legacy direct-HTTP cache rows have no stable source_id and
+        # are deliberately left untouched but not consumed as verified input.
         cached = self.global_cache.get_capital_flow(self.stock_code)
         if cached:
             cached = dict(cached)
-            cached.setdefault('data_status', 'unknown')
-            cached.setdefault('freshness_status', 'unknown')
-            cached.setdefault('investor_identity_observed', False)
-            cached.setdefault('measure_semantics', '按订单大小分类的资金流代理；不识别交易者身份')
-            return cached
+            cached_day = self._parse_source_day(cached.get('date') or cached.get('trade_date'))
+            cached_source = str(cached.get('source_id') or '').strip()
+            if (cached_source in {'pingan_terminal', 'eastmoney_efinance'}
+                    and cached_day and cached_day <= anchor
+                    and (anchor - cached_day).days <= max_age_days):
+                cached.setdefault('data_status', 'unknown')
+                cached.setdefault('freshness_status', 'source_date_available')
+                cached.setdefault('investor_identity_observed', False)
+                cached.setdefault('measure_semantics', '按订单大小分类的资金流代理；不识别交易者身份')
+                return cached
 
+        return self._get_default_capital_flow()
+
+    def get_dragon_tiger_list(self, limit: int = 10, days: int = 1, *, review_day=None):
+        """获取近期龙虎榜公开记录：东财与新浪分别采集，统一输出且保留来源。"""
+        anchor = self._parse_source_day(review_day) if review_day else None
+        if review_day and anchor is None:
+            return self._get_default_dragon_tiger()
+        request = {"code": self.stock_code, "days": max(1, int(days))}
+        if anchor:
+            request["review_day"] = anchor.isoformat()
         try:
-            # 使用历史K线流向接口 (debug_capital_flow.py 验证可用)
-            # 之前使用的实时接口 (push2.eastmoney.com/api/qt/stock/get) 不稳定
-            url = "http://push2his.eastmoney.com/api/qt/stock/fflow/kline/get"
-            market_id = '1' if self.stock_code.startswith('6') or self.stock_code.startswith('900') else '0'
-            
-            # f51:日期, f52:主力净流入, f53:小单净流入, f54:中单净流入, f55:超大单净流入, f56:大单净流入
-            params = {
-                'lmt': '0',
-                'klt': '101',
-                'secid': f"{market_id}.{self.stock_code}",
-                'fields1': 'f1,f2,f3,f7',
-                'fields2': 'f51,f52,f53,f54,f55,f56'
-            }
+            from data_store.data_acquisition_adapter import acquire_dataset
+            bundle = acquire_dataset(
+                "dragon_tiger", request,
+                source_order=("eastmoney_lhb", "sina_lhb"),
+                strategy="merge_all",
+            )
+        except Exception as exc:
+            logger.warning("Dragon-tiger adapter failed for %s: %s", self.stock_code, type(exc).__name__)
+            unavailable = self._get_default_dragon_tiger()
+            unavailable["error"] = f"{type(exc).__name__}: {exc}"
+            unavailable["data_status"] = "unavailable"
+            return unavailable
 
-            data = None
-            try:
-                response = requests.get(url, params=params, headers=self.headers, timeout=10)
-                if response.status_code == 200:
-                    data = response.json()
-                else:
-                    data = self._get_data_via_curl(url, params)
-            except Exception:
-                data = self._get_data_via_curl(url, params)
+        providers = bundle.get("providers") or []
+        records = [dict(row) for row in (bundle.get("records") or []) if isinstance(row, dict)]
+        source_priority = {"eastmoney_lhb": 2, "sina_lhb": 1}
+        records.sort(
+            key=lambda row: (
+                str(row.get("trade_date") or ""),
+                source_priority.get(str(row.get("source_id") or ""), 0),
+            ),
+            reverse=True,
+        )
+        has_records = bool(records)
+        bundle_status = str(bundle.get("status") or "unavailable")
+        any_complete_empty = any(
+            isinstance(item, dict)
+            and item.get("status") == "empty"
+            and bool((item.get("metadata") or {}).get("query_complete"))
+            for item in providers
+        )
+        if has_records:
+            data_status = "available" if bundle_status == "ready" else "partial"
+        elif bundle_status == "empty" or (bundle_status == "partial" and any_complete_empty):
+            data_status = "verified_empty"
+        elif bundle_status == "partial":
+            data_status = "partial"
+        else:
+            data_status = "unavailable"
 
-            if data and data.get('data') and data['data'].get('klines'):
-                klines = data['data']['klines']
-                if not klines:
-                    return self._get_default_capital_flow()
-                    
-                latest_data = klines[-1].split(',')
-                
-                # f51,f52,f53,f54,f55,f56 -> Date, Main, Small, Medium, Super, Large
-                date_str = latest_data[0]
-                main_inflow = float(latest_data[1]) if len(latest_data) > 1 else 0.0
-                small_inflow = float(latest_data[2]) if len(latest_data) > 2 else 0.0
-                medium_inflow = float(latest_data[3]) if len(latest_data) > 3 else 0.0
-                super_large_inflow = float(latest_data[4]) if len(latest_data) > 4 else 0.0
-                large_inflow = float(latest_data[5]) if len(latest_data) > 5 else 0.0
-                
-                retail_inflow = small_inflow + medium_inflow
-                
-                capital_flow = {
-                    'date': date_str,
-                    'data_source': '东方财富日频资金流（订单大小估算）',
-                    'source_url': f'https://data.eastmoney.com/zjlx/{self.stock_code}.html',
-                    'data_status': 'available',
-                    'retrieved_at': datetime.now().astimezone().isoformat(timespec='seconds'),
-                    'freshness_status': 'source_date_available',
-                    'measure_semantics': '按订单大小分类的资金流代理；不识别交易者身份',
-                    'investor_identity_observed': False,
-                    'main_inflow': main_inflow,
-                    'retail_inflow': retail_inflow,
-                    'retail_inflow_semantics': 'small_plus_medium_order_size_proxy_not_retail_identity',
-                    'main_inflow_rate': 0.0, # 暂无法从该接口获取，依靠金额判断强度
-                    'super_large_inflow': super_large_inflow,
-                    'large_inflow': large_inflow,
-                    'medium_inflow': medium_inflow,
-                    'small_inflow': small_inflow,
-                }
-
-                # 判断资金流向趋势
-                capital_flow['trend'] = '流入' if capital_flow['main_inflow'] > 0 else '流出'
-                capital_flow['strength'] = self._classify_capital_strength(0, capital_flow['main_inflow'])
-
-                # 2. 缓存到全局缓存
-                self.global_cache.set_capital_flow(self.stock_code, capital_flow)
-
-                return capital_flow
-            
-            return self._get_default_capital_flow()
-
-        except Exception as e:
-            print(f"   ⚠️  获取资金流向出错: {e}")
-            return self._get_default_capital_flow()
-
-    def get_dragon_tiger_list(self, limit: int = 10, days: int = 1):
-        """
-        获取个股近期龙虎榜记录（东方财富数据中心）
-
-        Args:
-            limit: 返回记录数量限制
-            days: 查询最近N天的数据 (默认1天，即当天)
-
-        Returns:
-            dict: 简要的龙虎榜数据摘要
-        """
-        # 1. 尝试全局缓存
-        cached = self.global_cache.get_dragon_tiger(self.stock_code)
-        if cached:
-            cached = dict(cached)
-            cached.setdefault('data_status', 'unknown')
-            cached.setdefault('retrieved_at', None)
-            cached.setdefault('freshness_status', 'unknown')
-            return cached
-
+        latest = records[0] if records else {}
+        query_end = next(
+            (str(item.get("metadata", {}).get("query_end") or "")
+             for item in providers if isinstance(item, dict) and item.get("metadata", {}).get("query_end")),
+            "",
+        )
+        query_start = next(
+            (str(item.get("metadata", {}).get("query_start") or "")
+             for item in providers if isinstance(item, dict) and item.get("metadata", {}).get("query_start")),
+            "",
+        )
+        successful_sources = [
+            str(item.get("source_id")) for item in providers
+            if isinstance(item, dict) and item.get("status") in {"ready", "empty", "partial"}
+        ]
+        source_names = {
+            "eastmoney_lhb": "东方财富",
+            "sina_lhb": "新浪财经",
+        }
+        data_source = " + ".join(source_names.get(item, item) for item in successful_sources) or None
+        per_source_limit = max(1, int(limit))
+        recent_records = []
+        for source_id in ("eastmoney_lhb", "sina_lhb"):
+            recent_records.extend(
+                row for row in records if row.get("source_id") == source_id
+            )
+            source_rows = [row for row in records if row.get("source_id") == source_id]
+            recent_records = [
+                row for row in recent_records if row.get("source_id") != source_id
+            ] + source_rows[:per_source_limit]
+        recent_records.sort(
+            key=lambda row: (str(row.get("trade_date") or ""), source_priority.get(str(row.get("source_id") or ""), 0)),
+            reverse=True,
+        )
+        direction_by_day = {}
+        for row in records:
+            day_key = str(row.get("trade_date") or "")
+            signal = row.get("signal")
+            if day_key and signal in {"positive", "negative"}:
+                if day_key not in direction_by_day or row.get("source_id") == "eastmoney_lhb":
+                    direction_by_day[day_key] = signal
+        result = {
+            "has_records": has_records,
+            "data_status": data_status,
+            "data_source": data_source,
+            "source_ids": successful_sources,
+            "provider_status": providers,
+            "source_urls": {
+                "eastmoney_lhb": "https://data.eastmoney.com/stock/tradedetail.html",
+                "sina_lhb": "https://vip.stock.finance.sina.com.cn/q/go.php/vInvestConsult/kind/lhb/index.phtml",
+            },
+            "source_url": latest.get("source_url"),
+            "last_date": latest.get("trade_date") or query_end or "N/A",
+            "retrieved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "freshness_status": (
+                "source_date_available" if has_records else
+                "query_complete_no_records" if data_status == "verified_empty" else
+                "incomplete_provider_responses" if data_status == "partial" else "unknown"
+            ),
+            "query_start": query_start,
+            "query_end": query_end,
+            "last_reason": latest.get("reason"),
+            "last_signal": latest.get("signal") if latest.get("signal") != "unknown" else None,
+            "last_strength_ratio": None,
+            "recent_positive": sum(1 for value in direction_by_day.values() if value == "positive"),
+            "recent_negative": sum(1 for value in direction_by_day.values() if value == "negative"),
+            "records": recent_records,
+            "error": None if data_status in {"available", "verified_empty"} else bundle_status,
+        }
         try:
-            from datetime import datetime, timedelta
+            from data_store import dragon_tiger_coverage_repo
 
-            url = "http://datacenter-web.eastmoney.com/api/data/v1/get"
-
-            # 只查询当天的龙虎榜数据
-            today = datetime.now()
-            today_str = today.strftime('%Y-%m-%d')
-
-            # 使用正确的龙虎榜数据集API (2024年更新) + 当天日期过滤
-            params_primary = {
-                'reportName': 'RPT_BILLBOARD_DAILYDETAILS',
-                'columns': 'ALL',
-                'filter': f'(SECURITY_CODE="{self.stock_code}")(TRADE_DATE=\'{today_str}\')',
-                'pageNumber': '1',
-                'pageSize': str(limit),
-                'sortColumns': 'TRADE_DATE',
-                'sortTypes': '-1'
-            }
-
-            headers = getattr(self, 'headers', {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-            })
-
-            def _normalize_record(rec: dict) -> dict:
-                # 适配新API字段名 (RPT_BILLBOARD_DAILYDETAILS)
-                date = rec.get('TRADE_DATE') or rec.get('TRADEDATE') or rec.get('TRADE_DATE_S', '')
-                reason = rec.get('EXPLANATION') or rec.get('BILLBOARD_REASON') or rec.get('REASON') or ''
-                net_buy = rec.get('TOTAL_NET') or rec.get('NET_BUY_AMT_VALUE') or rec.get('NETBUYAMT') or rec.get('NET_BUY_AMT')
-                amt = rec.get('ACCUM_AMOUNT') or rec.get('DEAL_AMT_VALUE') or rec.get('DEALAMT') or rec.get('DEAL_AMT')
-                buy_seats = rec.get('BUY_SEAT_NUM') or rec.get('BUY_NUM')
-                sell_seats = rec.get('SELL_SEAT_NUM') or rec.get('SELL_NUM')
-                chg1d = rec.get('CHANGE_RATE') or rec.get('CHG_PCT_1D') or rec.get('CHGPCT1')
-
-                # 类型信息（涨停、异动、机构）
-                btype = rec.get('CHANGE_TYPE') or rec.get('BILLBOARD_TYPE') or rec.get('BTYPE') or ''
-
-                # 数值安全转换
-                try:
-                    net_buy = float(net_buy) if net_buy is not None else None
-                except Exception:
-                    net_buy = None
-                try:
-                    amt = float(amt) if amt is not None else None
-                except Exception:
-                    amt = None
-
-                # 强度：净买入占成交额比例
-                ratio = None
-                if amt and amt != 0 and net_buy is not None:
-                    try:
-                        ratio = (net_buy / amt) * 100.0
-                    except Exception:
-                        ratio = None
-
-                # 信号判断
-                signal = '中性'
-                if isinstance(net_buy, (int, float)):
-                    signal = '正面' if net_buy > 0 else ('负面' if net_buy < 0 else '中性')
-
-                return {
-                    'date': str(date)[:10] if date else 'N/A',
-                    'reason': reason or 'N/A',
-                    'type': btype or 'N/A',
-                    'net_buy_amount': net_buy,
-                    'deal_amount': amt,
-                    'buy_seats': buy_seats,
-                    'sell_seats': sell_seats,
-                    'change_pct_1d': chg1d,
-                    'signal': signal,
-                    'strength_ratio': ratio
-                }
-
-            # 请求主数据集
-            data = None
-            try:
-                resp = requests.get(url, params=params_primary, headers=headers, timeout=10)
-                if resp.status_code == 200:
-                    data = resp.json()
-                else:
-                    print(f"   ⚠️  API请求失败: HTTP {resp.status_code}，尝试使用Curl...")
-                    data = self._get_data_via_curl(url, params_primary)
-            except Exception as e:
-                print(f"   ⚠️  Requests请求出错: {e}，尝试使用Curl...")
-                data = self._get_data_via_curl(url, params_primary)
-
-            records = []
-            if data and data.get('success') and data.get('result'):
-                raw = data['result'].get('data', []) or []
-                records = [_normalize_record(r) for r in raw]
-
-            if records:
-                latest = records[0]
-                summary = {
-                    'has_records': True,
-                    'data_status': 'available',
-                    'data_source': '东方财富龙虎榜',
-                    'source_url': f'https://data.eastmoney.com/stock/lhb/{self.stock_code}.html',
-                    'last_date': latest.get('date', 'N/A'),
-                    'retrieved_at': datetime.now().astimezone().isoformat(timespec='seconds'),
-                    'freshness_status': 'source_date_available',
-                    'last_reason': latest.get('reason', 'N/A'),
-                    'last_signal': latest.get('signal', '中性'),
-                    'last_strength_ratio': latest.get('strength_ratio'),
-                    'recent_positive': sum(1 for r in records[:limit] if r.get('signal') == '正面'),
-                    'recent_negative': sum(1 for r in records[:limit] if r.get('signal') == '负面'),
-                    'records': records
-                }
-
-                # 2. 缓存到全局缓存
-                self.global_cache.set_dragon_tiger(self.stock_code, summary)
-
-                return summary
-
-        except Exception as e:
-            print(f"⚠️ 获取龙虎榜数据失败: {str(e)}")
-
-        return self._get_default_dragon_tiger()
+            dragon_tiger_coverage_repo.save_query_result(self.stock_code, result)
+        except Exception as exc:  # noqa: BLE001 — archival failure must not erase live adapter output
+            logger.warning(
+                "Dragon-tiger coverage archival failed for %s: %s",
+                self.stock_code, type(exc).__name__,
+            )
+        return result
 
     def get_market_sentiment(self):
         """
@@ -512,7 +603,7 @@ class InvestorSentimentAnalyzer:
 
         return self._get_default_market_sentiment()
 
-    def get_overall_market_sentiment(self):
+    def get_overall_market_sentiment(self, *, review_day=None):
         """
         获取大盘整体情绪 (上证、深证、创业板)
 
@@ -520,9 +611,48 @@ class InvestorSentimentAnalyzer:
             dict: 大盘情绪数据
         """
         # 1. 尝试全局缓存(大盘数据是全局共享的)
+        if review_day:
+            return self._completed_market_sentiment(review_day)
         cached = self.global_cache.get_overall_market()
         if cached:
-            return cached
+            # Rebind the shared cache to this stock's board; otherwise the
+            # first stock that populated it dictates every later stock's index.
+            indices = cached.get('indices') or {}
+            code = str(self.stock_code or '')
+            primary_key = (
+                'sh000688' if code.startswith('688') else
+                'sh000001' if code.startswith('6') else
+                'sz399006' if code.startswith('300') else 'sz399001'
+            )
+            primary = indices.get(primary_key) or {}
+            change = primary.get('change_pct')
+            source = primary.get('data_source')
+            as_of = primary.get('data_as_of') or primary.get('as_of')
+            if (isinstance(change, (int, float)) and not isinstance(change, bool)
+                    and math.isfinite(float(change)) and isinstance(source, str) and source.strip()
+                    and isinstance(as_of, str) and self._parse_source_day(as_of) is not None
+                    and self._parse_source_day(as_of) <= datetime.now().date()):
+                score = max(0, min(100, round(50 + float(change) / 3.0 * 50, 1)))
+                bands = (
+                    (65, '强势上涨', 'bullish'), (52, '偏强', 'slightly_bullish'),
+                    (48, '震荡', 'neutral'), (35, '偏弱', 'slightly_bearish'),
+                    (0, '弱势下跌', 'bearish'),
+                )
+                overall, emotion = next((label, state) for floor, label, state in bands if score >= floor)
+                rebound = dict(cached)
+                rebound.update({
+                    'sentiment_score': score, 'overall': overall, 'emotion': emotion,
+                    'primary_index': {
+                        'key': primary_key, 'name': primary.get('name', '所属大盘'),
+                        'change_pct': float(change),
+                    },
+                    'primary_change_pct': round(float(change), 2),
+                    'data_as_of': as_of,
+                    'data_source': source,
+                    'data_status': 'available',
+                    'freshness_status': 'dated_provider_observation',
+                })
+                return rebound
 
         try:
             # 主要指数代码
@@ -580,14 +710,19 @@ class InvestorSentimentAnalyzer:
                             current = float(parts[2]) # f53 Close
                             change_pct = float(parts[8]) # f59 Change Pct
                         except (IndexError, ValueError):
-                            current = 0
-                            change_pct = 0
+                            continue
+                        if not math.isfinite(current) or current <= 0 or not math.isfinite(change_pct):
+                            continue
                         
                         market_data[code] = {
                             'name': info['name'],
                             'current': round(current, 2),
                             'change_pct': round(change_pct, 2),
                             'volume_ratio': 'N/A', # kline中无量比
+                            # Keep provider session date with the observation; callers must
+                            # not turn an undated cache into a "current" score.
+                            'data_as_of': parts[0].strip(),
+                            'data_source': 'eastmoney_index_kline',
                         }
 
                 except Exception as e:
@@ -611,10 +746,11 @@ class InvestorSentimentAnalyzer:
                                 'current': backup.get('current', (v.get('current') if v else 'N/A')),
                                 'change_pct': backup.get('change_pct', (v.get('change_pct') if v else 'N/A')),
                                 'volume_ratio': (v.get('volume_ratio') if v else 'N/A'),
+                                'data_source': backup.get('data_source') or backup.get('source'),
+                                'data_as_of': backup.get('data_as_of') or backup.get('as_of') or backup.get('date'),
                             }
-            except Exception:
-                pass
-
+            except Exception as _exc:
+                logger.warning("investor_sentiment.py:759 non-fatal exception: %s", _exc)
             # 直连 HTTP 兜底：东财/新浪仍取不到的指数，用 Tencent/Sina 直连补齐
             try:
                 for code in indices.keys():
@@ -627,13 +763,17 @@ class InvestorSentimentAnalyzer:
                                 'current': quote.get('current', (v.get('current') if v else 'N/A')),
                                 'change_pct': quote.get('change_pct'),
                                 'volume_ratio': (v.get('volume_ratio') if v else 'N/A'),
+                                'data_source': quote.get('data_source') or quote.get('source'),
+                                'data_as_of': quote.get('data_as_of') or quote.get('as_of') or quote.get('date'),
                             }
-            except Exception:
-                pass
-
-            # 计算整体市场情绪
+            except Exception as _exc:
+                logger.warning("investor_sentiment.py:777 non-fatal exception: %s", _exc)
+            # Score only the stock's own index; market-wide averages or zero are
+            # not substitutes when that index observation is missing.
             valid_changes = [v['change_pct'] for v in market_data.values()
-                           if isinstance(v['change_pct'], (int, float))]
+                           if isinstance(v.get('change_pct'), (int, float))
+                           and not isinstance(v.get('change_pct'), bool)
+                           and math.isfinite(float(v['change_pct']))]
 
             avg_change = None
             primary_change = None
@@ -646,13 +786,21 @@ class InvestorSentimentAnalyzer:
                 # 主指数涨跌（所属大盘）
                 pk_data = market_data.get(primary_key, {})
                 pc = pk_data.get('change_pct')
-                if isinstance(pc, (int, float)):
-                    primary_change = pc
+                primary_source = pk_data.get('data_source')
+                primary_as_of = pk_data.get('data_as_of') or pk_data.get('as_of')
+                if (isinstance(pc, (int, float)) and not isinstance(pc, bool)
+                        and math.isfinite(float(pc))
+                        and isinstance(primary_source, str) and primary_source.strip()
+                        and isinstance(primary_as_of, str)
+                        and self._parse_source_day(primary_as_of) is not None
+                        and self._parse_source_day(primary_as_of) <= datetime.now().date()):
+                    primary_change = float(pc)
+                else:
+                    return self._get_default_overall_market_sentiment()
 
                 # 情绪评分 (0-100) 基于主指数
                 # 涨幅 +3% 对应 100分, -3% 对应 0分
-                base_change = primary_change if isinstance(primary_change, (int, float)) else 0
-                sentiment_score = round(50 + (base_change / 3.0) * 50, 1)
+                sentiment_score = round(50 + (primary_change / 3.0) * 50, 1)
                 sentiment_score = max(0, min(100, sentiment_score))
 
                 # 情绪判断
@@ -672,71 +820,7 @@ class InvestorSentimentAnalyzer:
                     overall = '弱势下跌'
                     emotion = 'bearish'
             else:
-                # 若所有指数涨跌缺失，尝试以主指数日K线回退一次
-                try:
-                    pk_info = indices.get(primary_key)
-                    if pk_info:
-                        k_url = "http://push2his.eastmoney.com/api/qt/stock/kline/get"
-                        k_params = {
-                            'secid': pk_info['secid'],
-                            'klt': '101',  # 日线
-                            'fqt': '1',
-                            'lmt': '1',
-                            'fields1': 'f1,f2,f3,f4,f5,f6',
-                            'fields2': 'f51,f52,f53,f54,f55'
-                        }
-                        k_resp = requests.get(k_url, params=k_params, headers=self.headers, timeout=10)
-                        k_data = k_resp.json()
-                        if k_data.get('data') and k_data['data'].get('klines'):
-                            last = k_data['data']['klines'][-1]
-                            parts = last.split(',')
-                            # 通常格式: 日期,开盘,收盘,涨跌幅,...
-                            if len(parts) >= 4:
-                                try:
-                                    primary_change = float(parts[3])
-                                except Exception:
-                                    primary_change = None
-                                if isinstance(primary_change, (int, float)):
-                                    avg_change = primary_change
-                                    base_change = primary_change
-                                    sentiment_score = round(50 + (base_change / 3.0) * 50, 1)
-                                    sentiment_score = max(0, min(100, sentiment_score))
-
-                                    if sentiment_score >= 65:
-                                        overall = '强势上涨'
-                                        emotion = 'bullish'
-                                    elif sentiment_score >= 52:
-                                        overall = '偏强'
-                                        emotion = 'slightly_bullish'
-                                    elif sentiment_score >= 48:
-                                        overall = '震荡'
-                                        emotion = 'neutral'
-                                    elif sentiment_score >= 35:
-                                        overall = '偏弱'
-                                        emotion = 'slightly_bearish'
-                                    else:
-                                        overall = '弱势下跌'
-                                        emotion = 'bearish'
-                                else:
-                                    sentiment_score = 50
-                                    overall = '数据不足'
-                                    emotion = 'neutral'
-                            else:
-                                sentiment_score = 50
-                                overall = '数据不足'
-                                emotion = 'neutral'
-                        else:
-                            sentiment_score = 50
-                            overall = '数据不足'
-                            emotion = 'neutral'
-                    else:
-                        sentiment_score = 50
-                        overall = '数据不足'
-                        emotion = 'neutral'
-                except Exception:
-                    sentiment_score = 50
-                    overall = '数据不足'
-                    emotion = 'neutral'
+                return self._get_default_overall_market_sentiment()
 
             result = {
                 'indices': market_data,
@@ -746,34 +830,84 @@ class InvestorSentimentAnalyzer:
                 'primary_index': {
                     'key': primary_key,
                     'name': indices.get(primary_key, {}).get('name', market_data.get(primary_key, {}).get('name', '所属大盘')),
-                    'change_pct': (
-                        primary_change if isinstance(primary_change, (int, float))
-                        else (avg_change if isinstance(avg_change, (int, float)) else 'N/A')
-                    ),
+                    'change_pct': primary_change,
                 },
-                'primary_change_pct': (
-                    round(primary_change, 2) if isinstance(primary_change, (int, float))
-                    else (round(avg_change, 2) if isinstance(avg_change, (int, float)) else 'N/A')
-                ),
-                'avg_change_pct': round(avg_change, 2) if isinstance(avg_change, (int, float)) else 'N/A',
+                'primary_change_pct': round(float(primary_change), 2),
+                'avg_change_pct': round(avg_change, 2) if isinstance(avg_change, (int, float)) else None,
+                'data_status': 'available',
+                'data_source': primary_source,
+                'data_as_of': primary_as_of,
+                'freshness_status': 'dated_provider_observation',
             }
 
             # 成功获取到有效数据时写入全局缓存
             try:
-                if isinstance(result.get('primary_change_pct'), (int, float)) or isinstance(result.get('avg_change_pct'), (int, float)):
+                if result.get('data_status') == 'available':
                     self.global_cache.set_overall_market(result)
-            except Exception:
-                pass
-
+            except Exception as _exc:
+                logger.warning("investor_sentiment.py:856 non-fatal exception: %s", _exc)
             return result
 
         except Exception as e:
             print(f"⚠️ 获取大盘情绪失败: {str(e)}")
-            # 失败时尝试读取全局缓存
-            cached = self.global_cache.get_overall_market()
-            if cached:
-                return cached
+            # Undated or stale cache entries are not evidence for a current review.
             return self._get_default_overall_market_sentiment()
+
+    def _completed_market_sentiment(self, review_day):
+        from datetime import date
+        from analysis.market_regime import INDEX_SYMBOLS, load_index_bars_from_observations
+        from data_store.connection import readonly_conn
+
+        try:
+            review_day = date.fromisoformat(review_day).isoformat()
+            with readonly_conn() as conn:
+                if conn is None:
+                    return self._get_default_overall_market_sentiment()
+                days = conn.execute(
+                    "SELECT cal_date FROM trade_calendar WHERE is_open=1 AND cal_date<=? "
+                    "ORDER BY cal_date DESC LIMIT 2", (review_day.replace("-", ""),),
+                ).fetchall()
+            expected = [f"{d[:4]}-{d[4:6]}-{d[6:]}" for (d,) in reversed(days)]
+        except (TypeError, ValueError):
+            return self._get_default_overall_market_sentiment()
+        if len(expected) != 2 or expected[-1] != review_day:
+            return self._get_default_overall_market_sentiment()
+
+        market = {}
+        for symbol in ("sh000001", "sz399001", "sh000688", "sz399006"):
+            bars = load_index_bars_from_observations(symbol, limit=2, as_of=review_day)
+            if [bar["day"] for bar in bars] != expected or any(bar.get("source_conflict") for bar in bars):
+                continue
+            previous, latest = (float(bar["close"] or 0) for bar in bars)
+            if not all(math.isfinite(value) and value > 0 for value in (previous, latest)):
+                continue
+            market[symbol] = {
+                "name": INDEX_SYMBOLS[symbol][1],
+                "current": latest,
+                "change_pct": round((latest / previous - 1) * 100, 4),
+                "volume_ratio": "N/A",
+                "sources": [bar["source"] for bar in bars],
+            }
+        primary_key = "sh000001" if self.stock_code.startswith("6") else "sz399001"
+        primary = market.get(primary_key)
+        if primary is None:
+            return self._get_default_overall_market_sentiment()
+        change = primary["change_pct"]
+        score = max(0, min(100, round(50 + change / 3 * 50, 1)))
+        bands = (
+            (65, "强势上涨", "bullish"), (52, "偏强", "slightly_bullish"),
+            (48, "震荡", "neutral"), (35, "偏弱", "slightly_bearish"),
+            (0, "弱势下跌", "bearish"),
+        )
+        overall, emotion = next((label, state) for floor, label, state in bands if score >= floor)
+        return {
+            "indices": market, "sentiment_score": score, "overall": overall, "emotion": emotion,
+            "primary_index": {"key": primary_key, "name": primary["name"], "change_pct": change},
+            "primary_change_pct": change,
+            "avg_change_pct": round(sum(item["change_pct"] for item in market.values()) / len(market), 2),
+            "data_source": "verified_index_daily_observations", "data_as_of": review_day,
+            "freshness_status": "completed_session",
+        }
 
     def _safe_request_with_retry(self, url, params=None, max_retries=3, timeout=15):
         """
@@ -840,6 +974,34 @@ class InvestorSentimentAnalyzer:
         
         return None
 
+    @staticmethod
+    def _is_usable_sector_sentiment(value):
+        if not isinstance(value, dict):
+            return False
+        if value.get('available') is not True or value.get('data_scope') != 'sector':
+            return False
+        try:
+            change = float(value.get('change_pct'))
+        except (TypeError, ValueError, OverflowError):
+            return False
+        source = value.get('data_source')
+        as_of = value.get('data_as_of') or value.get('as_of')
+        sector_name = value.get('sector_name')
+        score = value.get('sentiment_score')
+        return (
+            math.isfinite(change)
+            and isinstance(source, str) and bool(source.strip())
+            and source.strip().casefold() not in {'default', 'none'}
+            and isinstance(as_of, str)
+            and InvestorSentimentAnalyzer._parse_source_day(as_of) is not None
+            and InvestorSentimentAnalyzer._parse_source_day(as_of) <= datetime.now().date()
+            and isinstance(score, (int, float)) and not isinstance(score, bool)
+            and math.isfinite(float(score))
+            and isinstance(sector_name, str)
+            and bool(sector_name.strip())
+            and sector_name.strip() not in {'未知', 'N/A', '综合'}
+        )
+
     def get_sector_info_and_sentiment(self):
         """
         获取股票所属板块及板块情绪 - 使用新的API获取真实数据(支持多数据源)
@@ -861,16 +1023,15 @@ class InvestorSentimentAnalyzer:
             
             if cached_sector_name:
                 cached_sentiment = self.global_cache.get_sector(cached_sector_name)
-                if cached_sentiment:
-                    # 缓存命中，直接返回
+                if self._is_usable_sector_sentiment(cached_sentiment):
                     return {
                         'sector_name': cached_sector_name,
                         'sector_sentiment': cached_sentiment,
-                        'stock_name': '',
-                        'current_price': 0,
+                        'stock_name': None,
+                        'current_price': None,
                         'industry': cached_sector_name,
                         'concept_sectors': [],
-                        'data_source': 'cache'
+                        'data_source': cached_sentiment.get('data_source')
                     }
         
         # 未命中缓存，执行查询（锁保护下）
@@ -878,15 +1039,15 @@ class InvestorSentimentAnalyzer:
             # 双重检查：可能其他线程已经查询并缓存了
             if cached_sector_name:
                 cached_sentiment = self.global_cache.get_sector(cached_sector_name)
-                if cached_sentiment:
+                if self._is_usable_sector_sentiment(cached_sentiment):
                     return {
                         'sector_name': cached_sector_name,
                         'sector_sentiment': cached_sentiment,
-                        'stock_name': '',
-                        'current_price': 0,
+                        'stock_name': None,
+                        'current_price': None,
                         'industry': cached_sector_name,
                         'concept_sectors': [],
-                        'data_source': 'cache'
+                        'data_source': cached_sentiment.get('data_source')
                     }
             
             try:
@@ -896,51 +1057,40 @@ class InvestorSentimentAnalyzer:
 
                 if sector_info.get('success'):
                     # 先尝试从全局缓存获取板块情绪(按板块名称缓存,多只股票可共享)
-                    sector_name = sector_info.get('sector_name', '未知')
-                    cached_sentiment = self.global_cache.get_sector(sector_name)
+                    sector_name = sector_info.get('sector_name')
+                    cached_sentiment = self.global_cache.get_sector(sector_name) if sector_name else None
 
-                    if cached_sentiment:
-                        # 缓存命中，直接使用
+                    if self._is_usable_sector_sentiment(cached_sentiment):
                         sector_sentiment = cached_sentiment
                     else:
-                        # 无缓存,使用API获取的情绪数据并缓存
-                        sentiment_data = {
-                            'available': sector_sentiment.get('available', sector_sentiment.get('data_source') not in (None, '', 'default')),
-                            'data_scope': sector_sentiment.get('data_scope', 'sector'),
-                            'sector_name': sector_sentiment.get('sector_name', '未知'),
-                            'sentiment_score': sector_sentiment.get('sentiment_score', 50),
-                            'overall': sector_sentiment.get('overall', '市场情绪中性'),
-                            'change_pct': sector_sentiment.get('change_pct', 0),
-                            'turnover_rate': sector_sentiment.get('turnover_rate', 0),
-                            'emotion': sector_sentiment.get('emotion', '中性'),
-                            'data_source': sector_sentiment.get('data_source', 'api')
-                        }
-                        
-                        # 检查数据有效性：如果涨跌幅和换手率都为0，且来源不是mock，可能是无效数据
-                        # 只有数据有效才缓存，避免缓存无效的0值数据
-                        change = sentiment_data.get('change_pct')
-                        is_valid = (sentiment_data['available'] is True
-                                    and sentiment_data['data_scope'] == 'sector'
-                                    and isinstance(change, (int, float)) and math.isfinite(change))
-                        
-                        if is_valid:
-                            # 使用set_sector方法缓存板块情绪（按板块名称缓存，多只股票可共享）
+                        sentiment_data = dict(sector_sentiment or {})
+                        is_valid = self._is_usable_sector_sentiment(sentiment_data)
+                        sentiment_data.update({
+                            'available': is_valid,
+                            'data_status': 'available' if is_valid else 'unavailable',
+                            'sector_name': sentiment_data.get('sector_name') or sector_name,
+                            'sentiment_score': sentiment_data.get('sentiment_score'),
+                            'overall': sentiment_data.get('overall') or '数据不足',
+                            'change_pct': sentiment_data.get('change_pct'),
+                            'turnover_rate': sentiment_data.get('turnover_rate'),
+                            'emotion': sentiment_data.get('emotion') or 'unknown',
+                            'data_source': sentiment_data.get('data_source'),
+                        })
+                        if is_valid and sector_name:
                             self.global_cache.set_sector(sector_name, sentiment_data)
-                        # 静默跳过无效数据
-                            
                         sector_sentiment = sentiment_data
 
                     return {
                         'sector_name': sector_name,
                         'sector_sentiment': sector_sentiment,
-                        'stock_name': sector_info.get('stock_name', ''),
-                        'current_price': sector_info.get('current_price', 0),
-                        'industry': sector_info.get('industry', '未知'),
-                        'concept_sectors': sector_info.get('concept_sectors', []),
-                        'data_source': sector_info.get('data_source', 'api')
+                        'stock_name': sector_info.get('stock_name'),
+                        'current_price': sector_info.get('current_price'),
+                        'industry': sector_info.get('industry') or sector_name,
+                        'concept_sectors': sector_info.get('concept_sectors') or [],
+                        'data_source': sector_info.get('data_source')
                     }
                 else:
-                    print(f"   ⚠️ API获取失败，使用备用方案")
+                    print(f"   ⚠️ API获取失败，板块情绪不可用")
                     return self._get_sector_info_fallback()
 
             except Exception as e:
@@ -949,596 +1099,7 @@ class InvestorSentimentAnalyzer:
                 traceback.print_exc()
                 return self._get_sector_info_fallback()
     
-    def _get_sector_from_tencent(self):
-        """
-        从腾讯财经获取股票板块信息
-        
-        Returns:
-            dict: 板块信息和情绪数据
-        """
-        try:
-            print(f"   🔍 尝试腾讯财经API获取板块信息...")
-            
-            # 腾讯财经股票详情API，需要添加市场前缀
-            if self.stock_code.startswith('6') or self.stock_code.startswith('900'):
-                market_prefix = 'sh'
-            elif self.stock_code.startswith(('8', '4', '92')):
-                market_prefix = 'bj'
-            else:
-                market_prefix = 'sz'
-            
-            tencent_code = f"{market_prefix}{self.stock_code}"
-            tencent_url = f"http://qt.gtimg.cn/q={tencent_code}"
-            
-            response = requests.get(tencent_url, headers=self.headers, timeout=10)
-            if response.status_code == 200 and response.text:
-                content = response.text.strip()
-                
-                # 解析腾讯财经数据格式: v_sh688343="1~股票名称~688343~..."
-                if f'v_{tencent_code}=' in content:
-                    data_part = content.split('"')[1]
-                    fields = data_part.split('~')
-                    
-                    if len(fields) > 10:
-                        stock_name = fields[1]  # 股票名称
-                        current_price = fields[3]  # 当前价格
-                        prev_close = fields[4]  # 昨收价
-                        
-                        # 计算涨跌幅
-                        try:
-                            change_pct = ((float(current_price) - float(prev_close)) / float(prev_close)) * 100
-                            change_pct_str = f"{change_pct:.2f}"
-                        except (ValueError, ZeroDivisionError):
-                            change_pct_str = '0.00'
-                        
-                        # 不再使用硬编码推断，直接返回综合
-                        sector_name = '综合'
-                        
-                        print(f"   📊 腾讯财经获取成功: {stock_name} ({current_price})")
-                        print(f"   🏢 备用板块分类: {sector_name}")
-                        print(f"   📈 涨跌幅: {change_pct_str}%")
-                        
-                        # 计算情绪评分
-                        sentiment_score = self._calculate_sentiment_from_change(change_pct_str)
-                        
-                        return {
-                            'sector_name': sector_name,
-                            'sector_sentiment': {
-                                'sector_name': sector_name,
-                                'sector_code': 'N/A',
-                                'change_pct': change_pct_str,
-                                'turnover_rate': 'N/A',
-                                'sentiment_score': sentiment_score,
-                                'overall': self._get_sentiment_description(sentiment_score),
-                                'emotion': self._get_emotion_from_score(sentiment_score)
-                            }
-                        }
-            
-        except Exception as e:
-            print(f"   ⚠️  腾讯财经API失败: {str(e)}")
-        
-        return {
-            'sector_name': 'N/A',
-            'sector_sentiment': self._get_default_sector_sentiment()
-        }
-    
-    def _get_sector_from_eastmoney(self):
-        """
-        从东方财富获取股票板块信息（原有逻辑）
-        
-        Returns:
-            dict: 板块信息和情绪数据
-        """
-        try:
-            # 使用 ulist.np 替代 stock/get
-            url = "http://push2.eastmoney.com/api/qt/ulist.np/get"
-            market_id = '1' if self.stock_code.startswith('6') or self.stock_code.startswith('900') else '0'
-            params = {
-                'secids': f"{market_id}.{self.stock_code}",
-                'fltt': '2',
-                'fields': 'f100'  # f100: 所属行业
-            }
-            
-            print(f"   🔍 尝试API端点: {url}")
-            data = self._safe_request_with_retry(url, params, max_retries=2, timeout=10)
-
-            if data and data.get('data') and data['data'].get('diff'):
-                print(f"   ✅ 成功获取数据")
-                stock_data = data['data']['diff'][0]
-                # f100: 所属行业名称
-                sector_name = stock_data.get('f100', 'N/A')
-                sector_code = '' # ulist.np 不直接返回板块代码
-                
-                if sector_name == 'N/A':
-                     sector_name = stock_data.get('f102', 'N/A')
-                
-                if sector_name != 'N/A':
-                    # 获取板块情绪
-                    sector_sentiment = self._get_sector_sentiment_score(sector_name, sector_code)
-                    return {
-                        'sector_name': sector_name,
-                        'sector_sentiment': sector_sentiment
-                    }
-            else:
-                print(f"   ⚠️  所有API端点均失败，尝试备用方案")
-                # 尝试备用API获取基本股票信息
-                return self._get_sector_info_fallback()
-
-            # 如果无法获取行业名称，尝试基于行业代码回退计算板块情绪
-            if sector_name == 'N/A' or not sector_name:
-                if sector_code:
-                    try:
-                        # 通过行业代码获取成分股，基于成分股均值估算板块涨跌与换手
-                        constituents_url = "http://push2.eastmoney.com/api/qt/clist/get"
-                        constituents_params = {
-                            'pn': '1',
-                            'pz': '200',
-                            'po': '1',
-                            'np': '1',
-                            'fltt': '2',
-                            'invt': '2',
-                            'fid': 'f3',
-                            'fs': f"b:{sector_code}",
-                            'fields': 'f12,f14,f3,f8'
-                        }
-
-                        resp_data = self._safe_request_with_retry(constituents_url, constituents_params)
-                        if resp_data and resp_data.get('data') and resp_data['data'].get('diff'):
-                            stocks = resp_data['data']['diff']
-                            changes = [s.get('f3') for s in stocks if isinstance(s.get('f3'), (int, float))]
-                            turns = [s.get('f8') for s in stocks if isinstance(s.get('f8'), (int, float))]
-
-                            if changes:
-                                avg_change = round(sum(changes) / len(changes), 2)
-                            else:
-                                avg_change = 'N/A'
-
-                            if turns:
-                                avg_turnover = round(sum(turns) / len(turns), 2)
-                            else:
-                                avg_turnover = 'N/A'
-
-                            # 情绪分数（与原逻辑一致）
-                            if isinstance(avg_change, (int, float)):
-                                sentiment_score = round(50 + (avg_change / 5.0) * 50, 1)
-                                sentiment_score = max(0, min(100, sentiment_score))
-                            else:
-                                sentiment_score = 50
-
-                            if sentiment_score >= 65:
-                                overall = '强势领涨'
-                                emotion = 'bullish'
-                            elif sentiment_score >= 52:
-                                overall = '偏强'
-                                emotion = 'slightly_bullish'
-                            elif sentiment_score >= 48:
-                                overall = '震荡'
-                                emotion = 'neutral'
-                            elif sentiment_score >= 35:
-                                overall = '偏弱'
-                                emotion = 'slightly_bearish'
-                            else:
-                                overall = '弱势下跌'
-                                emotion = 'bearish'
-
-                            sector_sentiment = {
-                                'sector_name': sector_name if sector_name and sector_name != 'N/A' else '行业板块',
-                                'sector_code': sector_code,
-                                'change_pct': avg_change,
-                                'turnover_rate': avg_turnover,
-                                'sentiment_score': sentiment_score,
-                                'overall': overall,
-                                'emotion': emotion,
-                            }
-
-                            # 识别龙头（与原逻辑一致）
-                            try:
-                                leader_item = max(stocks, key=lambda x: x.get('f3', -999999)) if stocks else None
-                                if leader_item:
-                                    leader = {
-                                        'code': leader_item.get('f12', ''),
-                                        'name': leader_item.get('f14', ''),
-                                        'change_pct': round(leader_item.get('f3', 0), 2) if isinstance(leader_item.get('f3', 0), (int, float)) else leader_item.get('f3', 'N/A'),
-                                        'turnover_rate': round(leader_item.get('f8', 0), 2) if isinstance(leader_item.get('f8', 0), (int, float)) else leader_item.get('f8', 'N/A'),
-                                        'is_current_stock': True if leader_item.get('f12', '').endswith(self.stock_code) else False
-                                    }
-                                    sector_sentiment['leader_stock'] = leader
-                            except Exception:
-                                pass
-
-                            # 写入板块缓存
-                            try:
-                                ck = f"sector_{sector_sentiment.get('sector_code') or sector_sentiment.get('sector_name') or self.stock_code}"
-                                self._write_cache(ck, sector_sentiment)
-                            except Exception:
-                                pass
-
-                            return sector_sentiment
-                    except Exception as e:
-                        print(f"   ⚠️  行业代码回退失败: {str(e)}")
-
-                # 无行业代码，尝试计算行业板块总体均值作为回退
-                try:
-                    sector_url = "http://push2.eastmoney.com/api/qt/clist/get"
-                    sector_params = {
-                        'pn': '1',
-                        'pz': '200',
-                        'po': '1',
-                        'np': '1',
-                        'fltt': '2',
-                        'invt': '2',
-                        'fid': 'f3',
-                        'fs': 'm:90 t:2',
-                        'fields': 'f12,f14,f3,f8'
-                    }
-                    respx_data = self._safe_request_with_retry(sector_url, sector_params)
-                    if respx_data and respx_data.get('data') and respx_data['data'].get('diff'):
-                        lst = respx_data['data']['diff']
-                        changes = [x.get('f3') for x in lst if isinstance(x.get('f3'), (int, float))]
-                        turns = [x.get('f8') for x in lst if isinstance(x.get('f8'), (int, float))]
-                        avg_change = round(sum(changes) / len(changes), 2) if changes else 'N/A'
-                        avg_turnover = round(sum(turns) / len(turns), 2) if turns else 'N/A'
-
-                        sentiment_score = 50
-                        if isinstance(avg_change, (int, float)):
-                            sentiment_score = round(50 + (avg_change / 5.0) * 50, 1)
-                            sentiment_score = max(0, min(100, sentiment_score))
-
-                        if sentiment_score >= 65:
-                            overall = '强势领涨'
-                            emotion = 'bullish'
-                        elif sentiment_score >= 52:
-                            overall = '偏强'
-                            emotion = 'slightly_bullish'
-                        elif sentiment_score >= 48:
-                            overall = '震荡'
-                            emotion = 'neutral'
-                        elif sentiment_score >= 35:
-                            overall = '偏弱'
-                            emotion = 'slightly_bearish'
-                        else:
-                            overall = '弱势下跌'
-                            emotion = 'bearish'
-
-                        sector_sentiment = {
-                            'sector_name': '行业板块',
-                            'sector_code': 'N/A',
-                            'change_pct': avg_change,
-                            'turnover_rate': avg_turnover,
-                            'sentiment_score': sentiment_score,
-                            'overall': overall,
-                            'emotion': emotion,
-                        }
-                        try:
-                            ck = f"sector_{self.stock_code}"
-                            self._write_cache(ck, sector_sentiment)
-                        except Exception:
-                            pass
-                        return sector_sentiment
-                except Exception:
-                    pass
-
-                # 尝试读取缓存作为回退
-                cached = self._read_cache(f"sector_{sector_code or self.stock_code}", max_age_sec=600)
-                if cached:
-                    return cached
-                return self._get_default_sector_sentiment()
-
-            # 获取同行业板块行情数据
-            try:
-                # 东方财富行业板块接口
-                sector_url = "http://push2.eastmoney.com/api/qt/clist/get"
-                sector_params = {
-                    'pn': '1',
-                    'pz': '200',
-                    'po': '1',
-                    'np': '1',
-                    'fltt': '2',
-                    'invt': '2',
-                    'fid': 'f3',  # 按涨跌幅排序
-                    'fs': 'm:90 t:2',  # 行业板块
-                    'fields': 'f12,f14,f2,f3,f8'  # 代码、名称、价格、涨跌幅、换手率
-                }
-
-                sector_data = self._safe_request_with_retry(sector_url, sector_params)
-
-                sector_sentiment = None
-
-                if sector_data and sector_data.get('data') and sector_data['data'].get('diff'):
-                    sectors = sector_data['data']['diff']
-
-                    # 查找匹配的行业板块
-                    for sector in sectors:
-                        if sector.get('f14', '') == sector_name:
-                            change_pct = sector.get('f3', 0)
-                            turnover_rate = sector.get('f8', 0)
-
-                            # 东财行业板块接口 f3/f8 已为百分比数值（如 2.34 表示 2.34%），无需再次 /100
-                            if isinstance(change_pct, (int, float)):
-                                change_pct = round(change_pct, 2)
-                            if isinstance(turnover_rate, (int, float)):
-                                turnover_rate = round(turnover_rate, 2)
-
-                            # 计算板块情绪分数
-                            # 涨幅 +5% 对应 100分, -5% 对应 0分
-                            sentiment_score = round(50 + (change_pct / 5.0) * 50, 1)
-                            sentiment_score = max(0, min(100, sentiment_score))
-
-                            # 情绪判断
-                            if sentiment_score >= 65:
-                                overall = '强势领涨'
-                                emotion = 'bullish'
-                            elif sentiment_score >= 52:
-                                overall = '偏强'
-                                emotion = 'slightly_bullish'
-                            elif sentiment_score >= 48:
-                                overall = '震荡'
-                                emotion = 'neutral'
-                            elif sentiment_score >= 35:
-                                overall = '偏弱'
-                                emotion = 'slightly_bearish'
-                            else:
-                                overall = '弱势下跌'
-                                emotion = 'bearish'
-
-                            sector_sentiment = {
-                                'sector_name': sector_name,
-                                'sector_code': sector.get('f12', 'N/A'),
-                                'change_pct': change_pct,
-                                'turnover_rate': turnover_rate,
-                                'sentiment_score': sentiment_score,
-                                'overall': overall,
-                                'emotion': emotion,
-                            }
-
-                            # === 获取板块成分股并识别龙头 ===
-                            try:
-                                sec_code = sector.get('f12')
-                                if sec_code:
-                                    constituents_url = "http://push2.eastmoney.com/api/qt/clist/get"
-                                    constituents_params = {
-                                        'pn': '1',
-                                        'pz': '200',
-                                        'po': '1',
-                                        'np': '1',
-                                        'fltt': '2',
-                                        'invt': '2',
-                                        'fid': 'f3',  # 按涨跌幅排序
-                                        'fs': f"b:{sec_code}",  # 板块成分股
-                                        'fields': 'f12,f14,f3,f8'  # 代码、名称、涨跌幅、换手率
-                                    }
-
-                                    resp2 = requests.get(constituents_url, params=constituents_params, headers=self.headers, timeout=10)
-                                    data2 = resp2.json()
-                                    if data2.get('data') and data2['data'].get('diff'):
-                                        stocks = data2['data']['diff']
-
-                                        # 识别龙头：以当日涨跌幅最高者为龙头候选
-                                        leader = None
-                                        try:
-                                            leader_item = max(stocks, key=lambda x: x.get('f3', -999999))
-                                            leader = {
-                                                'code': leader_item.get('f12', ''),
-                                                'name': leader_item.get('f14', ''),
-                                                'change_pct': round(leader_item.get('f3', 0), 2) if isinstance(leader_item.get('f3', 0), (int, float)) else leader_item.get('f3', 'N/A'),
-                                                'turnover_rate': round(leader_item.get('f8', 0), 2) if isinstance(leader_item.get('f8', 0), (int, float)) else leader_item.get('f8', 'N/A'),
-                                                'is_current_stock': True if leader_item.get('f12', '').endswith(self.stock_code) else False
-                                            }
-                                        except Exception:
-                                            leader = None
-
-                                        if leader:
-                                            sector_sentiment['leader_stock'] = leader
-                                    # 若无成分股数据，跳过龙头识别
-                            except Exception:
-                                pass
-                            break
-
-                # 若未找到完全匹配的行业名称，尝试基于规范化名称的模糊匹配
-                if not sector_sentiment and sector_name and sector_name != 'N/A':
-                    try:
-                        target = self._normalize_sector_name(sector_name)
-                        for sec in sectors:
-                            sname = sec.get('f14', '')
-                            norm = self._normalize_sector_name(sname)
-                            if not norm:
-                                continue
-                            if norm == target or (target and (norm in target or target in norm)):
-                                change_pct = sec.get('f3', 0)
-                                turnover_rate = sec.get('f8', 0)
-
-                                if isinstance(change_pct, (int, float)):
-                                    change_pct = round(change_pct, 2)
-                                if isinstance(turnover_rate, (int, float)):
-                                    turnover_rate = round(turnover_rate, 2)
-
-                                sentiment_score = round(50 + (float(change_pct or 0) / 5.0) * 50, 1)
-                                sentiment_score = max(0, min(100, sentiment_score))
-
-                                if sentiment_score >= 65:
-                                    overall = '强势领涨'
-                                    emotion = 'bullish'
-                                elif sentiment_score >= 52:
-                                    overall = '偏强'
-                                    emotion = 'slightly_bullish'
-                                elif sentiment_score >= 48:
-                                    overall = '震荡'
-                                    emotion = 'neutral'
-                                elif sentiment_score >= 35:
-                                    overall = '偏弱'
-                                    emotion = 'slightly_bearish'
-                                else:
-                                    overall = '弱势下跌'
-                                    emotion = 'bearish'
-
-                                sector_sentiment = {
-                                    'sector_name': sector_name,
-                                    'sector_code': sec.get('f12', 'N/A'),
-                                    'change_pct': change_pct,
-                                    'turnover_rate': turnover_rate,
-                                    'sentiment_score': sentiment_score,
-                                    'overall': overall,
-                                    'emotion': emotion,
-                                }
-                                break
-                    except Exception:
-                        pass
-
-                # 若模糊匹配仍失败，且有行业代码，则以成分股均值估算
-                if (not sector_sentiment) and sector_code:
-                    try:
-                        constituents_url = "http://push2.eastmoney.com/api/qt/clist/get"
-                        constituents_params = {
-                            'pn': '1',
-                            'pz': '200',
-                            'po': '1',
-                            'np': '1',
-                            'fltt': '2',
-                            'invt': '2',
-                            'fid': 'f3',
-                            'fs': f"b:{sector_code}",
-                            'fields': 'f12,f14,f3,f8'
-                        }
-                        resp2 = requests.get(constituents_url, params=constituents_params, headers=self.headers, timeout=10)
-                        data2 = resp2.json()
-                        if data2.get('data') and data2['data'].get('diff'):
-                            stocks = data2['data']['diff']
-                            changes = [x.get('f3') for x in stocks if isinstance(x.get('f3'), (int, float))]
-                            turns = [x.get('f8') for x in stocks if isinstance(x.get('f8'), (int, float))]
-                            avg_change = round(sum(changes) / len(changes), 2) if changes else 'N/A'
-                            avg_turnover = round(sum(turns) / len(turns), 2) if turns else 'N/A'
-
-                            sentiment_score = 50
-                            if isinstance(avg_change, (int, float)):
-                                sentiment_score = round(50 + (avg_change / 5.0) * 50, 1)
-                                sentiment_score = max(0, min(100, sentiment_score))
-
-                            if sentiment_score >= 65:
-                                overall = '强势领涨'
-                                emotion = 'bullish'
-                            elif sentiment_score >= 52:
-                                overall = '偏强'
-                                emotion = 'slightly_bullish'
-                            elif sentiment_score >= 48:
-                                overall = '震荡'
-                                emotion = 'neutral'
-                            elif sentiment_score >= 35:
-                                overall = '偏弱'
-                                emotion = 'slightly_bearish'
-                            else:
-                                overall = '弱势下跌'
-                                emotion = 'bearish'
-
-                            sector_sentiment = {
-                                'sector_name': sector_name if sector_name and sector_name != 'N/A' else '行业板块',
-                                'sector_code': sector_code,
-                                'change_pct': avg_change,
-                                'turnover_rate': avg_turnover,
-                                'sentiment_score': sentiment_score,
-                                'overall': overall,
-                                'emotion': emotion,
-                            }
-                    except Exception:
-                        pass
-
-                if sector_sentiment:
-                    # 写入板块缓存
-                    try:
-                        ck = f"sector_{sector_sentiment.get('sector_code') or sector_sentiment.get('sector_name') or self.stock_code}"
-                        self._write_cache(ck, sector_sentiment)
-                    except Exception:
-                        pass
-                    return sector_sentiment
-
-            except Exception as e:
-                print(f"   ⚠️  获取板块行情失败: {str(e)}")
-
-            # 如果无法获取板块行情，优先尝试多种缓存键，其次用大盘情绪缓存估算，最后返回默认
-            try:
-                cache_keys = []
-                if sector_code:
-                    cache_keys.append(f"sector_{sector_code}")
-                if sector_name:
-                    cache_keys.append(f"sector_{sector_name}")
-                cache_keys.append(f"sector_{self.stock_code}")
-            except Exception:
-                cache_keys = [f"sector_{self.stock_code}"]
-
-            cached = None
-            for ck in cache_keys:
-                try:
-                    cached = self._read_cache(ck, max_age_sec=600)
-                except Exception:
-                    cached = None
-                if cached:
-                    return cached
-
-            # 尝试用大盘整体情绪缓存估算板块情绪，避免返回N/A
-            try:
-                om = self._read_cache('overall_market', max_age_sec=600)
-                if om:
-                    base_change = om.get('primary_change_pct')
-                    if not isinstance(base_change, (int, float)):
-                        base_change = om.get('avg_change_pct')
-
-                    change_pct = (round(base_change, 2) if isinstance(base_change, (int, float)) else 0.0)
-                    turnover_rate = 'N/A'  # 无法可靠估计换手，保留为N/A
-
-                    # 以 sector 的评分标准（±5% 对应 0/100）估算情绪
-                    sentiment_score = 50
-                    if isinstance(base_change, (int, float)):
-                        sentiment_score = round(50 + (base_change / 5.0) * 50, 1)
-                        sentiment_score = max(0, min(100, sentiment_score))
-
-                    if sentiment_score >= 65:
-                        overall = '强势领涨'
-                        emotion = 'bullish'
-                    elif sentiment_score >= 52:
-                        overall = '偏强'
-                        emotion = 'slightly_bullish'
-                    elif sentiment_score >= 48:
-                        overall = '震荡'
-                        emotion = 'neutral'
-                    elif sentiment_score >= 35:
-                        overall = '偏弱'
-                        emotion = 'slightly_bearish'
-                    else:
-                        overall = '弱势下跌'
-                        emotion = 'bearish'
-
-                    pseudo_sector = {
-                        'sector_name': sector_name if sector_name and sector_name != 'N/A' else '行业板块',
-                        'sector_code': sector_code or 'N/A',
-                        'change_pct': change_pct,
-                        'turnover_rate': turnover_rate,
-                        'sentiment_score': sentiment_score,
-                        'overall': overall,
-                        'emotion': emotion,
-                    }
-
-                    try:
-                        ck = f"sector_{sector_code or sector_name or self.stock_code}"
-                        self._write_cache(ck, pseudo_sector)
-                    except Exception:
-                        pass
-
-                    return pseudo_sector
-            except Exception:
-                pass
-
-            return {
-                'sector_name': sector_name,
-                'sector_code': 'N/A',
-                'change_pct': 'N/A',
-                'turnover_rate': 'N/A',
-                'sentiment_score': 50,
-                'overall': '数据不足',
-                'emotion': 'neutral',
-            }
-
-        except Exception as e:
-            print(f"⚠️ 获取板块情绪失败: {str(e)}")
-            return self._get_default_sector_sentiment()
+    # Sector data is provided by analysis.sector_api multi-source adapters.
 
     def get_guba_sentiment(self, limit=50):
         """
@@ -1997,7 +1558,85 @@ class InvestorSentimentAnalyzer:
                 
         return '弱'
 
-    def get_comprehensive_sentiment(self, verbose: bool = True, include_guba: bool = True):
+    def get_comprehensive_sentiment(self, verbose: bool = True, include_guba: bool = True, *, review_day=None, include_dragon_tiger: bool = True):
+        """Get the unified multi-source sentiment result through the adapter layer."""
+        bundle = None
+        try:
+            from data_store.market_data_service import acquire_dataset
+
+            bundle = acquire_dataset(
+                "stock_sentiment",
+                {"code": self.stock_code, "verbose": verbose, "include_guba": include_guba, "review_day": review_day, "include_dragon_tiger": include_dragon_tiger},
+                source_order=("investor_sentiment",),
+                strategy="first_usable",
+            )
+            records = bundle.get("records") or []
+            if records and isinstance(records[0], dict):
+                result = records[0].get("data")
+                if isinstance(result, dict):
+                    result = dict(result)
+                    result["acquisition_status"] = bundle.get("status")
+                    result["source_status"] = bundle.get("providers") or []
+                    return result
+        except Exception:
+            logger.warning("Sentiment adapter unavailable for %s", self.stock_code, exc_info=True)
+
+        unavailable_components = {
+            name: {
+                "data_status": "unavailable", "data_source": None, "as_of": None,
+                "freshness_status": "unknown",
+            }
+            for name in (
+                "discussion_attention", "market_state", "sector_state",
+                "order_size_flow", "dragon_tiger_public_record",
+            )
+        }
+        source_status = bundle.get("providers") or [] if isinstance(bundle, dict) else []
+        acquisition_status = bundle.get("status") or "unavailable" if isinstance(bundle, dict) else "unavailable"
+        guba = self._get_default_guba_sentiment()
+        guba.update({"bullish_ratio": None, "bearish_ratio": None, "neutral_ratio": None,
+                     "sentiment_score": None, "overall": "数据不可用"})
+        if not include_guba:
+            guba.update({
+                "excluded": True, "data_status": "excluded",
+                "overall": "未采集（个人评论不纳入）",
+            })
+        market = self._get_default_overall_market_sentiment()
+        market.update({"sentiment_score": None, "overall": "数据不可用", "emotion": "unknown"})
+        sector = self._get_default_sector_sentiment()
+        sector.update({"sentiment_score": None, "overall": "数据不可用", "emotion": "unknown"})
+        flow = self._get_default_capital_flow()
+        for key in ("main_inflow", "retail_inflow", "main_inflow_rate", "super_large_inflow",
+                    "large_inflow", "medium_inflow", "small_inflow"):
+            flow[key] = None
+        dragon_tiger = self._get_default_dragon_tiger()
+        dragon_tiger["last_signal"] = None
+        return {
+            "stock_code": self.stock_code,
+            "update_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "guba_sentiment": guba,
+            "overall_market_sentiment": market,
+            "sector_sentiment": sector,
+            "capital_flow": flow,
+            "dragon_tiger": dragon_tiger,
+            "sentiment_proxy": {
+                "data_status": "unavailable", "components": unavailable_components,
+                "as_of": None, "retrieved_at": None, "freshness_status": "unknown",
+                "author_identity_observed": False,
+                "investor_position_or_cost_observed": False,
+            },
+            "comprehensive_score": None,
+            "comprehensive_score_type": "heuristic_proxy_score_not_probability",
+            "comprehensive_sentiment": "未知",
+            "comprehensive_validation_status": "unavailable",
+            "acquisition_status": acquisition_status,
+            "source_status": source_status,
+        }
+
+    def _collect_comprehensive_sentiment(
+        self, verbose: bool = True, include_guba: bool = True, *, review_day=None,
+        include_dragon_tiger: bool = True,
+    ):
         """
         获取综合情绪分析 - 专注于评论情绪分析
 
@@ -2038,7 +1677,7 @@ class InvestorSentimentAnalyzer:
 
         # 获取大盘整体情绪与所属板块情绪
         try:
-            overall_market_sentiment = self.get_overall_market_sentiment()
+            overall_market_sentiment = self.get_overall_market_sentiment(review_day=review_day)
         except Exception as e:
             if verbose:
                 print(f"   ⚠️  获取大盘情绪失败，使用默认值: {str(e)}")
@@ -2058,8 +1697,53 @@ class InvestorSentimentAnalyzer:
             'overall_market_sentiment': overall_market_sentiment,
             'sector_sentiment': sector_sentiment,
         }
-        # 综合情绪评分基于股吧评论情绪
-        sentiment_score = guba_sentiment['sentiment_score']
+        # Only observed score-bearing inputs can form a baseline. Flow/LHB are
+        # modifiers; they cannot manufacture a neutral score when baselines are missing.
+        guba_score = guba_sentiment.get('sentiment_score')
+        guba_status = guba_sentiment.get('data_status')
+        guba_meta_for_score = guba_sentiment.get('proxy_metadata') or {}
+        score_anchor_day = self._parse_source_day(review_day) if review_day else datetime.now().date()
+
+        def has_source_clock(source, as_of):
+            observed_day = self._parse_source_day(as_of)
+            return (
+                isinstance(source, str) and bool(source.strip())
+                and observed_day is not None and score_anchor_day is not None
+                and observed_day <= score_anchor_day
+            )
+
+        score_inputs = []
+        if (include_guba and guba_status in ('available', 'fresh', 'partial')
+                and isinstance(guba_score, (int, float)) and not isinstance(guba_score, bool)
+                and math.isfinite(float(guba_score))
+                and has_source_clock(guba_meta_for_score.get('data_source'), guba_meta_for_score.get('as_of'))):
+            score_inputs.append(('discussion_attention', float(guba_score)))
+
+        market_score = overall_market_sentiment.get('sentiment_score') if isinstance(overall_market_sentiment, dict) else None
+        market_source = overall_market_sentiment.get('data_source') if isinstance(overall_market_sentiment, dict) else None
+        market_as_of = (
+            (overall_market_sentiment.get('data_as_of') or overall_market_sentiment.get('as_of'))
+            if isinstance(overall_market_sentiment, dict) else None
+        )
+        if (isinstance(market_score, (int, float)) and not isinstance(market_score, bool)
+                and math.isfinite(float(market_score))
+                and has_source_clock(market_source, market_as_of)):
+            score_inputs.append(('market_state', float(market_score)))
+
+        sector_outer_for_score = sector_sentiment if isinstance(sector_sentiment, dict) else {}
+        sector_inner_for_score = sector_outer_for_score.get('sector_sentiment')
+        if not isinstance(sector_inner_for_score, dict):
+            sector_inner_for_score = sector_outer_for_score
+        sector_score = sector_inner_for_score.get('sentiment_score') if isinstance(sector_inner_for_score, dict) else None
+        if (not review_day and self._is_usable_sector_sentiment(sector_inner_for_score)
+                and has_source_clock(
+                    sector_inner_for_score.get('data_source'),
+                    sector_inner_for_score.get('data_as_of') or sector_inner_for_score.get('as_of'),
+                )):
+            score_inputs.append(('sector_state', float(sector_score)))
+
+        sentiment_score = sum(value for _, value in score_inputs) / len(score_inputs) if score_inputs else None
+        sentiment_base_basis = ','.join(name for name, _ in score_inputs) if score_inputs else None
 
         # 资金流与龙虎榜加分（轻权重）
         bonus_points = 0.0
@@ -2067,7 +1751,7 @@ class InvestorSentimentAnalyzer:
 
         # 主力资金流向
         try:
-            capital_flow = self.get_capital_flow()
+            capital_flow = self.get_capital_flow(review_day=review_day, max_age_days=15)
         except Exception as e:
             if verbose:
                 print(f"   ⚠️  获取资金流向失败，使用默认值: {str(e)}")
@@ -2078,13 +1762,17 @@ class InvestorSentimentAnalyzer:
         capital_flow.setdefault('investor_identity_observed', False)
 
         try:
-            inflow = capital_flow.get('main_inflow', 0) or 0
-            inflow_rate = capital_flow.get('main_inflow_rate', 0) or 0
-            trend = capital_flow.get('trend', '未知')
-            strength = capital_flow.get('strength', '未知')
+            inflow_raw = capital_flow.get('main_inflow')
+            inflow = (
+                float(inflow_raw)
+                if isinstance(inflow_raw, (int, float)) and math.isfinite(float(inflow_raw))
+                and capital_flow.get('data_status') in ('available', 'fresh', 'partial')
+                else None
+            )
+            strength = capital_flow.get('strength')
 
             # 加分策略：流入为正，按强度微调（上限+4）
-            if inflow > 0:
+            if inflow is not None and inflow > 0:
                 if strength == '强':
                     bonus_points += 4
                     bonus_reasons.append('大单规模资金流代理强势净流入 +4')
@@ -2094,7 +1782,7 @@ class InvestorSentimentAnalyzer:
                 elif strength == '弱':
                     bonus_points += 1
                     bonus_reasons.append('大单规模资金流代理净流入(弱) +1')
-            elif inflow < 0:
+            elif inflow is not None and inflow < 0:
                 # 负流出轻微扣分（下限-3）
                 if strength == '强':
                     bonus_points -= 3
@@ -2105,16 +1793,25 @@ class InvestorSentimentAnalyzer:
                 elif strength == '弱':
                     bonus_points -= 1
                     bonus_reasons.append('大单规模资金流代理净流出(弱) -1')
-        except Exception:
-            pass
-
-        # 龙虎榜信号
-        try:
-            dragon_tiger = self.get_dragon_tiger_list(limit=10)
-        except Exception as e:
-            if verbose:
-                print(f"   ⚠️  获取龙虎榜失败，使用默认值: {str(e)}")
+        except Exception as _exc:
+            logger.warning("investor_sentiment.py:1806 non-fatal exception: %s", _exc)
+        # 龙虎榜由独立评分维度采集，避免情绪维度重复发起同一多源请求。
+        if include_dragon_tiger:
+            try:
+                dragon_tiger = self.get_dragon_tiger_list(limit=10, days=15, review_day=review_day)
+            except Exception as e:
+                if verbose:
+                    print(f"   ⚠️  获取龙虎榜失败，使用默认值: {str(e)}")
+                dragon_tiger = self._get_default_dragon_tiger()
+        else:
             dragon_tiger = self._get_default_dragon_tiger()
+            dragon_tiger.update({
+                "data_status": "not_collected",
+                "last_date": None,
+                "last_reason": None,
+                "last_signal": None,
+                "collection_note": "由独立龙虎榜评分维度采集，避免重复请求。",
+            })
 
         data['dragon_tiger'] = dragon_tiger
 
@@ -2127,9 +1824,8 @@ class InvestorSentimentAnalyzer:
                 elif last_signal == '负面':
                     bonus_points -= 3
                     bonus_reasons.append('近期龙虎榜净卖出 -3')
-        except Exception:
-            pass
-
+        except Exception as _exc:
+            logger.warning("investor_sentiment.py:1838 non-fatal exception: %s", _exc)
         guba_meta = guba_sentiment.get('proxy_metadata') or {}
         market_overall = overall_market_sentiment if isinstance(overall_market_sentiment, dict) else {}
         sector_outer = sector_sentiment if isinstance(sector_sentiment, dict) else {}
@@ -2139,26 +1835,39 @@ class InvestorSentimentAnalyzer:
         flow_status = capital_flow.get('data_status') or 'unknown'
         lhb_status = dragon_tiger.get('data_status') or (
             'unknown' if dragon_tiger.get('has_records') else 'unavailable')
+        market_change = market_overall.get('primary_change_pct')
+        market_status = market_overall.get('data_status') or (
+            'available' if isinstance(market_change, (int, float))
+            and math.isfinite(float(market_change)) and market_overall.get('data_source')
+            else 'unavailable'
+        )
+        sector_status = sector_inner.get('data_status') or (
+            'available' if self._is_usable_sector_sentiment(sector_inner) else 'unavailable'
+        )
         components = {
             'discussion_attention': {
                 'data_status': guba_meta.get('data_status', 'unavailable'),
                 'data_source': guba_meta.get('data_source'),
                 'as_of': guba_meta.get('as_of'),
                 'retrieved_at': guba_meta.get('retrieved_at'),
-                'sample_count': guba_meta.get('sample_count', 0),
+                'sample_count': guba_meta.get('sample_count'),
                 'freshness_status': guba_meta.get('freshness_status', 'unknown'),
                 'semantics': '近期帖子标题情绪/关注度代理；不能识别作者身份、持仓或成本',
             },
             'market_state': {
-                'data_status': 'unknown',
+                'data_status': market_status,
                 'data_source': market_overall.get('data_source'),
                 'as_of': market_overall.get('data_as_of') or market_overall.get('as_of'),
-                'freshness_status': 'unknown',
+                'freshness_status': market_overall.get('freshness_status', 'unknown'),
                 'semantics': '大盘情绪/状态代理，不是个股方向概率',
             },
             'sector_state': {
-                'data_status': 'unknown',
-                'data_source': sector_outer.get('data_source') or sector_inner.get('data_source'),
+                'data_status': sector_status,
+                'data_source': (
+                    sector_inner.get('data_source')
+                    if str(sector_outer.get('data_source') or '').strip().lower() in ('', 'cache')
+                    else sector_outer.get('data_source')
+                ) or sector_outer.get('data_source'),
                 'as_of': sector_inner.get('data_as_of') or sector_inner.get('as_of'),
                 'freshness_status': 'unknown',
                 'semantics': '所属板块状态代理，不代表个股收益概率',
@@ -2181,14 +1890,21 @@ class InvestorSentimentAnalyzer:
             },
         }
         observed_components = sum(
-            bool(component.get('data_status') in ('available', 'fresh', 'partial')
-            or (component.get('data_status') == 'unknown'
-                and (component.get('data_source') or component.get('as_of'))))
-            for component in components.values()
+            bool(component.get('data_status') in ('available', 'fresh', 'partial', 'verified_empty')
+                 and has_source_clock(component.get('data_source'), component.get('as_of')))
+            for name, component in components.items()
+            if not review_day or name in {
+                'discussion_attention', 'order_size_flow', 'dragon_tiger_public_record',
+            }
         )
         data['sentiment_proxy'] = {
             'data_status': 'partial' if observed_components else 'unavailable',
             'components': components,
+            'score_base_basis': sentiment_base_basis,
+            'score_base_note': (
+                '基线仅由带来源和时间戳的已观测分项组成；资金流和龙虎榜只作修正项。'
+                if sentiment_base_basis else '没有带来源和时间戳的可评分分项，不生成综合分。'
+            ),
             'as_of': None,  # components have different source clocks
             'retrieved_at': datetime.now().astimezone().isoformat(timespec='seconds'),
             'freshness_status': 'component_specific; aggregate_as_of_not_defined',
@@ -2198,25 +1914,32 @@ class InvestorSentimentAnalyzer:
             'limitations': '各组件来源和时间口径不同，不能合并成真实散户持仓、净买入或套牢成本；该综合分是启发式代理分，不是校准概率。',
         }
 
-        # 汇总加分（控制范围）
-        sentiment_score_adj = max(0, min(100, round(sentiment_score + bonus_points, 1)))
-        data['comprehensive_score'] = sentiment_score_adj
-        data['comprehensive_score_type'] = 'heuristic_proxy_score_not_probability'
-        data['comprehensive_validation_status'] = 'research_only'
+        # 没有任何可核验观测时，中性参考基线不得伪装成情绪分。
+        if not observed_components or sentiment_score is None:
+            data['comprehensive_score'] = None
+            data['comprehensive_sentiment'] = '数据不足'
+            data['comprehensive_score_type'] = 'unavailable_no_observed_components'
+            data['comprehensive_validation_status'] = 'unavailable'
+        else:
+            sentiment_score_adj = max(0, min(100, round(sentiment_score + bonus_points, 1)))
+            data['comprehensive_score'] = sentiment_score_adj
+            data['comprehensive_score_type'] = 'heuristic_proxy_score_not_probability'
+            data['comprehensive_validation_status'] = 'research_only'
         if bonus_reasons:
             data['bonus_reasons'] = bonus_reasons
 
         # 综合情绪判断
-        if data['comprehensive_score'] >= 70:
-            data['comprehensive_sentiment'] = '强烈看多'
-        elif data['comprehensive_score'] >= 55:
-            data['comprehensive_sentiment'] = '偏多'
-        elif data['comprehensive_score'] >= 45:
-            data['comprehensive_sentiment'] = '中性'
-        elif data['comprehensive_score'] >= 30:
-            data['comprehensive_sentiment'] = '偏空'
-        else:
-            data['comprehensive_sentiment'] = '强烈看空'
+        if data['comprehensive_score'] is not None:
+            if data['comprehensive_score'] >= 70:
+                data['comprehensive_sentiment'] = '强烈看多'
+            elif data['comprehensive_score'] >= 55:
+                data['comprehensive_sentiment'] = '偏多'
+            elif data['comprehensive_score'] >= 45:
+                data['comprehensive_sentiment'] = '中性'
+            elif data['comprehensive_score'] >= 30:
+                data['comprehensive_sentiment'] = '偏空'
+            else:
+                data['comprehensive_sentiment'] = '强烈看空'
 
         if verbose:
             print(f"✅ 情绪分析完成")
@@ -2230,8 +1953,8 @@ class InvestorSentimentAnalyzer:
                 primary_name = om.get('primary_index', {}).get('name', '所属大盘')
                 primary_chg = om.get('primary_change_pct', 'N/A')
                 print(f"   - 大盘情绪: {om.get('overall', 'N/A')} 所属大盘: {primary_name} 涨跌: {primary_chg}%")
-            except Exception:
-                pass
+            except Exception as _exc:
+                logger.warning("investor_sentiment.py:1964 non-fatal exception: %s", _exc)
             try:
                 sector_info = data['sector_sentiment']
                 if isinstance(sector_info, dict) and 'sector_sentiment' in sector_info:
@@ -2257,9 +1980,8 @@ class InvestorSentimentAnalyzer:
                     print(f"   - 资金流向: {cf.get('trend','未知')}({cf.get('strength','未知')}) 主力净流入率: {cf.get('main_inflow_rate', 0)}%")
                 if dt and dt.get('has_records'):
                     print(f"   - 龙虎榜: {dt.get('last_signal','中性')}({dt.get('last_date','N/A')}) 原因: {dt.get('last_reason','N/A')}")
-            except Exception:
-                pass
-
+            except Exception as _exc:
+                logger.warning("investor_sentiment.py:1991 non-fatal exception: %s", _exc)
         return data
 
     def _get_default_dragon_tiger(self):
@@ -2269,13 +1991,13 @@ class InvestorSentimentAnalyzer:
             'data_source': None,
             'retrieved_at': None,
             'freshness_status': 'unknown',
-            'has_records': False,
-            'last_date': 'N/A',
-            'last_reason': 'N/A',
-            'last_signal': '中性',
+            'has_records': None,
+            'last_date': None,
+            'last_reason': None,
+            'last_signal': None,
             'last_strength_ratio': None,
-            'recent_positive': 0,
-            'recent_negative': 0,
+            'recent_positive': None,
+            'recent_negative': None,
             'records': []
         }
 
@@ -2289,15 +2011,15 @@ class InvestorSentimentAnalyzer:
             'freshness_status': 'unknown',
             'measure_semantics': '按订单大小分类的资金流代理；不识别交易者身份',
             'investor_identity_observed': False,
-            'main_inflow': 0,
-            'retail_inflow': 0,
+            'main_inflow': None,
+            'retail_inflow': None,
             'retail_inflow_semantics': 'small_plus_medium_order_size_proxy_not_retail_identity',
-            'main_inflow_rate': 0,
-            'super_large_inflow': 0,
-            'large_inflow': 0,
-            'medium_inflow': 0,
-            'small_inflow': 0,
-            'trend': '未知',
+            'main_inflow_rate': None,
+            'super_large_inflow': None,
+            'large_inflow': None,
+            'medium_inflow': None,
+            'small_inflow': None,
+            'trend': 'unknown',
             'strength': '未知',
         }
 
@@ -2316,16 +2038,13 @@ class InvestorSentimentAnalyzer:
         """返回默认大盘整体情绪数据"""
         return {
             'indices': {},
-            'sentiment_score': 50,
+            'data_status': 'unavailable',
+            'sentiment_score': None,
             'overall': '数据不足',
-            'emotion': 'neutral',
-            'primary_index': {
-                'key': 'sz399001',
-                'name': '所属大盘',
-                'change_pct': 'N/A',
-            },
-            'primary_change_pct': 'N/A',
-            'avg_change_pct': 'N/A',
+            'emotion': 'unknown',
+            'primary_index': None,
+            'primary_change_pct': None,
+            'avg_change_pct': None,
         }
 
     def _get_sector_info_fallback(self):
@@ -2335,201 +2054,49 @@ class InvestorSentimentAnalyzer:
         Returns:
             dict: 板块信息和情绪数据
         """
-        # 直连个股行情兜底（Tencent→Sina）：取真实涨跌幅算板块情绪，替代硬编码 N/A/50
-        try:
-            quote = self._get_http_fallback().fetch_stock_quote(self.stock_code)
-            if quote and isinstance(quote.get('change_pct'), (int, float)):
-                change_pct_str = f"{quote['change_pct']:.2f}"
-                sentiment_score = self._calculate_sentiment_from_change(change_pct_str)
-                return {
-                    'sector_name': '综合',
-                    'sector_sentiment': {
-                        'sector_name': '综合',
-                        'sector_code': 'N/A',
-                        'change_pct': change_pct_str,
-                        'turnover_rate': 'N/A',
-                        'sentiment_score': sentiment_score,
-                        'overall': self._get_sentiment_description(sentiment_score),
-                        'emotion': self._get_emotion_from_score(sentiment_score),
-                    },
-                    'stock_name': quote.get('name') or '未知',
-                    'current_price': quote.get('current', 0),
-                    'industry': '综合',
-                    'concept_sectors': [],
-                    'data_source': 'direct_http',
-                }
-        except Exception:
-            pass
-
-        try:
-            # 尝试从新浪财经获取股票基本信息
-            sina_url = f"http://hq.sinajs.cn/list={self.stock_code}"
-            
-            response = requests.get(sina_url, headers=self.headers, timeout=10)
-            if response.status_code == 200 and response.text:
-                # 解析新浪财经数据
-                content = response.text.strip()
-                if 'var hq_str_' in content:
-                    data_part = content.split('="')[1].split('";')[0]
-                    fields = data_part.split(',')
-                    
-                    if len(fields) > 10:
-                        stock_name = fields[0]
-                        # 不再使用硬编码推断，直接返回综合
-                        sector_name = '综合'
-                        
-                        print(f"   📊 从新浪财经获取股票信息: {stock_name}")
-                        print(f"   🏢 备用板块分类: {sector_name}")
-                        
-                        return {
-                            'sector_name': sector_name,
-                            'sector_sentiment': {
-                                'sector_name': sector_name,
-                                'sector_code': 'N/A',
-                                'change_pct': 'N/A',
-                                'turnover_rate': 'N/A',
-                                'sentiment_score': 50,
-                                'overall': '数据来源受限',
-                                'emotion': 'neutral'
-                            }
-                        }
-            
-        except Exception as e:
-            print(f"   ⚠️  备用方案也失败: {str(e)}")
-        
-        # 最终回退到默认值
-        print(f"   ⚠️  获取股票板块信息失败，使用大盘情绪兜底")
-        
-        # 尝试获取大盘情绪作为参考
-        market_sentiment = self.get_overall_market_sentiment()
-        
         return {
-            'sector_name': '综合行业',
-            'sector_sentiment': {
-                'sector_name': '综合行业',
-                'sector_code': '000000',
-                'change_pct': market_sentiment.get('avg_change_pct', 0),
-                'turnover_rate': 'N/A',
-                'sentiment_score': market_sentiment.get('sentiment_score', 50),
-                'overall': market_sentiment.get('overall', '中性'),
-                'emotion': market_sentiment.get('emotion', 'neutral')
-            },
-            'stock_name': '未知',
-            'current_price': 0,
-            'industry': '综合',
+            'sector_name': None,
+            'sector_sentiment': self._get_default_sector_sentiment(),
+            'stock_name': None,
+            'current_price': None,
+            'industry': None,
             'concept_sectors': [],
-            'data_source': 'market_fallback'
+            'data_source': None,
+            'data_status': 'unavailable',
+            'reason': 'sector_source_unavailable',
         }
-    
-    def _infer_sector_from_name(self, stock_name):
-        """
-        根据股票名称推断可能的行业
-        
-        Args:
-            stock_name: 股票名称
-            
-        Returns:
-            str: 推断的行业名称
-        """
-        # 移除硬编码的行业关键词映射，直接返回综合
-        # 现在使用真实的API获取板块信息，不再依赖关键词匹配
-        return '综合'
-    
-    def _calculate_sentiment_from_change(self, change_pct_str):
-        """
-        根据涨跌幅计算情绪评分
-        
-        Args:
-            change_pct_str: 涨跌幅字符串
-            
-        Returns:
-            int: 情绪评分 (0-100)
-        """
-        try:
-            change_pct = float(change_pct_str)
-            
-            # 基于涨跌幅计算情绪评分
-            if change_pct >= 5:
-                return 90
-            elif change_pct >= 2:
-                return 75
-            elif change_pct >= 0:
-                return 60
-            elif change_pct >= -2:
-                return 40
-            elif change_pct >= -5:
-                return 25
-            else:
-                return 10
-                
-        except (ValueError, TypeError):
-            return 50
-    
-    def _get_sentiment_description(self, score):
-        """
-        根据评分获取情绪描述
-        
-        Args:
-            score: 情绪评分
-            
-        Returns:
-            str: 情绪描述
-        """
-        if score >= 80:
-            return "市场热情高涨"
-        elif score >= 60:
-            return "市场情绪积极"
-        elif score >= 40:
-            return "市场情绪平稳"
-        elif score >= 20:
-            return "市场情绪谨慎"
-        else:
-            return "市场情绪低迷"
-    
-    def _get_emotion_from_score(self, score):
-        """
-        根据评分获取情绪标签
-        
-        Args:
-            score: 情绪评分
-            
-        Returns:
-            str: 情绪标签
-        """
-        if score >= 70:
-            return "positive"
-        elif score >= 30:
-            return "neutral"
-        else:
-            return "negative"
     
     def _get_default_sector_sentiment(self):
         """返回默认板块情绪数据"""
         return {
-            'sector_name': 'N/A',
-            'sector_code': 'N/A',
-            'change_pct': 'N/A',
-            'turnover_rate': 'N/A',
-            'sentiment_score': 50,
+            'available': False,
+            'data_status': 'unavailable',
+            'data_scope': 'sector',
+            'data_source': None,
+            'sector_name': None,
+            'sector_code': None,
+            'change_pct': None,
+            'turnover_rate': None,
+            'sentiment_score': None,
             'overall': '数据不足',
-            'emotion': 'neutral',
+            'emotion': 'unknown',
         }
 
     def _get_default_guba_sentiment(self):
         """返回默认股吧情绪数据"""
         return {
-            'total_posts': 0,
+            'total_posts': None,
             'active_users': None,
             'active_users_available': False,
             'sample_scope': '无可用帖子样本',
             'historical_attention_available': False,
             'interpretation': '股吧历史帖子时间序列不可用；缺失不按中性或利好处理。',
-            'bullish_ratio': 0.0,  # 修复显示为0.0%的问题
-            'bearish_ratio': 0.0,
-            'neutral_ratio': 100.0,
+            'bullish_ratio': None,
+            'bearish_ratio': None,
+            'neutral_ratio': None,
             'hot_keywords': [],
-            'sentiment_score': 50,
-            'overall': '中性',
+            'sentiment_score': None,
+            'overall': '数据不足',
             'data_status': 'unavailable',
             'data_source': None,
             'data_as_of': None,
@@ -2541,7 +2108,7 @@ class InvestorSentimentAnalyzer:
                 'as_of': None,
                 'retrieved_at': None,
                 'freshness_status': 'unknown',
-                'sample_count': 0,
+                'sample_count': None,
                 'proxy_type': 'recent_discussion_title_sentiment_and_attention',
                 'author_identity_observed': False,
                 'investor_position_or_cost_observed': False,
@@ -2552,10 +2119,11 @@ class InvestorSentimentAnalyzer:
     def _get_default_institutional_activity(self):
         """返回默认机构活动数据"""
         return {
-            'recent_research': 0,
-            'institutional_buyers': 0,
-            'institutional_sellers': 0,
-            'net_institutional_buy': 0,
+            'data_status': 'unavailable',
+            'recent_research': None,
+            'institutional_buyers': None,
+            'institutional_sellers': None,
+            'net_institutional_buy': None,
             'activity_level': '未知',
             'last_research_date': 'N/A',
         }

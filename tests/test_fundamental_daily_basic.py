@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""E4：基本面采集器优先复用已入库 daily_basic（spec 2026-05-31 §6.5）。
-
-纯逻辑（代码后缀归一）+ 命中库走库路径（注入 tmp sqlite + monkeypatch repo，不触网）。
-"""
+"""Legacy daily_basic rows without row-level lineage must not enter reviews."""
 import sqlite3
+from datetime import date
 
 import pandas as pd
 import pytest
@@ -23,6 +21,14 @@ def test_to_ts_code_suffix():
     assert FundamentalDataCollector("900901")._to_ts_code() == "900901.SH"  # 沪 B 股
 
 
+def test_financial_source_clock_rejects_future_and_uses_shanghai_time():
+    normalize = FundamentalDataCollector._normalize_data_as_of
+    assert normalize("2612-01-20 23:41:45") is None
+    assert normalize("26120120234145") is None
+    assert normalize("2026-01-05T17:30:00Z") == "2026-01-06 01:30:00"
+    assert normalize("20260105") == "2026-01-05"
+
+
 # --------------------------------------------------------------------------- 走库路径
 @pytest.fixture
 def db(tmp_path, monkeypatch):
@@ -35,28 +41,27 @@ def db(tmp_path, monkeypatch):
     c.close()
 
 
-def test_indicators_prefer_daily_basic(db, monkeypatch):
+def test_indicators_reject_daily_basic_without_row_lineage(db, monkeypatch):
     daily_basic_repo.upsert_df(pd.DataFrame([{
-        "ts_code": "000001.SZ", "trade_date": "20260529",
+        "ts_code": "000001.SZ", "trade_date": date.today().strftime("%Y%m%d"),
         "pe": 5.0, "pe_ttm": 4.8, "pb": 0.6, "ps": 1.3, "ps_ttm": 1.1,
         "total_mv": 21482351.0, "circ_mv": 21481999.92,  # 万元
     }]))
     collector = FundamentalDataCollector("000001")
+    monkeypatch.setattr(collector, "_get_financial_indicators_tencent", lambda: None)
+    monkeypatch.setattr(collector, "_request_get",
+                        lambda *a, **k: (_ for _ in ()).throw(ConnectionError("offline fixture")))
+    monkeypatch.setattr(collector, "_get_financial_indicators_fallback", lambda: None)
+    monkeypatch.setattr(collector, "_get_local_baostock_daily_valuation", lambda: None)
+    monkeypatch.setattr(daily_basic_repo, "get_latest_fresh_for_code",
+                        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                            AssertionError("无来源血缘的 daily_basic 不应被读取")))
 
-    def _boom(*a, **k):
-        raise AssertionError("daily_basic 命中时不应触网（不应调用腾讯接口）")
-    monkeypatch.setattr(collector, "_get_financial_indicators_tencent", _boom)
-
-    ind = collector.get_financial_indicators()
-
-    assert ind["data_source"] == "daily_basic"
-    assert ind["pe"] == 4.8           # PE 优先 pe_ttm
-    assert ind["pe_ratio"] == 4.8     # 向后兼容键保留
-    assert ind["pb"] == 0.6
-    assert ind["ps_ratio"] == 1.1     # PS 优先 ps_ttm
-    # 万元 → 元（×1e4），对齐腾讯/clist 的「元」单位契约
-    assert ind["total_market_cap"] == 21482351.0 * 1e4
-    assert ind["circulation_market_cap"] == 21481999.92 * 1e4
+    assert collector._get_indicators_from_daily_basic() is None
+    assert collector.get_financial_indicators() is None
+    assert collector.last_financial_indicator_attempts[0] == {
+        "source": "daily_basic", "status": "blocked_missing_lineage",
+    }
 
 
 def test_indicators_fall_through_when_db_empty(db):
@@ -65,16 +70,197 @@ def test_indicators_fall_through_when_db_empty(db):
     assert collector._get_indicators_from_daily_basic() is None
 
 
-def test_indicators_negative_pe_marked_loss(db, monkeypatch):
-    # 负 PE（亏损）应走 _format_indicators 的「亏损(x)」标注，不污染数值消费方
-    daily_basic_repo.upsert_df(pd.DataFrame([{
-        "ts_code": "300750.SZ", "trade_date": "20260529",
-        "pe_ttm": -12.3, "pb": 2.0, "total_mv": 100.0, "circ_mv": 80.0,
-    }]))
+def test_verified_provider_negative_pe_marked_loss(db, monkeypatch):
+    # Negative PE remains a valid loss marker when it comes from a provider path.
     collector = FundamentalDataCollector("300750")
-    monkeypatch.setattr(collector, "_get_financial_indicators_tencent",
-                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触网")))
+    candidate = collector._format_indicators(
+        -12.3, 2.0, 100_000_000, 80_000_000,
+        data_source="tencent", pe_basis="ttm",
+    )
+    monkeypatch.setattr(collector, "_get_financial_indicators_tencent", lambda *a, **k: candidate)
+    monkeypatch.setattr(collector, "_attach_local_baostock_valuation", lambda value, **_kwargs: value)
     ind = collector.get_financial_indicators()
-    assert ind["data_source"] == "daily_basic"
+    assert ind["data_source"] == "tencent"
     assert isinstance(ind["pe"], str) and "亏损" in ind["pe"]
     assert ind["pb"] == 2.0
+
+
+
+def test_failed_indicator_sources_return_missing_with_attempt_diagnostics(monkeypatch):
+    from analysis import fundamental_data_collector as module
+
+    collector = FundamentalDataCollector("600460", minimal_api_mode=True)
+    collector._get_indicators_from_daily_basic = lambda: None
+    collector._get_financial_indicators_tencent = lambda: None
+    collector._get_financial_indicators_fallback = lambda: None
+    monkeypatch.setattr(
+        collector, "_request_get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionError("fixture provider unavailable")),
+    )
+
+    assert collector.get_financial_indicators() is None
+    assert collector.last_financial_indicator_attempts == [
+        {"source": "daily_basic", "status": "blocked_missing_lineage"},
+        {"source": "tencent", "status": "empty"},
+        {"source": "eastmoney_stock_get", "status": "error",
+         "error_type": "ConnectionError", "reason": "fixture provider unavailable"},
+        {"source": "eastmoney_list_fallback", "status": "empty"},
+    ]
+
+
+def test_tushare_daily_basic_fills_only_missing_share_and_free_turnover_fields(monkeypatch):
+    from types import SimpleNamespace
+    from data_store import tushare_client
+    from data_store import source_rights_gate
+
+    requested = {}
+    pro = SimpleNamespace(
+        daily_basic=lambda **kwargs: (
+            requested.update(kwargs)
+            or pd.DataFrame([{
+                "trade_date": "20261208",
+                "turnover_rate": 2.41,
+                "turnover_rate_f": 3.12,
+                "total_share": 166406.9,
+                "float_share": 166406.9,
+                "free_share": 118000.0,
+            }])
+        ),
+        fina_indicator=lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("完整的财务字段无需再次查询 fina_indicator")
+        ),
+    )
+    monkeypatch.setattr(tushare_client, "get_pro", lambda: pro)
+    monkeypatch.setattr(tushare_client, "to_ts_code", lambda code: "600460.SH")
+    monkeypatch.setenv("TUSHARE_ENABLED", "1")
+    monkeypatch.setattr(
+        source_rights_gate,
+        "check_source_rights",
+        lambda *args, **kwargs: SimpleNamespace(allowed=True, reason_code="TEST_OWNER_AUTHORIZED"),
+    )
+
+    collector = FundamentalDataCollector("600460", minimal_api_mode=True)
+    incoming = {
+        "financial_indicators": {
+            "data_as_of": "2026-12-08",
+            "pe": 22.0,
+            "pb": 2.0,
+            "ps_ratio": 2.5,
+            "total_market_cap": 40_000_000_000.0,
+            "circulation_market_cap": 39_000_000_000.0,
+            "turnover_rate": 2.0,
+            "turnover_rate_f": float("nan"),
+            "total_shares": float("nan"),
+            "circulating_shares": None,
+            "free_float_shares": None,
+            "roe": 8.0,
+            "gross_margin": 20.0,
+        },
+        "financial_reports": {"roe": 8.0, "net_profit_yoy": 3.0},
+    }
+
+    result = collector._augment_with_tushare(incoming)
+    indicators = result["financial_indicators"]
+
+    assert requested["ts_code"] == "600460.SH"
+    assert requested["trade_date"] == "20261208"
+    assert "turnover_rate,turnover_rate_f" in requested["fields"]
+    assert indicators["turnover_rate"] == 2.0  # preserve the existing observation
+    assert indicators["turnover_rate_f"] == 3.12
+    assert indicators["turnover_rate_f_data_source"] == "tushare_daily_basic"
+    assert indicators["turnover_rate_f_data_as_of"] == "2026-12-08"
+    assert indicators["total_shares"] == 166406.9 * 10000
+    assert indicators["circulating_shares"] == 166406.9 * 10000
+    assert indicators["free_float_shares"] == 118000.0 * 10000
+    assert indicators["share_data_source"] == "tushare_daily_basic"
+    assert indicators["share_data_as_of"] == "2026-12-08"
+    assert indicators["pe"] == 22.0
+    assert indicators["pb"] == 2.0
+
+
+def test_tushare_daily_basic_never_requests_latest_without_review_anchor(monkeypatch):
+    from types import SimpleNamespace
+    from data_store import tushare_client, source_rights_gate
+
+    def unexpected_request(**kwargs):
+        raise AssertionError("daily_basic must have an exact PIT trade_date")
+
+    pro = SimpleNamespace(daily_basic=unexpected_request)
+    monkeypatch.setattr(tushare_client, "get_pro", lambda: pro)
+    monkeypatch.setattr(tushare_client, "to_ts_code", lambda code: "600460.SH")
+    monkeypatch.setattr(
+        source_rights_gate, "check_source_rights",
+        lambda *args, **kwargs: SimpleNamespace(allowed=True, reason_code="TEST_OWNER_AUTHORIZED"),
+    )
+    monkeypatch.setenv("TUSHARE_ENABLED", "1")
+
+    result = FundamentalDataCollector("600460", minimal_api_mode=True)._augment_with_tushare({
+        "financial_indicators": {"turnover_rate_f": None},
+        "financial_reports": {},
+    })
+
+    attempts = result["financial_indicator_acquisition"]["attempts"]
+    assert attempts[-1]["source"] == "tushare_daily_basic"
+    assert attempts[-1]["status"] == "unavailable"
+    assert attempts[-1]["requested_as_of"] is None
+
+
+def test_missing_financial_fields_are_not_numeric_defaults():
+    collector = FundamentalDataCollector("600460", minimal_api_mode=True)
+    result = collector._format_indicators(None, None, None, None, data_source="fixture")
+
+    assert all(result[field] is None for field in (
+        "pe", "pe_ratio", "pe_value", "pb", "pb_ratio", "ps_ratio",
+        "total_market_cap", "circulation_market_cap", "roe", "gross_margin",
+    ))
+    assert not collector._has_valid_indicator_values(result)
+
+
+
+def test_shareholder_endpoint_empty_row_is_unavailable(monkeypatch):
+    from types import SimpleNamespace
+
+    collector = FundamentalDataCollector('600460', minimal_api_mode=True)
+    monkeypatch.setattr(collector, '_request_get', lambda *a, **kw: SimpleNamespace(
+        json=lambda: {'gdrs': [{'END_DATE': '2026-09-30', 'HOLDER_NUM': None,
+                              'HOLDER_NUM_CHANGE': None, 'AVG_HOLD_NUM': None}]}
+    ))
+    assert collector.get_shareholder_info() is None
+
+    monkeypatch.setattr(collector, '_request_get', lambda *a, **kw: SimpleNamespace(
+        json=lambda: {'gdrs': [{'END_DATE': '2026-09-30', 'HOLDER_NUM': 125000,
+                              'HOLDER_NUM_CHANGE': None, 'AVG_HOLD_NUM': None}]}
+    ))
+    observed = collector.get_shareholder_info()
+    assert observed['shareholder_count'] == 125000
+    assert 'institutional_ratio' not in observed
+
+
+def test_provider_request_clears_unavailable_tls_keylog_path(monkeypatch, tmp_path):
+    import os
+    from analysis import fundamental_data_collector as module
+
+    missing_path = tmp_path / "removed-capture-tool" / "sslkeylogfile.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(missing_path))
+    seen = {}
+
+    class Response:
+        def raise_for_status(self):
+            return None
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, *args, **kwargs):
+            seen["sslkeylogfile"] = os.environ.get("SSLKEYLOGFILE")
+            return Response()
+
+    monkeypatch.setattr(module.requests, "Session", Session)
+    response = FundamentalDataCollector("600460")._request_get("https://example.invalid")
+
+    assert response is not None
+    assert seen["sslkeylogfile"] is None

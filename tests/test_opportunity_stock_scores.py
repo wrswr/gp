@@ -10,6 +10,12 @@ import math
 import pytest
 
 
+@pytest.fixture
+def scorer_module():
+    import analysis.opportunity_scorer as module
+    return module
+
+
 def _ohlcv_klines(n=300):
     """造一段有重复形态的正弦+上行趋势日K(含 OHLCV 五列),
     保证 scan_series 命中并有前向收益,同时够 30 量化模型跑出信号。"""
@@ -131,3 +137,104 @@ def test_klines_to_ohlcv_df_filters_invalid(core):
     assert len(df) == 2
     assert list(df.columns) == ["open", "high", "low", "close", "volume"]
     assert core._klines_to_ohlcv_df([]) is None
+
+
+def test_optional_feature_error_and_timeout_have_no_neutral_score(scorer_module, monkeypatch):
+    def fail():
+        raise RuntimeError("synthetic failure")
+
+    error_score, error_details = scorer_module._bounded_optional_feature(
+        "事件", fail, timeout=1.0,
+    )
+    assert error_score is None
+    assert error_details["available"] is False
+    assert error_details["status"] == "unavailable"
+
+    class TimedOutFuture:
+        def result(self, timeout=None):
+            raise scorer_module.FeatureTimeout()
+
+        def cancel(self):
+            return True
+
+    class TimedOutPool:
+        def submit(self, *_args):
+            return TimedOutFuture()
+
+    monkeypatch.setattr(scorer_module, "_OPTIONAL_FEATURE_POOL", TimedOutPool())
+    timeout_score, timeout_details = scorer_module._bounded_optional_feature(
+        "板块", lambda: (50.0, {}), timeout=0.01,
+    )
+    assert timeout_score is None
+    assert timeout_details["available"] is False
+    assert timeout_details["status"] == "timeout"
+
+
+def test_optional_feature_unavailable_50_is_stored_as_missing(scorer_module):
+    result = {"scores": {}, "details": {}}
+    score, details = scorer_module._set_optional_feature_result(
+        result, "sector", 50.0,
+        {"available": False, "error": "无板块数据"},
+    )
+
+    assert score is None
+    assert result["scores"]["sector"] is None
+    assert result["details"]["sector"] == details
+    assert result["factor_status"]["sector"] == {
+        "available": False, "status": "unavailable", "error": "无板块数据",
+    }
+
+
+def test_weighted_partial_score_keeps_coverage_and_full_score_unchanged(scorer_module):
+    weights = {name: 0.0 for _score, name, _default in scorer_module._WEIGHTED_SCORE_COMPONENTS}
+    weights.update({"quantitative": 0.5, "technical": 0.25, "sector": 0.25})
+    scores = {"quantitative": 80.0, "technical": 60.0, "sector": 40.0}
+
+    full = scorer_module._weighted_score_summary(scores, {}, weights)
+    assert full["status"] == "full"
+    assert full["score"] == 65.0
+    assert full["coverage"]["coverage_pct"] == 100.0
+    full_result = {}
+    scorer_module._finalize_score_result(
+        full_result, full["score"], full,
+        lambda _score: "A", lambda _rating: "推荐",
+    )
+    assert full_result["total_score"] == 65.0
+    assert full_result["partial_score"] is None
+    assert full_result["rating"] == "A"
+    assert full_result["recommendation"] == "推荐"
+
+    scores["sector"] = None
+    details = {"sector": {"available": False, "error": "因子超时"}}
+    partial = scorer_module._weighted_score_summary(scores, details, weights)
+    assert partial["status"] == "partial"
+    assert partial["score"] == pytest.approx(55.0 / 0.75)
+    assert partial["coverage"] == {
+        "available_dimension_count": 2,
+        "expected_dimension_count": 3,
+        "available_weight": 0.75,
+        "total_weight": 1.0,
+        "coverage_pct": 75.0,
+        "available_dimensions": ["quantitative", "technical"],
+        "missing_dimensions": ["sector"],
+    }
+
+
+def test_partial_result_cannot_masquerade_as_a_complete_rating(scorer_module):
+    result = {"combined_score": None, "combined_rating": None}
+    partial = scorer_module._weighted_score_summary(
+        {"quantitative": 80.0, "sector": None},
+        {"sector": {"available": False, "status": "timeout"}},
+        {"quantitative": 0.5, "sector": 0.5},
+    )
+    scorer_module._finalize_score_result(
+        result, partial["score"], partial,
+        lambda _score: "A", lambda _rating: "推荐",
+    )
+
+    assert result["score_status"] == "partial"
+    assert result["total_score"] is None
+    assert result["partial_score"] == 80.0
+    assert result["rating"] is None
+    assert result["combined_score"] is None
+    assert "暂不评级/推荐" in result["recommendation"]

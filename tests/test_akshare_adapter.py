@@ -2,6 +2,7 @@
 """AkshareAdapter 的 fallback、限流、熔断行为。"""
 from __future__ import annotations
 
+import os
 import time
 
 import pandas as pd
@@ -42,6 +43,87 @@ def test_primary_source_success_no_fallback():
     assert stub.call_log == ["stock_lhb_detail_em"]
 
 
+def test_invalid_sslkeylogfile_is_cleared_before_adapter_request(monkeypatch, tmp_path):
+    """A removed local key-log directory must not block otherwise valid TLS requests."""
+    missing_path = tmp_path / "removed-capture-tool" / "sslkeylogfile.log"
+    monkeypatch.setenv("SSLKEYLOGFILE", str(missing_path))
+    stub = _StubClient({"stock_lhb_detail_em": pd.DataFrame({"x": [1]})})
+    adapter = AkshareAdapter(client_factory=lambda: stub, rate_limit_per_min=999)
+
+    result = adapter.fetch("lhb_detail")
+
+    assert not result.empty
+    assert os.environ.get("SSLKEYLOGFILE") is None
+    assert stub.call_log == ["stock_lhb_detail_em"]
+
+
+def test_jgdy_stock_uses_single_stock_eastmoney_filter_without_akshare(monkeypatch):
+    import requests
+
+    calls = []
+
+    class _Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "success": True,
+                "result": {
+                    "pages": 1,
+                    "data": [{
+                        "SECURITY_CODE": "600460",
+                        "RECEIVE_START_DATE": "2026-12-03 00:00:00",
+                    }],
+                },
+            }
+
+    class _Session:
+        def get(self, url, *, params, timeout):
+            calls.append((url, params, timeout))
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(requests, "Session", _Session)
+    adapter = AkshareAdapter(client_factory=lambda: pytest.fail("HTTP adapter must not import AkShare"),
+                             rate_limit_per_min=999, retry_per_source=1)
+    result = adapter.fetch("jgdy_stock", "600460.SH", start_date="2026-12-03")
+
+    assert len(result) == 1
+    assert len(calls) == 1
+    assert '(SECURITY_CODE="600460")' in calls[0][1]["filter"]
+    assert "(RECEIVE_START_DATE>'2026-12-02')" in calls[0][1]["filter"]
+
+
+def test_jgdy_stock_accepts_eastmoney_verified_empty(monkeypatch):
+    import requests
+
+    class _Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"success": False, "code": 9201, "message": "返回数据为空", "result": None}
+
+    class _Session:
+        def get(self, *args, **kwargs):
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(requests, "Session", _Session)
+    adapter = AkshareAdapter(client_factory=lambda: pytest.fail("empty HTTP result must not import AkShare"),
+                             rate_limit_per_min=999, retry_per_source=1)
+
+    result = adapter.fetch("jgdy_stock", "600460", start_date="2026-12-03")
+
+    assert result.empty
+    assert "jgdy_stock" not in adapter._breakers
+
+
 def test_fallback_chain_triggered_on_primary_failure():
     stub = _StubClient({
         "stock_lhb_detail_em": "raise",
@@ -65,6 +147,31 @@ def test_all_sources_fail_raises_unavailable():
     )
     with pytest.raises(AkshareUnavailable):
         adapter.fetch("lhb_detail")
+
+
+def test_explicit_provider_rate_limit_skips_same_endpoint_retry(monkeypatch):
+    """上游明确返回限流时，不应立即重复请求同一个接口。"""
+    stub = _StubClient({
+        "stock_cyq_em": RuntimeError(
+            "东方财富 push2 行情服务器断开连接，检测到请求过多并触发限流"
+        ),
+    })
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(
+        "data_store.akshare_adapter._sleep",
+        lambda seconds: sleep_calls.append(seconds),
+    )
+    adapter = AkshareAdapter(
+        client_factory=lambda: stub,
+        rate_limit_per_min=999,
+        retry_per_source=2,
+    )
+
+    with pytest.raises(AkshareUnavailable):
+        adapter.fetch("cyq", symbol="600460")
+
+    assert stub.call_log == ["stock_cyq_em"]
+    assert sleep_calls == []
 
 
 def test_unknown_key_raises_keyerror():

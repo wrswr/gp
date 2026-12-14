@@ -119,8 +119,13 @@ def test_eod_fetcher_queries_all_configured_sources_and_writes_one_canonical_row
             "received_at": "2026-11-12T09:00:00+00:00",
         }
 
-    monkeypatch.setattr("data_store.ohlcv_fetch._fetch_daily_with_provenance", fake_fetch)
-    result = eod_collector_scheduler._fetch_daily(DAY, [{"ts_code": "600000.SH"}])
+    monkeypatch.setattr("data_store.daily_market_data_service.fetch_source_daily", fake_fetch)
+    # This test exercises reconciliation after the independently tested ST gate.
+    # Supply dated non-ST terminal evidence and disable inbox intake/network.
+    monkeypatch.setattr("data_store.pingan_terminal_source.load_eod_day", lambda day: [
+        {"ts_code": "600000.SH", "name": "合成股票"}])
+    result = eod_collector_scheduler._fetch_daily(
+        DAY, [{"ts_code": "600000.SH"}], pingan_import={"status": "synthetic_fixture"})
 
     assert calls == list(sources)
     assert len(result["rows"]) == 1

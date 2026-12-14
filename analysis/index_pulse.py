@@ -26,6 +26,7 @@ DISPLAY_INDEXES: Tuple[Tuple[str, str, str], ...] = (
 STYLE_INDEXES: Tuple[Tuple[str, str, str], ...] = (
     ("sh000300", "000300.SH", "沪深300"),
     ("sh000852", "000852.SH", "中证1000"),
+    ("sz399303", "399303.SZ", "国证2000"),
 )
 
 PULSE_LABELS: Dict[str, str] = {
@@ -128,20 +129,37 @@ def classify_pulse(metrics: Optional[Mapping[str, Any]]) -> str:
 
 
 def style_axis(large_metrics: Optional[Mapping[str, Any]],
-               small_metrics: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
-    """沪深300 vs 中证1000 的 20 日相对强弱 → 风格轴。"""
+               small_metrics: Optional[Mapping[str, Any]],
+               small_2000_metrics: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """沪深300 vs 中证1000/国证2000 的 20 日相对强弱 → 风格轴。
+
+    When both small-cap indices are available, use their weaker 20-day return
+    to avoid labeling the market small-cap-led while one small-cap segment is
+    materially lagging. Older callers may omit the 2000 index; coverage then
+    remains explicitly partial.
+    """
     large = _num((large_metrics or {}).get("chg_20d"))
-    small = _num((small_metrics or {}).get("chg_20d"))
-    if large is None or small is None:
+    small_1000 = _num((small_metrics or {}).get("chg_20d"))
+    small_2000 = _num((small_2000_metrics or {}).get("chg_20d"))
+    small_values = [value for value in (small_1000, small_2000) if value is not None]
+    if large is None or not small_values:
         return {"axis": "unknown", "label": STYLE_LABELS["unknown"],
-                "spread": None, "large": large, "small": small}
+                "spread": None, "large": large, "small": None,
+                "small_1000": small_1000, "small_2000": small_2000,
+                "coverage_pct": 0.0}
+    small = min(small_values)
     spread = small - large
     if abs(spread) < STYLE_BAND:
         axis = "balanced"
     else:
         axis = "small" if spread > 0 else "large"
     return {"axis": axis, "label": STYLE_LABELS[axis], "spread": round(spread, 2),
-            "large": round(large, 2), "small": round(small, 2)}
+            "large": round(large, 2), "small": round(small, 2),
+            "small_1000": small_1000, "small_2000": small_2000,
+            "coverage_pct": round(
+                50.0 * int(small_1000 is not None)
+                + 50.0 * int(small_2000 is not None), 1
+            )}
 
 
 def overlay_realtime(bars: Sequence[Mapping[str, Any]],

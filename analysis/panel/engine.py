@@ -38,25 +38,28 @@ def evaluate_all(personas: List[Dict[str, Any]], features: Dict[str, Any]) -> Li
             verdict = eval_school_default(features, p)
         else:
             verdict = resolve_rule(p["rule"], p["school"])(features)
-        score = int(verdict["score"])
+        candidate_score = int(verdict["score"])
         reasons = verdict.get("reasons") or []
         coverage = rule_input_coverage(features, p)
-        # A neutral reading often emits no threshold reason.  Only zero
-        # observed rule inputs means insufficient data; do not drop observed
-        # neutral analysts from the consensus.
-        insufficient = coverage["observed"] == 0
+        # A rule score is publishable only when every declared input exists.
+        # Partial rules keep their observed evidence but do not expose a baseline-50 score.
+        complete = coverage["expected"] > 0 and coverage["observed"] == coverage["expected"]
+        score = candidate_score if complete else None
+        insufficient = not complete
         if insufficient:
-            headline = "数据不足 · 暂不表态"
+            headline = "因子不完整 · 暂不评分"
         elif reasons:
             headline = reasons[0]
         else:
             headline = "关注指标已读取，未触发明确方向条件"
         out.append({
+            "rule_key": p["rule"],
             "id": p["id"],
             "name": p["name"],
             "school": p["school"],
-            "signal": score_to_signal(score),
+            "signal": score_to_signal(score) if complete else "unavailable",
             "score": score,
+            "score_status": "complete" if complete else "incomplete",
             "headline": headline,
             "voice": p.get("voice", ""),  # 投资风格一句话（前端悬停展示）
             "key_metrics": p.get("key_metrics", []),  # 该 persona 关注的核心指标（前端悬停展示）
@@ -73,19 +76,26 @@ def compute_consensus(analysts: List[Dict[str, Any]], style: str) -> Dict[str, A
     num = den = 0.0
     bull = bear = neutral = 0
     eligible = [a for a in analysts if not a.get("data_insufficient", False)]
+    # A school owns one weight budget; identical rule outputs are counted once.
+    schools = {}
     for a in eligible:
-        w = school_style_weight(a["school"], style, weights)
-        num += a["score"] * w
+        key = (a.get('rule_key', a.get('id')), a['score'], tuple(a.get('reasons') or []))
+        schools.setdefault(a['school'], {})[key] = a['score']
+        if a['signal'] == 'bull': bull += 1
+        elif a['signal'] == 'bear': bear += 1
+        else: neutral += 1
+    for school, outputs in schools.items():
+        w = school_style_weight(school, style, weights)
+        num += sum(outputs.values()) / len(outputs) * w
         den += w
-        if a["signal"] == "bull":
-            bull += 1
-        elif a["signal"] == "bear":
-            bear += 1
-        else:
-            neutral += 1
-    score = int(round(num / den)) if den else None
-    label = consensus_label(score) if score is not None else "数据不足"
+    candidate_score = int(round(num / den)) if den else None
+    complete = bool(analysts) and len(eligible) == len(analysts) and candidate_score is not None
+    score = candidate_score if complete else None
+    label = consensus_label(score) if score is not None else (
+        "部分数据，暂不形成完整共识" if eligible else "数据不足"
+    )
     return {"score": score, "label": label,
+            "data_status": "fresh" if complete else ("partial" if eligible else "unavailable"),
             "bull": bull, "neutral": neutral, "bear": bear,
             "used": len(eligible), "total": len(analysts),
             "data_insufficient": len(analysts) - len(eligible)}
@@ -99,6 +109,21 @@ def _slim(a: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
 
 def compute_great_divide(analysts: List[Dict[str, Any]]) -> Dict[str, Any]:
     eligible = [a for a in analysts if not a.get("data_insufficient", False)]
+    if not analysts:
+        return {
+            "bull": None, "bear": None,
+            "punchline": "没有可用的规则角色结果，暂不形成投资风格分歧",
+            "data_status": "unavailable", "used": 0, "total": 0,
+        }
+    if len(eligible) != len(analysts):
+        return {
+            "bull": None,
+            "bear": None,
+            "punchline": f"{len(eligible)}/{len(analysts)} 个规则角色输入完整，其余输入缺失；暂不形成完整投资风格分歧",
+            "data_status": "partial" if eligible else "unavailable",
+            "used": len(eligible),
+            "total": len(analysts),
+        }
     bulls = [a for a in eligible if a["signal"] == "bull"]
     bears = [a for a in eligible if a["signal"] == "bear"]
     top_bull = max(bulls, key=lambda a: a["score"]) if bulls else None
@@ -115,7 +140,8 @@ def compute_great_divide(analysts: List[Dict[str, Any]]) -> Dict[str, Any]:
         punchline = "有效数据不足，暂不能形成多空共识"
     else:
         punchline = "多空分歧不明显，全员观望"
-    return {"bull": _slim(top_bull), "bear": _slim(top_bear), "punchline": punchline}
+    return {"bull": _slim(top_bull), "bear": _slim(top_bear), "punchline": punchline,
+            "data_status": "fresh", "used": len(eligible), "total": len(analysts)}
 
 
 def compute_schools(analysts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -123,15 +149,17 @@ def compute_schools(analysts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for key, name in SCHOOLS.items():
         members = [a for a in analysts if a["school"] == key]
         eligible = [a for a in members if not a.get("data_insufficient", False)]
-        if eligible:
+        complete = bool(members) and len(eligible) == len(members)
+        if complete:
             lean_score = int(round(sum(a["score"] for a in eligible) / len(eligible)))
             lean = lean_label(lean_score)
         else:
             lean_score = None
-            lean = "数据不足"
+            lean = "因子不全，暂不评分" if eligible else "数据不足"
         out.append({
             "key": key, "name": name, "count": len(members),
             "lean": lean, "lean_score": lean_score, "valid_count": len(eligible),
+            "data_status": "fresh" if complete else ("partial" if eligible else "unavailable"),
             "data_insufficient": len(members) - len(eligible),
         })
     return out

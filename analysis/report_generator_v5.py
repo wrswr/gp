@@ -14,6 +14,7 @@ v5.5更新：
 import os
 import sys
 import json
+import math
 from datetime import datetime
 from typing import List, Dict, Tuple, Optional
 import pandas as pd
@@ -25,6 +26,20 @@ sys.path.insert(0, str(project_root))
 
 import logging
 logger = logging.getLogger(__name__)
+
+
+def _fmt_optional_number(value, decimals: int = 1, *, suffix: str = "", signed: bool = False, scale: float = 1.0) -> str:
+    """Render only observed finite numeric values; never turn missing values into zero."""
+    if value is None or isinstance(value, bool):
+        return "暂无数据"
+    try:
+        number = float(value) * scale
+    except (TypeError, ValueError, OverflowError):
+        return "暂无数据"
+    if not math.isfinite(number):
+        return "暂无数据"
+    spec = f"+.{decimals}f" if signed else f".{decimals}f"
+    return f"{format(number, spec)}{suffix}"
 
 
 class ReportGeneratorV5:
@@ -328,28 +343,30 @@ class ReportGeneratorV5:
             advanced = scoring_result.get('advanced_analysis', {})
             score_details = scoring_result.get('details', {})
             
+            total_score_text = _fmt_optional_number(scoring_result.get('total_score'), suffix="分")
+            combined_value = scoring_result.get("combined_score")
+            combined_text = f" | 高级分析: {_fmt_optional_number(combined_value, suffix='分')}" if combined_value is not None else ""
             html_parts.append(f"""
             <div style="border: 1px solid #e5e7eb; border-radius: 8px; padding: 15px; margin-bottom: 15px;">
                 <h3 style="color: #1e40af; margin-bottom: 10px;">
-                    📈 {stock_code} - 综合评分: {scoring_result.get('total_score', 0):.1f}分
-                    {f" | 高级分析: {scoring_result.get('combined_score', 0):.1f}分" if 'combined_score' in scoring_result else ""}
+                    📈 {stock_code} - 综合评分: {total_score_text}{combined_text}
                 </h3>
             """)
             
             momentum = score_details.get('momentum', {})
             if momentum:
                 chase_risk = momentum.get('chase_risk_level', 'unknown')
-                chase_score = momentum.get('chase_risk_score', 0)
+                chase_score = _fmt_optional_number(momentum.get('chase_risk_score'), decimals=0, suffix='分')
                 chase_factors = momentum.get('chase_risk_factors', [])
-                position_pct = momentum.get('position_pct', 0)
+                position_pct = _fmt_optional_number(momentum.get('position_pct'), suffix='%', scale=100)
                 
                 risk_color = {'extreme': '#dc2626', 'high': '#ea580c', 'medium': '#ca8a04', 'low': '#16a34a', 'low_medium': '#65a30d'}.get(chase_risk, '#6b7280')
                 
                 html_parts.append(f"""
                 <div style="background: #fef3c7; padding: 10px; border-radius: 6px; margin-bottom: 10px;">
                     <strong>⚠️ 追高风险评估:</strong>
-                    <span style="color: {risk_color}; font-weight: bold;">{chase_risk.upper()} ({chase_score}分)</span>
-                    <span style="color: #666;"> | 位置: {position_pct*100:.1f}%</span>
+                    <span style="color: {risk_color}; font-weight: bold;">{chase_risk.upper()} ({chase_score})</span>
+                    <span style="color: #666;"> | 位置: {position_pct}</span>
                     {f'<br><small style="color: #92400e;">风险因素: {", ".join(chase_factors[:3])}</small>' if chase_factors else ''}
                 </div>
                 """)
@@ -358,23 +375,23 @@ class ReportGeneratorV5:
             if vol_health:
                 vol_patterns = vol_health.get('volume_price_patterns', {})
                 vol_signals = vol_health.get('signals', [])
-                vol_score = scoring_result.get('scores', {}).get('volume_health', 0)
+                vol_score = _fmt_optional_number(scoring_result.get('scores', {}).get('volume_health'), decimals=0, suffix='分')
                 
                 html_parts.append(f"""
                 <div style="background: #dbeafe; padding: 10px; border-radius: 6px; margin-bottom: 10px;">
-                    <strong>📊 量价形态分析:</strong> 评分 {vol_score:.0f}分 | 健康度: {vol_health.get('volume_health', '未知')}
+                    <strong>📊 量价形态分析:</strong> 评分 {vol_score} | 健康度: {vol_health.get('volume_health', '未知')}
                 """)
                 
                 if vol_patterns:
                     for pattern_name, pattern_data in vol_patterns.items():
                         if pattern_data:
-                            days = pattern_data.get('consecutive_days', 0)
-                            strength = pattern_data.get('pattern_strength', '')
-                            vol_ratio = pattern_data.get('avg_volume_ratio', 1)
-                            gain = pattern_data.get('total_gain_pct', 0)
+                            days = _fmt_optional_number(pattern_data.get('consecutive_days'), decimals=0, suffix='天')
+                            strength = pattern_data.get('pattern_strength') or '未提供'
+                            vol_ratio = _fmt_optional_number(pattern_data.get('avg_volume_ratio'), suffix='x')
+                            gain = _fmt_optional_number(pattern_data.get('total_gain_pct'), signed=True, suffix='%')
                             pattern_label = {'vol_up_price_up': '🔥放量上涨', 'vol_down_price_down': '✅缩量下跌', 'vol_up_price_down': '⚠️放量下跌', 'vol_down_price_up': '⚡缩量上涨'}.get(pattern_name, pattern_name)
                             html_parts.append(f"""
-                    <br><span style="margin-left: 10px;">{pattern_label}: 连续{days}天, 量比{vol_ratio:.1f}x, 涨跌{gain:+.1f}%, 强度{strength}</span>
+                    <br><span style="margin-left: 10px;">{pattern_label}: 连续{days}, 量比{vol_ratio}, 涨跌{gain}, 强度{strength}</span>
                             """)
                 
                 if vol_signals:
@@ -388,9 +405,10 @@ class ReportGeneratorV5:
                 dims = advanced['dimensions']
                 overall = advanced.get('overall_score', {})
                 
+                overall_score_text = _fmt_optional_number(overall.get('final_score'), suffix="分")
                 html_parts.append(f"""
                 <div style="background: #f0fdf4; padding: 10px; border-radius: 6px; margin-bottom: 10px;">
-                    <strong>🔬 高级分析维度:</strong> 综合评分 {overall.get('final_score', 0):.1f}分
+                    <strong>🔬 高级分析维度:</strong> 综合评分 {overall_score_text}
                     <div style="display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px;">
                 """)
                 
@@ -406,13 +424,13 @@ class ReportGeneratorV5:
                 
                 for dim_key, (label, color) in dim_labels.items():
                     dim_data = dims.get(dim_key, {})
-                    if isinstance(dim_data, dict) and 'score' in dim_data:
-                        dim_score = dim_data['score']
+                    if isinstance(dim_data, dict) and ('score' in dim_data or dim_data.get('status')):
+                        dim_score = _fmt_optional_number(dim_data.get('score'), decimals=0, suffix='分')
                         dim_signals = dim_data.get('signals', [])
                         
                         html_parts.append(f"""
                         <div style="background: white; border: 1px solid {color}; border-radius: 4px; padding: 8px; min-width: 150px;">
-                            <div style="color: {color}; font-weight: bold;">{label}: {dim_score:.0f}分</div>
+                            <div style="color: {color}; font-weight: bold;">{label}: {dim_score}</div>
                             {'<small style="color: #666;">' + dim_signals[0][:30] + '...</small>' if dim_signals else ''}
                         </div>
                         """)
@@ -437,7 +455,7 @@ class ReportGeneratorV5:
                                     if isinstance(p, dict):
                                         html_parts.append(f"""
                     <span style="background: #dbeafe; color: #1e40af; padding: 2px 8px; border-radius: 10px; margin-right: 5px; font-size: 12px;">
-                        📐 {p.get('type', '')}: {p.get('confidence', 0)}%
+                        📐 {p.get('type', '')}: {_fmt_optional_number(p.get('confidence'), suffix='%')}
                     </span>
                                         """)
                             
@@ -540,10 +558,10 @@ class ReportGeneratorV5:
 
             for idx, (_, row) in enumerate(result_df.iterrows(), 1):
                 code = row.get('股票代码', '-')
-                score = f"{row.get('综合评分', 0):.1f}"
+                score = _fmt_optional_number(row.get('综合评分'), suffix='分')
                 adv_score = row.get('高级评分', '-')
                 if adv_score != '-':
-                    adv_score = f"{float(adv_score):.1f}"
+                    adv_score = _fmt_optional_number(adv_score)
                 rating = row.get('评级', '-')
                 advice = row.get('建议', '-')
 
@@ -561,28 +579,28 @@ class ReportGeneratorV5:
                     advanced = scoring_result.get('advanced_analysis', {})
                     score_details = scoring_result.get('details', {})
                     
-                    total_score = scoring_result.get('total_score', 0)
-                    combined_score = scoring_result.get('combined_score', 0)
+                    total_score = _fmt_optional_number(scoring_result.get('total_score'), suffix="分")
+                    combined_score = scoring_result.get('combined_score')
                     
                     lines.append(f"### 📈 {stock_code}")
-                    lines.append(f"- **综合评分**: {total_score:.1f}分")
-                    if combined_score:
-                        lines.append(f"- **高级分析评分**: {combined_score:.1f}分")
+                    lines.append(f"- **综合评分**: {total_score}")
+                    if combined_score is not None:
+                        lines.append(f"- **高级分析评分**: {_fmt_optional_number(combined_score, suffix='分')}")
                     lines.append("")
                     
                     momentum = score_details.get('momentum', {})
                     if momentum:
                         chase_risk = momentum.get('chase_risk_level', 'unknown')
-                        chase_score = momentum.get('chase_risk_score', 0)
+                        chase_score = _fmt_optional_number(momentum.get('chase_risk_score'), decimals=0, suffix='分')
                         chase_factors = momentum.get('chase_risk_factors', [])
-                        position_pct = momentum.get('position_pct', 0)
+                        position_pct = _fmt_optional_number(momentum.get('position_pct'), suffix='%', scale=100)
                         
                         lines.append("#### ⚠️ 追高风险评估")
                         lines.append(f"| 指标 | 数值 |")
                         lines.append("|------|------|")
                         lines.append(f"| 风险等级 | **{chase_risk.upper()}** |")
-                        lines.append(f"| 风险分数 | {chase_score}分 |")
-                        lines.append(f"| 位置百分比 | {position_pct*100:.1f}% |")
+                        lines.append(f"| 风险分数 | {chase_score} |")
+                        lines.append(f"| 位置百分比 | {position_pct} |")
                         if chase_factors:
                             lines.append(f"| 风险因素 | {', '.join(chase_factors[:3])} |")
                         lines.append("")
@@ -592,10 +610,10 @@ class ReportGeneratorV5:
                         vol_patterns = vol_health.get('volume_price_patterns', {})
                         vol_signals = vol_health.get('signals', [])
                         vol_health_level = vol_health.get('volume_health', '未知')
-                        vol_score = scoring_result.get('scores', {}).get('volume_health', 0)
+                        vol_score = _fmt_optional_number(scoring_result.get('scores', {}).get('volume_health'), decimals=0, suffix='分')
                         
                         lines.append("#### 📊 量价形态分析")
-                        lines.append(f"- **评分**: {vol_score:.0f}分")
+                        lines.append(f"- **评分**: {vol_score}")
                         lines.append(f"- **健康度**: {vol_health_level}")
                         
                         if vol_patterns:
@@ -610,11 +628,11 @@ class ReportGeneratorV5:
                             for pattern_name, pattern_data in vol_patterns.items():
                                 if pattern_data:
                                     label = pattern_labels.get(pattern_name, pattern_name)
-                                    days = pattern_data.get('consecutive_days', 0)
-                                    vol_ratio = pattern_data.get('avg_volume_ratio', 1)
-                                    gain = pattern_data.get('total_gain_pct', 0)
-                                    strength = pattern_data.get('pattern_strength', '')
-                                    lines.append(f"| {label} | {days}天 | {vol_ratio:.1f}x | {gain:+.1f}% | {strength} |")
+                                    days = _fmt_optional_number(pattern_data.get('consecutive_days'), decimals=0, suffix='天')
+                                    vol_ratio = _fmt_optional_number(pattern_data.get('avg_volume_ratio'), suffix='x')
+                                    gain = _fmt_optional_number(pattern_data.get('total_gain_pct'), signed=True, suffix='%')
+                                    strength = pattern_data.get('pattern_strength') or '未提供'
+                                    lines.append(f"| {label} | {days} | {vol_ratio} | {gain} | {strength} |")
                         
                         if vol_signals:
                             lines.append(f"\n**信号**: {' | '.join(vol_signals[:5])}")
@@ -625,7 +643,7 @@ class ReportGeneratorV5:
                         overall = advanced.get('overall_score', {})
                         
                         lines.append("#### 🔬 高级分析维度")
-                        lines.append(f"**综合评分**: {overall.get('final_score', 0):.1f}分\n")
+                        lines.append(f"**综合评分**: {_fmt_optional_number(overall.get('final_score'), suffix='分')}\n")
                         
                         lines.append("| 维度 | 评分 | 关键信号 |")
                         lines.append("|------|------|----------|")
@@ -642,11 +660,11 @@ class ReportGeneratorV5:
                         
                         for dim_key, label in dim_info.items():
                             dim_data = dims.get(dim_key, {})
-                            if isinstance(dim_data, dict) and 'score' in dim_data:
-                                dim_score = dim_data['score']
+                            if isinstance(dim_data, dict) and ('score' in dim_data or dim_data.get('status')):
+                                dim_score = _fmt_optional_number(dim_data.get('score'), decimals=0, suffix='分')
                                 dim_signals = dim_data.get('signals', [])
                                 signal_str = dim_signals[0][:40] + '...' if dim_signals else '-'
-                                lines.append(f"| {label} | {dim_score:.0f}分 | {signal_str} |")
+                                lines.append(f"| {label} | {dim_score} | {signal_str} |")
                         
                         lines.append("")
                         
@@ -654,11 +672,11 @@ class ReportGeneratorV5:
                         if isinstance(chip_data, dict) and chip_data.get('details'):
                             details = chip_data['details']
                             lines.append("##### 🎯 筹码详情")
-                            lines.append(f"- **90%筹码集中度**: {details.get('concentration_90', 0):.1f}%")
-                            lines.append(f"- **主力控盘度**: {details.get('main_force_control', 0):.1f}%")
+                            lines.append(f"- **90%成交价量区间估算**: {_fmt_optional_number(details.get('concentration_90'), suffix='%')}")
+                            lines.append(f"- **真实持仓控制度**: {_fmt_optional_number(details.get('main_force_control'), suffix='%')}")
                             lock = details.get('lock_pattern', {})
                             if lock.get('detected'):
-                                lines.append(f"- **锁仓形态**: {lock.get('type', '')} (置信度{lock.get('confidence', 0)}%)")
+                                lines.append(f"- **锁仓形态**: {lock.get('type') or '未提供'} (置信度{_fmt_optional_number(lock.get('confidence'), suffix='%')})")
                             lines.append("")
                         
                         sector_data = dims.get('sector', {})
@@ -666,9 +684,9 @@ class ReportGeneratorV5:
                             details = sector_data['details']
                             lines.append("##### 📦 板块详情")
                             lines.append(f"- **所属板块**: {details.get('sector_name', '未知')}")
-                            lines.append(f"- **板块涨跌**: {details.get('sector_change', 0):+.1f}%")
-                            lines.append(f"- **板块排名**: 第{details.get('sector_rank', 0)}名")
-                            lines.append(f"- **板块净流入**: {details.get('sector_net_inflow', 0):.1f}亿")
+                            lines.append(f"- **板块涨跌**: {_fmt_optional_number(details.get('sector_change'), signed=True, suffix='%')}")
+                            lines.append(f"- **板块排名**: {_fmt_optional_number(details.get('sector_rank'), decimals=0, suffix='名')}")
+                            lines.append(f"- **板块净流入**: {_fmt_optional_number(details.get('sector_net_inflow'), suffix='亿')}")
                             lines.append(f"- **轮动位置**: {details.get('rotation_phase', '未知')}")
                             lines.append("")
                         
@@ -697,10 +715,10 @@ class ReportGeneratorV5:
                             fg = details.get('fear_greed_index', {})
                             limit = details.get('limit_analysis', {})
                             lines.append("##### 💭 市场情绪")
-                            lines.append(f"- **恐惧贪婪指数**: {fg.get('index', 50)} ({fg.get('emotion', '中性')})")
-                            lines.append(f"- **连板高度**: {limit.get('max_streak', 0)}板")
-                            lines.append(f"- **涨停家数**: {limit.get('limit_up_count', 0)}")
-                            lines.append(f"- **跌停家数**: {limit.get('limit_down_count', 0)}")
+                            lines.append(f"- **恐惧贪婪指数**: {_fmt_optional_number(fg.get('index'), decimals=0)} ({fg.get('emotion') or '暂无数据'})")
+                            lines.append(f"- **连板高度**: {_fmt_optional_number(limit.get('max_streak'), decimals=0, suffix='板')}")
+                            lines.append(f"- **涨停家数**: {_fmt_optional_number(limit.get('limit_up_count'), decimals=0)}")
+                            lines.append(f"- **跌停家数**: {_fmt_optional_number(limit.get('limit_down_count'), decimals=0)}")
                             lines.append(f"- **市场周期**: {details.get('cycle_phase', '未知')}")
                             lines.append("")
                         
@@ -710,14 +728,19 @@ class ReportGeneratorV5:
                             order = details.get('order_analysis', {})
                             continuity = details.get('continuity', {})
                             lines.append("##### 💰 资金流向")
-                            lines.append(f"- **超大单净额**: {order.get('super_large_net', 0)/10000:.1f}万")
-                            lines.append(f"- **大单净额**: {order.get('large_net', 0)/10000:.1f}万")
-                            lines.append(f"- **主力净流入**: {order.get('main_net_inflow', 0)/10000:.1f}万")
-                            lines.append(f"- **散户占比**: {details.get('retail_ratio', 50):.0f}%")
-                            if continuity.get('consecutive_inflow_days', 0) > 0:
-                                lines.append(f"- **连续流入**: {continuity['consecutive_inflow_days']}天")
-                            if continuity.get('consecutive_outflow_days', 0) > 0:
-                                lines.append(f"- **连续流出**: {continuity['consecutive_outflow_days']}天")
+                            if order.get('available') is False:
+                                lines.append("- **资金流**: 暂无通过核验的数据")
+                            else:
+                                lines.append(f"- **超大单净额**: {_fmt_optional_number(order.get('super_large_net'), suffix='万', scale=0.0001)}")
+                                lines.append(f"- **大单净额**: {_fmt_optional_number(order.get('large_net'), suffix='万', scale=0.0001)}")
+                                lines.append(f"- **主力净流入**: {_fmt_optional_number(order.get('main_net_inflow'), suffix='万', scale=0.0001)}")
+                                lines.append(f"- **散户占比**: {_fmt_optional_number(details.get('retail_ratio'), decimals=0, suffix='%')}")
+                            inflow_days = continuity.get('consecutive_inflow_days')
+                            outflow_days = continuity.get('consecutive_outflow_days')
+                            if inflow_days is not None and inflow_days > 0:
+                                lines.append(f"- **连续流入**: {inflow_days}天")
+                            if outflow_days is not None and outflow_days > 0:
+                                lines.append(f"- **连续流出**: {outflow_days}天")
                             lines.append("")
                         
                         pattern_data = dims.get('patterns', {})
@@ -727,7 +750,7 @@ class ReportGeneratorV5:
                                 lines.append("##### 📐 K线形态识别")
                                 for p in patterns[:5]:
                                     if isinstance(p, dict):
-                                        lines.append(f"- **{p.get('type', '')}**: 置信度 {p.get('confidence', 0)}%")
+                                        lines.append(f"- **{p.get('type', '')}**: 置信度 {_fmt_optional_number(p.get('confidence'), suffix='%')}")
                                 lines.append("")
                         
                         time_data = dims.get('time_window', {})
@@ -741,15 +764,15 @@ class ReportGeneratorV5:
                                 
                                 earnings = details.get('earnings', {})
                                 if earnings.get('approaching'):
-                                    lines.append(f"- **财报**: {earnings.get('report_type', '')}将于{earnings.get('days_until', 0)}天后发布")
+                                    lines.append(f"- **财报**: {earnings.get('report_type', '')}将于{earnings.get('days_until') if earnings.get('days_until') is not None else '暂无数据'}天后发布")
                                 
                                 unlock = details.get('unlock', {})
                                 if unlock.get('approaching'):
-                                    lines.append(f"- **解禁**: ⚠️{unlock.get('unlock_ratio', 0):.1f}%解禁将于{unlock.get('days_until', 0)}天后")
+                                    lines.append(f"- **解禁**: ⚠️{_fmt_optional_number(unlock.get('unlock_ratio'), suffix='%')}解禁将于{unlock.get('days_until') if unlock.get('days_until') is not None else '暂无数据'}天后")
                                 
                                 dividend = details.get('dividend', {})
                                 if dividend.get('approaching'):
-                                    lines.append(f"- **分红**: 除权日{dividend.get('ex_dividend_date', '')}, 股息率{dividend.get('dividend_yield', 0):.1f}%")
+                                    lines.append(f"- **分红**: 除权日{dividend.get('ex_dividend_date', '')}, 股息率{_fmt_optional_number(dividend.get('dividend_yield'), suffix='%')}")
                                 
                                 for opp in opportunities:
                                     lines.append(f"- 🎯 {opp}")

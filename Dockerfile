@@ -17,20 +17,27 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libgomp1 \
+    && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates libgomp1 libatomic1 \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv
 
 # The Web UI imports shared analysis services. Install the project's pinned-by-range
 # runtime set so optional data/model features can be enabled without rebuilding.
 COPY requirements.docker.txt /app/requirements.docker.txt
-RUN python -m pip install --upgrade pip \
-    && python -m pip install -r /app/requirements.docker.txt
+RUN python -m pip install --default-timeout=60 --retries=5 -i https://pypi.tuna.tsinghua.edu.cn/simple -r /app/requirements.docker.txt \
+    && python -m playwright install --with-deps --only-shell chromium
+
+# Keep the lightweight services CPU-only, but include the optional Kronos-mini
+# runtime in the WebUI image. The app service explicitly enables model imports;
+# worker services inherit KRONOS_DISABLE_TORCH=1 from this image by default.
+COPY requirements.kronos.cpu.txt /app/requirements.kronos.cpu.txt
+RUN python -m pip install --default-timeout=60 --retries=5 --index-url https://mirror.sjtu.edu.cn/pytorch-wheels/cpu/ "torch>=2.5.0" \
+    && python -m pip install --default-timeout=60 --retries=5 -i https://pypi.tuna.tsinghua.edu.cn/simple -r /app/requirements.kronos.cpu.txt
 
 COPY . /app
 
 RUN mkdir -p /data/user/config /data/user/data /data/user/models /data/user/results \
-    && python -c "import numpy, pandas, plotly, robyn, jinja2, efinance; print('runtime imports: OK')"
+    && python -c "import numpy, pandas, plotly, robyn, jinja2, efinance, tdxaidata; print('runtime imports: OK')"
 
 EXPOSE 7070
 

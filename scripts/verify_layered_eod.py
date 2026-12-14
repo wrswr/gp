@@ -14,7 +14,7 @@ for key,name in [('EOD_CONTROL_STATE_PATH','control.json'),('EOD_ROSTER_PATH','r
     os.environ[key]=str(root/name)
 from data_store.eod_control_state import write_control,write_expected_roster
 from scripts.eod_collector_scheduler import run_once
-from data_store.daily_market_data_service import get_daily
+from data_store.market_data_service import get_daily
 from data_store.connection import get_conn,close_conn
 codes=['600036.SH','000725.SZ','002129.SZ']
 write_control(True)

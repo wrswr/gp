@@ -67,6 +67,47 @@ def test_failed_online_observation_never_returns_cached_analysis_input(daily_env
         ohlcv_fetch.ensure_daily_with_meta("600460",str(today-timedelta(days=10)),str(today),purpose="current_review")
 
 
+def test_unknown_basis_current_review_is_persisted_as_observation_and_returned(daily_env, monkeypatch):
+    today = pd.Timestamp.now(tz="Asia/Shanghai").date()
+    records = frame(today - timedelta(days=1), 10)
+    provenance = {
+        "source": "sina",
+        "requested_start": str(today - timedelta(days=10)),
+        "requested_end": str(today),
+        "received_at": pd.Timestamp.now(tz="UTC").isoformat(),
+        "adjustment_contract": {
+            "provider": "sina",
+            "adjustment_mode": "unknown",
+            "parameters": {"format": "sina-test-v1"},
+            "basis_reference_status": "unknown",
+            "basis_reference": None,
+        },
+    }
+    monkeypatch.setattr(
+        ohlcv_fetch, "_fetch_daily_with_provenance",
+        lambda *_a, **_kw: (records.copy(), provenance),
+    )
+
+    result, metadata = ohlcv_fetch.ensure_daily_with_meta(
+        "600460", str(today - timedelta(days=10)), str(today), purpose="current_review",
+    )
+
+    assert len(result) == 1
+    assert result["close"].iloc[0] == 10.5
+    assert metadata["online_observed"] is True
+    assert metadata["observation_batch_ids"]
+    assert metadata["adjustment_basis"]["status"] == "unknown"
+    assert metadata["adjustment_basis"]["source_contracts"][0]["source"] == "sina"
+    assert ohlcv_repo.load_dataframe("600460", "1d").empty
+
+    from data_store.connection import get_conn
+    batch = get_conn().execute(
+        "SELECT persist_status, adjustment_contract_status FROM ohlcv_observation_batch WHERE batch_id=?",
+        (metadata["observation_batch_ids"][0],),
+    ).fetchone()
+    assert tuple(batch) == ("raw_only", "unknown")
+
+
 def test_quote_uses_provider_cutoff_with_no_calendar_or_today_requirement(app_module, monkeypatch):
     from data_store import calendar_repo, source_rights_gate
     monkeypatch.setattr(calendar_repo,"get_conn",lambda: pytest.fail("calendar must not be consulted"))

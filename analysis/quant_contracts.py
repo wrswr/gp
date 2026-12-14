@@ -147,6 +147,69 @@ def _input_hash(code: str, frequency: str, source: str, adjustment: str,
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _verified_eod_adjustment_evidence(payload: dict[str, Any], adjustment: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate the EOD reader's manifest-bound adjustment evidence envelope."""
+    contract = payload.get("adjustment_contract")
+    ref = payload.get("adjustment_evidence_ref")
+    if not isinstance(contract, dict) or not isinstance(ref, dict):
+        return None, None
+    if (ref.get("schema_version") != "eod-adjustment-evidence-v1"
+            or ref.get("status") != "verified"
+            or ref.get("price_adjustment") != adjustment
+            or ref.get("basis_reference") != contract.get("basis_reference")
+            or contract.get("adjustment_mode") != adjustment
+            or contract.get("basis_reference_status") != "known"
+            or not isinstance(contract.get("basis_reference"), str)
+            or not contract["basis_reference"].strip()):
+        return None, None
+    rows = ref.get("rows")
+    records = payload.get("records")
+    if not isinstance(rows, list) or not rows or not isinstance(records, list) or not records:
+        return None, None
+    days = {str(row.get("date") or row.get("trade_date") or "")[:10]
+            for row in records if isinstance(row, dict)}
+    expected_code = str(payload.get("code") or "").strip().upper().split(".", 1)[0].zfill(6)
+    evidence_days: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            return None, None
+        day = row.get("trade_date")
+        evidence_code = row.get("code")
+        row_index = row.get("manifest_row_index")
+        snapshot_id = row.get("snapshot_id")
+        manifest_hash = row.get("manifest_input_sha256")
+        source_id = row.get("source_id")
+        row_contract = row.get("adjustment_contract")
+        if (not isinstance(day, str) or len(day) != 10
+                or evidence_code != expected_code
+                or isinstance(row_index, bool) or not isinstance(row_index, int) or row_index < 0
+                or not isinstance(snapshot_id, str) or not snapshot_id
+                or not isinstance(manifest_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", manifest_hash)
+                or not isinstance(source_id, str) or not source_id.strip()
+                or not isinstance(row_contract, dict)
+                or row_contract.get("adjustment_mode") != adjustment
+                or row_contract.get("basis_reference_status") != "known"
+                or row_contract.get("basis_reference") != contract.get("basis_reference")
+                or row.get("row_adjustment_basis") != adjustment):
+            return None, None
+        if day in evidence_days:
+            return None, None
+        evidence_days.add(day)
+    if evidence_days != days:
+        return None, None
+    evidence_payload = {key: value for key, value in ref.items() if key != "evidence_sha256"}
+    try:
+        digest = hashlib.sha256(json.dumps(
+            evidence_payload, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+    except (TypeError, ValueError, OverflowError):
+        return None, None
+    if ref.get("evidence_sha256") != digest:
+        return None, None
+    return dict(ref), contract["basis_reference"]
+
+
 def build_kline_input_contract(payload: Any, *, request_at: Any) -> dict[str, Any]:
     """Build a stable input/data-quality contract from a K-line response payload.
 
@@ -178,6 +241,15 @@ def build_kline_input_contract(payload: Any, *, request_at: Any) -> dict[str, An
     if not adjustment_raw and isinstance(payload.get("adjustment_contract"), dict):
         adjustment_raw = payload["adjustment_contract"].get("adjustment_mode")
     adjustment = str(adjustment_raw or "unknown").strip().lower() or "unknown"
+    adjustment_evidence_ref = None
+    adjustment_evidence = None
+    if source == "eod_snapshot":
+        adjustment_evidence_ref, adjustment_evidence = _verified_eod_adjustment_evidence(
+            payload, adjustment,
+        )
+        if adjustment_evidence_ref is None:
+            adjustment = "unknown"
+            reasons.add("price_adjustment_evidence_missing_or_invalid")
     if adjustment == "unknown":
         reasons.add("price_adjustment_unknown")
 
@@ -199,6 +271,49 @@ def build_kline_input_contract(payload: Any, *, request_at: Any) -> dict[str, An
         received_at, received_reason = _aware_iso(raw_received)
         if received_reason:
             reasons.add(received_reason)
+
+    raw_observation_refs = payload.get("source_observation_refs")
+    observation_refs: list[dict[str, str]] | None = None
+    observation_refs_invalid = False
+    if raw_observation_refs is not None:
+        observation_refs = []
+        if not isinstance(raw_observation_refs, list):
+            observation_refs_invalid = True
+        else:
+            for ref in raw_observation_refs:
+                if not isinstance(ref, dict):
+                    observation_refs_invalid = True
+                    continue
+                ref_code = str(ref.get("code") or "").strip()
+                ref_source = str(ref.get("source") or "").strip().lower()
+                batch_id = str(ref.get("batch_id") or "").strip()
+                payload_sha256 = str(ref.get("payload_sha256") or "").strip().lower()
+                ref_received_at, received_reason = _aware_iso(ref.get("received_at"))
+                if (
+                    ref_code != code
+                    or ref_source != source
+                    or not batch_id
+                    or not re.fullmatch(r"[0-9a-f]{64}", payload_sha256)
+                    or received_reason is not None
+                    or ref_received_at is None
+                ):
+                    observation_refs_invalid = True
+                    continue
+                observation_refs.append({
+                    "code": ref_code,
+                    "source": ref_source,
+                    "batch_id": batch_id,
+                    "payload_sha256": payload_sha256,
+                    "received_at": ref_received_at,
+                })
+        if observation_refs_invalid:
+            reasons.add("source_observation_refs_invalid")
+    source_lineage_sha256 = None
+    if observation_refs:
+        source_lineage_sha256 = hashlib.sha256(json.dumps(
+            observation_refs, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")).hexdigest()
 
     records_present = "records" in payload and isinstance(payload.get("records"), list)
     raw_records = payload.get("records")
@@ -423,6 +538,7 @@ def build_kline_input_contract(payload: Any, *, request_at: Any) -> dict[str, An
         record_count is None or not records_present or record_count == 0
         or valid_record_count != record_count or duplicate_count or out_of_order_count
         or "future_bar" in row_reason_counts
+        or observation_refs_invalid
     )
     base_allowed = (
         payload.get("available") is True
@@ -470,10 +586,28 @@ def build_kline_input_contract(payload: Any, *, request_at: Any) -> dict[str, An
         contract_records.append(item)
     digest = _input_hash(code, frequency, source, adjustment, contract_records)
 
-    adjustment_evidence = None
-    adjustment_contract = payload.get("adjustment_contract")
-    if isinstance(adjustment_contract, dict):
-        adjustment_evidence = adjustment_contract.get("basis_reference") or adjustment_contract.get("basis_reference_status")
+    field_provenance = payload.get("supplemental_fields")
+    field_provenance_hash = None
+    if isinstance(field_provenance, dict):
+        try:
+            provenance_bytes = json.dumps(
+                field_provenance, ensure_ascii=False, sort_keys=True,
+                separators=(",", ":"), allow_nan=False,
+            ).encode("utf-8")
+            field_provenance_hash = hashlib.sha256(provenance_bytes).hexdigest()
+        except (TypeError, ValueError, OverflowError):
+            field_provenance = None
+            reasons.add("supplemental_field_provenance_invalid")
+
+    if source != "eod_snapshot":
+        adjustment_evidence = None
+        adjustment_contract = payload.get("adjustment_contract")
+        if isinstance(adjustment_contract, dict):
+            candidate_evidence = adjustment_contract.get("basis_reference")
+            adjustment_evidence = (
+                candidate_evidence if isinstance(candidate_evidence, str)
+                and candidate_evidence.strip() else None
+            )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -489,7 +623,12 @@ def build_kline_input_contract(payload: Any, *, request_at: Any) -> dict[str, An
         "cache_status": cache_status,
         "price_adjustment": adjustment,
         "price_adjustment_evidence": adjustment_evidence,
+        "price_adjustment_evidence_ref": adjustment_evidence_ref,
+        "source_observation_refs": observation_refs,
+        "source_lineage_sha256": source_lineage_sha256,
         "input_hash": digest,
+        "supplemental_fields": field_provenance,
+        "supplemental_fields_sha256": field_provenance_hash,
         "record_count": record_count,
         "valid_record_count": valid_record_count,
         "invalid_record_count": (record_count - valid_record_count) if record_count is not None else None,

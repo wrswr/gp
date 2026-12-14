@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 from typing import Any
 
-DAILY_OHLCV_SOURCES = ("eastmoney", "sina", "baostock", "tushare", "pingan_terminal")
-DEFAULT_DAILY_OHLCV_PRIORITY = ("eastmoney", "sina", "baostock", "tushare")
+DAILY_OHLCV_SOURCES = (
+    "eastmoney", "tencent", "sina", "baostock", "tushare", "tdx_aidata", "pingan_terminal",
+)
+DEFAULT_DAILY_OHLCV_PRIORITY = ("tencent", "eastmoney", "sina", "baostock", "tushare")
 
 
 def normalize_daily_priority(value: Any) -> tuple[str, ...]:

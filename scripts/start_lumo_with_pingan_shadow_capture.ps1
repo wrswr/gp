@@ -6,8 +6,10 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $collectorScript = Join-Path $PSScriptRoot "pingan_terminal_uia_collector.ps1"
+$autoExportScript = Join-Path $PSScriptRoot "pingan_terminal_auto_export.ps1"
 $outputRoot = Join-Path $repoRoot "runtime\research\pingan_terminal_snapshots"
 if (-not (Test-Path -LiteralPath $collectorScript)) { throw "找不到采集脚本：$collectorScript" }
+if (-not (Test-Path -LiteralPath $autoExportScript)) { throw "找不到平安自动导出桥接脚本：$autoExportScript" }
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
 if (-not $SkipContainer) {
@@ -37,9 +39,31 @@ if ($null -eq $terminalProcess) {
 function Quote-Argument([string]$Value) {
     return '"' + $Value.Replace('"', '\"') + '"'
 }
+$requestRoot = Join-Path $repoRoot "runtime\research\pingan_terminal_requests"
+$statusPath = Join-Path $requestRoot "bridge_status.json"
+$bridgeRunning = $false
+if (Test-Path -LiteralPath $statusPath -PathType Leaf) {
+    try {
+        $bridgeStatus = Get-Content -Raw -LiteralPath $statusPath | ConvertFrom-Json
+        $bridgePid = [int]$bridgeStatus.bridge_pid
+        $beat = [DateTimeOffset]::Parse([string]$bridgeStatus.heartbeat_at)
+        $bridgeProcess = Get-Process -Id $bridgePid -ErrorAction SilentlyContinue
+        $bridgeRunning = ($null -ne $bridgeProcess -and
+            $bridgeProcess.StartTime.ToUniversalTime() -le $beat.UtcDateTime.AddSeconds(3))
+    } catch { $bridgeRunning = $false }
+}
+if (-not $bridgeRunning) {
+    $bridgeArguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $autoExportScript,
+        "-Watch", "-ProjectRoot", $repoRoot, "-TerminalRoot", (Split-Path -Parent $TerminalPath))
+    $bridgeArgumentLine = ($bridgeArguments | ForEach-Object { Quote-Argument ([string]$_) }) -join " "
+    Start-Process -FilePath "powershell.exe" -ArgumentList $bridgeArgumentLine -WindowStyle Hidden
+    Write-Host "已启动平安自动导出桥；页面会显示客户端是否打开。"
+} else { Write-Host "平安自动导出桥已在运行。" }
+
 $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $collectorScript, "-OutputRoot", $outputRoot, "-TerminalPath", $TerminalPath)
 $argumentLine = ($arguments | ForEach-Object { Quote-Argument ([string]$_) }) -join " "
 Start-Process -FilePath "powershell.exe" -ArgumentList $argumentLine -WindowStyle Normal
 Write-Host "已启动可见页面采集器。目录：$outputRoot"
+Write-Host "平安自动导出桥在后台监听适配器请求；客户端进程状态可在页面查看。"
 Write-Host "工作日 15:05 后，在终端前台打开白名单页面时采集；按采集器窗口 Ctrl+C 可停止。"
 Write-Host "直接 docker start 不会启动 Windows 桌面软件，请使用本启动器统一启动。"

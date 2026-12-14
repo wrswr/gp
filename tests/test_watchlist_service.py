@@ -24,11 +24,14 @@ def test_eastmoney_quote_retains_exchange_date(tmp_path, monkeypatch):
     import datetime
     from zoneinfo import ZoneInfo
     import webui.services.watchlist_service as module
-    timestamp = datetime.datetime(2026, 9, 30, 15, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+    source_time = datetime.datetime(2026, 9, 30, 14, 59, 12, tzinfo=ZoneInfo("Asia/Shanghai"))
+    timestamp = source_time.timestamp()
     monkeypatch.setattr(module, "request_json", lambda *a, **k: {"data": {"diff": [
         {"f12": "000001", "f2": 10.5, "f124": timestamp}]}})
     quote = WatchlistService(tmp_path / "watch.json")._quotes_eastmoney(["000001"])["000001"]
     assert quote["quote_date"] == "2026-09-30"
+    assert quote["quote_time"] == "2026-09-30T14:59:12+08:00"
+    assert quote["provider_published_at"] == quote["quote_time"]
 
 
 def test_tencent_quote_retains_exchange_date(tmp_path, monkeypatch):
@@ -38,6 +41,8 @@ def test_tencent_quote_retains_exchange_date(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "request_text", lambda *a, **k: 'v_sz000001="' + "~".join(fields) + '";')
     quote = WatchlistService(tmp_path / "watch.json")._quotes_tencent(["000001"])["000001"]
     assert quote["quote_date"] == "2026-09-30"
+    assert quote["quote_time"] == "2026-09-30T14:59:00+08:00"
+    assert quote["provider_published_at"] == quote["quote_time"]
 
 
 def test_quotes_fallbacks_missing_codes_to_tencent(tmp_path, monkeypatch):
@@ -56,7 +61,68 @@ def test_quotes_fallbacks_missing_codes_to_tencent(tmp_path, monkeypatch):
 
     assert quotes["600519"]["source"] == "eastmoney"
     assert quotes["000001"]["source"] == "tencent"
+    assert quotes["000001"]["fallback_reason"] == "eastmoney_quote_missing_code"
     assert called == [["000001"]]
+
+
+def test_quotes_preserves_eastmoney_failure_when_tencent_succeeds(tmp_path, monkeypatch):
+    svc = WatchlistService(tmp_path / "watch.json")
+
+    def eastmoney(_codes):
+        raise RuntimeError("upstream disconnected")
+
+    monkeypatch.setattr(svc, "_quotes_eastmoney", eastmoney)
+    monkeypatch.setattr(svc, "_quotes_tencent", lambda codes: {
+        code: {"price": 22.71, "quote_date": "2026-12-07", "source": "tencent"}
+        for code in codes
+    })
+
+    quote = svc.quotes(["600460"])["600460"]
+    assert quote["source"] == "tencent"
+    assert quote["fallback_reason"] == "eastmoney_request_failed:RuntimeError"
+
+
+def test_review_quotes_respect_each_provider_rights_scope(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from data_store import source_rights_gate
+
+    def rights(source_id, dataset, purpose, *, frequency=None, **_kwargs):
+        assert (dataset, purpose, frequency) == ("quote", "current_review", "realtime")
+        return SimpleNamespace(
+            allowed=source_id == "tencent",
+            reason_code="TEST_ALLOWED" if source_id == "tencent" else "TEST_DENIED",
+        )
+
+    monkeypatch.setattr(source_rights_gate, "check_source_rights", rights)
+    svc = WatchlistService(tmp_path / "watch.json")
+    monkeypatch.setattr(
+        svc, "_quotes_eastmoney",
+        lambda _codes: pytest.fail("denied Eastmoney provider must not be queried"),
+    )
+    monkeypatch.setattr(svc, "_quotes_tencent", lambda codes: {
+        code: {"price": 10.5, "quote_date": "2026-12-07", "source": "tencent"}
+        for code in codes
+    })
+
+    quote = svc.quotes(["600460"], purpose="current_review")["600460"]
+    assert quote["source"] == "tencent"
+    assert quote["fallback_reason"] == "eastmoney_source_rights_blocked"
+
+
+def test_review_quotes_do_not_fetch_when_no_provider_is_authorized(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from data_store import source_rights_gate
+
+    monkeypatch.setattr(
+        source_rights_gate,
+        "check_source_rights",
+        lambda *_args, **_kwargs: SimpleNamespace(allowed=False, reason_code="TEST_DENIED"),
+    )
+    svc = WatchlistService(tmp_path / "watch.json")
+    monkeypatch.setattr(svc, "_quotes_eastmoney", lambda *_a: pytest.fail("must not fetch"))
+    monkeypatch.setattr(svc, "_quotes_tencent", lambda *_a: pytest.fail("must not fetch"))
+
+    assert svc.quotes(["600460"], purpose="current_review") == {}
 
 
 def test_valid_code_still_accepts_known_segments():

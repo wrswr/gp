@@ -6,17 +6,23 @@
 """
 
 import asyncio
-import aiohttp
-import pandas as pd
-from typing import List, Dict, Tuple, Optional
 from datetime import datetime
+import logging
 from pathlib import Path
 import sys
-import logging
+from typing import List, Dict, Tuple, Optional
 
-# 添加项目根目录到路径
+# Add the project root and sanitize optional TLS debugging before importing
+# aiohttp, which creates a default SSL context during module initialization.
 project_root = Path(__file__).parent.parent
-sys.path.insert(0, str(project_root))
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+from utils.ssl_environment import disable_unavailable_ssl_keylogfile
+
+disable_unavailable_ssl_keylogfile()
+
+import aiohttp
+import pandas as pd
 
 from analysis.fundamental_data_collector import FundamentalDataCollector
 from analysis.news_sentiment_collector import NewsSentimentCollector

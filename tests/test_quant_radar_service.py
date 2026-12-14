@@ -8,25 +8,36 @@
 """
 
 import pytest
+import datetime as dt
 
 from webui.services import quant_radar_service as qr
 
 
 @pytest.fixture
 def tmp_db(tmp_path, monkeypatch):
-    monkeypatch.setenv("KRONOS_SQLITE_PATH", str(tmp_path / "k.sqlite"))
-    # connection 是 thread-local 单例,换路径后需重置
+    test_db = tmp_path / "k.sqlite"
+    monkeypatch.setenv("KRONOS_SQLITE_PATH", str(test_db))
+    from webui.services import user_context
+    monkeypatch.setattr(user_context, "current_user_id", lambda: None)
+    # connection 按数据库路径缓存,换临时库时关闭所有连接并清空迁移缓存。
     import data_store.connection as conn_mod
 
-    if getattr(conn_mod._local, "conn", None) is not None:
-        conn_mod._local.conn.close()
-        conn_mod._local.conn = None
-    conn_mod._schema_applied = False
+    # Pin both writable and read-only resolvers. Some service paths use the
+    # read-only resolver directly, and must never fall through to a user/runtime DB.
+    monkeypatch.setattr(conn_mod, "db_path", lambda: test_db)
+    monkeypatch.setattr(conn_mod, "readonly_db_path", lambda: test_db)
+
+    for existing in getattr(conn_mod._local, "connections", {}).values():
+        existing.close()
+    conn_mod._local.connections = {}
+    conn_mod._schema_applied = set()
+    active_path = conn_mod.get_conn().execute("PRAGMA database_list").fetchone()[2]
+    assert active_path and __import__("pathlib").Path(active_path).resolve() == test_db.resolve()
     yield
-    if getattr(conn_mod._local, "conn", None) is not None:
-        conn_mod._local.conn.close()
-        conn_mod._local.conn = None
-    conn_mod._schema_applied = False
+    for existing in getattr(conn_mod._local, "connections", {}).values():
+        existing.close()
+    conn_mod._local.connections = {}
+    conn_mod._schema_applied = set()
 
 
 def _change(code, t, name="测试股", tm=93500):
@@ -38,6 +49,16 @@ def _bar(pct_chg=0.0, open_=10.0, close=10.0, high=None, low=None, volume=1e6, d
     low = low if low is not None else min(open_, close)
     return {"date": date, "open": open_, "close": close, "high": high, "low": low,
             "volume": volume, "amount": volume * close, "pct_chg": pct_chg}
+
+
+def _recent_weekdays(count):
+    day = dt.date.today()
+    out = []
+    while len(out) < count:
+        if day.weekday() < 5:
+            out.append(day)
+        day -= dt.timedelta(days=1)
+    return out
 
 
 # ----------------------------- 异动聚合 -----------------------------
@@ -350,28 +371,32 @@ def _day_item(code, name, activity, industry="半导体", **kw):
 
 
 def test_repo_day_roundtrip_search_and_history(tmp_db):
+    from data_store import calendar_repo
     from data_store import quant_radar_repo as repo
 
-    repo.upsert_day("2026-07-10", [_day_item("600000", "浦发银行", 80),
+    latest, recent, older = _recent_weekdays(3)
+    calendar_repo.upsert([d.strftime("%Y%m%d") for d in (latest, recent, older)], is_open=1)
+    recent_iso, older_iso = recent.isoformat(), older.isoformat()
+    repo.upsert_day(older_iso, [_day_item("600000", "浦发银行", 80),
                                    _day_item("000001", "平安银行", 40, industry="银行")])
-    repo.upsert_day("2026-07-13", [_day_item("600000", "浦发银行", 55)])
-    rows = repo.get_day("2026-07-10")
+    repo.upsert_day(recent_iso, [_day_item("600000", "浦发银行", 55)])
+    rows = repo.get_day(older_iso)
     assert [r["code"] for r in rows] == ["600000", "000001"]  # activity 降序
     assert rows[0]["badges"] == ["hft"]
     assert rows[0]["scores"]["hft"] == 80
     assert rows[0]["quant_seat"] is True
-    assert [r["code"] for r in repo.get_day("2026-07-10", q="平安")] == ["000001"]
-    assert [r["code"] for r in repo.get_day("2026-07-10", q="6000")] == ["600000"]
-    assert [r["code"] for r in repo.get_day("2026-07-10", q="半导体")] == ["600000"]
-    assert [r["code"] for r in repo.get_day("2026-07-10", min_activity=70)] == ["600000"]
+    assert [r["code"] for r in repo.get_day(older_iso, q="平安")] == ["000001"]
+    assert [r["code"] for r in repo.get_day(older_iso, q="6000")] == ["600000"]
+    assert [r["code"] for r in repo.get_day(older_iso, q="半导体")] == ["600000"]
+    assert [r["code"] for r in repo.get_day(older_iso, min_activity=70)] == ["600000"]
     hist = repo.get_stock_history("600000", days=30)
     by_day = {h["trade_date"]: h for h in hist}
-    assert by_day["2026-07-13"]["activity"] == 55 and "status" not in by_day["2026-07-13"]
-    assert by_day["2026-07-10"]["activity"] == 80
-    idx = next(i for i, h in enumerate(hist) if h["trade_date"] == "2026-07-13")
-    assert hist[idx + 1]["trade_date"] == "2026-07-10"  # 日历连续,周末不占位
-    assert hist[0]["trade_date"] > "2026-07-13"  # 其余日历日补了三态占位行
-    assert repo.list_dates() == ["2026-07-13", "2026-07-10"]
+    assert by_day[recent_iso]["activity"] == 55 and "status" not in by_day[recent_iso]
+    assert by_day[older_iso]["activity"] == 80
+    idx = next(i for i, h in enumerate(hist) if h["trade_date"] == recent_iso)
+    assert hist[idx + 1]["trade_date"] == older_iso  # 日历连续,周末不占位
+    assert hist[0]["trade_date"] > recent_iso  # 最近交易日补三态占位行
+    assert repo.list_dates() == [recent_iso, older_iso]
 
 
 def test_overview_persists_daily_rows(tmp_db):
@@ -488,15 +513,19 @@ def test_overview_closed_market_fallback_expands_from_day_table(tmp_db):
 
 
 def test_stock_analysis_includes_daily_history(tmp_db):
+    from data_store import calendar_repo
     from data_store import quant_radar_repo as repo
 
-    repo.upsert_day("2026-07-10", [_day_item("600000", "浦发银行", 80)])
+    latest = _recent_weekdays(1)[0]
+    latest_iso = latest.isoformat()
+    calendar_repo.upsert([latest.strftime("%Y%m%d")], is_open=1)
+    repo.upsert_day(latest_iso, [_day_item("600000", "浦发银行", 80)])
     payload = qr.stock_analysis("600000",
                                 kline_fetcher=lambda code, limit: [],
                                 fetch_changes=lambda: [])
     assert payload["history"]
-    assert "2026-07-10" in [h["trade_date"] for h in payload["history"]]
-    row = next(h for h in payload["history"] if h["trade_date"] == "2026-07-10")
+    assert latest_iso in [h["trade_date"] for h in payload["history"]]
+    row = next(h for h in payload["history"] if h["trade_date"] == latest_iso)
     assert row["activity"] == 80
 
 
@@ -782,7 +811,8 @@ def _accum_market_df(codes_spec):
     import pandas as pd
 
     rows = []
-    dates = [f"2026-06-{i + 1:02d}" for i in range(30)]
+    end = dt.date.today()
+    dates = [(end - dt.timedelta(days=29 - i)).isoformat() for i in range(30)]
     for ts_code, (net, c0, c1) in codes_spec.items():
         for i, d in enumerate(dates):
             close = c0 + (c1 - c0) * i / 29
@@ -790,7 +820,9 @@ def _accum_market_df(codes_spec):
                          "net_amount": net, "net_amount_rate": 0.6 if net > 0 else -0.3,
                          "buy_elg_amount": net * 0.8, "buy_lg_amount": 0.0,
                          "close": round(close, 3), "pct_change": 0.15,
-                         "amount_unit": "万元"})
+                         "amount_unit": "万元", "source": "test_provider",
+                         "source_contract_version": "test-flow-v1",
+                         "detail_level": "order_buckets"})
     return pd.DataFrame(rows)
 
 
@@ -805,7 +837,7 @@ def test_accumulation_payload_ranks_qualified_stocks(tmp_db):
                                       fetch_quotes=lambda codes: {})
     assert payload["ok"] is True
     assert payload["window"] == 40
-    assert payload["data_date"] == "2026-06-30"
+    assert payload["data_date"] == dt.date.today().isoformat()
     codes = [s["code"] for s in payload["stocks"]]
     assert "000001" not in codes
     assert set(codes) == {"600000", "300750"}
@@ -857,15 +889,16 @@ def test_accumulation_payload_invalid_window_falls_back(tmp_db):
     assert payload["window"] == 40
 
 
-def test_accumulation_payload_historical_reads_kv_snapshot(tmp_db):
+def test_accumulation_payload_ignores_historical_snapshot_without_lineage_contract(tmp_db):
     from data_store import kv_repo
 
     canned = {"ok": True, "window": 40, "data_date": "2026-07-01", "count": 1,
               "stocks": [{"code": "600000", "score": 88}], "note": "", "disclaimer": "d"}
     kv_repo.set_(qr._KV_NAMESPACE, "accum:20260701:40", canned)
     payload = qr.accumulation_payload(window=40, date="2026-07-01")
-    assert payload["stocks"][0]["code"] == "600000"
-    assert payload["data_date"] == "2026-07-01"
+    assert payload["stocks"] == []
+    assert payload["count"] == 0
+    assert "source_lineage_contract" in payload
 
 
 def test_accumulation_payload_empty_market_notes(tmp_db):
@@ -891,7 +924,8 @@ def test_stock_analysis_includes_accumulation_block(tmp_db):
     assert accum is not None
     assert accum["qualified"] is True
     assert accum["accum_days"] == 30
-    assert accum["daily"] and accum["daily"][0]["date"] == "2026-06-01"
+    assert accum["daily"] and accum["daily"][0]["date"] == (
+        dt.date.today() - dt.timedelta(days=29)).isoformat()
 
 
 def test_stock_analysis_accumulation_none_without_flow_history(tmp_db):
@@ -1084,17 +1118,17 @@ def test_get_stock_history_three_states(tmp_db):
     from data_store import calendar_repo
     from data_store.quant_radar_repo import get_stock_history
 
-    for d in ("20260818", "20260817", "20260814", "20260813"):
-        calendar_repo.upsert([d], is_open=1)
-    _seed_day_row("2026-08-18", "300339", activity=34, changes=4, pct=1.2)  # 有异动
-    _seed_day_row("2026-08-17", "000001", activity=50, changes=8)          # 别的股活跃 → 300339 无异动
-    _seed_day_row("2026-08-14", "000002", activity=40, changes=6)          # 同理
-    _seed_moneyflow_day("2026-08-17", "300339", 3.2)                       # 无异动日补真实涨跌
-    _seed_moneyflow_day("2026-08-13", "300339", -1.1)                      # 未运行日也补
+    latest, no_activity_1, no_activity_2, unrecorded = _recent_weekdays(4)
+    days = [d.isoformat() for d in (latest, no_activity_1, no_activity_2, unrecorded)]
+    calendar_repo.upsert([d.replace("-", "") for d in days], is_open=1)
+    _seed_day_row(days[0], "300339", activity=34, changes=4, pct=1.2)  # 有异动
+    _seed_day_row(days[1], "000001", activity=50, changes=8)           # 别的股活跃 → 300339 无异动
+    _seed_day_row(days[2], "000002", activity=40, changes=6)           # 同理
+    _seed_moneyflow_day(days[1], "300339", 3.2)                         # 无异动日补涨跌
+    _seed_moneyflow_day(days[3], "300339", -1.1)                        # 未运行日也补
 
     hist = get_stock_history("300339", days=10)
-    assert [h["trade_date"] for h in hist] == [
-        "2026-08-18", "2026-08-17", "2026-08-14", "2026-08-13"]
+    assert [h["trade_date"] for h in hist] == days
     assert hist[0]["activity"] == 34 and "status" not in hist[0]
     assert hist[1]["status"] == "no_activity" and hist[1]["change_pct"] == 3.2
     assert hist[2]["status"] == "no_activity" and hist[2]["change_pct"] is None

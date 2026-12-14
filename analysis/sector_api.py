@@ -13,6 +13,7 @@ import re
 import os
 import json
 import difflib
+import math
 from datetime import datetime, timedelta
 from typing import Dict, Optional, List, Tuple
 from bs4 import BeautifulSoup
@@ -182,14 +183,32 @@ def _pick_industry_row_and_name(rows, sector_names: List[str]) -> Optional[Tuple
 
 
 def _build_sector_sentiment_from_ind_row(sector_name: str, row: Dict, trade_date: str) -> Dict:
-    change_pct = row.get('pct_change', row.get('change_pct', 0))
+    raw_change = row.get('pct_change')
+    if raw_change is None:
+        raw_change = row.get('change_pct')
     try:
-        change_pct = float(change_pct)
-    except Exception:
-        change_pct = 0.0
+        change_pct = float(raw_change)
+        if not math.isfinite(change_pct):
+            raise ValueError('non-finite change')
+    except (TypeError, ValueError, OverflowError):
+        unavailable = _get_default_sector_sentiment(sector_name)
+        unavailable.update({
+            'data_source': 'tushare_moneyflow_ind_dc',
+            'trade_date': trade_date,
+            'reason': 'missing_or_invalid_pct_change',
+        })
+        return unavailable
     change_pct = round(change_pct, 2)
 
-    turnover_rate = 0
+    raw_turnover = row.get('turnover_rate')
+    try:
+        turnover_rate = float(raw_turnover)
+        if not math.isfinite(turnover_rate):
+            turnover_rate = None
+        else:
+            turnover_rate = round(turnover_rate, 2)
+    except (TypeError, ValueError, OverflowError):
+        turnover_rate = None
 
     sentiment_score = round(50 + (change_pct / 5.0) * 50, 1)
     sentiment_score = max(0, min(100, sentiment_score))
@@ -537,7 +556,7 @@ def get_stock_sector_info(stock_code: str) -> Dict:
                     if ulist_data.get('data') and ulist_data['data'].get('diff'):
                         # 构造类似 stock/get 的数据结构以便复用后续逻辑
                         item = ulist_data['data']['diff'][0]
-                        data = {'data': {'f58': item.get('f14'), 'f43': 0, 'f100': item.get('f100'), 'f127': item.get('f127')}}
+                        data = {'data': {'f58': item.get('f14'), 'f43': None, 'f100': item.get('f100'), 'f127': item.get('f127')}}
             except Exception:
                 pass
 
@@ -547,7 +566,7 @@ def get_stock_sector_info(stock_code: str) -> Dict:
         if data and data.get('data'):
             stock_data = data['data']
             stock_name = stock_data.get('f58', '')  # 股票名称
-            current_price = stock_data.get('f43', 0)  # 最新价
+            current_price = stock_data.get('f43')  # 仅真实报价字段可作为当前价
 
             sector_name = _pick_sector_name_from_stock_data(stock_data, ['f127', 'f100', 'f128', 'f129', 'f136'])
 
@@ -569,7 +588,7 @@ def get_stock_sector_info(stock_code: str) -> Dict:
                     'data_source': 'eastmoney_stock_get',
                     'sector_name': sector_name,
                     'stock_name': stock_name,
-                    'current_price': float(current_price) if current_price else 0,
+                    'current_price': float(current_price) if current_price not in (None, '', 0, '0') else None,
                     'industry': sector_name,
                     'concept_sectors': concept_sectors
                 }
@@ -607,7 +626,7 @@ def get_stock_sector_info(stock_code: str) -> Dict:
             base_info = sina_info if sina_info.get('success') else (tencent_info if tencent_info.get('success') else {})
             
             stock_name = base_info.get('stock_name', '')
-            current_price = base_info.get('current_price', 0)
+            current_price = base_info.get('current_price')
             
             return {
                 'success': True,
@@ -627,15 +646,20 @@ def get_stock_sector_info(stock_code: str) -> Dict:
         if fallback_data:
             print(f"   ⚠️  无法获取板块信息，仅返回基础行情")
             fallback_data['data_source'] = 'fallback_basic_only'
+            fallback_data['success'] = False
+            fallback_data['data_status'] = 'unavailable'
+            fallback_data['reason'] = 'stock_metadata_available_sector_missing'
             return fallback_data
 
         print(f"   ⚠️  所有渠道获取板块信息失败，使用默认值")
         return {
-            'success': True, # 标记为True以免上层报错
+            'success': False,
+            'data_status': 'unavailable',
+            'reason': 'sector_source_unavailable',
             'data_source': 'default',
             'sector_name': '未知',
             'stock_name': '',
-            'current_price': 0,
+            'current_price': None,
             'industry': '未知',
             'concept_sectors': []
         }
@@ -704,7 +728,7 @@ def _get_industry_from_tushare(stock_code: str) -> Optional[Dict]:
             'data_source': 'tushare_stock_basic',
             'sector_name': info['industry'],
             'stock_name': info['name'],
-            'current_price': 0,
+            'current_price': None,
             'industry': info['industry'],
             'concept_sectors': [info['industry']]
         }
@@ -810,6 +834,74 @@ def _get_all_sectors() -> list:
         return result
 
 
+def _load_all_sectors_from_sina() -> list:
+    """Fallback to Sina Finance industry board snapshot when Eastmoney returns 502/incomplete."""
+    from zoneinfo import ZoneInfo
+
+    url = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Referer': 'https://finance.sina.com.cn/',
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code != 200 or not resp.text:
+            return []
+        resp.encoding = 'gbk'
+        text = resp.text
+        idx = text.find('{')
+        ridx = text.rfind('}')
+        if idx < 0 or ridx <= idx:
+            return []
+        raw_map = json.loads(text[idx:ridx + 1])
+        if not isinstance(raw_map, dict) or not raw_map:
+            return []
+
+        now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+        as_of_day = now_sh.date().isoformat()
+        try:
+            from data_store.official_calendar import calendar_rows
+            cal_rows, _ = calendar_rows((now_sh.date() - timedelta(days=20)).isoformat(), now_sh.date().isoformat())
+            open_days = [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d, is_open in cal_rows if is_open == 1]
+            if open_days:
+                if open_days[-1] == now_sh.date().isoformat() and (now_sh.hour, now_sh.minute) < (15, 5):
+                    open_days = open_days[:-1]
+                if open_days:
+                    as_of_day = open_days[-1]
+        except Exception:
+            pass
+        as_of_iso = f"{as_of_day}T15:00:00+08:00"
+
+        sectors = []
+        for code_key, raw_val in raw_map.items():
+            if not isinstance(raw_val, str):
+                continue
+            parts = raw_val.split(',')
+            if len(parts) < 8:
+                continue
+            name = parts[1].strip()
+            try:
+                avg_price = float(parts[3])
+                change_pct = float(parts[5])
+            except (TypeError, ValueError):
+                continue
+            if not name or not math.isfinite(change_pct):
+                continue
+            sectors.append({
+                'f12': str(parts[0] or code_key).strip(),
+                'f14': name,
+                'f2': avg_price if math.isfinite(avg_price) else None,
+                'f3': round(change_pct, 2),
+                'f8': None,
+                'data_as_of': as_of_iso,
+                'data_source': 'sina_industry',
+            })
+        return sectors
+    except Exception as exc:
+        print(f"   ⚠️ 新浪行业板块回退获取失败: {exc}")
+        return []
+
+
 def _load_all_sectors() -> list:
     """
     获取所有行业板块列表（带缓存和重试）
@@ -821,38 +913,111 @@ def _load_all_sectors() -> list:
         return _SECTOR_LIST_CACHE
 
     url = "http://push2.eastmoney.com/api/qt/clist/get"
-    params = {
-        'pn': '1',
-        'pz': '500',  # 扩大获取数量，确保包含所有行业
-        'po': '1',
-        'np': '1',
-        'fltt': '2',
-        'invt': '2',
-        'fid': 'f3',
-        'fs': 'm:90 t:2',
-        'fields': 'f12,f14,f2,f3,f8'
-    }
-    
     headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Referer': 'https://quote.eastmoney.com/',
     }
 
-    # 重试3次
-    for attempt in range(3):
+    from zoneinfo import ZoneInfo
+    tz_sh = ZoneInfo("Asia/Shanghai")
+
+    def _enrich_as_of(rows: list) -> list:
+        enriched = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            raw_ts = row.get('f124')
+            if isinstance(raw_ts, (int, float)) and raw_ts > 1_000_000_000:
+                try:
+                    row['data_as_of'] = datetime.fromtimestamp(float(raw_ts), tz=tz_sh).isoformat(timespec='seconds')
+                except (OSError, OverflowError, ValueError):
+                    pass
+            enriched.append(row)
+        return enriched
+
+    # 若东方财富板块接口近期已明确不可达，直接跳过重试走新浪回退，避免每只股票白耗 10~30s
+    global _EASTMONEY_SECTOR_LIST_DOWN_UNTIL
+    if current_time < globals().get('_EASTMONEY_SECTOR_LIST_DOWN_UNTIL', 0.0):
+        sina_sectors = _load_all_sectors_from_sina()
+        if sina_sectors:
+            _SECTOR_LIST_CACHE = sina_sectors
+            _SECTOR_LIST_CACHE_TIME = current_time
+            return sina_sectors
+        return []
+
+    # 最多尝试2次（单次4s超时），按接口返回的 total 动态分页拉取全部行业板块；缺页或总数不符时不缓存为完整列表
+    for attempt in range(2):
         try:
-            response = requests.get(url, params=params, headers=headers, timeout=10)
-            data = response.json()
-            
-            if data and data.get('data') and data['data'].get('diff'):
-                sectors = data['data']['diff']
-                _SECTOR_LIST_CACHE = sectors
+            all_sectors: list = []
+            seen_codes: set = set()
+            total_expected = None
+            page_size = 100
+            max_pages = 30
+            incomplete = False
+            page = 1
+            while page <= max_pages:
+                params = {
+                    'pn': str(page),
+                    'pz': str(page_size),
+                    'po': '1',
+                    'np': '1',
+                    'fltt': '2',
+                    'invt': '2',
+                    'fid': 'f3',
+                    'fs': 'm:90 t:2',
+                    'fields': 'f12,f14,f2,f3,f8,f124'
+                }
+                response = requests.get(url, params=params, headers=headers, timeout=4)
+                data = response.json()
+                block = data.get('data') if isinstance(data, dict) else None
+                diff = block.get('diff') if isinstance(block, dict) else None
+                if total_expected is None and isinstance(block, dict) and isinstance(block.get('total'), int) and block['total'] > 0:
+                    total_expected = block['total']
+                    effective_page_size = max(1, len(diff)) if isinstance(diff, list) and diff else page_size
+                    max_pages = min(30, math.ceil(total_expected / effective_page_size))
+                if not diff:
+                    if total_expected is None or len(all_sectors) < total_expected:
+                        incomplete = True
+                    break
+                for item in _enrich_as_of(diff):
+                    code_key = str(item.get('f12') or item.get('f14') or '')
+                    if code_key and code_key in seen_codes:
+                        continue
+                    if code_key:
+                        seen_codes.add(code_key)
+                    all_sectors.append(item)
+                if total_expected is not None and len(all_sectors) >= total_expected:
+                    break
+                page += 1
+
+            is_complete = (
+                bool(all_sectors)
+                and not incomplete
+                and total_expected is not None
+                and len(all_sectors) >= total_expected
+            )
+            if is_complete:
+                _SECTOR_LIST_CACHE = all_sectors
                 _SECTOR_LIST_CACHE_TIME = current_time
-                # print(f"   ✅ 成功获取全市场板块列表: {len(sectors)}个") # Reduce log noise
-                return sectors
+                return all_sectors
+            print(
+                f"   ⚠️ 获取板块列表不完整 (尝试 {attempt+1}/3): "
+                f"got={len(all_sectors)}, expected={total_expected}"
+            )
         except Exception as e:
-            print(f"   ⚠️ 获取板块列表失败 (尝试 {attempt+1}/3): {e}")
-            time.sleep(1)
-    
+            print(f"   ⚠️ 获取板块列表失败 (尝试 {attempt+1}/2): {e}")
+        time.sleep(0.3)
+
+    _EASTMONEY_SECTOR_LIST_DOWN_UNTIL = time.time() + 300.0
+    sina_sectors = _load_all_sectors_from_sina()
+    if sina_sectors:
+        _SECTOR_LIST_CACHE = sina_sectors
+        _SECTOR_LIST_CACHE_TIME = current_time
+        return sina_sectors
+
     return []
 
 
@@ -889,7 +1054,7 @@ def get_sector_sentiment(stock_code: str, *, sector_info: Optional[Dict] = None)
 
         if index_change is not None:
             change_pct = round(index_change, 2)
-            turnover_rate = 0
+            turnover_rate = None  # 指数涨幅接口未提供换手率，保持缺失。
 
             sentiment_score = round(50 + (change_pct / 5.0) * 50, 1)
             sentiment_score = max(0, min(100, sentiment_score))
@@ -948,7 +1113,7 @@ def get_sector_sentiment(stock_code: str, *, sector_info: Optional[Dict] = None)
 
                         if changes:
                             change_pct = round(sum(changes) / len(changes), 2)
-                            turnover_rate = round(sum(turns) / len(turns), 2) if turns else 0
+                            turnover_rate = round(sum(turns) / len(turns), 2) if turns else None
 
                             # 计算板块情绪分数 (0-100)
                             sentiment_score = round(50 + (change_pct / 5.0) * 50, 1)
@@ -988,25 +1153,9 @@ def get_sector_sentiment(stock_code: str, *, sector_info: Optional[Dict] = None)
         sectors = _get_all_sectors()
 
         if sectors:
-            # 先尝试精确匹配
-            for sector in sectors:
-                if not isinstance(sector, dict):
-                    continue
-                if sector.get('f14', '') == sector_name or sector.get('f12', '') == sector_code:
-                    return _extract_sector_sentiment(sector, sector_name)
-
-            # 如果精确匹配失败，尝试模糊匹配（去除"行业"、"板块"等后缀）
-            import re
-            normalized_name = re.sub(r'(行业|板块|指数|概念|产业|Ⅱ|Ⅰ)', '', str(sector_name or ''))
-            for sector in sectors:
-                if not isinstance(sector, dict):
-                    continue
-                sector_title = sector.get('f14', '')
-                normalized_title = re.sub(r'(行业|板块|指数|概念|产业|Ⅱ|Ⅰ)', '', str(sector_title or ''))
-                if normalized_name and normalized_title and (
-                    normalized_name in normalized_title or normalized_title in normalized_name
-                ):
-                    return _extract_sector_sentiment(sector, sector_name)
+            matched_sector = _match_sector_from_list(sectors, sector_name, sector_code)
+            if matched_sector is not None:
+                return _extract_sector_sentiment(matched_sector, sector_name)
 
         # 如果都失败，返回默认值
         return _get_default_sector_sentiment(sector_name)
@@ -1014,6 +1163,247 @@ def get_sector_sentiment(stock_code: str, *, sector_info: Optional[Dict] = None)
     except Exception as e:
         print(f"   ⚠️  获取板块情绪失败: {str(e)}")
         return _get_default_sector_sentiment('未知')
+
+
+_SECTOR_ALIAS_MAP = {
+    # 电子与半导体
+    '半导体': ['电子器件', '电子信息'],
+    '元件': ['电子器件'],
+    '消费电子': ['电子器件', '电子信息'],
+    '光学光电子': ['电子器件'],
+    '其他电子': ['电子器件'],
+    '电子化学品': ['电子器件', '化工行业'],
+    '军工电子': ['电子器件', '电子信息'],
+    # 计算机与通信
+    '软件开发': ['电子信息'],
+    'IT服务': ['电子信息'],
+    '计算机设备': ['电子信息'],
+    '互联网服务': ['电子信息'],
+    '通信设备': ['电子信息'],
+    '通信服务': ['电子信息'],
+    '电信运营': ['电子信息'],
+    # 汽车与交运设备
+    '汽车整车': ['汽车制造'],
+    '商用车': ['汽车制造'],
+    '乘用车': ['汽车制造'],
+    '汽车零部件': ['汽车制造'],
+    '汽车服务': ['汽车制造'],
+    '摩托车及其他': ['摩托车', '汽车制造'],
+    # 电力设备与新能源
+    '光伏设备': ['发电设备', '电力行业'],
+    '风电设备': ['发电设备', '电力行业'],
+    '电源设备': ['发电设备', '电器行业'],
+    '电网设备': ['发电设备', '电器行业'],
+    '电机': ['电器行业', '机械行业'],
+    '电池': ['电器行业', '化工行业'],
+    '其他电源设备': ['发电设备', '电器行业'],
+    # 有色与能源金属
+    '锂': ['有色金属'],
+    '能源金属': ['有色金属'],
+    '小金属': ['有色金属'],
+    '工业金属': ['有色金属'],
+    '贵金属': ['有色金属'],
+    '金属新材料': ['有色金属'],
+    '稀土': ['有色金属'],
+    '铜': ['有色金属'],
+    '铝': ['有色金属'],
+    '黄金': ['有色金属'],
+    # 建筑与建材
+    '基础建设': ['建筑建材', '公路桥梁'],
+    '路桥施工': ['建筑建材', '公路桥梁'],
+    '基建市政工程': ['建筑建材', '公路桥梁'],
+    '房屋建设': ['建筑建材'],
+    '装修装饰': ['建筑建材'],
+    '专业工程': ['建筑建材'],
+    '工程咨询服务': ['建筑建材'],
+    '装修建材': ['建筑建材'],
+    '水泥': ['水泥行业', '建筑建材'],
+    '玻璃玻纤': ['玻璃行业', '建筑建材'],
+    # 医药生物
+    '化学制药': ['生物制药'],
+    '中药': ['生物制药'],
+    '生物制品': ['生物制药'],
+    '医药商业': ['生物制药', '商业百货'],
+    '医疗服务': ['生物制药', '医疗器械'],
+    '医疗器械': ['医疗器械', '生物制药'],
+    # 金融
+    '银行': ['金融行业'],
+    '城商行': ['金融行业'],
+    '股份制银行': ['金融行业'],
+    '国有大型银行': ['金融行业'],
+    '农商行': ['金融行业'],
+    '证券': ['金融行业'],
+    '券商': ['金融行业'],
+    '保险': ['金融行业'],
+    '多元金融': ['金融行业'],
+    # 食品饮料与酿酒
+    '白酒': ['酿酒行业'],
+    '非白酒': ['酿酒行业'],
+    '啤酒': ['酿酒行业'],
+    '饮料乳品': ['食品行业'],
+    '食品加工': ['食品行业'],
+    '休闲食品': ['食品行业'],
+    '调味发酵品': ['食品行业'],
+    '宠物食品': ['食品行业', '农林牧渔'],
+    # 化工与材料
+    '化学原料': ['化工行业'],
+    '化学制品': ['化工行业'],
+    '农化制品': ['农药化肥', '化工行业'],
+    '化肥': ['农药化肥', '化工行业'],
+    '农药': ['农药化肥', '化工行业'],
+    '化学纤维': ['化纤行业', '化工行业'],
+    '塑料': ['塑料制品', '化工行业'],
+    '橡胶': ['化工行业', '塑料制品'],
+    '非金属材料': ['化工行业', '玻璃行业'],
+    '煤化工': ['化工行业', '煤炭行业'],
+    '盐湖提锂': ['化工行业', '有色金属'],
+    # 机械与军工
+    '工程机械': ['机械行业'],
+    '通用设备': ['机械行业'],
+    '专用设备': ['机械行业'],
+    '自动化设备': ['机械行业'],
+    '轨交设备': ['机械行业'],
+    '仪器仪表': ['仪器仪表', '机械行业'],
+    '航空装备': ['飞机制造'],
+    '航天装备': ['飞机制造'],
+    '地面兵装': ['机械行业'],
+    '航海装备': ['船舶制造'],
+    # 煤炭、石油、钢铁、公用事业与环保
+    '煤炭开采': ['煤炭行业'],
+    '焦炭': ['煤炭行业'],
+    '油气开采': ['石油行业'],
+    '炼化及贸易': ['石油行业'],
+    '油服工程': ['石油行业'],
+    '普钢': ['钢铁行业'],
+    '特钢': ['钢铁行业'],
+    '冶钢原料': ['钢铁行业'],
+    '电力': ['电力行业'],
+    '火力发电': ['电力行业'],
+    '水力发电': ['电力行业'],
+    '光伏发电': ['电力行业'],
+    '风力发电': ['电力行业'],
+    '核力发电': ['电力行业'],
+    '燃气': ['供水供气'],
+    '水务': ['供水供气', '环保行业'],
+    '环境治理': ['环保行业'],
+    '环保设备': ['环保行业'],
+    # 轻工、农林、商贸、地产、交运、传媒、家电、纺服
+    '造纸': ['造纸行业'],
+    '包装印刷': ['印刷包装'],
+    '家居用品': ['家具行业'],
+    '文娱用品': ['其它行业'],
+    '养殖业': ['农林牧渔'],
+    '种植业': ['农林牧渔'],
+    '农产品加工': ['农林牧渔', '食品行业'],
+    '饲料': ['农林牧渔'],
+    '渔业': ['农林牧渔'],
+    '动物保健': ['农林牧渔', '生物制药'],
+    '一般零售': ['商业百货'],
+    '商贸零售': ['商业百货'],
+    '专业连锁': ['商业百货'],
+    '旅游零售': ['商业百货', '酒店旅游'],
+    '贸易': ['物资外贸', '商业百货'],
+    '饰品': ['商业百货'],
+    '珠宝首饰': ['商业百货'],
+    '房地产开发': ['房地产'],
+    '房地产服务': ['房地产'],
+    '物流': ['交通运输'],
+    '航运港口': ['交通运输'],
+    '航空机场': ['交通运输'],
+    '铁路公路': ['公路桥梁', '交通运输'],
+    '游戏': ['传媒娱乐'],
+    '影视院线': ['传媒娱乐'],
+    '广告营销': ['传媒娱乐'],
+    '出版': ['传媒娱乐'],
+    '数字媒体': ['传媒娱乐'],
+    '电视广播': ['传媒娱乐'],
+    '旅游及景区': ['酒店旅游'],
+    '酒店餐饮': ['酒店旅游'],
+    '白色家电': ['家电行业'],
+    '黑色家电': ['家电行业'],
+    '小家电': ['家电行业'],
+    '厨卫电器': ['家电行业'],
+    '照明设备': ['家电行业', '电器行业'],
+    '家电零部件': ['家电行业', '电器行业'],
+    '纺织制造': ['纺织行业'],
+    '服装家纺': ['服装鞋类'],
+    '综合': ['综合行业'],
+}
+
+_SECTOR_KEYWORD_RULES = (
+    (('锂', '钴', '镍', '稀土', '有色', '铜', '铝', '黄金', '金属'), ('有色金属',)),
+    (('路桥', '基建', '施工', '建筑', '工程', '装饰', '建材'), ('建筑建材', '公路桥梁')),
+    (('光伏', '风电', '电源', '储能', '电网'), ('发电设备', '电力行业')),
+    (('证券', '券商', '银行', '保险', '信托', '期货', '金融'), ('金融行业',)),
+    (('白酒', '啤酒', '黄酒', '红酒', '酿酒', '酒'), ('酿酒行业',)),
+    (('医药', '制药', '中药', '药业', '生物'), ('生物制药',)),
+    (('医疗器械', '医疗'), ('医疗器械', '生物制药')),
+    (('半导体', '芯片', '集成电路', '元件', '光学', '面板', '电子'), ('电子器件', '电子信息')),
+    (('软件', '通信', '计算机', '互联网', '算力', '数据', '信息'), ('电子信息',)),
+    (('汽车', '乘用车', '商用车', '汽配', '车'), ('汽车制造',)),
+    (('化肥', '农药', '农化'), ('农药化肥', '化工行业')),
+    (('化工', '化学', '钾', '磷', '氟', '氯碱', '纯碱', '聚氨酯'), ('化工行业',)),
+    (('造纸', '纸业'), ('造纸行业',)),
+    (('煤炭', '煤电', '焦炭'), ('煤炭行业',)),
+    (('电力', '发电', '火电', '水电', '核电', '绿电', '热电'), ('电力行业',)),
+    (('环保', '环境', '固废', '水务'), ('环保行业', '供水供气')),
+    (('机械', '重工', '设备', '轴承', '机床'), ('机械行业',)),
+    (('钢铁', '特钢', '普钢'), ('钢铁行业',)),
+    (('石油', '油气', '炼化', '石化'), ('石油行业',)),
+    (('食品', '乳品', '调味', '宠物', '零食'), ('食品行业',)),
+    (('农', '牧', '渔', '养殖', '种植', '饲料'), ('农林牧渔',)),
+    (('家电', '电器', '照明'), ('家电行业', '电器行业')),
+    (('百货', '零售', '商贸', '珠宝', '黄金珠宝'), ('商业百货',)),
+    (('传媒', '影视', '游戏', '出版', '文旅', '文化', '广告'), ('传媒娱乐', '酒店旅游')),
+    (('旅游', '景区', '酒店', '餐饮'), ('酒店旅游',)),
+    (('地产', '物业', '园区'), ('房地产', '开发区')),
+    (('物流', '港口', '航运', '航空', '机场', '铁路', '高速'), ('交通运输', '公路桥梁')),
+    (('纺织', '印染'), ('纺织行业',)),
+    (('服装', '家纺', '鞋'), ('服装鞋类',)),
+)
+
+
+def _match_sector_from_list(sectors: list, sector_name: str, sector_code: str = '') -> Optional[Dict]:
+    """Match a stock's industry name/code against Eastmoney or Sina industry board rows."""
+    import re
+
+    # 1. Exact name or board code match
+    for sector in sectors:
+        if not isinstance(sector, dict):
+            continue
+        if sector.get('f14', '') == sector_name or (sector_code and sector.get('f12', '') == sector_code):
+            return sector
+
+    normalized_name = re.sub(r'(行业|板块|指数|概念|产业|Ⅱ|Ⅰ)', '', str(sector_name or '')).strip()
+    if not normalized_name:
+        return None
+
+    # 2. Explicit alias mapping (Eastmoney & Shenwan L2/L3 -> Sina 49 industry boards)
+    alias_targets = list(_SECTOR_ALIAS_MAP.get(sector_name, [])) + list(_SECTOR_ALIAS_MAP.get(normalized_name, []))
+    # 3. Keyword fallback rules for sub-industry labels not listed verbatim
+    for keywords, boards in _SECTOR_KEYWORD_RULES:
+        if any(kw in normalized_name for kw in keywords):
+            for board in boards:
+                if board not in alias_targets:
+                    alias_targets.append(board)
+
+    target_candidates = [normalized_name] + [
+        re.sub(r'(行业|板块|指数|概念|产业|Ⅱ|Ⅰ)', '', a).strip()
+        for a in alias_targets
+    ]
+    seen = set()
+    for cand in target_candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        for sector in sectors:
+            if not isinstance(sector, dict):
+                continue
+            sector_title = sector.get('f14', '')
+            normalized_title = re.sub(r'(行业|板块|指数|概念|产业|Ⅱ|Ⅰ)', '', str(sector_title or '')).strip()
+            if normalized_title and (cand in normalized_title or normalized_title in cand):
+                return sector
+    return None
 
 
 def _extract_sector_sentiment(sector: Dict, sector_name: str) -> Dict:
@@ -1027,15 +1417,43 @@ def _extract_sector_sentiment(sector: Dict, sector_name: str) -> Dict:
     Returns:
         dict: 板块情绪数据
     """
-    change_pct = sector.get('f3', 0)
-    turnover_rate = sector.get('f8', 0)
+    raw_change = sector.get('f3')
+    raw_turnover = sector.get('f8')
+    try:
+        change_pct = float(raw_change)
+        if not math.isfinite(change_pct):
+            raise ValueError('non-finite change')
+    except (TypeError, ValueError, OverflowError):
+        unavailable = _get_default_sector_sentiment(sector_name)
+        unavailable.update({'data_source': 'eastmoney', 'reason': 'missing_or_invalid_f3'})
+        return unavailable
+    change_pct = round(change_pct, 2)
+    try:
+        turnover_rate = float(raw_turnover)
+        if not math.isfinite(turnover_rate):
+            turnover_rate = None
+        else:
+            turnover_rate = round(turnover_rate, 2)
+    except (TypeError, ValueError, OverflowError):
+        turnover_rate = None
 
-    # 东财行业板块接口 f3/f8 已为百分比数值（如 2.34 表示 2.34%）
-    if isinstance(change_pct, (int, float)):
-        change_pct = round(change_pct, 2)
-    if isinstance(turnover_rate, (int, float)):
-        turnover_rate = round(turnover_rate, 2)
+    raw_as_of = sector.get('data_as_of') or sector.get('as_of')
+    try:
+        raw_as_of_str = str(raw_as_of or '').strip()
+        if not raw_as_of_str:
+            raise ValueError('empty timestamp')
+        parsed_as_of = datetime.fromisoformat(raw_as_of_str.replace('Z', '+00:00'))
+        source_as_of = raw_as_of_str if len(raw_as_of_str) > 10 else parsed_as_of.date().isoformat()
+    except (TypeError, ValueError):
+        unavailable = _get_default_sector_sentiment(sector_name)
+        unavailable.update({
+            'change_pct': change_pct, 'turnover_rate': turnover_rate,
+            'data_source': 'eastmoney', 'data_scope': 'sector',
+            'reason': 'sector_quote_timestamp_missing',
+        })
+        return unavailable
 
+    # 东财行业板块接口 f3/f8 是百分比数值（如 2.34 表示 2.34%）；缺换手率时不补0。
     # 计算板块情绪分数 (0-100)
     sentiment_score = round(50 + (change_pct / 5.0) * 50, 1)
     sentiment_score = max(0, min(100, sentiment_score))
@@ -1064,7 +1482,11 @@ def _extract_sector_sentiment(sector: Dict, sector_name: str) -> Dict:
         'change_pct': change_pct,
         'turnover_rate': turnover_rate,
         'emotion': emotion,
-        'data_source': 'eastmoney'
+        'data_source': str(sector.get('data_source') or 'eastmoney'),
+        'available': True,
+        'data_status': 'available',
+        'data_scope': 'sector',
+        'data_as_of': source_as_of,
     }
 
 
@@ -1125,6 +1547,16 @@ def _get_market_average_sector_sentiment() -> Dict:
                     if not isinstance(r, dict):
                         continue
                     name = str(r.get('name', '') or '')
+                    observed_change = r.get('pct_change')
+                    if observed_change is None:
+                        observed_change = r.get('change_pct')
+                    try:
+                        observed_change = float(observed_change)
+                        valid_change = math.isfinite(observed_change)
+                    except (TypeError, ValueError, OverflowError):
+                        valid_change = False
+                    if not valid_change:
+                        continue
                     if not picked:
                         picked = r
                     if name and ('沪' in name or '上证' in name):
@@ -1139,12 +1571,10 @@ def _get_market_average_sector_sentiment() -> Dict:
                     except Exception:
                         net_amount_wan = None
 
-                    change_pct = picked.get('pct_change', picked.get('change_pct', 0))
-                    try:
-                        change_pct = float(change_pct)
-                    except Exception:
-                        change_pct = 0.0
-                    change_pct = round(change_pct, 2)
+                    change_pct = picked.get('pct_change')
+                    if change_pct is None:
+                        change_pct = picked.get('change_pct')
+                    change_pct = round(float(change_pct), 2)
 
                     sentiment_score = round(50 + (change_pct / 5.0) * 50, 1)
                     sentiment_score = max(0, min(100, sentiment_score))
@@ -1170,7 +1600,7 @@ def _get_market_average_sector_sentiment() -> Dict:
                         'sentiment_score': sentiment_score,
                         'overall': overall,
                         'change_pct': change_pct,
-                        'turnover_rate': 0,
+                        'turnover_rate': None,
                         'emotion': emotion,
                         'data_source': 'tushare_moneyflow_mkt_dc',
                         'trade_date': trade_date,
@@ -1206,7 +1636,7 @@ def _get_market_average_sector_sentiment() -> Dict:
 
                 if changes:
                     avg_change = round(sum(changes) / len(changes), 2)
-                    avg_turnover = round(sum(turns) / len(turns), 2) if turns else 0
+                    avg_turnover = round(sum(turns) / len(turns), 2) if turns else None
 
                     # 计算情绪分数
                     sentiment_score = round(50 + (avg_change / 5.0) * 50, 1)
@@ -1247,7 +1677,9 @@ def _get_market_average_sector_sentiment() -> Dict:
 
 def _get_default_sector_sentiment(sector_name: str = '未知') -> Dict:
     """
-    返回默认板块情绪数据
+    返回明确不可用的板块情绪状态。
+
+    没有可核验的个股所属板块行情时，不用 50 分/0 涨幅伪装成中性实测值。
 
     Args:
         sector_name: 板块名称
@@ -1257,12 +1689,16 @@ def _get_default_sector_sentiment(sector_name: str = '未知') -> Dict:
     """
     return {
         'sector_name': str(sector_name) if sector_name else '未知',
-        'sentiment_score': 50,
+        'sentiment_score': None,
         'overall': '数据不足',
-        'change_pct': 0,
-        'turnover_rate': 0,
-        'emotion': 'neutral',
-        'data_source': 'default'
+        'change_pct': None,
+        'turnover_rate': None,
+        'emotion': 'unknown',
+        'data_source': 'default',
+        'data_status': 'unavailable',
+        'data_scope': 'unknown',
+        'available': False,
+        'reason': 'no_verified_sector_observation',
     }
 
 
@@ -1406,7 +1842,11 @@ def _get_sector_info_from_sina(stock_code: str) -> Dict:
 
         # 新浪数据格式: 0=name, 1=开盘, 2=昨收, 3=当前, ...
         stock_name = data[0] if len(data) > 0 else ''
-        current_price = float(data[3]) if len(data) > 3 and data[3] else 0
+        try:
+            price_candidate = float(data[3]) if len(data) > 3 and data[3] else None
+            current_price = price_candidate if price_candidate is not None and math.isfinite(price_candidate) and price_candidate > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            current_price = None
 
         # 使用网页抓取获取行业信息
         industry = _scrape_sina_industry(stock_code)
@@ -1420,7 +1860,7 @@ def _get_sector_info_from_sina(stock_code: str) -> Dict:
             'data_source': 'sina',
             'sector_name': industry,
             'stock_name': stock_name,
-            'current_price': round(current_price, 2),
+            'current_price': round(current_price, 2) if current_price is not None else None,
             'industry': industry,
             'concept_sectors': [industry]
         }
@@ -1480,7 +1920,11 @@ def _get_sector_info_from_tencent(stock_code: str) -> Dict:
 
         # 腾讯数据格式: 1=name, 3=当前价, ...
         stock_name = data[1] if len(data) > 1 else ''
-        current_price = float(data[3]) if len(data) > 3 and data[3] else 0
+        try:
+            price_candidate = float(data[3]) if len(data) > 3 and data[3] else None
+            current_price = price_candidate if price_candidate is not None and math.isfinite(price_candidate) and price_candidate > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            current_price = None
 
         # 打印调试信息，查看行业字段位置
         if len(data) > 47:
@@ -1514,7 +1958,7 @@ def _get_sector_info_from_tencent(stock_code: str) -> Dict:
             'data_source': 'tencent',
             'sector_name': industry,
             'stock_name': stock_name,
-            'current_price': round(current_price, 2),
+            'current_price': round(current_price, 2) if current_price is not None else None,
             'industry': industry,
             'concept_sectors': [industry]
         }
@@ -1589,7 +2033,7 @@ def get_stock_sector_info_multi_source(stock_code: str) -> Dict:
             'data_source': 'cache',
             'sector_name': cached_name,
             'stock_name': '',
-            'current_price': 0,
+            'current_price': None,
             'industry': cached_name,
             'concept_sectors': [cached_name]
         }
@@ -1656,7 +2100,7 @@ def get_stock_sector_info_multi_source(stock_code: str) -> Dict:
         'data_source': 'none',
         'sector_name': '未知',
         'stock_name': '',
-        'current_price': 0,
+        'current_price': None,
         'industry': '未知',
         'concept_sectors': []
     }
@@ -1675,8 +2119,16 @@ def get_sector_sentiment_multi_source(stock_code: str, *, sector_info: Optional[
     """
     try:
         cached = cache_manager.get('sector', stock_code)
-        if isinstance(cached, dict) and cached.get('data_source') and cached.get('data_source') != 'default':
-            return cached
+        if isinstance(cached, dict):
+            cached_source = str(cached.get('data_source') or '').strip().lower()
+            cached_scope = str(cached.get('data_scope') or 'sector').strip().lower()
+            cached_name = str(cached.get('sector_name') or '').strip()
+            if (cached_source not in ('', 'default', 'none', 'market_average',
+                                      'tushare_moneyflow_mkt_dc')
+                    and cached_scope != 'market'
+                    and cached.get('available') is not False
+                    and cached_name not in ('', '未知', 'N/A', '综合')):
+                return cached
     except Exception:
         pass
 
@@ -1701,10 +2153,8 @@ def get_sector_sentiment_multi_source(stock_code: str, *, sector_info: Optional[
     result = _get_market_average_sector_sentiment()
     result = dict(result or {})
     result.update(data_scope='market', available=False)
-    try:
-        cache_manager.set('sector', result, stock_code)
-    except Exception:
-        pass
+    # A market-wide fallback is not a per-stock sector observation. Keep it
+    # out of the stock-keyed cache so it cannot suppress a later real retry.
     return result
 
 

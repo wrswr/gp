@@ -1,5 +1,5 @@
 """Integration tests for auto_backtest's sqlite-native update_returns and the
-strengthened optimizer guard. No network: the fetcher is monkeypatched.
+strengthened optimizer guard. No network: the local reader is monkeypatched.
 
 2026-07-09 起 recommendations 持久层为 SQLite(backtest_recommendation 表),
 测试用 KRONOS_SQLITE_PATH 指向临时库。
@@ -12,7 +12,8 @@ import pytest
 import scripts.auto_backtest as ab
 from data_store import backtest_recommendation_repo as btr
 from data_store import connection as conn_mod
-from data_store import ohlcv_fetch
+from data_store import daily_market_data_service
+from data_store.official_calendar import calendar_rows
 
 
 @pytest.fixture
@@ -44,11 +45,23 @@ def _seed(rows):
     btr.upsert_rows(rows)
 
 
+def _install_qfq_reader(monkeypatch, reader):
+    def read(code, begin, end, **kwargs):
+        assert kwargs == dict(purpose='historical_research', allow_fetch=False,
+                              required_adjustment_mode='qfq', allow_partial=True)
+        return reader(code, begin, end), {
+            'calendar_coverage_known': True,
+            'adjustment_contract': {'adjustment_mode': 'qfq', 'basis_reference_status': 'known'},
+        }
+
+    monkeypatch.setattr(daily_market_data_service, 'get_daily', read)
+
+
 def test_update_returns_recompute_all_next_open(tmp_db, monkeypatch):
     _seed([_row(report_date='2026-03-02', rank=1, code='000001', score=80,
                 quant_score=70)])
 
-    def fake_ensure(code, beg, end, throttle=0.0):
+    def fake_ensure(code, beg, end, **kwargs):
         return pd.DataFrame([
             {'timestamps': '2026-03-02 00:00:00', 'open': 10, 'high': 10, 'low': 10, 'close': 10},
             {'timestamps': '2026-03-03 00:00:00', 'open': 11, 'high': 12, 'low': 10, 'close': 12},  # D1 buy=11
@@ -57,7 +70,7 @@ def test_update_returns_recompute_all_next_open(tmp_db, monkeypatch):
             {'timestamps': '2026-03-06 00:00:00', 'open': 14, 'high': 15, 'low': 13, 'close': 15},
             {'timestamps': '2026-03-09 00:00:00', 'open': 15, 'high': 16, 'low': 14, 'close': 16},  # D5
         ])
-    monkeypatch.setattr(ohlcv_fetch, 'ensure_daily', fake_ensure)
+    _install_qfq_reader(monkeypatch, fake_ensure)
 
     res = ab.update_returns(recompute_all=True, throttle=0)
     assert res['updated'] == 1
@@ -71,13 +84,13 @@ def test_update_returns_partial_fill_when_window_incomplete(tmp_db, monkeypatch)
     """A recent rec with only 3 forward bars fills 1d/3d but leaves 5d/10d empty."""
     _seed([_row(report_date='2026-03-02', rank=1, code='600197', score=75)])
 
-    def fake_ensure(code, beg, end, throttle=0.0):
+    def fake_ensure(code, beg, end, **kwargs):
         return pd.DataFrame([
             {'timestamps': '2026-03-03 00:00:00', 'open': 11, 'high': 12, 'low': 10, 'close': 12},
             {'timestamps': '2026-03-04 00:00:00', 'open': 12, 'high': 13, 'low': 11, 'close': 13},
             {'timestamps': '2026-03-05 00:00:00', 'open': 13, 'high': 14, 'low': 12, 'close': 14},
         ])
-    monkeypatch.setattr(ohlcv_fetch, 'ensure_daily', fake_ensure)
+    _install_qfq_reader(monkeypatch, fake_ensure)
 
     ab.update_returns(recompute_all=True, throttle=0)
     out = btr.load_df()
@@ -107,42 +120,66 @@ def test_update_returns_incremental_fills_missing_10d(tmp_db, monkeypatch):
     窗口,与存储层无关地失败)。"""
     rd = datetime.now() - timedelta(days=40)
     _seed([_row(report_date=rd.strftime('%Y-%m-%d'), rank=1, code='000001', score=80,
-                return_1d=1.0, return_3d=2.0, return_5d=3.0, return_10d=None)])
+                buy_price=10.0, return_1d=0.0, return_3d=20.0, return_5d=40.0, return_10d=None)])
 
-    def fake_ensure(code, beg, end, throttle=0.0):
+    def fake_ensure(code, beg, end, **kwargs):
+        days = [day for day, opened in calendar_rows(beg, end)[0] if opened]
         return pd.DataFrame([
-            {'timestamps': (rd + timedelta(days=i + 1)).strftime('%Y-%m-%d 00:00:00'),
+            {'timestamps': pd.Timestamp(day),
              'open': 10 + i, 'high': 10 + i, 'low': 10 + i, 'close': 10 + i}
-            for i in range(12)  # 12 forward bars, enough for 10d
+            for i, day in enumerate(days)
         ])
-    monkeypatch.setattr(ohlcv_fetch, 'ensure_daily', fake_ensure)
+
+    _install_qfq_reader(monkeypatch, fake_ensure)
 
     ab.update_returns(days_back=120, recompute_all=False, throttle=0)
     out = btr.load_df()
     assert pd.notna(out.loc[0, 'return_10d'])  # previously-missing horizon now filled
 
 
-def test_optimizer_runs_and_deweights_inverted_quant(tmp_db, tmp_path, monkeypatch):
-    """Fresh data where higher quant_score → lower return: quant weight must drop."""
+def test_optimizer_proposes_but_never_applies_in_sample_changes(tmp_db, tmp_path, monkeypatch):
+    """In-sample correlations may produce a proposal, never a live config write."""
     rows = []
-    for i in range(40):
-        d = (datetime.now() - timedelta(days=(i % 30))).strftime('%Y-%m-%d')  # all recent
-        q = 50 + (i % 11) * 5           # 50..100
+    for i in range(120):
+        d = (datetime.now() - timedelta(days=5)).strftime('%Y-%m-%d')
+        q = 50 + (i % 9) * 5            # 50..90; avoid the high-score saturation bucket
         ret = 8.0 - 0.12 * q + (i % 3)  # strong negative quant↔return relationship
+        chase = (i % 12) * 8.0
         rows.append(_row(report_date=d, rank=i, code=f'{i:06d}', score=70 + i % 20,
-                         quant_score=q, chase_risk=40, rsi=55, return_5d=ret))
+                         quant_score=q, chase_risk=chase, rsi=55, return_5d=ret))
     _seed(rows)
     cfg = tmp_path / "cfg.json"
     monkeypatch.setattr(ab, 'SCORING_RUNTIME_CONFIG', str(cfg))
 
     res = ab.optimize_scoring_config(days_back=120, min_samples=30,
                                      recent_days=45, min_recent=12)
-    assert res['applied'] is True
-    assert any('quant' in s for s in res['signals'])
-    import json
-    written = json.loads(cfg.read_text(encoding='utf-8'))
-    assert written['dimension_weights']['quantitative'] < 0.30  # below class default
-    assert 'factor_corr_5d' in written and 'newest_return_age_days' in written
+    assert res['applied'] is False
+    assert res['proposal_only'] is True
+    assert res['proposal']['status'] == 'research_proposal_only'
+    assert res['proposal']['dimension_weights']['quantitative'] < 0.30
+    assert 'quant_score' in res['factor_corr_5d']
+    assert not any(s in {'chase_risk_neg_corr', 'chase_risk_pos_corr'} for s in res['signals'])
+    assert not cfg.exists()
+
+
+def test_optimizer_does_not_tune_from_six_high_score_rows(tmp_db, tmp_path, monkeypatch):
+    """A six-row high-score bucket is below the proposal floor and cannot tune thresholds."""
+    report_date = datetime.now().strftime('%Y-%m-%d')
+    rows = [
+        _row(report_date=report_date, rank=i, code=f'{i:06d}',
+             score=90 if i < 6 else 75, return_5d=-5.0 if i < 6 else 5.0)
+        for i in range(40)
+    ]
+    _seed(rows)
+    cfg = tmp_path / "cfg.json"
+    monkeypatch.setattr(ab, 'SCORING_RUNTIME_CONFIG', str(cfg))
+
+    result = ab.optimize_scoring_config(days_back=120, min_samples=30,
+                                        recent_days=45, min_recent=12)
+    assert result['applied'] is False
+    assert result['reason'] == 'no_optimization_signal'
+    assert result['changes'] == []
+    assert not cfg.exists()
 
 
 def test_save_recommendations_replaces_same_day(tmp_db):

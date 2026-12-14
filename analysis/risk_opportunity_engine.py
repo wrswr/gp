@@ -71,7 +71,7 @@ def score_stock_risk(signals):
     chg3 = _num(signals, "change_3d")
     sell = _num(signals, "sell_signals")
     quant = _num(signals, "quant_score")
-    streak = _num(signals, "limit_up_streak")
+    streak = _num(signals, "limit_up_streak") if signals.get("limit_up_streak_status") == "available" else None
     is_st = bool(signals.get("is_st"))
     halt = bool(signals.get("halt"))
 
@@ -103,7 +103,7 @@ def score_stock_risk(signals):
     if quant is not None and quant >= 90:
         add("量化过度共识", 10, f"量化 {quant:.0f} ≥90")
     if streak is not None and streak >= 2:
-        add("连板高位", 10, f"连板 {streak:.0f}")
+        add("连续涨停板高位", 10, f"已核验连续涨停板 {streak:.0f} 日")
 
     if is_st or halt:
         risk = max(risk, 85)

@@ -740,12 +740,16 @@ def _stock_flow(code: str) -> Optional[Dict[str, Any]]:
         if df is None or getattr(df, "empty", True):
             return None
         row = df.iloc[0]  # 按日期倒序,首行最新
+        from analysis.accumulation_detector import flow_source_lineage
+        lineage_status, _, _ = flow_source_lineage([row.to_dict()])
+        if lineage_status != "comparable":
+            return None
         return {
             "trade_date": str(row.get("trade_date") or ""),
             "main_net": _num(row.get("net_amount")),
             "sm_net": _num(row.get("buy_sm_amount")),
             "elg_net": _num(row.get("buy_elg_amount")),
-            "unit": str(row.get("amount_unit") or "万元"),
+            "unit": str(row.get("amount_unit") or ""),
         }
     except Exception:
         return None
@@ -1451,14 +1455,15 @@ def accumulation_payload(window: int = 40, date: str = "", force: bool = False,
     if not injected and not force:
         with _accum_lock:
             hit = _accum_cache.get(cache_key)
-            if hit and time.time() - hit["ts"] < _ACCUM_TTL:
+            if (hit and hit.get("payload", {}).get("source_lineage_contract") == "moneyflow-lineage-v1"
+                    and time.time() - hit["ts"] < _ACCUM_TTL):
                 return _apply_no_quant(hit["payload"], no_quant)
     if historical and not injected:
         try:
             from data_store import kv_repo
 
             snap = kv_repo.get(_KV_NAMESPACE, f"accum:{requested}:{window}")
-            if snap and snap[0]:
+            if snap and snap[0] and snap[0].get("source_lineage_contract") == "moneyflow-lineage-v1":
                 return _apply_no_quant(snap[0], no_quant)
         except Exception:
             pass
@@ -1475,9 +1480,18 @@ def accumulation_payload(window: int = 40, date: str = "", force: bool = False,
                     default="") if series else ""
 
     items: List[Dict[str, Any]] = []
+    source_excluded = 0
+    field_excluded = 0
     for code, rows in series.items():
+        lineage_status, _, _ = det.flow_source_lineage(rows)
+        if lineage_status != "comparable":
+            source_excluded += 1
+            continue
         result = det.detect(rows, window=window)
-        if not result or not result.get("qualified"):
+        if result is None:
+            field_excluded += 1
+            continue
+        if not result.get("qualified"):
             continue
         last = rows[-1]
         items.append({"code": code, "name": str(last.get("name") or ""), "industry": "",
@@ -1512,11 +1526,21 @@ def accumulation_payload(window: int = 40, date: str = "", force: bool = False,
                 item["reasons"] = list(item.get("reasons") or []) + extra
 
     items.sort(key=lambda x: (-(x.get("score") or 0), -(x.get("accum_ratio") or 0)))
+    notes = []
+    if not items:
+        notes.append("窗口内无满足吸筹判定的股票")
+    if source_excluded:
+        notes.append(f"{source_excluded} 只因来源或口径缺少/不一致未计分")
+    if field_excluded:
+        notes.append(f"{field_excluded} 只因所需资金流或价格字段缺失未计分")
     payload = {
         "ok": True, "window": window, "data_date": str(data_date or ""),
+        "source_lineage_contract": "moneyflow-lineage-v1",
         "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
         "count": len(items), "stocks": items,
-        "note": "" if items else "窗口内无满足吸筹判定的股票(或本地资金流历史不足,可先运行资金榜单回填)",
+        "source_excluded_count": source_excluded,
+        "field_excluded_count": field_excluded,
+        "note": "；".join(notes),
         "disclaimer": knowledge_payload()["disclaimer"],
     }
     if not injected:
@@ -1877,11 +1901,29 @@ def stock_analysis(code: str,
         _df = moneyflow_repo.get_stock_rows(code, _start.isoformat(), _end.isoformat(),
                                             snapshot_top_n=0)
         if _df is not None and not getattr(_df, "empty", True):
-            accumulation = _accum_det.detect(_df.to_dict("records"), window=40)
+            flow_rows = _df.to_dict("records")
+            lineage_status, lineage_reason, lineage_sources = (
+                _accum_det.flow_source_lineage(flow_rows)
+            )
+            if lineage_status != "comparable":
+                accumulation = {
+                    "available": False, "data_status": "unknown",
+                    "reason": lineage_reason, "source_set": lineage_sources,
+                }
+            else:
+                accumulation = _accum_det.detect(flow_rows, window=40)
+                if accumulation is None:
+                    accumulation = {
+                        "available": False, "data_status": "unknown",
+                        "reason": "历史覆盖或吸筹所需资金流、价格字段不足",
+                        "source_set": lineage_sources,
+                    }
     except Exception:
         accumulation = None
     if accumulation is None:
-        notes.append("吸筹分析暂缺(本地资金流历史不足 12 个交易日)")
+        notes.append("吸筹分析暂缺(本地资金流没有可用历史行)")
+    elif accumulation.get("available") is False:
+        notes.append(f"吸筹分析未计分: {accumulation.get('reason') or '来源或必要字段未核验'}")
     history: List[Dict[str, Any]] = []
     try:
         from data_store import quant_radar_repo

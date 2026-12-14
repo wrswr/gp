@@ -21,7 +21,7 @@ _FLOW_FIELDS = (
     "buy_elg_amount", "buy_elg_amount_rate",
     "buy_lg_amount",  "buy_lg_amount_rate",
     "buy_md_amount",  "buy_md_amount_rate",
-    "buy_sm_amount",  "buy_sm_amount_rate",
+    "buy_sm_amount",  "buy_sm_amount_rate", "source", "detail_level",
 )
 
 
@@ -78,7 +78,10 @@ def upsert_daily_df(df: pd.DataFrame) -> int:
 
 
 def upsert_flow_df(df: pd.DataFrame) -> int:
-    return _upsert_generic("market_flow_daily", _FLOW_FIELDS, ("trade_date", "ts_code"), df)
+    return _upsert_generic(
+        "market_flow_daily", _FLOW_FIELDS, ("trade_date", "ts_code"), df,
+        preserve_existing_on_null=True,
+    )
 
 
 def get_daily(date: str) -> pd.DataFrame:
@@ -105,6 +108,100 @@ def get_flow_by_code(ts_code: str, limit: Optional[int] = None) -> pd.DataFrame:
         sql += " LIMIT ?"
         params = (str(ts_code), int(limit))
     return pd.read_sql_query(sql, get_conn(), params=params)
+
+
+def get_verified_pingan_flow_pairs(*, ts_code=None, ts_codes=None, trade_dates=None, connection=None) -> set[tuple[str, str]]:
+    """Return (trade date, stock code) keys with matching rows and import evidence."""
+    conn = connection if connection is not None else get_conn()
+    sql = """
+        SELECT f.trade_date, f.ts_code
+        FROM market_flow_daily f
+        JOIN moneyflow_dc m
+          ON m.trade_date=f.trade_date AND m.ts_code=f.ts_code AND m.top_n=0
+        JOIN json_each(CASE WHEN json_valid(m.raw_json) THEN m.raw_json ELSE '{}' END) evidence
+          ON evidence.key='terminal_file_sha256'
+        WHERE f.source='pingan_terminal'
+          AND f.detail_level='large_mid_small; super_large_unavailable'
+          AND typeof(evidence.value)='text' AND length(evidence.value)=64
+          AND evidence.value NOT GLOB '*[^0-9a-f]*'
+          AND json_extract(CASE WHEN json_valid(m.raw_json) THEN m.raw_json ELSE '{}' END,
+                           '$.source')='pingan_terminal'
+          AND datetime(json_extract(CASE WHEN json_valid(m.raw_json) THEN m.raw_json ELSE '{}' END,
+                                    '$.terminal_imported_at')) IS NOT NULL
+          AND f.close=m.close AND f.pct_change=m.pct_change AND f.net_amount=m.net_amount
+          AND f.buy_elg_amount IS NULL AND m.buy_elg_amount IS NULL
+          AND f.buy_lg_amount=m.buy_lg_amount AND f.buy_md_amount=m.buy_md_amount
+          AND f.buy_sm_amount=m.buy_sm_amount
+        """
+    params = []
+    if ts_code is not None:
+        if ts_codes is not None:
+            raise ValueError("pass either ts_code or ts_codes, not both")
+        # Keep the verification join selective: without the explicit m-side
+        # predicate SQLite may scan every top_n=0 money-flow row before
+        # joining to the per-stock market_flow_daily index.
+        sql += " AND f.ts_code=? AND m.ts_code=?"
+        params.extend((str(ts_code), str(ts_code)))
+    elif ts_codes is not None:
+        codes = tuple(dict.fromkeys(str(code) for code in ts_codes if str(code)))
+        if not codes:
+            return set()
+        placeholders = ",".join("?" for _ in codes)
+        # The two tables are joined on the full exchange-qualified code. Put
+        # the candidate restriction on both sides so SQLite can use the
+        # composite (trade_date, ts_code[, top_n]) keys instead of validating
+        # every stock's JSON import evidence for the requested dates.
+        sql += f" AND f.ts_code IN ({placeholders}) AND m.ts_code IN ({placeholders})"
+        params.extend(codes)
+        params.extend(codes)
+    if trade_dates is not None:
+        dates = tuple(trade_dates)
+        if not dates:
+            return set()
+        sql += " AND f.trade_date IN (" + ",".join("?" for _ in dates) + ")"
+        params.extend(dates)
+    return {(str(day), str(code)) for day, code in conn.execute(sql, params)}
+
+
+def get_verified_pingan_flow_keys(ts_code: str) -> set[str]:
+    """Return the dates of paired PingAn observations with import evidence."""
+    rows = get_verified_pingan_flow_pairs(ts_code=ts_code)
+    return {str(row[0]) for row in rows}
+
+
+def get_verified_pingan_flow_observation(ts_code: str, trade_date: str) -> dict | None:
+    import json
+
+    conn = get_conn()
+    if not get_verified_pingan_flow_pairs(
+        ts_code=ts_code, trade_dates=(trade_date,), connection=conn
+    ):
+        return None
+    row = conn.execute(
+        """SELECT f.buy_lg_amount, m.raw_json FROM market_flow_daily f
+           JOIN moneyflow_dc m USING (trade_date, ts_code)
+           WHERE f.trade_date=? AND f.ts_code=? AND f.source='pingan_terminal' AND m.top_n=0""",
+        (trade_date, ts_code),
+    ).fetchone()
+    if row is None:
+        return None
+    raw = json.loads(row[1])
+    return {
+        "trade_date": trade_date,
+        "large_net_cny": float(row[0]) * 10000,
+        "file_sha256": raw.get("terminal_file_sha256"),
+        "captured_at": raw.get("terminal_flow_captured_at"),
+        "imported_at": raw.get("terminal_imported_at"),
+    }
+
+
+def get_pingan_flow_conflict_count(ts_code: str, trade_date: str) -> int:
+    """Number of preserved PingAn observations awaiting reconciliation for this key."""
+    row = get_conn().execute(
+        "SELECT COUNT(*) FROM pingan_flow_conflict_observation WHERE ts_code=? AND trade_date=?",
+        (ts_code, trade_date),
+    ).fetchone()
+    return int(row[0])
 
 
 def daily_count() -> int:

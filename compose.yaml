@@ -10,27 +10,31 @@ services:
       - "${LUMO_BIND_ADDRESS:-127.0.0.1}:7070:7070"
     environment:
       LUMO_RESEARCH_TOKEN: ${LUMO_RESEARCH_TOKEN:?Set LUMO_RESEARCH_TOKEN in .env}
+      # Exact frozen candidate snapshot; blank means no model output, never auto-pick latest.
+      LUMO_KG_CANDIDATE_MODEL_SNAPSHOT_ID: ${LUMO_KG_CANDIDATE_MODEL_SNAPSHOT_ID:-}
       LUMO_RESEARCH_ASSET_ROOT: /data/user
       # 在线运行知识网；缺失/未验证证据仍由代码标记 unknown，不改变正式评分。
       LUMO_RESEARCH_RUNTIME_MODE: ${LUMO_RESEARCH_RUNTIME_MODE:-online_advisory}
       LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX: ${LUMO_RESEARCH_ENABLE_LOCAL_SEMANTIC_INDEX:-0}
       # 后台 worker 与页面共用持久开关；页面关闭不影响 worker。
       LUMO_PAGE_AUTO_FETCH: ${LUMO_PAGE_AUTO_FETCH:-0}
+      # Keep all internal polling/collection/scheduled writes paused while data
+      # lineage and review outputs are being audited. Manual page reviews remain available.
+      KRONOS_DISABLE_BACKGROUND_SCHEDULERS: ${KRONOS_DISABLE_BACKGROUND_SCHEDULERS:-1}
       EOD_CONTROL_STATE_PATH: /data/user/config/eod_collector_control.json
       EOD_WORKER_STATUS_PATH: /data/user/config/eod_collector_status.json
       EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
       EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
-      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,pingan_terminal}
+      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,tushare_batch,pingan_terminal}
       EOD_RUN_AT: ${EOD_RUN_AT:-16:30}
       EOD_TIMEZONE: ${EOD_TIMEZONE:-Asia/Shanghai}
       EOD_CANDIDATE_LIMIT: ${EOD_CANDIDATE_LIMIT:-10}
       TUSHARE_TOKEN: ${TUSHARE_TOKEN:-}
       KRONOS_HOST: 0.0.0.0
       KRONOS_PORT: 7070
-      KRONOS_DISABLE_TORCH: "1"
-      # Keep the Tushare integration and saved token, but don't call its data
-      # APIs until the account has the required permissions.
-      TUSHARE_ENABLED: "0"
+      KRONOS_DISABLE_TORCH: "0"
+      # Explicit opt-in only; a missing token or failed rights gate keeps fetches closed.
+      TUSHARE_ENABLED: ${TUSHARE_ENABLED:-0}
       # Docker Desktop's Windows bind mount cannot reliably provide SQLite
       # WAL sidecars to both the app and EOD worker. Use the compatible rollback
       # journal in containers; native desktop runs keep the default WAL mode.
@@ -91,7 +95,7 @@ services:
       LUMO_INTRADAY_RUNTIME_ROOT: /data/user
       KRONOS_RESULTS_DIR: /data/user/results
       KRONOS_CONFIG_DIR: /data/user/config
-      TUSHARE_ENABLED: "0"
+      TUSHARE_ENABLED: ${TUSHARE_ENABLED:-0}
       TZ: Asia/Shanghai
     volumes:
       - ./runtime:/data/user
@@ -115,17 +119,27 @@ services:
       EOD_CONTROL_STATE_PATH: /data/user/config/eod_collector_control.json
       EOD_WORKER_STATUS_PATH: /data/user/config/eod_collector_status.json
       EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
+      # Empty host value intentionally disables auxiliary flow collection;
+      # unset preserves the scheduler's active-roster default.
+      EOD_AUXILIARY_FLOW_CODES:
       EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
       EOD_REQUEST_LEDGER_PATH: ${EOD_REQUEST_LEDGER_PATH:-/data/user/research/eod_request_log.jsonl}
-      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,pingan_terminal}
+      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,tushare_batch,pingan_terminal}
       EOD_RUN_AT: ${EOD_RUN_AT:-16:30}
       EOD_TIMEZONE: ${EOD_TIMEZONE:-Asia/Shanghai}
       EOD_CANDIDATE_LIMIT: ${EOD_CANDIDATE_LIMIT:-10}
+      # Current acceptance scope is 600460; widen only after this source passes
+      # date and provenance checks. The persistent EOD control remains paused.
+      EOD_CYQ_COLLECTION_ENABLED: ${EOD_CYQ_COLLECTION_ENABLED:-1}
+      EOD_CYQ_CODES: ${EOD_CYQ_CODES:-600460}
+      EOD_CYQ_MAX_CODES: ${EOD_CYQ_MAX_CODES:-10}
       EOD_MAX_ATTEMPTS_PER_DAY: ${EOD_MAX_ATTEMPTS_PER_DAY:-2}
       EOD_RETRY_DELAY_SECONDS: ${EOD_RETRY_DELAY_SECONDS:-900}
       EOD_RETRY_POLL_SECONDS: ${EOD_RETRY_POLL_SECONDS:-30}
       PINGAN_TERMINAL_BATCH_ROOT: /data/user/research/pingan_terminal_batches/eod
       PINGAN_TERMINAL_INBOX_ROOT: ${PINGAN_TERMINAL_INBOX_ROOT:-/data/user/research/pingan_terminal_inbox}
+      PINGAN_AUTO_EXPORT_ENABLED: ${PINGAN_AUTO_EXPORT_ENABLED:-1}
+      PINGAN_AUTO_EXPORT_REQUEST_ROOT: ${PINGAN_AUTO_EXPORT_REQUEST_ROOT:-/data/user/research/pingan_terminal_requests}
       EOD_PINGAN_TERMINAL_ENABLED: ${EOD_PINGAN_TERMINAL_ENABLED:-1}
       KRONOS_USER_DIR: /data/user
       KRONOS_CONFIG_DIR: /data/user/config
@@ -135,7 +149,7 @@ services:
       EOD_ADJUSTMENT_VERSION: ${EOD_ADJUSTMENT_VERSION:-none}
       EOD_CODE_VERSION: ${EOD_CODE_VERSION:-dev}
       EOD_PERSIST_NORMALIZED: ${EOD_PERSIST_NORMALIZED:-1}
-      TUSHARE_ENABLED: "0"
+      TUSHARE_ENABLED: ${TUSHARE_ENABLED:-0}
       TUSHARE_TOKEN: ${TUSHARE_TOKEN:-}
       KRONOS_SQLITE_JOURNAL_MODE: DELETE
       KRONOS_SQLITE_PATH: /data/user/data/lumo_data.sqlite

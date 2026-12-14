@@ -14,6 +14,10 @@ from data_store.eod_control_state import (
     write_control,
     write_expected_roster,
 )
+from data_store.stock_universe import (
+    CURRENT_STOCK_UNIVERSE_LABEL,
+    current_stock_universe_rejection,
+)
 
 
 class EODCollectorNotReady(ValueError):
@@ -51,6 +55,8 @@ def save_stock_codes(stock_codes: object) -> dict:
     seen = set()
     for value in stock_codes:
         code = _normalize_stock_code(value)
+        if current_stock_universe_rejection(code):
+            raise ValueError(f"当前盘后采集只支持{CURRENT_STOCK_UNIVERSE_LABEL}；拒绝加入 {code}。")
         if code not in seen:
             normalized.append(code)
             seen.add(code)

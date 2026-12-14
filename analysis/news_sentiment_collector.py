@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 import json
 import time
 import random
+from urllib.parse import urlparse
 from pathlib import Path
 import sys
 import re
@@ -59,7 +60,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 
-class NewsSentimentCollector:
+class NewsProviderAdapter:
     """消息面采集器"""
 
     def __init__(self, stock_code):
@@ -261,7 +262,8 @@ class NewsSentimentCollector:
             return announcements
 
         except Exception as e:
-            print(f"⚠️ 网页爬取公告失败: {str(e)}")
+            safe_error = str(e).encode("ascii", "backslashreplace").decode("ascii")
+            logger.warning("Announcement page scrape failed: %s", safe_error)
             return []
 
     def get_latest_news(self, limit=20):
@@ -375,15 +377,27 @@ class NewsSentimentCollector:
             return []
 
     def _scrape_news(self, limit=20):
-        """网页爬取新闻数据：优先使用新浪财经个股资讯，兜底使用东财搜索"""
+        """Collect Sina and Eastmoney search results; do not make them exclusive fallbacks."""
         try:
-            # 1. 优先尝试新浪财经个股资讯（相关性极高）
+            # Keep provider results separate in the unified adapter. This
+            # compatibility method combines them for older callers.
             sina_news = self._scrape_sina_news(limit)
             if sina_news:
                 print(f"   ✅ 新浪财经获取到 {len(sina_news)} 条相关资讯")
-                return sina_news
 
-            # 2. 兜底：原有逻辑（东财搜索）
+            try:
+                eastmoney_news = self._scrape_eastmoney_news(limit)
+            except Exception as exc:
+                eastmoney_news = []
+                logger.warning(
+                    "Eastmoney stock-news source failed (%s): %s",
+                    type(exc).__name__, exc,
+                )
+            if sina_news or eastmoney_news:
+                return [*sina_news, *eastmoney_news]
+
+            # Legacy HTML fallback is retained only when both structured
+            # sources returned no usable rows.
             # 预加载公司名与关联词
             if not self.company_name:
                 self._load_company_name()
@@ -525,6 +539,127 @@ class NewsSentimentCollector:
             print(f"⚠️ 网页爬取新闻失败: {str(e)}")
             return []
 
+    def _scrape_eastmoney_news(self, limit=20):
+        """Fetch dated, stock-linked articles from Eastmoney's public news search API.
+
+        The endpoint is the same JSON search endpoint used by Eastmoney's
+        public /news/s page. It returns publisher, date, URL and an indexed
+        excerpt. The excerpt is retained as an unverified provider excerpt;
+        it is not treated as the publisher's full original text.
+        """
+        code = re.sub(r"\D", "", str(self.stock_code or ""))[-6:]
+        if not re.fullmatch(r"\d{6}", code):
+            raise ValueError("eastmoney_news_requires_six_digit_stock_code")
+        if not self.company_name:
+            self._load_company_name()
+
+        endpoint = "https://search-api-web.eastmoney.com/search/jsonp"
+        page_size = max(1, min(30, int(limit)))
+        search_payload = {
+            "uid": "",
+            "keyword": code,
+            "type": ["cmsArticleWebOld"],
+            "client": "web",
+            "clientType": "web",
+            "clientVersion": "curr",
+            "param": {
+                "cmsArticleWebOld": {
+                    "searchScope": "default",
+                    "sort": "time",
+                    "pageIndex": 1,
+                    "pageSize": page_size,
+                    "preTag": "<em>",
+                    "postTag": "</em>",
+                }
+            },
+        }
+        response = requests.get(
+            endpoint,
+            params={"param": json.dumps(search_payload, ensure_ascii=False, separators=(",", ":")), "cb": "?"},
+            headers={
+                **self.headers,
+                "Referer": f"https://so.eastmoney.com/news/s?keyword={code}",
+                "Accept": "application/json, text/plain, */*",
+            },
+            timeout=(4, 12),
+        )
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except ValueError:
+            # Eastmoney may wrap the JSON body in a jQuery JSONP callback even
+            # when the request asks for JSON. Unwrap only a plain callback
+            # expression; never evaluate returned JavaScript.
+            body = response.text.strip()
+            jsonp = re.fullmatch(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*\((.*)\)\s*;?", body, flags=re.S)
+            if not jsonp:
+                raise RuntimeError("eastmoney_news_search_response_not_json_or_jsonp")
+            payload = json.loads(jsonp.group(1))
+        if not isinstance(payload, dict) or str(payload.get("code")) != "0":
+            raise RuntimeError("eastmoney_news_search_response_invalid")
+        result = payload.get("result")
+        articles = result.get("cmsArticleWebOld") if isinstance(result, dict) else None
+        # Eastmoney has returned both a direct list and an object containing a
+        # list across endpoint versions. Normalize both provider formats here;
+        # never interpret a different result (for example passportWeb) as an
+        # empty article feed.
+        if isinstance(articles, dict):
+            rows = next(
+                (articles.get(key) for key in ("list", "rows", "data") if isinstance(articles.get(key), list)),
+                None,
+            )
+        else:
+            rows = articles
+        if not isinstance(rows, list):
+            result_keys = ",".join(sorted(str(key) for key in result)) if isinstance(result, dict) else "none"
+            if isinstance(result, dict) and "passportWeb" in result and "cmsArticleWebOld" not in result:
+                raise RuntimeError(
+                    "eastmoney_news_articles_unavailable:response_contains_passportWeb_only"
+                )
+            raise RuntimeError(
+                f"eastmoney_news_articles_unavailable:cmsArticleWebOld_missing;result_keys={result_keys}"
+            )
+
+        target_name = str(self.company_name or "").strip()
+        output = []
+        seen = set()
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            title = BeautifulSoup(str(item.get("title") or ""), "html.parser").get_text(" ", strip=True)
+            content = BeautifulSoup(str(item.get("content") or ""), "html.parser").get_text(" ", strip=True)
+            raw_date = str(item.get("date") or "").strip()
+            published = self._normalize_date_str(raw_date)
+            url = str(item.get("url") or "").strip()
+            host = (urlparse(url).hostname or "").lower()
+            if not title or not published or not url.startswith(("http://", "https://")):
+                continue
+            if not (host == "eastmoney.com" or host.endswith(".eastmoney.com")):
+                continue
+            searchable = f"{title} {content}"
+            if not re.search(rf"(?<!\d){re.escape(code)}(?!\d)", searchable) and not (
+                target_name and target_name in searchable
+            ):
+                continue
+            dedupe_key = (str(item.get("code") or ""), url)
+            if dedupe_key in seen:
+                continue
+            seen.add(dedupe_key)
+            media_name = BeautifulSoup(str(item.get("mediaName") or ""), "html.parser").get_text(" ", strip=True)
+            output.append({
+                "title": title,
+                "raw_date": raw_date,
+                "date": published,
+                "source": media_name or "东方财富资讯搜索",
+                "source_platform": "东方财富资讯搜索",
+                "url": url,
+                "summary": content[:1600] or None,
+                "content_status": "indexed_excerpt" if content else "title_only",
+                "article_id": str(item.get("code") or "") or None,
+                "sentiment": self._analyze_sentiment(title),
+            })
+        return output
+
     def _load_company_name(self):
         """通过东财push2接口加载公司名"""
         try:
@@ -567,40 +702,87 @@ class NewsSentimentCollector:
             pass
 
     def _fallback_news_tonghuashun(self, limit=20):
-        """同花顺新闻API备用源"""
+        """从同花顺个股资讯页抓取可追溯的个股新闻、公告和研报。"""
         try:
-            url = 'https://news.10jqka.com.cn/tapp/news/push/stock'
+            from data_store.stock_universe import require_current_stock_universe, is_st_security_name
+            target_code = require_current_stock_universe(self.stock_code)
+            url = f'https://stockpage.10jqka.com.cn/{target_code}/news/'
+            resp = requests.get(url, headers=self.headers, timeout=12)
+            if resp.status_code != 200:
+                return []
+            resp.encoding = resp.apparent_encoding or 'utf-8'
+            soup = BeautifulSoup(resp.text, 'html.parser')
 
-            # 推断交易所编码
-            exchange = 'sh' if str(self.stock_code).startswith(('600', '601', '603', '605', '688')) else 'sz'
-            params = {
-                'stock_code': f"{exchange}{self.stock_code}",
-                'page': '1',
-                'page_size': str(limit),
-                '_': int(time.time() * 1000)
-            }
+            # This is the code-specific public stock page, unlike
+            # /tapp/news/push/stock, which returns the same market-wide feed
+            # regardless of its stock_code parameter.
+            page_title = soup.title.get_text(' ', strip=True) if soup.title else ''
+            name_match = re.search(rf'^\s*(.+?)\s*\(\s*{re.escape(target_code)}\s*\)', page_title)
+            if name_match:
+                self.company_name = name_match.group(1).strip()
+            if is_st_security_name(self.company_name or ''):
+                return []
+            if not self.related_keywords:
+                self._load_related_keywords()
 
-            resp = requests.get(url, params=params, headers=self.headers, timeout=10)
-            data = resp.json() if resp.content else {}
-            items = (data or {}).get('data', {}).get('list', []) if (data or {}).get('status_code') == 0 else []
+            related_names = [
+                value.strip() for value in self.related_keywords
+                if isinstance(value, str) and len(value.strip()) >= 4
+            ]
+            company_names = [self.company_name] if self.company_name else []
+            company_names.extend(related_names)
 
             news_list = []
-            for it in items[:limit]:
-                title = it.get('title') or it.get('news_title') or ''
-                date = it.get('ctime') or it.get('pub_time') or it.get('date') or ''
-                url_item = it.get('url') or it.get('news_url') or ''
-                source = it.get('source') or it.get('site_name') or '同花顺'
+            seen = set()
+            for heading in soup.select('article h3'):
+                article = heading.find_parent('article')
+                anchor = heading.find_parent('a', href=True)
+                if not article or not anchor:
+                    continue
+                title = heading.get_text(' ', strip=True)
                 if not title:
                     continue
+                url_item = anchor.get('href', '').strip()
+                if not url_item.startswith('https://') or '10jqka.com.cn' not in url_item:
+                    continue
+                spans = [value.get_text(' ', strip=True) for value in article.select('span')]
+                source = spans[0] if spans else '同花顺'
+                display_time = spans[1] if len(spans) > 1 else ''
+                date_match = re.search(r'/(20\d{2})(0[1-9]|1[0-2])([0-3]\d)/', url_item)
+                raw_date = (
+                    f'{date_match.group(1)}-{date_match.group(2)}-{date_match.group(3)}'
+                    if date_match else display_time
+                )
+                date = self._normalize_date_str(raw_date)
+                text = f"{title} {' '.join(article.get_text(' ', strip=True).split())}"
+                if not any(value and value in text for value in company_names) and target_code not in text:
+                    continue
+                event_type = (
+                    'announcement' if '/field/sn/' in url_item else
+                    'research_report' if '/field/sr/' in url_item else 'news'
+                )
+                key = (title, date, url_item)
+                if key in seen:
+                    continue
+                seen.add(key)
+                summary = ' '.join(
+                    value.get_text(' ', strip=True) for value in article.select('p')
+                    if value.get_text(' ', strip=True) and value.get_text(' ', strip=True) != title
+                )
                 news_list.append({
                     'title': title,
-                    'raw_date': str(date),
-                    'date': self._normalize_date_str(str(date)),
+                    'raw_date': raw_date,
+                    'date': date,
                     'source': source,
                     'url': url_item,
-                    'summary': self._extract_summary(title),
-                    'sentiment': self._analyze_sentiment(title)
+                    'summary': summary or self._extract_summary(title),
+                    'sentiment': self._analyze_sentiment(f"{title} {summary}"),
+                    'event_type': event_type,
+                    'company_name': self.company_name,
+                    'relation_evidence': '10jqka_stock_page_company_match',
                 })
+                if len(news_list) >= max(1, int(limit)):
+                    break
 
             if not news_list:
                 print("   ⚠️ 同花顺新闻API未返回有效数据")
@@ -914,6 +1096,92 @@ class NewsSentimentCollector:
         """将各种日期文本归一化为YYYY-MM-DD，支持相对时间关键词与不同分隔符"""
         normalized, _status, _error = normalize_record_date(s)
         return normalized
+
+
+class NewsSentimentCollector:
+    """Compatibility facade routed through the unified data-source adapters."""
+
+    def __init__(self, stock_code):
+        self.stock_code = str(stock_code or "").strip().split(".", 1)[0]
+        self._bundle_cache = None
+        self._bundle_cache_at = 0.0
+        self._legacy = None
+
+    def _bundle(self, *, per_source_limit=20, refresh=False):
+        import time as _time
+        if (not refresh and self._bundle_cache is not None
+                and _time.monotonic() - self._bundle_cache_at < 60):
+            return self._bundle_cache
+        from data_store.market_data_service import acquire_dataset
+        self._bundle_cache = acquire_dataset(
+            "stock_related_news",
+            {"code": self.stock_code, "per_source_limit": per_source_limit, "include_sector": True},
+        )
+        self._bundle_cache_at = _time.monotonic()
+        return self._bundle_cache
+
+    @staticmethod
+    def _legacy_row(item):
+        row = dict(item.get("raw") or {})
+        row.update({key: value for key, value in item.items() if key != "raw"})
+        if row.get("source_excerpt_kind") == "cninfo_pdf_text" and row.get("source_excerpt"):
+            row["summary"] = row["source_excerpt"]
+            row["full_text"] = row["source_excerpt"]
+            row["original_text"] = row["source_excerpt"]
+        published = item.get("published_at") or ""
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        row.update({"date": published, "publish_time": published,
+                    "raw_date": metadata.get("raw_publication_time") or published,
+                    "source_ids": item.get("source_ids") or []})
+        return row
+
+    def _rows(self, kinds, limit):
+        records = self._bundle().get("records") or []
+        return [self._legacy_row(row) for row in records if row.get("event_type") in kinds][:max(0, int(limit))]
+
+    def get_latest_news(self, limit=20):
+        return self._rows({"news", "market_flash", "sector_news", "market_hot_news"}, limit)
+
+    def get_latest_announcements(self, limit=10):
+        return self._rows({"announcement"}, limit)
+
+    def get_research_reports(self, limit=10):
+        return self._rows({"research_report"}, limit)
+
+    def get_hot_topics(self):
+        return self._rows({"market_hot_news", "sector_news"}, 30)
+
+    def get_comprehensive_news(self, verbose=True):
+        bundle = self._bundle(per_source_limit=20)
+        records = bundle.get("records") or []
+        announcements = [self._legacy_row(row) for row in records if row.get("event_type") == "announcement"]
+        reports = [self._legacy_row(row) for row in records if row.get("event_type") == "research_report"]
+        news = [self._legacy_row(row) for row in records if row.get("event_type") not in {"announcement", "research_report"}]
+        sentiments = [row.get("sentiment") for row in news if row.get("sentiment")]
+        importance = [row.get("importance") for row in announcements if row.get("importance")]
+        result = {
+            "stock_code": self.stock_code,
+            "update_time": bundle.get("captured_at"),
+            "announcements": announcements,
+            "news": news,
+            "research_reports": reports,
+            "hot_topics": [self._legacy_row(row) for row in records if row.get("event_type") in {"market_hot_news", "sector_news"}],
+            "sentiment_summary": {"positive": sentiments.count("正面"), "negative": sentiments.count("负面"),
+                                  "neutral": sentiments.count("中性"), "total": len(sentiments)},
+            "announcement_summary": {"high": importance.count("高"), "medium": importance.count("中"),
+                                     "low": importance.count("低"), "total": len(importance)},
+            "acquisition_status": bundle.get("status"),
+            "source_status": bundle.get("providers") or [],
+            "message_metadata": bundle.get("providers") or [],
+        }
+        if verbose:
+            print(f"消息采集完成：公告 {len(announcements)}，新闻/板块/热点 {len(news)}，研报 {len(reports)}")
+        return result
+
+    def __getattr__(self, name):
+        if self._legacy is None:
+            self._legacy = NewsProviderAdapter(self.stock_code)
+        return getattr(self._legacy, name)
 
 
 if __name__ == "__main__":

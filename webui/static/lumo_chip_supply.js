@@ -13,6 +13,7 @@
   const sourceText = (source) => ({
     eastmoney_stock_cyq_em: "东财筹码分布",
     tushare_cyq_perf: "Tushare cyq_perf",
+    local_qfq_ohlcv: "本地前复权成交价量估算",
     unknown: "来源未记录",
   })[source] || source || "来源未知";
 
@@ -25,7 +26,8 @@
     if (!data) return;
 
     const stateText = ({
-      ready: "日期一致 · 估算参考",
+      ready: "供应商数据 · 日期一致 · 估算参考",
+      derived_estimate: "本地前复权成交价量估算 · 非真实持仓数据",
       stale: "旧缓存 · 不生成判断",
       date_mismatch: "日期未对齐 · 不生成判断",
       date_unknown: "日期缺失 · 不生成判断",
@@ -57,6 +59,9 @@
         <div class="suite-key-value">${escapeHtml(value)}</div>
       </div>`).join("");
     const fetched = data.retrieved_at ? ` · 接收 ${data.retrieved_at}` : "";
+    const providerDiagnostic = data.provider_diagnostic
+      ? `<small class="muted" style="display:block;margin-top:8px">供应商取数状态：${escapeHtml(data.provider_diagnostic)}</small>`
+      : "";
 
     host.insertAdjacentHTML("beforeend", `
       <section id="chipSupplyPressureCard" class="suite-radar-section" style="margin-top:16px">
@@ -68,6 +73,7 @@
           ${cards}
         </div>
         <p style="margin:12px 0 4px"><b>结构提示：</b>${escapeHtml(data.interpretation || "暂无法判断")}</p>
+        ${providerDiagnostic}
         <small class="muted">来源：${escapeHtml(sourceText(data.data_source))} · 筹码日期：${escapeHtml(data.chip_as_of || "—")}${escapeHtml(fetched)}。${escapeHtml(data.caveat || "")}</small>
       </section>`);
   }

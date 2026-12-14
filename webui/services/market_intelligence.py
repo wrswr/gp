@@ -21,7 +21,11 @@ DEFAULT_TTL_SECONDS = 180
 _MAIN_INFLOW_TTL = 1800
 # 大盘云图"全市场覆盖"门槛：实时源(东财/新浪)返回行数低于此值视为部分覆盖,
 # 继续尝试其余数据源并取行数最多的结果(A股约 5000+ 只;新浪行业节点仅覆盖 ~2400 只老股)。
-MARKET_CLOUD_FULL_COVERAGE = 3000
+# This is only the provider's minimum broad-market response floor;
+# target-universe coverage must be proven separately from a dated roster.
+MARKET_CLOUD_MINIMUM_ROWS = 3000
+# Compatibility alias for older callers. It does not certify completeness.
+MARKET_CLOUD_FULL_COVERAGE = MARKET_CLOUD_MINIMUM_ROWS
 
 _UA = (
     'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
@@ -417,6 +421,53 @@ class MarketIntelligenceService:
         Eastmoney/Sina fallbacks visible.
         """
         limit = max(100, min(int(limit or 5000), 6000))
+        requested_trade_date = re.sub(r'\D', '', str(trade_date or '').strip())
+        if requested_trade_date and len(requested_trade_date) != 8:
+            return []
+
+        # This direct market-cloud path historically called TuShare outside
+        # the shared adapter and therefore skipped the source-rights gate.
+        # Check every dataset before constructing a client or making a
+        # request. Identity and daily prices are required for a row; valuation
+        # and flow are optional and remain unknown when their scopes are not
+        # allowed. A denial is never a reason to fall back to a broader scope.
+        try:
+            from data_store.source_rights_gate import check_source_rights
+
+            purpose = 'current_review'
+            if requested_trade_date:
+                from data_store.official_calendar import latest_completed_session
+
+                latest_completed = re.sub(r'\D', '', str(latest_completed_session() or ''))
+                if not latest_completed or requested_trade_date > latest_completed:
+                    return []
+                purpose = (
+                    'current_review' if requested_trade_date == latest_completed
+                    else 'historical_research'
+                )
+            required_scopes = (
+                ('security_identity', 'snapshot'),
+                ('ohlcv', '1d'),
+            )
+            for dataset, frequency in required_scopes:
+                decision = check_source_rights(
+                    'tushare_pro', dataset, purpose, frequency=frequency,
+                )
+                if not decision.allowed:
+                    return []
+            optional_scope_allowed = {}
+            for dataset, frequency in (
+                ('fundamental', 'snapshot'),
+                ('sentiment', 'snapshot'),
+            ):
+                decision = check_source_rights(
+                    'tushare_pro', dataset, purpose, frequency=frequency,
+                )
+                optional_scope_allowed[dataset] = bool(decision.allowed)
+        except Exception:
+            # Rights configuration errors must fail closed before network I/O.
+            return []
+
         try:
             import tushare as ts  # 延迟导入，避免拖慢模块加载
             from scripts.stock_filter_utils import load_tushare_token
@@ -447,9 +498,6 @@ class MarketIntelligenceService:
         if not basics:
             return []
 
-        requested_trade_date = re.sub(r'\D', '', str(trade_date or '').strip())
-        if requested_trade_date and len(requested_trade_date) != 8:
-            return []
         quote_df = None
         resolved_trade_date = None
         for day in ([requested_trade_date] if requested_trade_date else self._recent_tushare_trade_dates(pro)):
@@ -466,17 +514,19 @@ class MarketIntelligenceService:
         if quote_df is None or getattr(quote_df, 'empty', True) or not resolved_trade_date:
             return []
 
-        try:
-            daily_basic_df = pro.daily_basic(
-                trade_date=resolved_trade_date,
-                fields='ts_code,trade_date,turnover_rate,total_mv,circ_mv',
-            )
-        except Exception:
-            daily_basic_df = None
+        daily_basic_df = None
+        if optional_scope_allowed.get('fundamental'):
+            try:
+                daily_basic_df = pro.daily_basic(
+                    trade_date=resolved_trade_date,
+                    fields='ts_code,trade_date,turnover_rate,total_mv,circ_mv',
+                )
+            except Exception:
+                daily_basic_df = None
 
         flow_df = None
         fetch_flow = getattr(pro, 'moneyflow_dc', None) or getattr(pro, 'moneyflow_ths', None)
-        if fetch_flow is not None:
+        if fetch_flow is not None and optional_scope_allowed.get('sentiment'):
             try:
                 flow_df = fetch_flow(trade_date=resolved_trade_date)
             except Exception:
@@ -613,8 +663,9 @@ class MarketIntelligenceService:
     ) -> list[dict[str, Any]]:
         """Fetch a broad A-share list for the desktop market-cloud treemap.
 
-        数据源按覆盖度择优:强刷优先东财实时,否则优先 TuShare 全市场日线;
-        任一源覆盖达到 ``MARKET_CLOUD_FULL_COVERAGE``(或请求的 limit)即采用,
+        数据源按返回行数择优:强刷优先东财实时,否则优先 TuShare 全市场日线;
+        达到 ``MARKET_CLOUD_MINIMUM_ROWS`` 只表示达到供应商最低返回行数,
+        不证明沪深主板非 ST 目标股票池完整;
         不足则继续尝试下一源并最终返回行数最多的结果——避免东财 clist 不可达时
         停留在新浪行业节点仅 ~2400 只的部分覆盖(用户看到"只有两千多家")。
 
@@ -653,6 +704,8 @@ class MarketIntelligenceService:
         else:
             sources = (full_source, realtime_sources[0], realtime_sources[1])
 
+        # Keep the legacy threshold name here so existing integrations that
+        # configure it continue to work; it remains only a source minimum.
         enough = min(MARKET_CLOUD_FULL_COVERAGE, limit)
         best: list[dict[str, Any]] = []
         for fetch in sources:
@@ -724,6 +777,216 @@ class MarketIntelligenceService:
                 row['trade_date'] = quote_date or today_key
                 row['quoted'] = True
         return rows
+
+    def market_cloud_universe_coverage(self, trade_date: str) -> dict[str, Any]:
+        """Read a target-date full-market identity snapshot through adapters.
+
+        This method does not persist or infer a roster from market quotes, the
+        user's selected 51-stock list, or the screener's executable rows. A
+        provider must return a complete, exact-date main-board identity
+        snapshot together with a source version and response hash before the
+        result can be used as a target-universe manifest.
+        """
+        target_day = re.sub(r'\D', '', str(trade_date or '').strip())
+        try:
+            if len(target_day) != 8:
+                raise ValueError('trade_date_invalid')
+            datetime.datetime.strptime(target_day, '%Y%m%d')
+        except ValueError:
+            return {
+                'status': 'source_error',
+                'reason_code': 'target_roster_trade_date_invalid',
+                'trade_date': target_day or None,
+            }
+
+        try:
+            from data_store.data_acquisition_adapter import acquire_dataset
+
+            batch = acquire_dataset(
+                'security_identity',
+                {
+                    'all_current_mainboard': True,
+                    'trade_date': target_day,
+                    'purpose': 'market_cloud_target_roster_read_only',
+                },
+                source_order=('eastmoney', 'tushare', 'sina', 'tencent'),
+                strategy='merge_all',
+            )
+        except (ImportError, ModuleNotFoundError):
+            return {
+                'status': 'not_connected',
+                'reason_code': 'dated_target_roster_adapter_not_connected',
+                'trade_date': target_day,
+            }
+        except Exception as exc:
+            return {
+                'status': 'source_error',
+                'reason_code': f'target_roster_adapter_error:{type(exc).__name__}',
+                'trade_date': target_day,
+            }
+
+        providers = batch.get('providers') if isinstance(batch, dict) else None
+        if not isinstance(providers, list) or not providers:
+            return {
+                'status': 'not_connected',
+                'reason_code': 'dated_target_roster_adapter_not_connected',
+                'trade_date': target_day,
+            }
+        if all(
+            isinstance(item, dict) and item.get('status') in {'adapter_unavailable', 'unsupported'}
+            for item in providers
+        ):
+            return {
+                'status': 'not_connected',
+                'reason_code': 'dated_target_roster_provider_not_registered',
+                'trade_date': target_day,
+                'providers': providers,
+            }
+
+        # Distinguish a connected provider that has no exact-date snapshot
+        # from an attempted but incomplete/unusable source response.
+        provider_errors = [
+            item for item in providers
+            if isinstance(item, dict) and item.get('status') in {'error', 'provider_rejected'}
+        ]
+        blocked = [
+            item for item in providers
+            if isinstance(item, dict) and item.get('status') == 'blocked_source_rights'
+        ]
+        exact_date_supported = any(
+            isinstance(item, dict)
+            and item.get('status') in {'ready', 'partial'}
+            and str((item.get('metadata') or {}).get('identity_as_of') or '') == target_day
+            for item in providers
+        )
+        if provider_errors and not exact_date_supported:
+            return {
+                'status': 'source_error',
+                'reason_code': 'dated_target_roster_provider_error',
+                'trade_date': target_day,
+                'providers': providers,
+            }
+        if blocked and not exact_date_supported:
+            return {
+                'status': 'source_incomplete',
+                'reason_code': 'dated_target_roster_blocked_by_source_rights',
+                'trade_date': target_day,
+                'providers': providers,
+            }
+        if not exact_date_supported:
+            unsupported_asof = any(
+                isinstance(item, dict)
+                and str((item.get('metadata') or {}).get('reason') or '')
+                in {
+                    'current_identity_cannot_certify_historical_name',
+                    'identity_as_of_does_not_match_requested_trade_date',
+                }
+                for item in providers
+            )
+            if unsupported_asof:
+                return {
+                    'status': 'source_incomplete',
+                    'reason_code': 'dated_target_roster_identity_not_supported',
+                    'trade_date': target_day,
+                    'providers': providers,
+                }
+            if all(isinstance(item, dict) and item.get('status') == 'empty' for item in providers):
+                return {
+                    'status': 'not_collected',
+                    'reason_code': 'dated_target_roster_snapshot_not_collected',
+                    'trade_date': target_day,
+                    'providers': providers,
+                }
+            return {
+                'status': 'source_incomplete',
+                'reason_code': 'dated_target_roster_exact_date_unavailable',
+                'trade_date': target_day,
+                'providers': providers,
+            }
+
+        records = batch.get('records') if isinstance(batch, dict) else None
+        if not isinstance(records, list) or not records:
+            return {
+                'status': 'not_collected',
+                'reason_code': 'dated_target_roster_snapshot_empty',
+                'trade_date': target_day,
+                'providers': providers,
+            }
+
+        # A provider's own completeness evidence is mandatory. A non-empty
+        # response, even with thousands of identities, cannot certify that no
+        # main-board non-ST name was omitted.
+        complete_provider = next((
+            item for item in providers
+            if isinstance(item, dict)
+            and item.get('status') == 'ready'
+            and (item.get('metadata') or {}).get('complete_universe') is True
+            and (item.get('metadata') or {}).get('target_universe') == 'shenzhen_shanghai_mainboard_non_st'
+            and str((item.get('metadata') or {}).get('identity_as_of') or '') == target_day
+            and str((item.get('metadata') or {}).get('source_version') or '').strip()
+            and re.fullmatch(r'[0-9a-fA-F]{64}', str((item.get('metadata') or {}).get('response_sha256') or ''))
+        ), None)
+        if complete_provider is None:
+            return {
+                'status': 'source_incomplete',
+                'reason_code': 'dated_target_roster_completeness_not_certified',
+                'trade_date': target_day,
+                'providers': providers,
+            }
+
+        source_id = str(complete_provider.get('source_id') or '').strip()
+        expected_count = int(complete_provider.get('record_count') or 0)
+        source_records = [
+            dict(row) for row in records
+            if isinstance(row, dict)
+            and str(row.get('source_id') or '') == source_id
+            and str(row.get('identity_as_of') or '') == target_day
+        ]
+        if not source_id or expected_count <= 0 or len(source_records) != expected_count:
+            return {
+                'status': 'source_incomplete',
+                'reason_code': 'dated_target_roster_record_count_mismatch',
+                'trade_date': target_day,
+                'providers': providers,
+            }
+
+        roster = []
+        seen_codes = set()
+        from data_store.stock_universe import is_sh_sz_mainboard_code, is_st_security_name
+        for row in source_records:
+            code = re.sub(r'\D', '', str(row.get('ts_code') or row.get('code') or ''))
+            name = str(row.get('name') or '').strip()
+            is_st_value = row.get('is_st')
+            if (len(code) != 6 or not is_sh_sz_mainboard_code(code)
+                    or is_st_value not in ('0', 0, False)
+                    or not name or name in {'-', '--', '未知', '名称待更新', '行情待更新'}
+                    or is_st_security_name(name) or code in seen_codes):
+                return {
+                    'status': 'source_incomplete',
+                    'reason_code': 'dated_target_roster_identity_invalid_or_duplicated',
+                    'trade_date': target_day,
+                    'providers': providers,
+                }
+            seen_codes.add(code)
+            roster.append({
+                'ts_code': code,
+                'name': name,
+                'is_st': False,
+                'identity_as_of': target_day,
+            })
+
+        metadata = complete_provider.get('metadata') or {}
+        return {
+            'status': 'ready',
+            'complete': True,
+            'target_universe': 'shenzhen_shanghai_mainboard_non_st',
+            'trade_date': target_day,
+            'source': source_id,
+            'source_version': metadata['source_version'],
+            'evidence_sha256': metadata['response_sha256'],
+            'expected_roster': roster,
+            'providers': providers,
+        }
 
     @staticmethod
     def _tencent_cloud_secid(code: str) -> str:

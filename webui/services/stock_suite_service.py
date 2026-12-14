@@ -13,13 +13,14 @@ import datetime as _dt
 import os
 import re
 import threading
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from analysis.analysis_overlay import merge_overlay
 from analysis.stock_analysis_suite import StockAnalysisSuite
 from webui.services.capital_rankings_service import CapitalRankingsService
+from data_store.stock_universe import current_stock_universe_rejection, is_st_security_name
 
 
 # 合法 A 股 6 位代码：深 0 / 创业 3 / 沪 6(含科创 688) / 北交所 8·4·92(920xxx 新代码段)。
@@ -53,23 +54,107 @@ def _build_institutional_providers() -> Dict[str, Any]:
     }
 
 
-@lru_cache(maxsize=4096)
+_SECTOR_RESOLUTION_CACHE: Dict[str, tuple[float, str, str]] = {}
+_SECTOR_RESOLUTION_CACHE_LOCK = threading.Lock()
+_SECTOR_RESOLUTION_CACHE_TTL_SECONDS = 6 * 60 * 60
+
+
 def _resolve_sector(code: str) -> tuple[str, str]:
     """Resolve (sector_name, stock_name) for a code. Cached per process.
 
-    Returns ("—", "") on failure so the popup degrades gracefully.
+    Successful metadata is cached for six hours. Failed lookups are not cached:
+    a transient outage must not leave the stock header blank for the process
+    lifetime. Try the legacy multi-source resolver after the primary provider.
     """
+    normalized = str(code or "").strip()
+    now = time.monotonic()
+    with _SECTOR_RESOLUTION_CACHE_LOCK:
+        cached = _SECTOR_RESOLUTION_CACHE.get(normalized)
+        if cached and now - cached[0] < _SECTOR_RESOLUTION_CACHE_TTL_SECONDS:
+            return cached[1], cached[2]
     try:
-        from analysis.sector_api import get_stock_sector_info
+        from analysis.sector_api import (
+            get_stock_sector_info,
+            get_stock_sector_info_multi_source,
+        )
 
-        info = get_stock_sector_info(code) or {}
-        sector = (info.get("sector_name") or info.get("industry") or "").strip()
-        stock_name = (info.get("stock_name") or "").strip()
-        if sector and sector not in ("未知", "N/A", "nan", "None"):
-            return sector, stock_name
-        return "—", stock_name
+        results = []
+        try:
+            results.append(get_stock_sector_info(normalized) or {})
+        except Exception:  # noqa: BLE001
+            pass
+        first = results[0] if results else {}
+        first_sector = str(first.get("sector_name") or first.get("industry") or "").strip()
+        first_name = str(first.get("stock_name") or "").strip()
+        invalid_values = {"", "未知", "N/A", "NA", "nan", "None", "—"}
+        if first_sector in invalid_values or first_name in invalid_values:
+            try:
+                results.append(get_stock_sector_info_multi_source(normalized) or {})
+            except Exception:  # noqa: BLE001
+                pass
+
+        sector = next((
+            str(result.get("sector_name") or result.get("industry") or "").strip()
+            for result in results
+            if str(result.get("sector_name") or result.get("industry") or "").strip()
+            not in invalid_values
+        ), "—")
+        stock_name = next((
+            str(result.get("stock_name") or "").strip()
+            for result in results
+            if str(result.get("stock_name") or "").strip()
+            not in invalid_values
+        ), "")
+        if sector != "—" or stock_name:
+            with _SECTOR_RESOLUTION_CACHE_LOCK:
+                _SECTOR_RESOLUTION_CACHE[normalized] = (time.monotonic(), sector, stock_name)
+        return sector, stock_name
     except Exception:  # noqa: BLE001
         return "—", ""
+
+
+def _resolve_local_sector(code: str, *, as_of: Optional[str] = None) -> str:
+    """Read the latest rights-allowed, date-bounded local industry snapshot.
+
+    The review page can run with online enrichment disabled. In that mode use
+    the imported PingAn classification snapshot when it is authorized; never
+    trigger an online lookup or fall back to an undated current classification.
+    """
+    try:
+        cutoff = str(as_of or StockAnalysisSuite._expected_latest_trading_day()).strip()[:10]
+        from data_store.connection import get_conn
+        from data_store.source_rights_gate import require_source_rights
+
+        require_source_rights(
+            "pingan_terminal", "sector_classification", "current_review", frequency="1d",
+        )
+        conn = get_conn()
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='pingan_industry_mapping_snapshot'"
+        ).fetchone()
+        if not exists:
+            return "—"
+        snapshot = conn.execute(
+            """SELECT snapshot_date, source_file_sha256
+                 FROM pingan_industry_mapping_snapshot
+                WHERE snapshot_date <= ?
+                ORDER BY snapshot_date DESC, imported_at DESC, source_file_sha256 DESC
+                LIMIT 1""",
+            (cutoff,),
+        ).fetchone()
+        if not snapshot:
+            return "—"
+        row = conn.execute(
+            """SELECT industry FROM pingan_industry_mapping_snapshot
+                WHERE snapshot_date=? AND source_file_sha256=? AND code=?
+                LIMIT 1""",
+            (snapshot[0], snapshot[1], str(code).strip()),
+        ).fetchone()
+        industry = str(row[0] or "").strip() if row else ""
+        return industry or "—"
+    except Exception:  # noqa: BLE001 - missing local mapping stays explicit
+        return "—"
 
 
 @lru_cache(maxsize=4096)
@@ -124,16 +209,21 @@ class StockSuiteService:
         self._related_lock = threading.Lock()
         self._capital_rankings = CapitalRankingsService()
 
-    def _validate_code(self, code: str) -> str:
+    def _validate_code(self, code: str, name: str = "") -> str:
         cleaned = (code or "").strip()
         if not cleaned or not _CODE_RE.match(cleaned):
             raise ValueError(f"invalid stock code: {code!r}")
+        if current_stock_universe_rejection(cleaned, name):
+            raise ValueError("暂无此股票信息（非沪深主板或 ST）")
         return cleaned
 
     def _stock_meta(self, code: str, name: str) -> Dict[str, Any]:
         market = "XSHE" if code.startswith(("0", "3")) else "XSHG"
-        sector, resolved_name = _resolve_sector(code)
-        boards = list(_resolve_boards(code))
+        if self._page_auto_fetch is False:
+            sector, resolved_name, boards = _resolve_local_sector(code), "", []
+        else:
+            sector, resolved_name = _resolve_sector(code)
+            boards = list(_resolve_boards(code))
         return {
             "code": code,
             "name": name or resolved_name or "",
@@ -149,30 +239,53 @@ class StockSuiteService:
         force_refresh: bool = False,
         current_price: Optional[float] = None,
     ) -> Dict[str, Any]:
-        code = self._validate_code(code)
+        code = self._validate_code(code, name)
         meta = self._stock_meta(code, name)
         now = _dt.datetime.now().isoformat(timespec="seconds")
+        if is_st_security_name(meta.get("name")):
+            return {
+                "success": False,
+                "error": "暂无此股票信息（非沪深主板或 ST）",
+                "stock": meta,
+                "generated_at": now,
+            }
         if force_refresh:
             self._suite.invalidate(code)
         try:
-            payload = self._suite.get_full_payload(code)
+            # The orchestrator may be a warm in-memory cache created before the
+            # stock-research AI gate was applied. Never replay its old judgments.
+            payload = dict(self._suite.get_full_payload(code) or {})
+            payload["ai_interpretation"] = {
+                "status": "disabled",
+                "report": None,
+                "token_usage": None,
+                "generated_at": None,
+                "reason": "third_party_ai_judgment_disabled",
+            }
+            payload["analysis_overlay"] = {
+                "data_status": "unavailable",
+                "last_updated": None,
+                "reviewed": False,
+                "tier": "lite",
+                "great_divide_override": None,
+                "risks": [],
+                "panel_insights": {},
+                "buy_zones": None,
+                "narrative_override": None,
+                "reason": "third_party_ai_judgment_disabled",
+            }
             compute_risk = getattr(self._suite, "compute_risk_control", None)
             if current_price is not None and callable(compute_risk):
                 payload = {
                     **payload,
                     "risk_control": compute_risk(code, current_price=current_price),
                 }
-            # 展示层重载一致性：已审阅 overlay 的金句 override / 逐人 insight 在此 merge 进 panel，
-            # 与刚生成时 trigger_panel_overlay 返回的 merged_panel 保持一致。仅在此展示边界 merge——
-            # compute/cache/regenerate 仍喂原始 panel 给 LLM（否则模型会把自己上一轮的金句当基线）。
-            # merge_overlay 内部深拷贝，不改写编排器缓存里按引用返回的原始 panel。
-            overlay = payload.get("analysis_overlay")
-            panel = payload.get("panel")
-            if isinstance(overlay, dict) and overlay.get("reviewed") and isinstance(panel, dict):
-                payload = {**payload, "panel": merge_overlay(panel, overlay)}
             payload = {
                 **payload,
-                "capital_rankings": self._safe_capital_rankings(code),
+                "capital_rankings": self._safe_capital_rankings(
+                    code,
+                    allow_backfill=self._page_auto_fetch is not False,
+                ),
             }
             if self._page_auto_fetch is not None:
                 payload["data_fetch_policy"] = {
@@ -195,9 +308,15 @@ class StockSuiteService:
             **payload,
         }
 
-    def _safe_capital_rankings(self, code: str) -> Dict[str, Any]:
+    def _safe_capital_rankings(self, code: str, *, allow_backfill: bool = True) -> Dict[str, Any]:
         try:
-            return self._capital_rankings.stock_capital_summary(code)
+            return self._capital_rankings.stock_capital_summary(
+                code,
+                allow_backfill=allow_backfill,
+                # Detail pages need the stock's source-backed flow only.
+                # Global ranking remains available on the dedicated endpoint.
+                include_market_rank=False,
+            )
         except Exception as exc:  # noqa: BLE001
             return {
                 "kind": "stock_capital_rankings",
@@ -231,127 +350,62 @@ class StockSuiteService:
             ),
         }
 
-    def trigger_ai_interpretation(
-        self,
-        code: str,
-        name: str = "",
-        model_full_key: Optional[str] = None,
-        force_refresh: bool = False,
-    ) -> Dict[str, Any]:
-        code = self._validate_code(code)
-        return self._suite.trigger_ai_interpretation(
-            code,
-            name=name,
-            model_full_key=model_full_key,
-            force_refresh=force_refresh,
-        )
+    def trigger_ai_interpretation(self, code: str, name: str = "", model_full_key: Optional[str] = None, force_refresh: bool = False) -> Dict[str, Any]:
+        return {"success": False, "status": "disabled", "reason": "third_party_ai_judgment_disabled"}
 
-    def start_ai_interpretation(
-        self,
-        code: str,
-        name: str = "",
-        model_full_key: Optional[str] = None,
-        force_refresh: bool = False,
-    ) -> Dict[str, Any]:
-        """启动后台 AI 解读，立即返回 {status:'running'}；结果由 get_ai_interpretation 轮询。
-
-        同一代码已有任务在跑且非强制刷新时，直接回报 running（去重，避免重复点击叠加线程）。
-        """
-        code = self._validate_code(code)
-        with self._ai_lock:
-            existing = self._ai_jobs.get(code)
-            if existing and existing.get("status") == "running" and not force_refresh:
-                return {"success": True, "status": "running",
-                        "started_at": existing.get("started_at")}
-            started_at = _dt.datetime.now().isoformat(timespec="seconds")
-            self._ai_jobs[code] = {"status": "running", "started_at": started_at}
-
-        def _worker() -> None:
-            try:
-                result = self._suite.trigger_ai_interpretation(
-                    code,
-                    name=name,
-                    model_full_key=model_full_key,
-                    force_refresh=force_refresh,
-                )
-            except Exception as exc:  # noqa: BLE001
-                result = {
-                    "success": False,
-                    "status": "failed",
-                    "error": str(exc),
-                    "generated_at": _dt.datetime.now().isoformat(timespec="seconds"),
-                }
-            with self._ai_lock:
-                prev = self._ai_jobs.get(code) or {}
-                stored = dict(result)
-                stored.setdefault("started_at", prev.get("started_at"))
-                self._ai_jobs[code] = stored
-
-        threading.Thread(target=_worker, name=f"ai-interp-{code}", daemon=True).start()
-        return {"success": True, "status": "running", "started_at": started_at}
+    def start_ai_interpretation(self, code: str, name: str = "", model_full_key: Optional[str] = None, force_refresh: bool = False) -> Dict[str, Any]:
+        return {"success": False, "status": "disabled", "reason": "third_party_ai_judgment_disabled"}
 
     def get_ai_interpretation(self, code: str) -> Dict[str, Any]:
-        """轮询接口：返回当前 AI 解读任务状态（idle/running/ready/failed）及结果。"""
-        code = self._validate_code(code)
-        with self._ai_lock:
-            job = self._ai_jobs.get(code)
-            if not job:
-                return {"success": True, "status": "idle"}
-            return dict(job)
+        return {"success": False, "status": "disabled", "reason": "third_party_ai_judgment_disabled"}
 
-    def _run_related_news_job(self, code: str) -> int:
-        """同步执行一次抓取并落盘，返回写入条数。默认 collector 在此接线。"""
-        from analysis.stock_context import resolve_relations
-        from analysis.stock_relation_news import collect_related_news
-        from analysis import sector_api
-        from analysis.sector_hot_news_collector import SectorNewsCollector
-        from analysis.news_sentiment_collector import NewsSentimentCollector
-        from data_store import opportunity_repo, star_orbit_repo, stock_related_news_repo
+    def _run_related_news_job(self, code: str, started_at: str) -> Dict[str, Any]:
+        """Collect news and retain per-provider failures/filter counts for the UI."""
+        from data_store import market_data_service, stock_related_news_repo
 
-        def _stock_news(c):
-            col = NewsSentimentCollector(c)
-            news = col.get_latest_news(limit=8) or []
-            ann = col.get_latest_announcements(limit=4) or []
-            return list(news) + list(ann)
-
-        sector_col = SectorNewsCollector()
-
-        def _sector_news(names):
-            return sector_col.get_top_news_by_sectors(
-                list(names), per_sector_limit=4, total_limit=8) or []
-
-        def _hot_news(boards):
-            rows = opportunity_repo.latest_hot_news() or []
-            kw = [str(b).strip() for b in boards if str(b or "").strip()]
-            if not kw:
-                return []
-            # Do not attach arbitrary market headlines to every stock when no
-            # theme match exists. Match title and summary, and keep unmatched
-            # global headlines out of this stock's related-news evidence.
-            return [r for r in rows if any(
-                token in f"{r.get('title') or ''} {r.get('summary') or r.get('description') or ''}"
-                for token in kw
-            )]
-
-        def _orbit_news(rings):
-            return []  # 星轨事件源首版留空（环映射已在 relations 中体现，后续增量接入）
-
-        relations = resolve_relations(
-            code,
-            boards_fn=lambda c: [{"name": n} for n in sector_api.get_stock_boards(c)],
-            peers_fn=lambda c: [],   # 同行/产业链：首版留空，后续接 industry_comparison/merger
-            rings_fn=lambda boards: star_orbit_repo_rings_for(boards, star_orbit_repo),
-            sector_fn=sector_api.get_sector_sentiment,
+        batch = market_data_service.acquire_dataset(
+            "stock_related_news", {"code": code, "per_source_limit": 20, "include_sector": True},
         )
-        items = collect_related_news(
-            code, relations,
-            stock_news_fn=_stock_news, sector_news_fn=_sector_news,
-            hot_news_fn=_hot_news, orbit_news_fn=_orbit_news,
-        )
-        fetched_at = _dt.datetime.now().isoformat(timespec="seconds")
-        n = stock_related_news_repo.replace_for_code(code, items, fetched_at)
+        fetched_at = str(batch.get("captured_at") or _dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+        count = stock_related_news_repo.merge_for_code(code, batch.get("records") or [], fetched_at)
         self._suite.invalidate(code)
-        return n
+        providers = batch.get("providers") or []
+        news_provider = next(
+            (item for item in providers if isinstance(item, dict) and item.get("source_id") == "public_news"),
+            {},
+        )
+        metadata = news_provider.get("metadata") if isinstance(news_provider.get("metadata"), dict) else {}
+        result = {
+            "status": str(batch.get("status") or "unavailable"),
+            "written": count,
+            "record_count": int(batch.get("record_count") or len(batch.get("records") or [])),
+            "provider_status": news_provider.get("status"),
+            "source_status": metadata.get("source_status") or {},
+            "source_errors": metadata.get("source_errors") or {},
+            "excluded_by_validity": metadata.get("excluded_by_validity") or {},
+            "error": batch.get("error"),
+        }
+        completed_at = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        stock_related_news_repo.record_acquisition_for_code(
+            code,
+            started_at=started_at,
+            completed_at=completed_at,
+            requested_as_of=metadata.get("as_of"),
+            status=result["status"] if result["status"] in {
+                "ready", "partial", "empty", "unavailable", "blocked_source_rights", "unsupported",
+            } else "unavailable",
+            provider_status=str(result["provider_status"] or "") or None,
+            record_count=result["record_count"],
+            written_count=count,
+            source_status=result["source_status"],
+            source_errors=result["source_errors"],
+            excluded_by_validity=result["excluded_by_validity"],
+            error=result["error"],
+        )
+        result["completed_at"] = completed_at
+        result["requested_as_of"] = metadata.get("as_of")
+        result["persisted"] = True
+        return result
 
     def refresh_related_news(self, code: str, force_refresh: bool = False) -> Dict[str, Any]:
         """启动后台抓取关联新闻，立即返回 running；结果由 get_related_news_status 轮询。"""
@@ -365,12 +419,31 @@ class StockSuiteService:
 
         def _worker():
             try:
-                n = self._run_related_news_job(code)
-                res = {"status": "ready", "written": n,
-                       "generated_at": _dt.datetime.now().isoformat(timespec="seconds")}
+                res = self._run_related_news_job(code, started_at)
+                res["generated_at"] = _dt.datetime.now().isoformat(timespec="seconds")
             except Exception as exc:  # noqa: BLE001
-                res = {"status": "failed", "error": str(exc),
-                       "generated_at": _dt.datetime.now().isoformat(timespec="seconds")}
+                completed_at = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+                error = f"{type(exc).__name__}: {exc}"
+                try:
+                    from data_store import stock_related_news_repo
+                    stock_related_news_repo.record_acquisition_for_code(
+                        code,
+                        started_at=started_at,
+                        completed_at=completed_at,
+                        requested_as_of=None,
+                        status="failed",
+                        provider_status="error",
+                        record_count=0,
+                        written_count=0,
+                        source_status={},
+                        source_errors={"adapter_pipeline": error},
+                        error=error,
+                    )
+                except Exception:  # the in-memory result still exposes the failure
+                    pass
+                res = {"status": "failed", "error": error,
+                       "completed_at": completed_at, "persisted": True,
+                       "generated_at": completed_at}
             with self._related_lock:
                 prev = self._related_jobs.get(code) or {}
                 res.setdefault("started_at", prev.get("started_at"))
@@ -380,11 +453,20 @@ class StockSuiteService:
         return {"success": True, "status": "running", "started_at": started_at}
 
     def get_related_news_status(self, code: str) -> Dict[str, Any]:
-        """轮询接口：返回关联新闻刷新任务状态（idle/running/ready/failed）。"""
+        """Return the live job state or the most recent durable provider report."""
         code = self._validate_code(code)
         with self._related_lock:
             job = self._related_jobs.get(code)
-            return dict(job) if job else {"success": True, "status": "idle"}
+            if job:
+                return dict(job)
+        try:
+            from data_store import stock_related_news_repo
+            persisted = stock_related_news_repo.latest_acquisition_for_code(code)
+        except Exception:
+            persisted = None
+        if persisted:
+            return {"success": True, **persisted, "persisted": True}
+        return {"success": True, "status": "idle", "persisted": False}
 
 
     def trigger_panel_overlay(

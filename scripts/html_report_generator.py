@@ -1939,6 +1939,9 @@ class LumoHTMLReportGenerator:
 
     def _generate_llm_analysis_section(self, llm_analysis: Dict, llm_predicted_kline: Optional[pd.DataFrame] = None) -> str:
         """生成LLM智能分析板块"""
+        # Historical third-party direction/action/K-line outputs must not be
+        # replayed into newly generated reports.
+        return ""
         if not llm_analysis:
             return """
             <div class='llm-analysis-section'>

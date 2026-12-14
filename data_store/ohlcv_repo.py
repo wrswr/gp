@@ -18,11 +18,15 @@ _COLUMNS = ("timestamps", "open", "high", "low", "close", "volume", "amount")
 def upsert_df(code: str, frequency: str, df: pd.DataFrame) -> int:
     """Insert-or-update rows for (code, frequency). Returns row count written.
 
-    `df` must contain a 'timestamps' column plus open/high/low/close;
-    volume/amount default to NULL if missing.
+    `df` must contain timestamps and structurally valid OHLCV values. Amount is
+    optional; malformed or incomplete bars are rejected before any database
+    write so legacy imports and provider adapters share the same ingest gate.
     """
     if df is None or len(df) == 0:
         return 0
+    from data_store.ohlcv_validation import validate_ohlcv_frame
+
+    validate_ohlcv_frame(df)
     work = df.copy()
     if "timestamps" not in work.columns:
         raise ValueError("df missing required 'timestamps' column")

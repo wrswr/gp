@@ -13,6 +13,7 @@ from data_store.connection import get_conn
 
 _FIELDS = (
     "ts_code", "survey_date", "inst_name", "reception", "topic",
+    "source_id", "source_record_id", "notice_date", "raw_payload_json",
 )
 
 _PK = ("ts_code", "survey_date", "inst_name")
@@ -33,23 +34,28 @@ def upsert_rows(rows: List[Dict]) -> int:
         f"""
         INSERT INTO jgdy_detail({",".join(_FIELDS)}) VALUES({placeholders})
         ON CONFLICT({",".join(_PK)}) DO UPDATE SET {set_clause}
+        WHERE jgdy_detail.source_id IS NULL
+           OR jgdy_detail.source_id = excluded.source_id
         """,
         values,
     )
-    return cur.rowcount if cur.rowcount else len(values)
+    return max(0, cur.rowcount)
 
 
-def get_by_code(ts_code: str, since: Optional[str] = None) -> pd.DataFrame:
+def get_by_code(
+    ts_code: str, since: Optional[str] = None, *, verified_only: bool = False,
+) -> pd.DataFrame:
     """Get survey records for a stock, optionally filtered by since date."""
+    trust_clause = " AND source_id IS NOT NULL AND source_record_id IS NOT NULL" if verified_only else ""
     if since:
         return pd.read_sql_query(
             f"SELECT {','.join(_FIELDS)} FROM jgdy_detail "
-            "WHERE ts_code=? AND survey_date>=? ORDER BY survey_date DESC",
+            f"WHERE ts_code=? AND survey_date>=?{trust_clause} ORDER BY survey_date DESC",
             get_conn(), params=(ts_code, since),
         )
     return pd.read_sql_query(
         f"SELECT {','.join(_FIELDS)} FROM jgdy_detail "
-        "WHERE ts_code=? ORDER BY survey_date DESC",
+        f"WHERE ts_code=?{trust_clause} ORDER BY survey_date DESC",
         get_conn(), params=(ts_code,),
     )
 

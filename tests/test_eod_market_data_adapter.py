@@ -3,8 +3,40 @@ import pandas as pd
 from data_store import eod_market_data_adapter as adapter
 
 
+def _allow_identity(monkeypatch, codes, day="20261112"):
+    monkeypatch.setattr(adapter.time, "strftime", lambda _fmt, *_args: day)
+    from data_store import market_data_service
+    monkeypatch.setattr(
+        market_data_service, "acquire_dataset",
+        lambda dataset, request, **_kwargs: {
+            "status": "ready", "dataset": dataset,
+            "records": [
+                {"ts_code": code, "name": "测试股份", "is_st": "0",
+                 "identity_as_of": day, "source_id": "eastmoney",
+                 "source_contract_id": "eastmoney-quote-security-identity-v1",
+                 "received_at": f"{day[:4]}-{day[4:6]}-{day[6:]}T08:00:00+00:00",
+                 "response_sha256": "b" * 64}
+                for code in codes
+            ],
+            "providers": [{"source_id": "eastmoney", "status": "ready"}],
+        },
+    )
+
+
+def _disable_reserve_network(monkeypatch):
+    from data_store import reserve_daily_sources
+    monkeypatch.setattr(
+        reserve_daily_sources,
+        "fetch_reserve_daily",
+        lambda *_args, **_kwargs: (None, {"status": "empty"}),
+    )
+
+
 def test_eod_adapter_keeps_other_free_source_running_after_provider_circuit_opens(monkeypatch):
     monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
+    _disable_reserve_network(monkeypatch)
+    codes = [f"00000{i}.SZ" for i in range(1, 6)]
+    _allow_identity(monkeypatch, codes)
     calls = {"eastmoney": 0, "sina": 0, "pingan_terminal": 0, "tushare": 0}
 
     def fake_fetch(code, start, end, *, source_order, **_kwargs):
@@ -35,7 +67,7 @@ def test_eod_adapter_keeps_other_free_source_running_after_provider_circuit_open
         }
 
     monkeypatch.setattr("data_store.ohlcv_fetch._fetch_daily_with_provenance", fake_fetch)
-    roster = [{"ts_code": f"00000{i}.SZ", "status": "active"} for i in range(1, 6)]
+    roster = [{"ts_code": code, "status": "active"} for code in codes]
     result = adapter.fetch_eod_daily_batch(
         "20261112", roster,
         source_order=("eastmoney", "sina", "pingan_terminal", "tushare", "baostock"),
@@ -53,6 +85,8 @@ def test_eod_adapter_keeps_other_free_source_running_after_provider_circuit_open
 
 
 def test_eod_adapter_unions_rows_from_any_selected_free_source(monkeypatch):
+    _disable_reserve_network(monkeypatch)
+    _allow_identity(monkeypatch, ["600001.SH", "600002.SH"])
     monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
 
     def fake_fetch(code, start, end, *, source_order, **_kwargs):
@@ -85,6 +119,8 @@ def test_eod_adapter_unions_rows_from_any_selected_free_source(monkeypatch):
 
 
 def test_source_deadline_does_not_skip_fallback(monkeypatch):
+    _disable_reserve_network(monkeypatch)
+    _allow_identity(monkeypatch, ["600036.SH"])
     from data_store.ohlcv_fetch import FetchDeadlineExceeded
     monkeypatch.setattr(adapter.time, "sleep", lambda _: None)
     calls = []
@@ -104,13 +140,16 @@ def test_source_deadline_does_not_skip_fallback(monkeypatch):
 
 
 def test_sina_transport_retry_keeps_both_attempts(monkeypatch):
+    _disable_reserve_network(monkeypatch)
+    _allow_identity(monkeypatch, ["600036.SH"])
     monkeypatch.setattr(adapter.time, 'sleep', lambda _: None)
     calls=[]
     def fetch(code,start,end,**kw):
         calls.append(code)
         if len(calls)==1:
             return pd.DataFrame(), {'source_attempts':[{'source':'sina','status':'request_error','row_count':0}]}
-        return pd.DataFrame([{'timestamps':'2026-11-12 00:00:00','open':10,'high':11,'low':9,'close':10,'volume':100}]), {
+        return pd.DataFrame([{'timestamps':'2026-11-12 00:00:00','open':10,'high':11,'low':9,'close':10,
+            'volume':100,'amount':1000,'pct_chg':0,'pre_close':10,'change':0}]), {
             'source':'sina','source_attempts':[{'source':'sina','status':'returned','row_count':1}],
             'adjustment_contract':{'adjustment_mode':'raw','basis_reference_status':'known','basis_reference':'unadjusted'}}
     monkeypatch.setattr('data_store.ohlcv_fetch._fetch_daily_with_provenance', fetch)
@@ -120,3 +159,60 @@ def test_sina_transport_retry_keeps_both_attempts(monkeypatch):
     assert result['request_count']==2
     assert result['source_details']['providers']['sina']['request_error']==1
     assert result['source_details']['providers']['sina']['returned']==1
+
+
+def test_unknown_identity_short_circuits_ohlcv_requests(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setattr(adapter.time, "sleep", lambda _: None)
+    day = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+    monkeypatch.setattr(adapter.time, "strftime", lambda _fmt, *_args: day)
+    from data_store import market_data_service
+    monkeypatch.setattr(market_data_service, "acquire_dataset", lambda *_args, **_kwargs: {
+        "status": "empty", "records": [], "providers": [{"source_id": "eastmoney", "status": "empty"}],
+    })
+    def forbidden_fetch(*_args, **_kwargs):
+        raise AssertionError("OHLCV providers must not run without same-day ST identity")
+    from data_store import reserve_daily_sources
+    monkeypatch.setattr(reserve_daily_sources, "fetch_reserve_daily",
+                        lambda *_args, **_kwargs: (None, {"status": "empty"}))
+    monkeypatch.setattr("data_store.daily_market_data_service.fetch_source_daily", forbidden_fetch)
+
+    result = adapter.fetch_eod_daily_batch(
+        day, [{"ts_code": "600036.SH"}], source_order=("eastmoney", "sina"),
+    )
+
+    assert result["status"] == "not_ready"
+    assert result["source_details"]["security_identity"]["unknown"] == 1
+    assert result["source_details"]["providers"]["eastmoney"]["stocks_attempted"] == 0
+    assert result["params"]["st_checks"][0]["reason"] == "dated_identity_evidence_missing_or_incomplete"
+
+
+def test_single_source_manifest_contract_comes_from_selected_rows(monkeypatch):
+    _allow_identity(monkeypatch, ["600001.SH"])
+    monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
+    from data_store import reserve_daily_sources
+    monkeypatch.setattr(reserve_daily_sources, "fetch_reserve_daily",
+                        lambda *_args, **_kwargs: (None, {"status": "empty"}))
+
+    frame = pd.DataFrame([{
+        "ts_code": "600001.SH", "timestamps": "2026-11-12 00:00:00",
+        "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+        "volume": 1000.0, "amount": 10200.0,
+    }])
+    monkeypatch.setattr(reserve_daily_sources, "fetch_tushare_daily_market_batch", lambda *_args, **_kwargs: (
+        frame,
+        {"status": "returned", "endpoint": "tushare.pro/daily", "received_at": "2026-11-12T08:00:00+00:00",
+         "adjustment_contract": {"adjustment_mode": "raw", "basis_reference_status": "known",
+                                  "basis_reference": "unadjusted"}},
+    ))
+
+    result = adapter.fetch_eod_daily_batch(
+        "20261112", [{"ts_code": "600001.SH", "status": "active"}],
+        source_order=("tushare_batch",),
+    )
+
+    assert result["status"] == "success"
+    assert result["source_id"] == "tushare"
+    assert result["source_contract_id"] == "tushare-pro-daily-batch-v1"

@@ -15,11 +15,17 @@ import os
 import re
 import threading
 import time
+from zoneinfo import ZoneInfo
 from typing import Any, Callable, Optional
 
 import pandas as pd
 
-from data_store import dragon_tiger_list_repo, dragon_tiger_repo, moneyflow_repo
+from data_store import (
+    dragon_tiger_coverage_repo,
+    dragon_tiger_list_repo,
+    dragon_tiger_repo,
+    moneyflow_repo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +136,42 @@ def _json_value(v):
     return v if isinstance(v, (str, int, float, bool)) else str(v)
 
 
+
+def _latest_completed_moneyflow_session(now=None) -> str | None:
+    """Latest exchange session expected to have published full daily moneyflow."""
+    from data_store import calendar_repo
+    now = now or _dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+    cutoff = (now.strftime("%Y%m%d") if now.strftime("%H:%M") >= AUTO_BACKFILL_PUBLISH_AFTER
+              else (now.date() - _dt.timedelta(days=1)).strftime("%Y%m%d"))
+    sessions = sorted(str(value) for value in calendar_repo.open_days() if str(value) <= cutoff)
+    return _to_iso(sessions[-1]) if sessions else None
+
+
+def _flow_recency(observed_date, *, requested_as_of=None, historical_request=False):
+    """Return freshness from exchange dates; row existence alone is not freshness."""
+    observed = _to_iso(observed_date)
+    expected = _latest_completed_moneyflow_session()
+    requested = _to_iso(requested_as_of) if requested_as_of else expected
+    if not observed:
+        return "unavailable", None, expected, "没有有效的资金流交易日期"
+    if historical_request and requested and expected and requested < expected:
+        return "historical", None, expected, "查询的是明确指定的历史资金流窗口"
+    if expected is None or requested is None:
+        return "unknown", None, expected, "交易日历不足，无法核验资金流新鲜度"
+    if observed > requested:
+        return "unknown", None, expected, "资金流日期晚于请求锚点，日期口径需复核"
+    if observed == requested:
+        return "fresh", 0, expected, None
+    from data_store import calendar_repo
+    sessions = [_to_iso(value) for value in calendar_repo.open_days()]
+    try:
+        lag = max(0, sessions.index(requested) - sessions.index(observed))
+    except ValueError:
+        lag = None
+    return "stale", lag, expected, (
+        f"资金流截至 {observed}；最近应有完成交易日为 {requested}，尚缺该日期之后的数据"
+    )
+
 def _sum_nums(*values):
     nums = [_num(v) for v in values]
     nums = [v for v in nums if v is not None]
@@ -168,6 +210,178 @@ def _moneyflow_like(cols: set[str]) -> bool:
     return bool(
         {"buy_elg_amount", "buy_lg_amount", "buy_md_amount", "buy_sm_amount", "amount_unit"} & cols
     )
+
+
+def _verified_empty_dragon_tiger_coverage(
+    code: str,
+    *,
+    as_of,
+    days: int,
+    start_date=None,
+    end_date=None,
+) -> dict[str, Any] | None:
+    """Return a complete no-listing snapshot only when it covers the request.
+
+    Positive 龙虎榜 rows are stored separately from coverage, so an empty
+    per-stock query is ambiguous without this ledger. Do not turn partial,
+    stale, failed, or too-narrow coverage into a verified empty result.
+    """
+    requested_end = _to_iso(end_date or as_of)
+    if not requested_end:
+        return None
+    coverage = dragon_tiger_coverage_repo.get_for_review_day(code, requested_end)
+    if not coverage:
+        return None
+    if (
+        coverage.get("status") != "verified_empty"
+        or int(coverage.get("query_complete") or 0) != 1
+        or int(coverage.get("record_count") or 0) != 0
+        or coverage.get("contract_version") != dragon_tiger_coverage_repo.CONTRACT_VERSION
+        or _to_iso(coverage.get("window_end")) != requested_end
+    ):
+        return None
+
+    source_ids = set(coverage.get("source_ids") or [])
+    provider_status = coverage.get("provider_status") or []
+    has_complete_empty_source = any(
+        isinstance(item, dict)
+        and item.get("source_id") in source_ids
+        and item.get("status") == "empty"
+        and bool((item.get("metadata") or {}).get("query_complete"))
+        for item in provider_status
+    )
+    if not source_ids or not has_complete_empty_source:
+        return None
+
+    coverage_start = _to_iso(coverage.get("window_start"))
+    if not coverage_start:
+        return None
+    if start_date and end_date:
+        required_start = _to_iso(start_date)
+        required_end = _to_iso(end_date)
+    else:
+        from data_store import calendar_repo
+
+        requested_days = max(1, int(days or 1))
+        sessions = sorted({
+            _to_iso(value)
+            for value in calendar_repo.open_days()
+            if _to_iso(value) and _to_iso(value) <= requested_end
+        })
+        # If the local exchange calendar cannot establish the whole requested
+        # window, the coverage row cannot prove this particular query complete.
+        if len(sessions) < requested_days or sessions[-1] != requested_end:
+            return None
+        required_start, required_end = sessions[-requested_days], requested_end
+
+    if not required_start or required_start > required_end:
+        return None
+    if coverage_start > required_start or _to_iso(coverage.get("window_end")) < required_end:
+        return None
+    return {
+        **coverage,
+        "requested_window_start": required_start,
+        "requested_window_end": required_end,
+    }
+
+
+_MONEYFLOW_AGGREGATE_FIELDS = (
+    "net_amount", "net_amount_rate",
+    "buy_elg_amount", "buy_elg_amount_rate",
+    "buy_lg_amount", "buy_lg_amount_rate",
+    "buy_md_amount", "buy_md_amount_rate",
+    "buy_sm_amount", "buy_sm_amount_rate",
+    "main_buy_amount", "retail_buy_amount",
+)
+
+
+def _suppress_incomplete_moneyflow_window(
+    row: dict[str, Any], missing_sessions: list[str], *, reason: str,
+    status: str = "incomplete",
+) -> dict[str, Any]:
+    """Keep observed daily rows while preventing an incomplete window total."""
+    result = dict(row)
+    for field in _MONEYFLOW_AGGREGATE_FIELDS:
+        result[field] = None
+    result["window_completeness_status"] = status
+    result["window_missing_sessions"] = list(missing_sessions)
+    result["window_completeness_reason"] = reason
+    raw = dict(result.get("raw") or {})
+    for field in _MONEYFLOW_AGGREGATE_FIELDS:
+        raw[field] = None
+    raw["window_completeness_status"] = status
+    raw["window_missing_sessions"] = list(missing_sessions)
+    raw["window_completeness_reason"] = reason
+    result["raw"] = raw
+    return result
+
+
+def _moneyflow_expected_sessions(as_of, days, *, start_date=None, end_date=None) -> list[str]:
+    """Exchange sessions required for the displayed capital-flow window."""
+    from data_store import calendar_repo
+
+    sessions = sorted({
+        _to_iso(value)
+        for value in calendar_repo.open_days()
+        if _to_iso(value)
+    })
+    if start_date and end_date:
+        start, end = _to_iso(start_date), _to_iso(end_date)
+        return [value for value in sessions if start <= value <= end] if start and end else []
+    requested_end = _to_iso(as_of)
+    if not requested_end:
+        return []
+    through_end = [value for value in sessions if value <= requested_end]
+    requested_days = max(1, int(days or 1))
+    if len(through_end) < requested_days or through_end[-1] != requested_end:
+        return []
+    return through_end[-requested_days:]
+
+
+def _moneyflow_window_comparability(row: dict[str, Any]) -> tuple[str, str | None, list[str]]:
+    """Require complete, identical source and amount-basis lineage before summing days."""
+    details = row.get("detail_rows") or []
+    expected = row.get("list_count")
+    if not details or expected is None or len(details) != int(expected):
+        return "unknown", "资金流逐日来源记录不完整，不能验证窗口汇总口径", []
+
+    signatures = []
+    sources = set()
+    required_basis = ("detail_level", "source_contract_version", "terminal_main_flow_basis")
+    for detail in details:
+        source = _str(detail.get("source")).strip().lower()
+        unit = _str(detail.get("amount_unit") or detail.get("_amount_unit")).strip()
+        basis = tuple(_str(detail.get(key)).strip() for key in required_basis)
+        if not source or not unit or not any(basis):
+            return "unknown", "资金流来源或统计口径元数据缺失，不能验证窗口汇总", sorted(sources)
+        sources.add(source)
+        signatures.append((source, unit, *basis))
+
+    if len(set(signatures)) != 1:
+        return "incomparable", "窗口内资金流来源、单位或统计口径不一致，未合并汇总", sorted(sources)
+    return "comparable", None, sorted(sources)
+
+
+def _suppress_unverifiable_moneyflow_aggregate(
+    row: dict[str, Any], status: str, reason: str, sources: list[str],
+) -> dict[str, Any]:
+    """Keep dated source observations, but prevent an unverified total being consumed."""
+    result = dict(row)
+    for field in _MONEYFLOW_AGGREGATE_FIELDS:
+        result[field] = None
+    result["source"] = None
+    result["source_set"] = sources
+    result["source_comparability_status"] = status
+    result["source_comparability_reason"] = reason
+    raw = dict(result.get("raw") or {})
+    for field in _MONEYFLOW_AGGREGATE_FIELDS:
+        raw[field] = None
+    raw["source"] = None
+    raw["source_set"] = sources
+    raw["source_comparability_status"] = status
+    raw["source_comparability_reason"] = reason
+    result["raw"] = raw
+    return result
 
 
 def _raw_payload(raw_json) -> dict[str, Any]:
@@ -432,6 +646,8 @@ class CapitalRankingsService:
         start_date=None,
         end_date=None,
         with_quotes=False,
+        allow_backfill=True,
+        include_market_rank=True,
     ) -> dict:
         """个股资金榜单摘要:主力净流入榜 + 龙虎榜。
 
@@ -449,7 +665,7 @@ class CapitalRankingsService:
         use_range = bool(start_date and end_date)
         mode = "range" if use_range else "aggregate"
         # 默认（近 N 日）视图：先按需补齐最近交易日；显式日期/区间由下面窗口补齐处理
-        if not use_range and not date:
+        if allow_backfill and not use_range and not date:
             try:
                 auto_backfill_if_stale()
             except Exception:  # noqa: BLE001 — 自动补齐失败不阻断个股查询
@@ -461,6 +677,7 @@ class CapitalRankingsService:
             start_date=start_date,
             end_date=end_date,
             with_quotes=with_quotes,
+            include_market_rank=include_market_rank,
         )
         dragon_tiger = self._stock_dragon_tiger_section(
             ts_code,
@@ -471,7 +688,7 @@ class CapitalRankingsService:
             with_quotes=with_quotes,
         )
         # 显式指定日期/区间且本地无数据时，尝试按窗口补齐后重查一次
-        if not (moneyflow.get("row") or dragon_tiger.get("row")) and (
+        if allow_backfill and not (moneyflow.get("row") or dragon_tiger.get("row")) and (
             use_range or date
         ):
             try:
@@ -486,6 +703,7 @@ class CapitalRankingsService:
                         start_date=start_date,
                         end_date=end_date,
                         with_quotes=with_quotes,
+                        include_market_rank=include_market_rank,
                     )
                     dragon_tiger = self._stock_dragon_tiger_section(
                         ts_code,
@@ -498,9 +716,49 @@ class CapitalRankingsService:
             except Exception:  # noqa: BLE001 — 窗口补齐失败不影响降级展示
                 logger.warning("stock_capital_summary window backfill skipped: %s", code)
         has_rows = bool(moneyflow.get("row") or dragon_tiger.get("row"))
+        has_verified_empty = any(
+            section.get("data_status") == "verified_empty"
+            for section in (moneyflow, dragon_tiger)
+        )
         latest_dates = [
             d for d in (moneyflow.get("latest_date"), dragon_tiger.get("latest_date")) if d
         ]
+        expected_latest = _latest_completed_moneyflow_session()
+        requested_as_of = end_date or date
+        historical_request = bool(requested_as_of and expected_latest
+                                  and _to_iso(requested_as_of) < expected_latest)
+        source_statuses = [section.get("data_status") for section in (moneyflow, dragon_tiger)
+                           if section.get("row")]
+        if not has_rows:
+            # A complete, verified empty window is a real query result. If the
+            # other component has no rows, describe the combined summary as
+            # partial instead of making the verified component look unavailable.
+            overall_status = "partial" if has_verified_empty else "unavailable"
+        elif moneyflow.get("window_completeness_status") == "incomplete":
+            overall_status = "partial"
+        elif moneyflow.get("window_completeness_status") == "unknown":
+            overall_status = "unknown"
+        elif moneyflow.get("row") and moneyflow.get("source_comparability_status") in (
+            "unknown", "incomparable",
+        ):
+            overall_status = "unknown"
+        elif "partial" in source_statuses:
+            overall_status = "partial"
+        elif historical_request or use_range:
+            overall_status = "historical"
+        elif "stale" in source_statuses:
+            overall_status = "stale"
+        elif "unknown" in source_statuses:
+            overall_status = "unknown"
+        else:
+            overall_status = "fresh"
+        reason_parts = []
+        if overall_status not in ("fresh", "historical"):
+            for section in (moneyflow, dragon_tiger):
+                if section.get("data_status") in (
+                    "stale", "unknown", "unavailable", "verified_empty", "partial",
+                ) and section.get("reason"):
+                    reason_parts.append(section["reason"])
         return {
             "kind": "stock_capital_rankings",
             "code": code,
@@ -510,8 +768,11 @@ class CapitalRankingsService:
             "start_date": start_date,
             "end_date": end_date,
             "as_of": end_date or date or (max(latest_dates) if latest_dates else None),
-            "data_status": "fresh" if has_rows else "unavailable",
-            "reason": None if has_rows else "资金榜单暂无该股记录。可先在资金榜单页补偿最近交易日。",
+            "data_status": overall_status,
+            "expected_latest_date": expected_latest,
+            "reason": (None if overall_status in ("fresh", "historical") else
+                       "；".join(dict.fromkeys(reason_parts)) or
+                       "资金榜单暂无该股记录。可先在资金榜单页补偿最近交易日。"),
             "moneyflow": moneyflow,
             "dragon_tiger": dragon_tiger,
         }
@@ -642,6 +903,7 @@ class CapitalRankingsService:
         start_date=None,
         end_date=None,
         with_quotes=False,
+        include_market_rank=True,
     ) -> dict:
         latest = moneyflow_repo.latest_date(SNAPSHOT_TOP_N)
         if start_date and end_date:
@@ -660,6 +922,7 @@ class CapitalRankingsService:
                     end_date=as_of,
                     days=days,
                     snapshot_top_n=SNAPSHOT_TOP_N,
+                    include_market_rank=include_market_rank,
                 )
                 if as_of else None
             )
@@ -669,6 +932,86 @@ class CapitalRankingsService:
         if with_quotes:
             rows = self._attach_quotes(rows)
         row = rows[0] if rows else None
+        comparability_status = None
+        comparability_reason = None
+        comparability_sources: list[str] = []
+        if row:
+            comparability_status, comparability_reason, comparability_sources = (
+                _moneyflow_window_comparability(row)
+            )
+            row["source_comparability_status"] = comparability_status
+            row["source_comparability_reason"] = comparability_reason
+            row["source_set"] = comparability_sources
+            if comparability_status != "comparable":
+                row = _suppress_unverifiable_moneyflow_aggregate(
+                    row, comparability_status, comparability_reason or "资金流汇总口径未核验",
+                    comparability_sources,
+                )
+                rows[0] = row
+        window_status = None
+        window_reason = None
+        window_missing_sessions: list[str] = []
+        if row:
+            requested_window_end = (
+                end_date or date or _latest_completed_moneyflow_session() or section_end
+            )
+            expected_sessions = _moneyflow_expected_sessions(
+                requested_window_end,
+                days,
+                start_date=start_date,
+                end_date=end_date,
+            )
+            observed_sessions = {
+                _to_iso(detail.get("trade_date"))
+                for detail in (row.get("detail_rows") or [])
+                if isinstance(detail, dict) and _to_iso(detail.get("trade_date"))
+            }
+            if not expected_sessions:
+                window_status = "unknown"
+                window_reason = "交易日历无法确认资金流请求窗口完整性"
+            else:
+                window_missing_sessions = [
+                    session for session in expected_sessions if session not in observed_sessions
+                ]
+                window_status = "incomplete" if window_missing_sessions else "complete"
+                if window_missing_sessions:
+                    window_reason = (
+                        "资金流窗口缺少交易日记录：" + ", ".join(window_missing_sessions)
+                    )
+            row["window_completeness_status"] = window_status
+            row["window_expected_sessions"] = expected_sessions
+            row["window_missing_sessions"] = window_missing_sessions
+            row["window_completeness_reason"] = window_reason
+            if window_status != "complete":
+                row = _suppress_incomplete_moneyflow_window(
+                    row,
+                    window_missing_sessions,
+                    reason=window_reason or "交易日历无法确认资金流请求窗口完整性",
+                    status=window_status,
+                )
+                rows[0] = row
+        requested_as_of = end_date or date
+        historical_request = bool((start_date and end_date)
+                                  or (requested_as_of and _to_iso(requested_as_of)
+                                      < (_latest_completed_moneyflow_session() or _to_iso(_dt.date.today()))))
+        observed_date = (row or {}).get("last_date") or section_end
+        data_status, stale_sessions, expected_latest, freshness_reason = _flow_recency(
+            observed_date, requested_as_of=requested_as_of, historical_request=historical_request,
+        ) if row else ("unavailable", None, _latest_completed_moneyflow_session(),
+                       "该股未进入主力净流入榜数据窗口")
+        if row and comparability_status != "comparable":
+            data_status = "unknown"
+            freshness_reason = comparability_reason
+        if row and window_status == "incomplete":
+            data_status = "partial"
+            freshness_reason = "；".join(
+                value for value in (window_reason, comparability_reason) if value
+            )
+        elif row and window_status == "unknown":
+            data_status = "unknown"
+            freshness_reason = "；".join(
+                value for value in (window_reason, comparability_reason) if value
+            )
         return {
             "kind": "moneyflow",
             "mode": "range" if start_date and end_date else "aggregate",
@@ -676,11 +1019,25 @@ class CapitalRankingsService:
             "start_date": section_start or (row or {}).get("first_date"),
             "end_date": section_end or (row or {}).get("last_date"),
             "latest_date": latest,
-            "data_status": "fresh" if row else "unavailable",
-            "reason": None if row else "该股未进入主力净流入榜数据窗口",
+            "expected_latest_date": expected_latest,
+            "stale_sessions": stale_sessions,
+            "data_status": data_status,
+            "reason": freshness_reason,
+            "source_comparability_status": comparability_status,
+            "source_comparability_reason": comparability_reason,
+            "source_set": comparability_sources,
+            "window_completeness_status": window_status,
+            "window_expected_sessions": row.get("window_expected_sessions", []) if row else [],
+            "window_missing_sessions": window_missing_sessions,
+            "window_completeness_reason": window_reason,
             "count": len(rows),
             "row": row,
             "rows": rows,
+            "market_rank_status": "available" if include_market_rank else "not_computed",
+            "market_rank_reason": (
+                None if include_market_rank
+                else "个股页面只汇总该股真实资金流；全市场排名未在此页面计算。"
+            ),
         }
 
     def _stock_dragon_tiger_section(
@@ -698,7 +1055,10 @@ class CapitalRankingsService:
             df = dragon_tiger_list_repo.get_stock_range_aggregated(ts_code, start_date, end_date)
             section_start, section_end = start_date, end_date
         else:
-            as_of = date or end_date or latest
+            # Anchor the default window on the latest completed market session,
+            # not the latest positive list row. A stock with no listing can
+            # still have a complete verified-empty coverage through a newer day.
+            as_of = date or end_date or _latest_completed_moneyflow_session() or latest
             df = (
                 dragon_tiger_list_repo.get_stock_aggregated(ts_code, end_date=as_of, days=days)
                 if as_of else None
@@ -709,18 +1069,69 @@ class CapitalRankingsService:
         if with_quotes:
             rows = self._attach_quotes(rows)
         row = rows[0] if rows else None
+        verified_empty = None
+        if row is None:
+            try:
+                verified_empty = _verified_empty_dragon_tiger_coverage(
+                    _bare_code(ts_code),
+                    as_of=section_end,
+                    days=days,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+            except Exception as exc:  # noqa: BLE001 — coverage is optional evidence
+                logger.debug(
+                    "verified-empty LHB coverage lookup failed for %s: %s",
+                    _bare_code(ts_code), type(exc).__name__,
+                )
+        requested_as_of = end_date or date
+        historical_request = bool((start_date and end_date)
+                                  or (requested_as_of and _to_iso(requested_as_of)
+                                      < (_latest_completed_moneyflow_session() or _to_iso(_dt.date.today()))))
+        observed_date = (row or {}).get("last_date") or section_end
+        if row:
+            data_status, stale_sessions, expected_latest, freshness_reason = _flow_recency(
+                observed_date, requested_as_of=requested_as_of, historical_request=historical_request,
+            )
+        elif verified_empty:
+            data_status = "verified_empty"
+            stale_sessions = 0
+            expected_latest = _latest_completed_moneyflow_session()
+            freshness_reason = (
+                "完整龙虎榜查询已核验该窗口未上榜"
+                f"（{verified_empty['requested_window_start']} 至 "
+                f"{verified_empty['requested_window_end']}；来源："
+                f"{', '.join(verified_empty.get('source_ids') or [])}）"
+            )
+        else:
+            data_status, stale_sessions, expected_latest, freshness_reason = (
+                "unavailable", None, _latest_completed_moneyflow_session(),
+                "该股未进入龙虎榜数据窗口，且本地没有覆盖完整的已核验空榜记录",
+            )
         return {
             "kind": "dragon_tiger",
             "mode": "range" if start_date and end_date else "aggregate",
             "days": days,
-            "start_date": section_start or (row or {}).get("first_date"),
-            "end_date": section_end or (row or {}).get("last_date"),
-            "latest_date": latest,
-            "data_status": "fresh" if row else "unavailable",
-            "reason": None if row else "该股未进入龙虎榜数据窗口",
+            "start_date": (section_start or (row or {}).get("first_date")
+                           or (verified_empty or {}).get("requested_window_start")),
+            "end_date": (section_end or (row or {}).get("last_date")
+                         or (verified_empty or {}).get("requested_window_end")),
+            "latest_date": ((row or {}).get("last_date")
+                             or (verified_empty or {}).get("window_end")
+                             or latest),
+            "expected_latest_date": expected_latest,
+            "stale_sessions": stale_sessions,
+            "data_status": data_status,
+            "reason": freshness_reason,
             "count": len(rows),
             "row": row,
             "rows": rows,
+            "source_ids": (verified_empty or {}).get("source_ids") or [],
+            "provider_status": (verified_empty or {}).get("provider_status") or [],
+            "coverage_window_start": (verified_empty or {}).get("window_start"),
+            "coverage_window_end": (verified_empty or {}).get("window_end"),
+            "coverage_captured_at": (verified_empty or {}).get("captured_at"),
+            "query_complete": bool(verified_empty and verified_empty.get("query_complete")),
         }
 
     def _window_rankings(self, kind, as_of, top_n, with_quotes, quant_info=None) -> dict:
@@ -788,7 +1199,10 @@ class CapitalRankingsService:
             )
             rank_value = _num(r.get("market_rank")) if "market_rank" in cols else None
             row = {
-                "rank": int(rank_value) if rank_value is not None else i,
+                "rank": (
+                    int(rank_value) if rank_value is not None
+                    else (None if "market_rank" in cols else i)
+                ),
                 "code": _bare_code(ts_code),
                 "ts_code": ts_code,
                 "name": _str(r.get("name")),
@@ -1030,6 +1444,7 @@ class CapitalRankingsService:
         return summary
 
     def _backfill_moneyflow(self, dates, fetcher, pro) -> dict:
+        source_contract = None
         if fetcher is None:
             if pro is None:
                 from data_store import tushare_client
@@ -1037,11 +1452,16 @@ class CapitalRankingsService:
             if pro is None:
                 return {"dates": 0, "ok_dates": 0, "rows": 0,
                         "errors": [("", "tushare pro unavailable")]}
+            endpoint = "moneyflow_dc" if hasattr(pro, "moneyflow_dc") else "moneyflow_ths"
+            source_contract = {
+                "source": "tushare",
+                "source_contract_version": f"tushare-pro-{endpoint}-moneyflow-v1",
+                "detail_level": "provider_reported_order_bucket_flow",
+            }
+            provider_fetch = getattr(pro, endpoint)
 
             def fetcher(d):  # noqa: E306
-                if hasattr(pro, "moneyflow_dc"):
-                    return pro.moneyflow_dc(trade_date=d)
-                return pro.moneyflow_ths(trade_date=d)
+                return provider_fetch(trade_date=d)
 
         total_rows = 0
         ok = 0
@@ -1063,6 +1483,12 @@ class CapitalRankingsService:
                 work["trade_date"] = _to_iso(d)
             if "_amount_unit" not in work.columns and "amount_unit" not in work.columns:
                 work["_amount_unit"] = MONEYFLOW_AMOUNT_UNIT
+            if source_contract:
+                for field, value in source_contract.items():
+                    if field not in work.columns:
+                        work[field] = value
+                    else:
+                        work[field] = work[field].where(work[field].notna(), value)
             total_rows += moneyflow_repo.upsert_df(work, top_n=SNAPSHOT_TOP_N)
 
         from data_store import sync_log_repo

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """个股 → 板块映射(行业 + 概念),供板块日序列聚合使用。
 
-两个来源各补一半(实测覆盖):
-- 行业: ``quant_radar_stock_daily.industry`` —— 5246/6005 只股票有值(87%),
-  且按日存量,行业分类稳定,取 <= as_of 的最近一条即可。
+两个数据类型按来源和日期分别读取:
+- 行业:优先使用日期匹配且保留文件哈希的平安终端快照；没有可用快照时，
+  回退到 ``quant_radar_stock_daily.industry`` 的最近一条非空记录。
 - 概念: ``hot_sector_stock`` × ``hot_sector_board`` 东财板块快照 —— 只覆盖 3322 只,
   但它是概念维度的唯一来源(206 个板块)。快照式、日期不连续,取最近一份快照。
 
@@ -42,7 +42,8 @@ def _is_region(name: str) -> bool:
     return bool(_REGION_PATTERN.search(name or ""))
 
 
-def build_map(*, as_of: str | None = None) -> Dict[str, List[Tuple[str, str]]]:
+def build_map(*, as_of: str | None = None,
+              purpose: str = "current_review") -> Dict[str, List[Tuple[str, str]]]:
     """裸码 → [(板块名, 板块类型)]。任一来源失败只丢该来源,不抛。"""
     result: Dict[str, List[Tuple[str, str]]] = {}
 
@@ -77,6 +78,45 @@ def build_map(*, as_of: str | None = None) -> Dict[str, List[Tuple[str, str]]]:
         rows = []
     for row in rows:
         _add(row[0], row[1], INDUSTRY)
+
+    # Prefer a date-matched PingAn terminal classification snapshot when one
+    # is present. Its source file hash/version is retained in the dedicated
+    # snapshot table; this avoids silently using a newer industry assignment
+    # for older dates or merging conflicting providers for the same stock.
+    try:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='pingan_industry_mapping_snapshot'"
+        ).fetchone()
+        pingan_rows = []
+        if table_exists:
+            from data_store.source_rights_gate import require_source_rights
+            require_source_rights(
+                "pingan_terminal", "sector_classification", purpose,
+                frequency="1d",
+            )
+            snapshot = conn.execute(
+                "SELECT snapshot_date, source_file_sha256 FROM pingan_industry_mapping_snapshot "
+                "WHERE snapshot_date <= ? "
+                "ORDER BY snapshot_date DESC, imported_at DESC, source_file_sha256 DESC LIMIT 1",
+                (end,),
+            ).fetchone()
+            if snapshot:
+                pingan_rows = conn.execute(
+                    "SELECT code, industry FROM pingan_industry_mapping_snapshot "
+                    "WHERE snapshot_date=? AND source_file_sha256=? ORDER BY code",
+                    (snapshot[0], snapshot[1]),
+                ).fetchall()
+    except Exception as exc:  # noqa: BLE001 — source access/config can be unavailable
+        logger.debug("build_map 平安行业快照源未准入或不可用: %s", exc)
+        pingan_rows = []
+    for code, industry in pingan_rows:
+        normalized = bare_code(code)
+        if not normalized or not str(industry or "").strip():
+            continue
+        bucket = result.setdefault(normalized, [])
+        bucket[:] = [entry for entry in bucket if entry[1] != INDUSTRY]
+        _add(normalized, str(industry), INDUSTRY)
 
     # --- 概念: 取 <= as_of 的最近一份热门板块快照
     try:

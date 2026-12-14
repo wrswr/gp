@@ -163,11 +163,28 @@ class ComprehensiveScoreFilter:
             (passed: bool, reason: str, details: dict)
         """
         try:
-            total_score = scoring_result.get('total_score', 0)
-            rating = scoring_result.get('rating', 'C')
+            total_score = scoring_result.get('total_score')
+            rating = scoring_result.get('rating')
+            score_status = str(scoring_result.get('score_status') or '').strip().lower()
+            missing_dims = scoring_result.get('missing_dimensions') or []
             scores = scoring_result.get('scores', {})
             details = scoring_result.get('details', {})
-            
+
+            # Step 0: 先区分评分不完整 / 不可用，禁止把 None 送入评级枚举产生“等级None不在通过列表中”
+            if score_status in {'partial', 'unavailable'} or rating is None or total_score is None:
+                missing_text = '、'.join(str(m) for m in missing_dims) if missing_dims else '部分维度数据缺失'
+                if score_status == 'unavailable' or (total_score is None and not missing_dims):
+                    return False, f"原模型评分不可用（{missing_text}），暂不评级", {
+                        'filter_stage': 'incomplete_score',
+                        'score_status': score_status or 'unavailable',
+                        'missing_dimensions': list(missing_dims),
+                    }
+                return False, f"原模型评分不完整（缺项：{missing_text}），暂不评级", {
+                    'filter_stage': 'incomplete_score',
+                    'score_status': score_status or 'partial',
+                    'missing_dimensions': list(missing_dims),
+                }
+
             # Step 1: 检查等级过滤
             rating_filter = self.thresholds.get('rating_filter', {})
             if not rating_filter.get(rating, False):

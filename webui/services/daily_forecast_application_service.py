@@ -55,6 +55,7 @@ def _baseline_model_ref(model: str) -> dict[str, str]:
     model_id = {
         "B0": "zero-return-b0-v1",
         "B1": "legacy-drift-b1-v1",
+        "B2": "asym-shrink-b2-v1",
     }[model]
     module_path = Path(str(daily_forecast_module.__file__))
     digest = hashlib.sha256()
@@ -130,8 +131,9 @@ def run_formal_daily_forecast(
         return _blocked("requested_range_invalid")
     if start_day > end_day:
         return _blocked("requested_range_invalid")
-    if not isinstance(model, str) or model.upper() not in {"B0", "B1", "KRONOS"}:
-        return _blocked("daily_forecast_model_not_enabled_in_p3")
+    if not isinstance(model, str) or model.upper() not in {"B0", "B1"}:
+        reason = "kronos_not_admitted_for_formal_forecast" if isinstance(model, str) and model.upper() == "KRONOS" else "daily_forecast_model_not_enabled_in_p3"
+        return _blocked(reason)
     model = model.upper()
     if model == "KRONOS" and not callable(kronos_runner):
         return _blocked("kronos_daily_runner_not_configured")

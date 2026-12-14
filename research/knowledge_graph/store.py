@@ -39,8 +39,10 @@ _ID_FIELD = {
     "candidate_unit":"candidate_unit_id",
     "candidate_attempt":"attempt_id",
     "conflict_group":"conflict_group_id",
+    "paired_cohort":"cohort_id",
+    "paired_ledger_index":"index_id",
 }
-_IMMUTABLE_RECORD_TYPES = {"factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "evaluation_run", "factor_promotion_approval", "candidate_unit", "candidate_attempt"}
+_IMMUTABLE_RECORD_TYPES = {"factor_weight_snapshot", "trial_spec", "universe_roster", "retrieval_run", "forecast_snapshot", "forecast_run", "evaluation_run", "factor_promotion_approval", "candidate_unit", "candidate_attempt", "paired_cohort"}
 
 
 class KnowledgeGraphStore:
@@ -154,6 +156,10 @@ class KnowledgeGraphStore:
             "ON research_record(json_extract(payload_json, '$.instrument_id'), "
             "json_extract(payload_json, '$.anchor_at')) "
             "WHERE record_type='forecast_snapshot'",
+            "CREATE INDEX IF NOT EXISTS idx_research_factor_observation_instrument_anchor "
+            "ON research_record(json_extract(payload_json, '$.instrument_id'), "
+            "json_extract(payload_json, '$.anchor_at')) "
+            "WHERE record_type='factor_observation'",
             "CREATE INDEX IF NOT EXISTS idx_research_candidate_attempt_unit "
             "ON research_record(json_extract(payload_json, '$.candidate_unit_id'), created_at, record_id) "
             "WHERE record_type='candidate_attempt'",
@@ -245,8 +251,8 @@ class KnowledgeGraphStore:
             raise ValueError("record_type_unknown")
         if record_id is not None and (not isinstance(record_id, str) or not record_id):
             raise ValueError("record_id_invalid")
-        if instrument_id is not None and (record_type not in {"bar", "forecast_snapshot"} or not isinstance(instrument_id, str) or not instrument_id):
-            raise ValueError("instrument_filter_requires_bar_or_snapshot_record_type")
+        if instrument_id is not None and (record_type not in {"bar", "forecast_snapshot", "factor_observation"} or not isinstance(instrument_id, str) or not instrument_id):
+            raise ValueError("instrument_filter_requires_supported_record_type")
         if frequency is not None and (record_type != "bar" or not isinstance(frequency, str) or not frequency):
             raise ValueError("frequency_filter_requires_bar_record_type")
         if any(value is not None for value in (trade_date_from, trade_date_to)) and record_type != "bar":
@@ -331,6 +337,10 @@ class KnowledgeGraphStore:
             except sqlite3.OperationalError as exc:
                 if not json_filters or "json_extract" not in str(exc).lower():
                     raise
+                if record_type == "factor_observation" and instrument_id is not None:
+                    # Candidate-factor reads must stay bounded to one instrument.
+                    # Without JSON1 there is no safe indexed fallback for this query.
+                    raise StorageBoundaryError("factor_observation_instrument_index_unavailable") from exc
                 cursor = conn.execute("SELECT * FROM research_record" + fallback_where + order, params)
                 python_filter = True
             for row in cursor:

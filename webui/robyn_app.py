@@ -242,6 +242,29 @@ def _json_response(payload: Any, status_code: int = 200,
     )
 
 
+def _stock_universe_rejection_response(code: Any, name: Any = "") -> Response | None:
+    """Fail stock research endpoints closed outside the current main-board pool."""
+    from data_store.stock_universe import (
+        CURRENT_STOCK_UNIVERSE,
+        CURRENT_STOCK_UNIVERSE_LABEL,
+        current_stock_universe_rejection,
+        normalize_stock_code,
+    )
+
+    normalized = normalize_stock_code(code)
+    reason = current_stock_universe_rejection(normalized, name)
+    if not reason:
+        return None
+    return _json_response({
+        "success": False,
+        "error": "暂无此股票信息（非沪深主板或 ST）",
+        "reason_code": "outside_current_stock_universe",
+        "universe_reason": reason,
+        "stock_universe": CURRENT_STOCK_UNIVERSE,
+        "stock_universe_label": CURRENT_STOCK_UNIVERSE_LABEL,
+    }, status_code=422)
+
+
 _C6_AUTH_SERVICE: AuthService | None = None
 _C6_DAILY_EVIDENCE_RESOLVER = None
 
@@ -928,7 +951,7 @@ def get_stock_dashboard(request: Request) -> Response:
             "available_models": webui_core.AVAILABLE_MODELS,
         },
         "settings": webui_core.CONFIGURATION_SERVICE.settings_payload(),
-        "jobs": webui_core._get_job_snapshot(),
+        "jobs": webui_core._get_job_summary_snapshot(),
     }
     return _json_response(dashboard)
 
@@ -958,7 +981,9 @@ def get_stock_kline(request: Request, stock_code=None) -> Response:
         _path_param(request, "stock_code", stock_code),
         period=_query_value(request, "period", "daily"),
         limit=_query_value(request, "limit", 120),
-        purpose=("display_history" if _query_value(request, "purpose", "") == "three_day_forecast" else None),
+        enforce_research_universe=False,
+        as_of=_query_value(request, "as_of", "") or None,
+        purpose=("display_history" if _query_value(request, "purpose", "") == "three_day_forecast" else "historical_research" if _query_value(request, "purpose", "") == "historical_research" else None),
         prefer_adjusted=(
             _query_value(request, "purpose", "") == "three_day_forecast"
             and _query_value(request, "prefer_adjusted", "") == "1"
@@ -1057,7 +1082,11 @@ def daily_forecast_create(request: Request) -> Response:
         return _json_response({"success": False, "error": "request_too_large"}, status_code=413)
     try:
         with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
-            result = webui_core.run_daily_forecast_review(_request_json(request))
+            review_request = _request_json(request)
+            scope_error = _stock_universe_rejection_response(review_request.get("code"))
+            if scope_error:
+                return scope_error
+            result = webui_core.run_daily_forecast_review(review_request)
     except C6AuthenticationError as exc:
         return _c6_auth_error(exc)
     except ReviewRequestError as exc:
@@ -1104,6 +1133,38 @@ def evaluate_daily_forecast_archive(request: Request) -> Response:
     response.headers["Cache-Control"] = "no-store"
     return response
 
+@_native_get("/api/daily-forecast/target-history")
+def daily_forecast_target_history(request: Request) -> Response:
+    """Return compact frozen forecasts for the requested target sessions."""
+    code = str(_query_value(request, "code", "") or "").strip()
+    scope_error = _stock_universe_rejection_response(code)
+    if scope_error:
+        return scope_error
+    raw_dates = str(_query_value(request, "target_dates", "") or "")
+    target_dates = [item.strip() for item in raw_dates.split(",") if item.strip()]
+    if not 1 <= len(target_dates) <= 6:
+        return _json_response({"success": False, "error": "daily_forecast_target_dates_invalid"},
+                              status_code=400)
+    try:
+        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+            from webui.services.paths import results_dir
+            from data_store.daily_forecast_repo import DailyForecastRepository
+
+            result = DailyForecastRepository(results_dir()).target_forecasts(code, target_dates)
+    except C6AuthenticationError as exc:
+        response = _c6_auth_error(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except (OSError, ValueError) as exc:
+        response = _json_response({"success": False, "status": "not_confirmed",
+                                   "error": str(exc)}, status_code=409)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    response = _json_response({"success": True, **result})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @_native_get("/api/daily-forecast/:forecast_id")
 def daily_forecast_get(request: Request, forecast_id=None) -> Response:
     from webui.services.review_orchestration_service import ReviewRequestError
@@ -1138,9 +1199,35 @@ def daily_forecast_preview(request: Request) -> Response:
     if body_size > 2 * 1024 * 1024:
         return _json_response({"success": False, "error": "preview_request_too_large"}, status_code=413)
     payload = _request_json(request)
+    requested_model = str(payload.get("model") or "B0").strip().upper()
+    scope_error = _stock_universe_rejection_response(payload.get("code"))
+    if scope_error:
+        return scope_error
     try:
+        kronos_runner = None
+        kronos_model_ref = None
+        if requested_model in {"KRONOS", "KRONOS-MINI"}:
+            from webui.services.model_runtime import run_kronos_daily_bars
+
+            runtime_context = webui_core._model_runtime_context()
+            kronos_model_ref = (
+                runtime_context.get_loaded_model_descriptor()
+                if callable(runtime_context.get_loaded_model_descriptor) else None
+            )
+            predictor = runtime_context.get_predictor()
+            if predictor is not None and runtime_context.pandas is not None and kronos_model_ref:
+                def kronos_runner(records, target_dates):
+                    return run_kronos_daily_bars(
+                        records, target_dates, predictor=predictor,
+                        pandas=runtime_context.pandas, model_ref=kronos_model_ref,
+                    )
         result = build_daily_forecast_preview(
-            payload.get("code"), payload.get("kline_payload"), model=payload.get("model", "B1"))
+            payload.get("code"),
+            payload.get("kline_payload"),
+            model=payload.get("model", "B0"),
+            kronos_runner=kronos_runner,
+            kronos_model_ref=kronos_model_ref,
+        )
     except ValueError as exc:
         return _json_response({"success": False, "error": str(exc),
                                "status": "not_confirmed"}, status_code=422)
@@ -1158,6 +1245,9 @@ def run_daily_forecast(request: Request) -> Response:
     try:
         with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
             payload = _request_json(request)
+            scope_error = _stock_universe_rejection_response(payload.get("code"))
+            if scope_error:
+                return scope_error
             resolver = _C6_DAILY_EVIDENCE_RESOLVER
             if resolver is None:
                 # Linux deployments may opt in by provisioning the fixed,
@@ -1176,7 +1266,9 @@ def run_daily_forecast(request: Request) -> Response:
                 # The unavailable resolver path must not open or initialize a DB.
                 connection_factory = lambda: None
                 account_root = webui_core.USER_ROOT
-            requested_model = str(payload.get("model") or "B1").upper()
+            requested_model = str(payload.get("model") or "B0").upper()
+            if requested_model == "KRONOS":
+                return _json_response({"success": False, "status": "not_confirmed", "reasons": ["kronos_not_admitted_for_formal_forecast"]}, status_code=422)
             kronos_runner = None
             kronos_model_ref = None
             if requested_model == "KRONOS":
@@ -1214,37 +1306,206 @@ def run_daily_forecast(request: Request) -> Response:
     return _json_response(result, status_code=status_code)
 
 
+@_native_get("/api/forward-ledger/summary")
+def get_forward_ledger_summary(request: Request) -> Response:
+    from analysis.forward_ledger import DEFAULT_DB_PATH, get_ledger_summary
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    return _json_response({"success": True, "ledger": get_ledger_summary(db_path)})
+
+
+@_native_post("/api/forward-ledger/run")
+def run_forward_ledger_snapshot(request: Request) -> Response:
+    from analysis.forward_ledger import (
+        DEFAULT_DB_PATH,
+        backfill_matured_outcomes,
+        get_ledger_summary,
+        record_forward_snapshot,
+    )
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    rec = record_forward_snapshot(db_path)
+    bf = backfill_matured_outcomes(db_path)
+    return _json_response({
+        "success": bool(rec.get("ok")),
+        "record": rec,
+        "backfill": bf,
+        "ledger": get_ledger_summary(db_path),
+    })
+
+
+@_native_post("/api/holding-rebalance/check")
+def check_holding_rebalance(request: Request) -> Response:
+    from analysis.forward_ledger import DEFAULT_DB_PATH, evaluate_holding_rebalance
+    payload = _request_json(request)
+    codes = payload.get("codes") if isinstance(payload, dict) else []
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    result = evaluate_holding_rebalance(codes, db_path=db_path)
+    return _json_response({"success": bool(result.get("ok")), **result})
+
+
+@_native_get("/api/mine-sweeper/blacklist")
+def get_mine_sweeper_blacklist(request: Request) -> Response:
+    from analysis.mine_sweeper import DEFAULT_DB_PATH, HARD_MINE_RULES_SUMMARY, list_blacklist
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    items = list_blacklist(db_path=db_path)
+    return _json_response({
+        "success": True,
+        "count": len(items),
+        "rules": HARD_MINE_RULES_SUMMARY,
+        "items": items,
+    })
+
+
+@_native_post("/api/mine-sweeper/blacklist/add")
+def add_mine_sweeper_blacklist(request: Request) -> Response:
+    from analysis.mine_sweeper import DEFAULT_DB_PATH, add_to_blacklist, list_blacklist
+    payload = _request_json(request)
+    code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
+    name = str(payload.get("name") or "").strip() if isinstance(payload, dict) else ""
+    reason = str(payload.get("reason") or "").strip() if isinstance(payload, dict) else ""
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    try:
+        item = add_to_blacklist(code, name=name, reason=reason, db_path=db_path)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=400)
+    items = list_blacklist(db_path=db_path)
+    return _json_response({"success": True, "item": item, "count": len(items), "items": items})
+
+
+@_native_post("/api/mine-sweeper/blacklist/remove")
+def remove_mine_sweeper_blacklist(request: Request) -> Response:
+    from analysis.mine_sweeper import DEFAULT_DB_PATH, list_blacklist, remove_from_blacklist
+    payload = _request_json(request)
+    code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    removed = remove_from_blacklist(code, db_path=db_path)
+    items = list_blacklist(db_path=db_path)
+    return _json_response({"success": True, "removed": removed, "count": len(items), "items": items})
+
+
+@_native_post("/api/mine-sweeper/check")
+def check_mine_sweeper_batch(request: Request) -> Response:
+    from analysis.mine_sweeper import DEFAULT_DB_PATH, evaluate_batch_mines
+    from datetime import datetime, timezone
+    payload = _request_json(request)
+    raw_codes = payload.get("codes") if isinstance(payload, dict) else []
+    if isinstance(raw_codes, str):
+        codes = [c.strip() for c in raw_codes.replace("，", ",").replace("\n", ",").split(",") if c.strip()]
+    elif isinstance(raw_codes, list):
+        codes = [str(c).strip() for c in raw_codes if str(c).strip()]
+    else:
+        codes = []
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    cutoff = datetime.now(timezone.utc)
+    try:
+        from data_store.official_calendar import latest_completed_session
+
+        as_of_date = latest_completed_session(cutoff)
+    except (OSError, ValueError, TypeError):
+        as_of_date = None
+    result = evaluate_batch_mines(
+        codes, db_path=db_path,
+        as_of_date=as_of_date,
+        observation_cutoff_at=cutoff.isoformat(),
+    )
+    return _json_response({"success": True, **result})
+
+
+@_native_get("/api/ai-brief/status")
+def get_ai_brief_status_api(request: Request) -> Response:
+    from analysis.ai_brief_service import get_ai_brief_status
+    return _json_response({"success": True, **get_ai_brief_status()})
+
+
+@_native_post("/api/ai-brief/analyze")
+def post_ai_brief_analyze_api(request: Request) -> Response:
+    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, generate_stock_ai_brief
+    payload = _request_json(request)
+    code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
+    force = bool(payload.get("force")) if isinstance(payload, dict) else False
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    try:
+        result = generate_stock_ai_brief(code, force=force, db_path=db_path)
+    except StockResearchAIBlocked as exc:
+        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=502)
+    return _json_response({"success": True, "brief": result})
+
+
+@_native_post("/api/ai-brief/news-events")
+def post_ai_news_events_api(request: Request) -> Response:
+    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, classify_stock_news_events
+    payload = _request_json(request)
+    code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
+    force = bool(payload.get("force")) if isinstance(payload, dict) else False
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    try:
+        result = classify_stock_news_events(code, force=force, db_path=db_path)
+    except StockResearchAIBlocked as exc:
+        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=502)
+    return _json_response({"success": True, "events": result})
+
+
+@_native_get("/api/ai-brief/watchlist-digest")
+def get_ai_watchlist_digest_api(request: Request) -> Response:
+    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, generate_watchlist_daily_digest
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    wl_items = webui_core.WATCHLIST_SERVICE.list_items()
+    codes = [str(x.get("code") or "").strip() for x in wl_items if str(x.get("code") or "").strip()]
+    try:
+        result = generate_watchlist_daily_digest(codes, force=False, db_path=db_path)
+    except StockResearchAIBlocked as exc:
+        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=502)
+    return _json_response({"success": True, "digest": result})
+
+
+@_native_post("/api/ai-brief/watchlist-digest/refresh")
+def post_ai_watchlist_digest_refresh_api(request: Request) -> Response:
+    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, generate_watchlist_daily_digest
+    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    wl_items = webui_core.WATCHLIST_SERVICE.list_items()
+    codes = [str(x.get("code") or "").strip() for x in wl_items if str(x.get("code") or "").strip()]
+    try:
+        result = generate_watchlist_daily_digest(codes, force=True, db_path=db_path)
+    except StockResearchAIBlocked as exc:
+        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
+    except ValueError as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        return _json_response({"success": False, "error": str(exc)}, status_code=502)
+    return _json_response({"success": True, "digest": result})
+
 
 @_native_get("/api/intraday-review/:stock_code")
-@_jvquant_individual_request
 def get_intraday_review(request: Request, stock_code=None) -> Response:
-    payload, error = webui_core._intraday_review_payload(
-        _path_param(request, "stock_code", stock_code),
-        stock_name=_query_value(request, "name", ""),
-        industry=_query_value(request, "industry", ""),
-    )
-    if error:
-        return _json_response({"error": error}, status_code=400)
-    return _json_response(payload)
+    code = _path_param(request, "stock_code", stock_code)
+    return _json_response({
+        "success": False,
+        "available": False,
+        "status": "retired",
+        "code": code,
+        "message": "5分钟盘中预测已下线，当前聚焦日线 M1.0、盘面攻防位与持仓调仓体检。",
+    })
 
 
 @_native_post("/api/intraday-forecast-snapshot")
 def save_intraday_forecast_snapshot(request: Request) -> Response:
-    # Forecast values, target times and model identity must come from serving.
-    # Older clients may still send them; none are trusted as model evidence.
-    try:
-        submitted = _request_json(request)
-        payload, error = webui_core._intraday_review_payload(str(submitted.get("code") or ""))
-    except (TypeError, ValueError) as exc:
-        return _json_response({"error": str(exc)}, status_code=400)
-    if error:
-        return _json_response({"error": error}, status_code=400)
-    model = ((payload or {}).get("data") or {}).get("prediction_model") or {}
-    snapshot = model.get("snapshot")
-    if not snapshot:
-        return _json_response({"success": False, "error": "当前没有可冻结的服务端预测；等待新鲜且已收完的5分钟K线。",
-                               "model_status": model.get("model_status")}, status_code=409)
-    return _json_response({"success": True, "data": snapshot})
+    return _json_response({
+        "success": False,
+        "available": False,
+        "status": "retired",
+        "message": "5分钟盘中预测已下线，当前聚焦日线 M1.0、盘面攻防位与持仓调仓体检。",
+    })
 
 
 @_native_get("/api/intraday-forecast-journal/:trade_date")
@@ -1256,7 +1517,9 @@ def review_intraday_forecast_journal(request: Request, trade_date=None) -> Respo
     codes = sorted({item["code"] for item in snapshots})
     bars_by_code = {}
     for code in codes:
-        payload, error = webui_core._get_stock_kline_payload(code, period="5m", limit=500)
+        payload, error = webui_core._get_stock_kline_payload(
+            code, period="5m", limit=500, enforce_research_universe=False
+        )
         bars_by_code[code] = [] if error else (payload or {}).get("records", [])
     result = intraday_forecast_journal.review_day(day, bars_by_code)
     return _json_response({"success": True, "data": result})
@@ -1264,8 +1527,12 @@ def review_intraday_forecast_journal(request: Request, trade_date=None) -> Respo
 
 @_native_get("/api/stock-context/:stock_code")
 def get_stock_context(request: Request, stock_code=None) -> Response:
+    code = _path_param(request, "stock_code", stock_code)
+    scope_error = _stock_universe_rejection_response(code, _query_value(request, "name", ""))
+    if scope_error:
+        return scope_error
     payload, error = webui_core._stock_context_payload(
-        _path_param(request, "stock_code", stock_code),
+        code,
         stock_name=_query_value(request, "name", ""),
     )
     if error:
@@ -1279,6 +1546,9 @@ def get_platform_ratings(request: Request, stock_code=None) -> Response:
     from webui.services.platform_rating_service import get_platform_ratings as load_ratings
 
     code = _path_param(request, "stock_code", stock_code)
+    scope_error = _stock_universe_rejection_response(code, _query_value(request, "name", ""))
+    if scope_error:
+        return scope_error
     refresh = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
     try:
         return _json_response(load_ratings(code, refresh=refresh))
@@ -1295,6 +1565,9 @@ def get_stock_overseas_exposure(request: Request, stock_code=None) -> Response:
     from webui.services.overseas_exposure_service import inspect_overseas_exposure
 
     code = _path_param(request, "stock_code", stock_code)
+    scope_error = _stock_universe_rejection_response(code, _query_value(request, "name", ""))
+    if scope_error:
+        return scope_error
     refresh = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
     try:
         return _json_response(inspect_overseas_exposure(code, refresh=refresh))
@@ -1314,6 +1587,9 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
         return _json_response({"success": False, "error": f"invalid stock code: {code!r}"}, status_code=400)
     code = normalized[0]
     name = _query_value(request, "name", "")
+    scope_error = _stock_universe_rejection_response(code, name)
+    if scope_error:
+        return scope_error
     force_refresh = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
     contract_version = str(_query_value(request, "contract", "") or "").strip()
     if contract_version not in {"", "2"}:
@@ -1362,7 +1638,12 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
             headers={"Cache-Control": "private, no-store"},
         )
     try:
+        quote_fallback = None
         quote, quote_error = webui_core._online_quote_for_analysis(code)
+        if isinstance(quote, Mapping):
+            scope_error = _stock_universe_rejection_response(code, quote.get("name"))
+            if scope_error:
+                return scope_error
         if quote_error:
             if contract_version == "2":
                 from webui.services.first_screen_contract import build_contract_v2_response
@@ -1395,29 +1676,285 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
                     status_code=status_code,
                     headers={"Cache-Control": "private, no-store"},
                 )
-            return _json_response({
-                "success": False,
-                "state": "online_data_unavailable",
-                "error": quote_error,
-                "stock": {"code": code, "name": name},
-                "analysis": None,
-            }, status_code=503)
+            # A failed live quote does not invalidate the last verified completed
+            # QFQ session. Return a clearly dated EOD review from that local source;
+            # never label its close as real-time or silently substitute today's price.
+            try:
+                from analysis.stock_analysis_suite import StockAnalysisSuite
+                local_frame = StockAnalysisSuite()._load_ohlcv(code)
+                if local_frame is None or local_frame.empty or "close" not in local_frame.columns:
+                    raise ValueError("verified local QFQ history is unavailable")
+                local_close = float(local_frame["close"].iloc[-1])
+                if local_close <= 0:
+                    raise ValueError("verified local QFQ close is invalid")
+                local_stamp = datetime.fromisoformat(str(local_frame["timestamps"].iloc[-1])[:10])
+                quote_fallback = {
+                    "as_of": local_stamp.date().isoformat(),
+                    "close": local_close,
+                    "source": "verified_local_qfq_eod",
+                }
+                quote = {"price": local_close}
+            except Exception as fallback_exc:  # noqa: BLE001
+                return _json_response({
+                    "success": False,
+                    "state": "online_data_unavailable",
+                    "error": quote_error,
+                    "local_eod_fallback_error": str(fallback_exc),
+                    "stock": {"code": code, "name": name},
+                    "analysis": None,
+                }, status_code=503)
         current_price = quote["price"]
+        try:
+            from zoneinfo import ZoneInfo
+            today_local = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        except Exception:
+            today_local = datetime.now().date().isoformat()
+        quote_fallback_reason = None
+        quote_published_at = None
+        if quote_fallback is not None:
+            quote_as_of = quote_fallback["as_of"]
+            quote_source = quote_fallback["source"]
+            quote_received_at = None
+            basis_status = "latest_verified_eod_fallback"
+        else:
+            raw_quote_day = str(quote.get("quote_date") or "").strip()
+            quote_as_of = (f"{raw_quote_day[:4]}-{raw_quote_day[4:6]}-{raw_quote_day[6:8]}"
+                           if len(raw_quote_day) == 8 and raw_quote_day.isdigit()
+                           else raw_quote_day[:10] or None)
+            quote_source = str(quote.get("source") or "online_quote_provider")
+            quote_received_at = quote.get("received_at")
+            quote_fallback_reason = str(quote.get("fallback_reason") or "").strip() or None
+            quote_published_at = (quote.get("provider_published_at") or quote.get("updated_at")
+                                  or quote.get("update_time") or quote.get("timestamp"))
+            if quote_as_of == today_local and quote_published_at:
+                basis_status = "same_day_online_quote"
+            elif quote_as_of == today_local:
+                basis_status = "same_day_quote_time_unverified"
+            else:
+                basis_status = "dated_online_quote"
+        # A timestamped quote from an earlier date is a historical observation,
+        # not a current risk-control price. Keep it visible, but do not pass it
+        # into the live-price recalculation or label it as an intraday quote.
+        same_day_timestamped_quote = bool(
+            quote_fallback is None
+            and quote_as_of == today_local
+            and quote_published_at
+        )
         from webui.services.jvquant_fallback_service import active_service
         suite_service = webui_core.STOCK_SUITE_SERVICE
         if active_service() is not None:
             # Private fallback data must not enter the shared orchestrator cache.
             from webui.services.stock_suite_service import StockSuiteService
             suite_service = StockSuiteService()
+        resolved_name = name or (
+            str(quote.get("name") or "").strip()
+            if isinstance(quote, Mapping) else ""
+        )
         payload = suite_service.get_suite(
             code,
-            name=name,
-            # The online quote is checked on every request; discard the suite's
-            # short-lived judgment cache so the response is recomputed against
-            # this request's current price.
-            force_refresh=True,
-            current_price=current_price if current_price > 0 else None,
+            # The quote source already returned a dated security identity. Use
+            # that name for the header and ST gate even when optional online
+            # sector enrichment is disabled for the page.
+            name=resolved_name,
+            # The live quote is checked on every request, and the current price
+            # is passed separately to recompute price-sensitive risk control.
+            # Keep the suite cache for ordinary page reads; only an explicit
+            # refresh=1 should invalidate and rebuild the full data suite.
+            force_refresh=force_refresh,
+            current_price=(
+                current_price
+                if current_price > 0
+                and same_day_timestamped_quote
+                else None
+            ),
         )
+        # Suite services may return a cached dict. Keep page-only evidence
+        # annotations request-local so an auxiliary source never leaks into
+        # the cached score/analysis object used by another request.
+        payload = dict(payload)
+        local_market_data = payload.get("daily_ohlcv_input") or {}
+        local_as_of = local_market_data.get("as_of")
+        local_rows = local_market_data.get("rows")
+        local_qfq_anchor = str(
+            local_market_data.get("adjustment_anchor_date")
+            or str(local_market_data.get("basis_reference") or "").removeprefix(
+                "front_adjusted_as_of_"
+            )
+        )[:10] or None
+        local_qfq_basis_status = str(
+            local_market_data.get("basis_reference_status") or "unknown"
+        )
+        local_qfq_basis_verified = bool(
+            local_market_data.get("adjustment_mode") == "qfq"
+            and local_qfq_basis_status == "known"
+            and local_qfq_anchor
+            and local_as_of
+            and local_qfq_anchor <= local_as_of
+        )
+        local_ohlcv_source = str(local_market_data.get("source") or "unknown")
+
+        if quote_fallback is not None:
+            reason = (f"实时行情源未返回有效报价；本页按已核验的本地前复权收盘数据研判，"
+                      f"截止 {quote_as_of}，不代表盘中或当日收盘行情。")
+        else:
+            reason = (f"报价来源 {quote_source}，报价日期 {quote_as_of or '未提供'}，"
+                      f"上游更新时间 {quote_published_at or '未提供'}；"
+                      f"前复权日线截至 {local_as_of or '未核实'}，不可把盘中报价当作收盘日线。")
+            if quote_fallback_reason:
+                reason += f" 行情适配器回退原因：{quote_fallback_reason}。"
+
+        qfq_basis_reason = (
+            f"行情来源 {local_ohlcv_source} 的复权类型为前复权，锚点 {local_qfq_anchor}，契约可核验。"
+            if local_qfq_basis_verified else
+            f"行情来源 {local_ohlcv_source} 标注前复权，但复权锚点未核验；该序列不应冒充已验证前复权或用于跨源合并。"
+        )
+
+        payload["review_data_basis"] = {
+            "status": basis_status,
+            "quote_as_of": quote_as_of,
+            "quote_source": quote_source,
+            "quote_received_at": quote_received_at,
+            "quote_provider_published_at": quote_published_at if quote_fallback is None else None,
+            "quote_fallback_reason": quote_fallback_reason,
+            "quote_time_verified": bool(quote_fallback is None and quote_published_at),
+            "daily_ohlcv_as_of": local_as_of,
+            "daily_ohlcv_rows": local_rows,
+            "daily_ohlcv_source": local_ohlcv_source,
+            "adjustment_mode": local_market_data.get("adjustment_mode"),
+            "daily_ohlcv_adjustment_anchor_date": local_qfq_anchor,
+            "daily_ohlcv_basis_reference_status": local_qfq_basis_status,
+            "daily_ohlcv_basis_verified": local_qfq_basis_verified,
+            "daily_ohlcv_coverage_status": local_market_data.get("coverage_status"),
+            "quote_price": quote_fallback["close"] if quote_fallback else current_price,
+            "online_quote_available": quote_fallback is None,
+            # The adapter supplies an as-of timestamp but does not expose a
+            # freshness SLA or trading-session validation. Keep same-day
+            # observations distinct from quotes proven current in real time.
+            "same_day_online_quote_available": same_day_timestamped_quote,
+            "realtime_quote_available": False,
+            "realtime_quote_error": str(quote_error) if quote_error else None,
+            "reason": reason,
+        }
+        auxiliary_capital_flow = None
+        if contract_mode in {"auto", "realtime"} and local_as_of:
+            try:
+                from data_store.external_moneyflow_repo import get_eastmoney_current_review_window
+
+                candidate_flow = get_eastmoney_current_review_window(code, local_as_of, days=5)
+                flow_reason_codes = (candidate_flow.get("reason_codes") or []) if isinstance(candidate_flow, Mapping) else []
+                flow_ready = isinstance(candidate_flow, Mapping) and candidate_flow.get("data_status") == "ready"
+                flow_method_changed = (
+                    isinstance(candidate_flow, Mapping)
+                    and "moneyflow_method_changed_aggregate_suppressed" in flow_reason_codes
+                )
+                if (isinstance(candidate_flow, Mapping)
+                        and (flow_ready or flow_method_changed)
+                        and candidate_flow.get("formal_usable_for_prediction") is False
+                        and len(candidate_flow.get("daily_records") or []) == 5):
+                    auxiliary_capital_flow = candidate_flow
+                    payload["auxiliary_evidence"] = {"capital_flow": candidate_flow}
+                    overview_for_flow = dict(payload.get("overview") or {})
+                    signals = list(overview_for_flow.get("key_signals") or [])
+                    flow_label = "东财五日资金流代理（辅助）"
+                    if flow_ready:
+                        flow_value = f"{float(candidate_flow['value']):,.0f} 元"
+                        flow_detail = (
+                            f"{candidate_flow['source']} / {candidate_flow['method']}，"
+                            f"五个交易日截至 {candidate_flow['data_as_of']}；仅辅助观察，"
+                            "不进入评分、预测或回测。上游发布时间未知，不代表投资者身份。"
+                        )
+                        deep_flow_text = (
+                            f"东财 efinance 资金净额代理：五个交易日合计 "
+                            f"{float(candidate_flow['value']):,.0f} 元，截至 "
+                            f"{candidate_flow['data_as_of']}。仅辅助观察；上游发布时间未提供，"
+                            "不识别下单者身份，不进入评分、预测或回测。"
+                        )
+                    else:
+                        daily_flow = "；".join(
+                            f"{row['trade_date']} {float(row['net_amount']):,.0f} 元（{row['method']}）"
+                            for row in candidate_flow["daily_records"]
+                        )
+                        flow_value = "5 日逐日记录齐；口径变化，未合计"
+                        flow_detail = (
+                            f"{candidate_flow['source']} 的五个交易日逐日记录截至 "
+                            f"{candidate_flow['data_as_of']}，但统计方法发生变化，故不计算五日合计。"
+                            f"逐日值：{daily_flow}。仅辅助观察，不进入评分、预测或回测；"
+                            "上游发布时间未知，也不代表投资者身份。"
+                        )
+                        deep_flow_text = flow_detail
+                    if not any(isinstance(item, Mapping) and item.get("label") == flow_label
+                               for item in signals):
+                        signals.append({
+                            "label": flow_label,
+                            "value": flow_value,
+                            "tone": "warn",
+                            "reason": flow_detail,
+                        })
+                        overview_for_flow["key_signals"] = signals
+                    deep_signals = list(overview_for_flow.get("deep_signals") or [])
+                    if not any(isinstance(item, Mapping)
+                               and item.get("tag") == "资金"
+                               and item.get("source_id") == candidate_flow.get("source")
+                               for item in deep_signals):
+                        deep_signals.append({
+                            "tag": "资金",
+                            "source_id": candidate_flow.get("source"),
+                            "text": deep_flow_text,
+                        })
+                        overview_for_flow["deep_signals"] = deep_signals
+                    payload["overview"] = overview_for_flow
+            except Exception:  # noqa: BLE001 - auxiliary data must never break page analysis
+                webui_core.logger.exception("辅助资金流证据读取失败 (%s)", code)
+        overview = dict(payload.get("overview") or {})
+        key_signals = list(overview.get("key_signals") or [])
+        key_signals.extend([
+            {"label": "行情报价日期", "value": quote_as_of or "来源未给日期",
+             "tone": "warn" if quote_fallback or not quote_as_of or not (quote_fallback is None and quote_published_at) else "info",
+             "reason": reason},
+            {"label": "前复权日线截止", "value": local_as_of or "未核实",
+             "tone": "warn" if local_as_of is None else "info", "reason": reason},
+            {"label": "前复权锚点", "value": local_qfq_anchor or "未确认",
+             "tone": "info" if local_qfq_basis_verified else "warn",
+             "reason": qfq_basis_reason},
+        ])
+        overview["key_signals"] = key_signals
+        payload["overview"] = overview
+        risk = dict(payload.get("risk_control") or {})
+        price_basis = dict(risk.get("price_basis") or {})
+        risk_uses_same_day_quote = bool(same_day_timestamped_quote
+                                        and price_basis.get("source") == "realtime_quote")
+        risk_price_source = (
+            quote_source if risk_uses_same_day_quote
+            else quote_fallback["source"] if quote_fallback is not None
+            else local_ohlcv_source
+        )
+        risk_price_as_of = (
+            quote_as_of if risk_uses_same_day_quote or quote_fallback is not None
+            else local_as_of
+        )
+        price_basis.update({
+            "source": risk_price_source,
+            "as_of": risk_price_as_of,
+            "provider_source": quote_source,
+            "received_at": quote_received_at,
+            "provider_published_at": quote_published_at if quote_fallback is None else None,
+            "fallback_reason": quote_fallback_reason,
+            "quote_time_verified": bool(quote_fallback is None and quote_published_at),
+            "same_day_quote": risk_uses_same_day_quote,
+            "realtime": False,
+        })
+        risk["price_basis"] = price_basis
+        risk["data_as_of"] = local_as_of
+        risk["freshness_reason"] = reason
+        payload["risk_control"] = risk
+        if quote_fallback is not None:
+            warnings = list(payload.get("warnings") or [])
+            warnings.append(reason)
+            payload["warnings"] = warnings
+        if not local_qfq_basis_verified:
+            warnings = list(payload.get("warnings") or [])
+            warnings.append(qfq_basis_reason)
+            payload["warnings"] = warnings
         if active_service() is not None:
             payload["jvquant_fallback_policy"] = {
                 "scope": "authenticated_individual_only",
@@ -1429,7 +1966,8 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
             from webui.services.first_screen_contract import build_contract_v2_response
             response = build_contract_v2_response(
                 code=code, name=name, mode=contract_mode, quote=quote,
-                suite=payload, refresh_requested=force_refresh,
+                suite=payload, auxiliary_capital_flow=auxiliary_capital_flow,
+                refresh_requested=force_refresh,
             )
             response.pop("status_code", None)
             return _json_response(
@@ -1446,6 +1984,9 @@ def get_stock_analysis_suite(request: Request, stock_code=None) -> Response:
 @_native_get("/api/stock-capital-rankings/:stock_code")
 def get_stock_analysis_suite_capital_rankings(request: Request, stock_code=None) -> Response:
     code = _path_param(request, "stock_code", stock_code)
+    scope_error = _stock_universe_rejection_response(code)
+    if scope_error:
+        return scope_error
     date = (_query_value(request, "date") or "").strip() or None
     start_date = (_query_value(request, "start_date") or "").strip() or None
     end_date = (_query_value(request, "end_date") or "").strip() or None
@@ -1506,38 +2047,15 @@ def post_stock_analysis_suite_ai(request: Request, stock_code=None) -> Response:
     code = normalized[0]
     body = _request_json(request) or {}
     name = str(body.get("name") or "")
-    force_refresh = bool(body.get("force_refresh", False))
-    model_full_key = body.get("model_full_key")
-    try:
-        _quote, quote_error = webui_core._online_quote_for_analysis(code)
-        if quote_error:
-            return _json_response({
-                "success": False, "status": "failed",
-                "state": "online_data_unavailable", "error": quote_error,
-                "report": None,
-            }, status_code=503)
-        # 异步启动：立即返回 status:running，由前端轮询 GET 同一路由获取结果。
-        # DeepSeek 推理模型耗时 ~100s，WKWebView 会在 ~60s 掐断同步 fetch（用户看到 Load failed）。
-        service = webui_core.STOCK_SUITE_SERVICE
-        if hasattr(service, "start_ai_interpretation"):
-            payload = service.start_ai_interpretation(
-                code,
-                name=name,
-                model_full_key=model_full_key,
-                force_refresh=True,
-            )
-        else:
-            payload = service.trigger_ai_interpretation(
-                code,
-                name=name,
-                model_full_key=model_full_key,
-                force_refresh=True,
-            )
-    except ValueError as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"success": False, "error": str(exc)}, status_code=500)
-    return _json_response(payload)
+    scope_error = _stock_universe_rejection_response(code, name)
+    if scope_error:
+        return scope_error
+    return _json_response({
+        "success": False,
+        "status": "disabled",
+        "reason": "third_party_ai_judgment_disabled",
+        "error": "股票方向、风险与建议仅由 Lumo 自有研判逻辑生成。",
+    }, status_code=410)
 
 
 @_native_get("/api/stock-analysis-suite/:stock_code/ai")
@@ -1547,26 +2065,24 @@ def get_stock_analysis_suite_ai(request: Request, stock_code=None) -> Response:
     if not normalized:
         return _json_response({"success": False, "error": f"invalid stock code: {code!r}"}, status_code=400)
     code = normalized[0]
-    try:
-        _quote, quote_error = webui_core._online_quote_for_analysis(code)
-        if quote_error:
-            return _json_response({
-                "success": False, "status": "failed",
-                "state": "online_data_unavailable", "error": quote_error,
-                "report": None,
-            }, status_code=503)
-        payload = webui_core.STOCK_SUITE_SERVICE.get_ai_interpretation(code)
-    except ValueError as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"success": False, "error": str(exc)}, status_code=500)
-    return _json_response(payload)
+    scope_error = _stock_universe_rejection_response(code)
+    if scope_error:
+        return scope_error
+    return _json_response({
+        "success": False,
+        "status": "disabled",
+        "reason": "third_party_ai_judgment_disabled",
+        "error": "历史第三方 AI 判断仅留档，不进入当前研判。",
+    }, status_code=410)
 
 
 @_native_post("/api/stock-analysis-suite/:stock_code/related-news/refresh")
 def post_stock_analysis_suite_related_news_refresh(request: Request, stock_code=None) -> Response:
     code = _path_param(request, "stock_code", stock_code)
     body = _request_json(request) or {}
+    scope_error = _stock_universe_rejection_response(code, body.get("name", ""))
+    if scope_error:
+        return scope_error
     force_refresh = bool(body.get("force_refresh", False))
     try:
         payload = webui_core.STOCK_SUITE_SERVICE.refresh_related_news(
@@ -1581,6 +2097,9 @@ def post_stock_analysis_suite_related_news_refresh(request: Request, stock_code=
 @_native_get("/api/stock-analysis-suite/:stock_code/related-news/status")
 def get_stock_analysis_suite_related_news_status(request: Request, stock_code=None) -> Response:
     code = _path_param(request, "stock_code", stock_code)
+    scope_error = _stock_universe_rejection_response(code)
+    if scope_error:
+        return scope_error
     try:
         payload = webui_core.STOCK_SUITE_SERVICE.get_related_news_status(code)
     except ValueError as exc:
@@ -1598,23 +2117,17 @@ def post_stock_analysis_suite_panel_overlay(request: Request, stock_code=None) -
         return _json_response({"success": False, "error": f"invalid stock code: {code!r}"}, status_code=400)
     code = normalized[0]
     body = _request_json(request) or {}
-    tier = str(body.get("tier") or "deep")
-    force_refresh = bool(body.get("force_refresh", False))
-    try:
-        _quote, quote_error = webui_core._online_quote_for_analysis(code)
-        if quote_error:
-            return _json_response({
-                "success": False, "state": "online_data_unavailable",
-                "error": quote_error, "overlay": None, "merged_panel": None,
-            }, status_code=503)
-        payload = webui_core.STOCK_SUITE_SERVICE.trigger_panel_overlay(
-            code, tier=tier, force_refresh=True,
-        )
-    except ValueError as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"success": False, "error": str(exc)}, status_code=500)
-    return _json_response(payload)
+    scope_error = _stock_universe_rejection_response(code, body.get("name", ""))
+    if scope_error:
+        return scope_error
+    return _json_response({
+        "success": False,
+        "status": "disabled",
+        "reason": "third_party_ai_judgment_disabled",
+        "error": "第三方多空点评已停用，页面只显示本地研判证据。",
+        "overlay": None,
+        "merged_panel": None,
+    }, status_code=410)
 
 
 @_native_post("/api/opportunity-discovery/start")
@@ -1635,7 +2148,32 @@ def start_batch_analysis(request: Request) -> Response:
     # Homepage quick reviews can update the recommendation board, but the
     # board service independently enforces full assessment and qualification.
     params["update_recommendations"] = bool(payload.get("update_recommendations"))
+    # Client-supplied mode fields are never trusted for a ranking exemption.
+    params["_admission_entrypoint"] = "batch-analysis-v1"
     job = webui_core.JOB_SERVICE.start("batch_analysis", params, webui_core._run_batch_analysis_job)
+    return _json_response({"success": True, "job": webui_core._get_job_snapshot(job["id"])})
+
+
+@_native_post("/api/quick-review/start")
+def start_explicit_single_quick_review(request: Request) -> Response:
+    """Start the dedicated, one-symbol quick-review flow with trusted context."""
+    payload = _request_json(request) or {}
+    params, error = webui_core.ANALYSIS_JOB_PARSER.batch_params(payload)
+    if error:
+        return _json_response({"error": error}, status_code=400)
+    codes = params.get("stock_codes") if isinstance(params.get("stock_codes"), list) else []
+    if len(codes) != 1:
+        return _json_response({
+            "error": "主动单股研判入口必须且只能提交一只股票；多股任务请使用批量研判。"
+        }, status_code=400)
+    params["update_recommendations"] = True
+    params["save_prediction_history"] = True
+    # This marker is server-owned and the job type/code count are checked again
+    # when results are read back. A batch payload cannot claim the exemption.
+    params["_admission_entrypoint"] = webui_core.SINGLE_REVIEW_ENTRYPOINT
+    job = webui_core.JOB_SERVICE.start(
+        "batch_analysis", params, webui_core._run_batch_analysis_job,
+    )
     return _json_response({"success": True, "job": webui_core._get_job_snapshot(job["id"])})
 
 
@@ -1660,11 +2198,32 @@ def get_quick_review_llm(request: Request, job_id=None) -> Response:
 
 @_native_get("/api/prediction-history")
 def get_prediction_history(request: Request) -> Response:
-    items = webui_core.PREDICTION_HISTORY_SERVICE.list(100)
+    # The customer-facing list is compact by default. Full snapshots remain
+    # available only when a caller explicitly requests summary=0; the UI loads
+    # one full record through /api/prediction-history/:history_id on demand.
+    summary_value = _query_value(request, "summary", None)
+    summary_flag = summary_value is None or str(summary_value).strip().lower() in {"1", "true", "yes"}
+    default_limit = 50 if summary_flag else 100
+    limit = webui_core._safe_int(_query_value(request, "limit", str(default_limit)), default_limit,
+                                 minimum=1, maximum=200)
+    if summary_flag:
+        items = webui_core.PREDICTION_HISTORY_SERVICE.list_summaries(limit)
+        return _json_response({"items": items, "summary_only": True})
+    items = webui_core.PREDICTION_HISTORY_SERVICE.list(limit)
     # Re-apply the current per-stock feedback correction when an older
     # snapshot is reopened.  The saved base snapshot remains unchanged.
     items = webui_core.STOCK_FEEDBACK_SERVICE.decorate_history(items)
     return _json_response({"items": items})
+
+
+@_native_get("/api/prediction-history/:history_id")
+def get_prediction_history_detail(request: Request, history_id=None) -> Response:
+    record_id = _path_param(request, "history_id", history_id)
+    record = webui_core.PREDICTION_HISTORY_SERVICE.get(record_id)
+    if record is None:
+        return _json_response({"success": False, "error": "预测历史记录不存在"}, status_code=404)
+    decorated = webui_core.STOCK_FEEDBACK_SERVICE.decorate_history([record])
+    return _json_response({"success": True, "item": decorated[0] if decorated else record})
 
 
 @_native_post("/api/prediction-history/:history_id/score")
@@ -1677,7 +2236,7 @@ def rate_prediction_history(request: Request, history_id=None) -> Response:
     if len(note) > 500:
         return _json_response({"success": False, "error": "评分说明最多 500 个字符"}, status_code=400)
     record = webui_core.PREDICTION_HISTORY_SERVICE.rate(
-        webui_core._path_param(request, "history_id", history_id), score, note
+        _path_param(request, "history_id", history_id), score, note
     )
     if record is None:
         return _json_response({"success": False, "error": "预测历史记录不存在或已移除"}, status_code=404)
@@ -1687,8 +2246,8 @@ def rate_prediction_history(request: Request, history_id=None) -> Response:
 @_native_post("/api/prediction-history/:history_id/stock/:stock_code/feedback")
 def rate_prediction_history_stock(request: Request, history_id=None, stock_code=None) -> Response:
     """Record a per-stock 差/中/优秀 label after a completed review only."""
-    review_id = webui_core._path_param(request, "history_id", history_id)
-    raw_code = webui_core._path_param(request, "stock_code", stock_code)
+    review_id = _path_param(request, "history_id", history_id)
+    raw_code = _path_param(request, "stock_code", stock_code)
     normalized = webui_core.normalize_stock_codes([raw_code])
     if not normalized:
         return _json_response({"success": False, "error": "股票代码无效"}, status_code=400)
@@ -1722,7 +2281,7 @@ def rate_prediction_history_stock(request: Request, history_id=None, stock_code=
 @_native_post("/api/prediction-history/:history_id/remove")
 def remove_prediction_history(request: Request, history_id=None) -> Response:
     removed = webui_core.PREDICTION_HISTORY_SERVICE.remove(
-        webui_core._path_param(request, "history_id", history_id)
+        _path_param(request, "history_id", history_id)
     )
     if not removed:
         return _json_response({"success": False, "error": "预测历史记录不存在或已移除"}, status_code=404)
@@ -1731,7 +2290,7 @@ def remove_prediction_history(request: Request, history_id=None) -> Response:
 
 @_native_get("/api/jobs")
 def list_jobs(request: Request) -> Response:
-    return _json_response({"jobs": webui_core._get_job_snapshot()})
+    return _json_response({"jobs": webui_core._get_job_summary_snapshot()})
 
 
 @_native_get("/api/jobs/:job_id")
@@ -1739,6 +2298,17 @@ def get_job(request: Request, job_id=None) -> Response:
     job = webui_core._get_job_snapshot(_path_param(request, "job_id", job_id))
     if not job:
         return _json_response({"error": "Job not found"}, status_code=404)
+    result = job.get("result") if isinstance(job, dict) else None
+    stocks = result.get("stocks") if isinstance(result, dict) else None
+    if isinstance(stocks, list):
+        from webui.services.short_term_replay_service import load_latest_short_term_replay
+
+        for stock in stocks:
+            if not isinstance(stock, dict) or not stock.get("code"):
+                continue
+            replay = load_latest_short_term_replay(stock["code"], webui_core.USER_ROOT)
+            if replay:
+                stock["historical_replay"] = replay
     return _json_response({"job": job})
 
 
@@ -3308,21 +3878,133 @@ def screener_run(request: Request) -> Response:
             snapshot_user = resolve_c6_request_identity(request.headers, _c6_auth_service())
         except C6AuthenticationError as exc:
             return _c6_auth_error(exc)
+    from data_store.official_calendar import latest_completed_session
+    from webui.services.market_intelligence import MARKET_CLOUD_MINIMUM_ROWS
+    from zoneinfo import ZoneInfo
+
+    as_of = latest_completed_session(datetime.now(ZoneInfo("Asia/Shanghai")))
+    if not as_of:
+        return _json_response({
+            "ok": False, "status": "incomplete", "error": "official_calendar_unavailable",
+            "market_snapshot": {"status": "unavailable", "as_of": None},
+            "stocks": [],
+        }, status_code=503)
+    cloud = webui_core._market_cloud_payload(
+        limit=6000, force_refresh=True, trade_date=as_of,
+    ) or {}
+    market_rows = cloud.get("stocks") if isinstance(cloud.get("stocks"), list) else []
+    row_validation = cloud.get("row_validation") if isinstance(cloud.get("row_validation"), dict) else {}
+    if (cloud.get("error") or len(market_rows) < MARKET_CLOUD_MINIMUM_ROWS
+            or cloud.get("trade_date") != as_of.replace("-", "")):
+        return _json_response({
+            "ok": False, "status": "incomplete",
+            "error": cloud.get("error") or "market_snapshot_coverage_below_threshold",
+            "message": "盘后行情快照未通过日期、重复代码和最低覆盖校验；本次条件筛股未运行，也未保存候选快照。",
+            "market_snapshot": {
+                "status": "incomplete", "as_of": as_of,
+                "source": cloud.get("source"), "unique_rows": len(market_rows),
+                "required_minimum_rows": MARKET_CLOUD_MINIMUM_ROWS,
+                "row_validation": row_validation,
+            },
+            "stocks": [],
+        }, status_code=503)
+    target_coverage = webui_core._verify_market_snapshot_target_universe(
+        market_rows, cloud.get("universe_coverage"), as_of,
+    )
+    if persist_query and target_coverage.get("status") != "complete":
+        return _json_response({
+            "ok": False, "status": "incomplete",
+            "error": "target_universe_coverage_unverified",
+            "message": "目标日沪深主板非 ST 名单或行情覆盖未核验；本次可以做样本筛选，但不保存为完整股票池候选。",
+            "market_snapshot": {
+                "status": "coverage_unverified", "as_of": as_of,
+                "source": cloud.get("source"), "unique_rows": len(market_rows),
+                "required_minimum_rows": MARKET_CLOUD_MINIMUM_ROWS,
+                "target_universe_coverage": target_coverage,
+                "row_validation": row_validation,
+            },
+            "candidate_snapshot": {"status": "not_saved", "reason": "target_universe_coverage_unverified"},
+            "stocks": [],
+        }, status_code=409)
+
+    def eod_kline_fetcher(code: str, limit: int) -> list:
+        """Read only local, complete QFQ bars through the verified scan session."""
+        try:
+            import pandas as pd
+            from datetime import date as _date, timedelta
+            from data_store.daily_market_data_service import get_daily
+
+            end_day = _date.fromisoformat(as_of)
+            start_day = end_day - timedelta(days=max(365, int(limit) * 3))
+            frame, metadata = get_daily(
+                code, start_day.isoformat(), as_of, purpose="current_review",
+                allow_fetch=False, as_of=as_of, required_adjustment_mode="qfq",
+                allow_partial=True,
+            )
+            if (frame is None or frame.empty or len(frame) < int(limit)
+                    or not isinstance(metadata, dict)
+                    or metadata.get("coverage_status") != "complete"
+                    or str(metadata.get("data_as_of") or "")[:10] != as_of):
+                return []
+            rows = []
+            for item in frame.tail(int(limit)).to_dict("records"):
+                stamp = pd.to_datetime(item.get("timestamps"), errors="coerce")
+                if pd.isna(stamp) or stamp.strftime("%Y-%m-%d") > as_of:
+                    return []
+                rows.append({
+                    "date": stamp.strftime("%Y-%m-%d"),
+                    **{field: item.get(field) for field in
+                       ("open", "high", "low", "close", "volume", "amount")},
+                })
+            return rows if rows and rows[-1]["date"] == as_of else []
+        except Exception:  # noqa: BLE001 — missing local QFQ history stays unavailable
+            return []
+
     payload = stock_screener_service.screen(
         cond,
-        market_rows_fn=lambda: (webui_core._market_cloud_payload(limit=6000) or {}).get("stocks") or [],
-        kline_fetcher=_quant_kline_fetcher,
+        market_rows_fn=lambda: market_rows,
+        kline_fetcher=eod_kline_fetcher,
         include_full_matches_for_snapshot=persist_query,
     )
+    payload["market_snapshot"] = {
+        "status": ("target_universe_verified" if target_coverage.get("status") == "complete"
+                   else "sample_only_coverage_unverified"),
+        "as_of": as_of,
+        "source": cloud.get("source"),
+        "unique_rows": len(market_rows),
+        "minimum_rows": MARKET_CLOUD_MINIMUM_ROWS,
+        "target_universe_coverage": target_coverage,
+        "row_validation": row_validation,
+        "full_exchange_coverage_verified": target_coverage.get("status") == "complete",
+    }
     full_matches = payload.pop("_c6_snapshot_members", None)
     if persist_query and payload.get("ok") is True and isinstance(full_matches, list):
+        technical_active = any(
+            isinstance(cond.get(key), dict) and any(
+                value not in (None, "", False, []) for value in cond[key].values()
+            ) for key in ("tech", "quant")
+        )
+        unevaluated_technical = [
+            row for row in full_matches
+            if isinstance(row, dict) and row.get("disposition") == "not_evaluated"
+            and row.get("reason") in {
+                "technical_data_unavailable", "technical_evaluation_cap",
+                "technical_features_unavailable", "quant_features_unavailable",
+            }
+        ]
+        if technical_active and unevaluated_technical:
+            payload["candidate_snapshot"] = {
+                "status": "failed", "error": "eod_technical_kline_incomplete",
+                "not_evaluated_count": len(unevaluated_technical),
+            }
+            return _json_response(payload, status_code=409)
         completed_at_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
         snapshot_request = {
             "query": {
                 "source": "webui.stock_screener.v1",
                 "filters": cond,
                 "completed_at_utc": completed_at_utc,
-                    "result_scope": "complete_base_universe_decisions",
+                    "result_scope": "complete_point_in_time_target_universe_decisions",
                 "result_metadata": {
                     "base_count": payload.get("base_count"),
                     "total_matched": payload.get("total_matched"),
@@ -3334,8 +4016,9 @@ def screener_run(request: Request) -> Response:
                     "applied": payload.get("applied") or [],
                     "dates": payload.get("dates") or {},
                     "notes": payload.get("notes") or [],
+                    "market_snapshot": payload.get("market_snapshot"),
                     "screener_updated_at": payload.get("updated_at"),
-                    "point_in_time_status": "not_verified",
+                    "point_in_time_status": "verified_target_universe_for_trade_date",
                 },
             },
             "members": [row for row in full_matches if isinstance(row, dict)],
@@ -3419,6 +4102,9 @@ def opportunity_stock_scores(request: Request, stock_code=None) -> Response:
     """
     code = _path_param(request, "stock_code", stock_code)
     name = _query_value(request, "name", "")
+    scope_error = _stock_universe_rejection_response(code, name)
+    if scope_error:
+        return scope_error
     window_days = webui_core._safe_int(_query_value(request, "window_days"), 30, minimum=5, maximum=120) or 30
     try:
         payload = webui_core._opportunity_stock_scores(code, name=name, window_days=window_days)
@@ -3457,19 +4143,23 @@ def opportunity_stock_pool(request: Request) -> Response:
     刷新里补齐,也可以直接跑 scripts/backfill_market_daily.py 一次补完。
     """
     try:
-        from data_store import market_daily_fetch, opportunity_repo
+        from data_store import opportunity_repo
+        from data_store.market_data_service import (
+            ensure_market_daily_pool_dates_background,
+            latest_market_daily_date,
+        )
         limit = webui_core._safe_int(_query_value(request, "limit"), 300, minimum=1, maximum=2000) or 300
         since = str(_query_value(request, "since") or "").strip() or None
         until = str(_query_value(request, "until") or "").strip() or None
         try:
-            market_daily_fetch.ensure_pool_dates_background(since)
+            ensure_market_daily_pool_dates_background(since)
         except Exception:  # noqa: BLE001 — 补数是锦上添花,不能影响榜单返回
             pass
         return _json_response({
             "stocks": opportunity_repo.stock_pool(limit=limit, since_date=since, until_date=until),
             "since": since,
             "until": until,
-            "price_date": market_daily_fetch.latest_filled_date(),
+            "price_date": latest_market_daily_date(),
         })
     except Exception as exc:  # noqa: BLE001
         return _json_response({"stocks": [], "error": str(exc)}, status_code=500)
@@ -3536,9 +4226,18 @@ def stock_financial_statements(request: Request) -> Response:
     code = (_query_value(request, "code") or "").strip()
     if not code:
         return _json_response({"error": "缺少股票代码"}, status_code=400)
+    scope_error = _stock_universe_rejection_response(code)
+    if scope_error:
+        return scope_error
     force = str(_query_value(request, "force", "") or "").lower() in {"1", "true", "yes"}
     return _json_response(webui_core.stock_financial_statements(code, force_refresh=force))
 
+
+
+@_native_get("/api/status/pingan-terminal")
+def get_pingan_terminal_bridge_status(request: Request) -> Response:
+    from data_store.pingan_terminal_bridge_status import read_status
+    return _json_response(read_status())
 
 
 @_native_get("/api/settings/eod-collector")
@@ -3572,9 +4271,18 @@ def save_eod_collector_roster(request: Request) -> Response:
 
 @_native_get("/api/settings/stock-push")
 def get_stock_push_settings(request: Request) -> Response:
-    next_run = webui_core.next_stock_push_schedule_at()
+    scheduler_enabled = not _env_enabled("KRONOS_OFFLINE_TEST_MODE")
+    stock_push = webui_core.STOCK_PUSH_SERVICE.config()
+    if scheduler_enabled and stock_push.get("enabled"):
+        webui_core.start_stock_push_scheduler()
+    next_run = (
+        webui_core.next_stock_push_schedule_at()
+        if scheduler_enabled and stock_push.get("enabled")
+        else None
+    )
     return _json_response({
-        "stock_push": webui_core.STOCK_PUSH_SERVICE.config(),
+        "stock_push": stock_push,
+        "scheduler_enabled": scheduler_enabled,
         "next_run_at": next_run.strftime("%Y-%m-%d %H:%M") if next_run else None,
         "timezone": "Asia/Shanghai",
     })
@@ -3588,6 +4296,12 @@ def get_stock_push_top5(request: Request) -> Response:
 @_native_post("/api/push/scan-now")
 def start_stock_push_scan_now(request: Request) -> Response:
     result = webui_core.start_stock_push_scan(manual=True)
+    return _json_response(result, status_code=200 if result.get("success") else 409)
+
+
+@_native_post("/api/push/refresh-page-candidates")
+def refresh_stock_push_page_candidates(request: Request) -> Response:
+    result = webui_core.start_existing_page_candidate_refresh()
     return _json_response(result, status_code=200 if result.get("success") else 409)
 
 
@@ -3606,10 +4320,18 @@ def decide_stock_push_top5(request: Request) -> Response:
 def save_stock_push_settings(request: Request) -> Response:
     try:
         config = webui_core.STOCK_PUSH_SERVICE.save_config(_request_json(request))
-        next_run = webui_core.next_stock_push_schedule_at()
+        scheduler_enabled = not _env_enabled("KRONOS_OFFLINE_TEST_MODE")
+        if scheduler_enabled and config.get("enabled"):
+            webui_core.start_stock_push_scheduler()
+        next_run = (
+            webui_core.next_stock_push_schedule_at()
+            if scheduler_enabled and config.get("enabled")
+            else None
+        )
         return _json_response({
             "success": True,
             "stock_push": config,
+            "scheduler_enabled": scheduler_enabled,
             "next_run_at": next_run.strftime("%Y-%m-%d %H:%M") if next_run else None,
             "timezone": "Asia/Shanghai",
         })
@@ -3684,6 +4406,28 @@ def startup() -> None:
     webui_core.mark_interrupted_jobs_on_boot()
     if _env_enabled("KRONOS_OFFLINE_TEST_MODE"):
         print("[startup] KRONOS_OFFLINE_TEST_MODE enabled; background data and scheduler tasks are disabled")
+        return
+    if not _env_enabled("KRONOS_DISABLE_AUTO_LOAD_MODEL"):
+        import threading
+
+        def _auto_load_pinned_kronos() -> None:
+            try:
+                pinned_dir = webui_core.USER_ROOT / "models" / "c6-pinned" / "Kronos-mini"
+                if not pinned_dir.exists():
+                    return
+                payload, status_code = load_c6_pinned_model_payload(
+                    {"model_key": "kronos-mini", "device": "cpu"},
+                    webui_core._model_runtime_context(),
+                )
+                print(f"[startup] Kronos-mini auto-load status={status_code}: {payload.get('message') or payload.get('error')}")
+            except Exception as exc:  # noqa: BLE001 — non-fatal startup warm-up
+                print(f"[startup] Kronos-mini auto-load skipped: {type(exc).__name__}: {exc}")
+
+        threading.Thread(target=_auto_load_pinned_kronos, name="kronos-autoload", daemon=True).start()
+    if not _env_enabled("KRONOS_OFFLINE_TEST_MODE"):
+        webui_core.start_stock_push_scheduler()
+    if _env_enabled("KRONOS_DISABLE_BACKGROUND_SCHEDULERS"):
+        print("[startup] KRONOS_DISABLE_BACKGROUND_SCHEDULERS enabled; other legacy pollers paused, stock-push scheduler remains page-controllable")
         return
     if license_service.license_required():
         license_service.warm_in_background()

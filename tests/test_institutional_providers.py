@@ -26,6 +26,19 @@ def conn(tmp_path, monkeypatch):
     monkeypatch.setattr(survey_repo, "get_conn", _getter)
     monkeypatch.setattr(fund_hold_repo, "get_conn", _getter)
     monkeypatch.setattr(sentiment_repo, "get_conn", _getter)
+    # Adapter contract tests inject deterministic payloads. Keep source-rights
+    # decisions isolated from host runtime settings; dedicated rights tests
+    # override these no-op gates explicitly.
+    from analysis.institutional import (
+        cyq_provider, fund_holdings_provider, holders_provider,
+        hsgt_provider, lhb_provider, survey_provider,
+    )
+    for provider_module in (
+        cyq_provider, fund_holdings_provider, holders_provider,
+        hsgt_provider, lhb_provider, survey_provider,
+    ):
+        if hasattr(provider_module, "require_source_rights"):
+            monkeypatch.setattr(provider_module, "require_source_rights", lambda *_a, **_k: None)
     # 默认隔离 Tushare 回退源：这些 provider 单测验证「akshare 失败 → 降级」契约，
     # 不应依赖在线 Tushare token。需要验证 Tushare 路径的测试自行 monkeypatch get_pro
     # 注入假客户端（覆盖此处的 None）。
@@ -110,11 +123,262 @@ def test_holders_provider_fills_nan_holder_rank(conn):
     assert sorted(r["holder_rank"] for r in rows) == [1, 2, 3]
 
 
+def test_hsgt_missing_provider_fields_stay_null(conn):
+    from analysis.institutional.hsgt_provider import HsgtProvider
+    from data_store import hsgt_repo
+
+    class _PartialHsgtAdapter:
+        def fetch(self, key, *a, **kw):
+            return pd.DataFrame({"持股日期": ["2026-12-04"], "持股数量": [None]})
+
+    result = HsgtProvider(_PartialHsgtAdapter()).get("600460.SH")
+    stored = hsgt_repo.get_by_code("600460.SH").iloc[0]
+    assert pd.isna(stored["hold_vol"])
+    assert pd.isna(stored["hold_ratio"])
+    assert pd.isna(stored["market_cap"])
+    assert result.data["latest"]["hold_vol"] is None
+    assert result.data["latest"]["hold_ratio"] is None
+    assert result.data["delta_30d_pct"] is None
+    assert "缺少有效持股占比" in result.reason
+    assert "本地可用的北向个股持股记录最新日期为 2026-12-04" in result.reason
+
+
+def test_holders_missing_numeric_fields_stay_null(conn):
+    from analysis.institutional.holders_provider import HoldersProvider
+    from data_store import holders_repo
+
+    class _PartialTop10Adapter:
+        def fetch(self, key, *a, **kw):
+            if key == "top10_float":
+                return pd.DataFrame({
+                    "截止日期": ["2026-09-30"], "编号": [1], "股东名称": ["股东甲"]
+                })
+            from data_store.akshare_adapter import AkshareUnavailable
+            raise AkshareUnavailable("no holder number in this test")
+
+    result = HoldersProvider(_PartialTop10Adapter()).get("600460.SH")
+    stored = holders_repo.latest_top10("600460.SH").iloc[0]
+    assert pd.isna(stored["hold_amount"])
+    assert pd.isna(stored["hold_ratio"])
+    assert pd.isna(stored["change_amount"])
+    assert result.data["top10_floatholders"]["concentration"] is None
+    assert result.data["top10_floatholders"]["ratio_rows_available"] == 0
+    assert result.data["top10_floatholders"]["ratio_rows_total"] == 1
+    assert "记录 1/10 行" in result.reason
+    assert "未计算合计比例" in result.reason
+    assert "最新报告期 2026-09-30" in result.reason
+
+
+def test_holders_repo_reads_newest_complete_report_across_code_aliases(conn):
+    from data_store import holders_repo
+
+    legacy = [{
+        "ts_code": "600460", "end_date": "2026-06-30", "holder_rank": i,
+        "holder_name": f"旧报告股东{i}", "hold_amount": float(1000 - i),
+        "hold_ratio": 1.0, "change_type": "流通股", "change_amount": None,
+    } for i in range(1, 11)]
+    current = [{
+        "ts_code": "600460.SH", "end_date": "20260930", "holder_rank": i,
+        "holder_name": f"新报告股东{i}", "hold_amount": float(2000 - i),
+        "hold_ratio": 2.0, "change_type": "流通股", "change_amount": None,
+    } for i in range(1, 11)]
+    holders_repo.upsert_top10(legacy + current)
+
+    latest = holders_repo.latest_top10("600460")
+    assert len(latest) == 10
+    assert latest["end_date"].tolist() == ["2026-09-30"] * 10
+    assert set(latest["ts_code"]) == {"600460.SH"}
+    assert set(latest["holder_name"]) == {f"新报告股东{i}" for i in range(1, 11)}
+
+    holders_repo.upsert_holdernumber([{
+        "ts_code": "600460", "end_date": "2026-06-30", "holder_num": 300,
+        "avg_hold": 100.0, "pct_change": 1.0,
+    }, {
+        "ts_code": "600460.SH", "end_date": "20260930", "holder_num": 250,
+        "avg_hold": 120.0, "pct_change": -16.67,
+    }])
+    history = holders_repo.get_holdernumber_history("600460.SH")
+    assert history.iloc[0]["end_date"] == "2026-09-30"
+    assert int(history.iloc[0]["holder_num"]) == 250
+
+
+def test_holders_gdhs_refresh_does_not_rewrite_top10(conn, monkeypatch):
+    from analysis.institutional import holders_provider as module
+    from analysis.institutional.holders_provider import HoldersProvider
+    from data_store import holders_repo
+
+    holders_repo.upsert_top10([{
+        "ts_code": "600460.SH", "end_date": "2026-09-30", "holder_rank": 1,
+        "holder_name": "已保存股东", "hold_amount": 123456.0, "hold_ratio": 7.1234,
+        "change_type": "流通股", "change_amount": None,
+    }])
+
+    calls = []
+    monkeypatch.setattr(module, "require_source_rights", lambda *a, **k: calls.append((a, k)))
+
+    class _GdhsOnlyAdapter:
+        def fetch(self, key, *args, **kwargs):
+            assert key == "gdhs"
+            return pd.DataFrame({
+                "股东户数统计截止日": ["2026-09-30"],
+                "股东户数-本次": [234000],
+                "户均持股数量": [500.0],
+                "股东户数-增减比例": [-32.9],
+            })
+
+    HoldersProvider(_GdhsOnlyAdapter())._fetch_and_save(
+        "600460.SH", purpose="historical_research", parts={"gdhs"},
+    )
+    top10 = holders_repo.latest_top10("600460.SH")
+    history = holders_repo.get_holdernumber_history("600460.SH")
+    assert top10.iloc[0]["hold_ratio"] == 7.1234
+    assert history.iloc[0]["end_date"] == "2026-09-30"
+    assert int(history.iloc[0]["holder_num"]) == 234000
+    assert calls == [(("eastmoney", "fundamental", "historical_research"), {"frequency": "snapshot"})]
+
+
+def test_lhb_missing_amounts_stay_null_and_net_is_not_double_counted(conn):
+    from analysis.institutional.lhb_provider import LhbProvider
+    from data_store import dragon_tiger_repo
+    import datetime as dt
+
+    class _LhbAggregateAdapter:
+        def __init__(self, row):
+            self.row = row
+
+        def fetch(self, key, *a, **kw):
+            return pd.DataFrame([self.row])
+
+    today = dt.date.today().isoformat()
+    missing = LhbProvider(
+        seat_registry=_stub_registry(),
+        akshare_adapter=_LhbAggregateAdapter({"代码": "600460", "上榜日期": today}),
+    ).get("600460.SH", days=90)
+    assert missing.data["net_inst_buy_30d"] is None
+    assert missing.data["net_amount_rows_available"] == 0
+    assert missing.data["net_amount_rows_total"] == 1
+    stored_missing = dragon_tiger_repo.get_by_code("600460.SH")
+    assert stored_missing["net_amount"].isna().all()
+    assert stored_missing["buy_amount"].isna().all()
+    assert stored_missing["sell_amount"].isna().all()
+
+    # A stored local row suppresses auto-fetch; isolate the second source payload.
+    conn.execute("DELETE FROM dragon_tiger_inst WHERE ts_code=?", ("600460.SH",))
+    exact = LhbProvider(
+        seat_registry=_stub_registry(),
+        akshare_adapter=_LhbAggregateAdapter({
+            "代码": "600460", "上榜日期": today,
+            "机构买入总额": 100.0, "机构卖出总额": 30.0, "机构买入净额": 70.0,
+        }),
+    ).get("600460.SH", days=90)
+    assert exact.data["net_inst_buy_30d"] == 70.0
+    assert exact.data["net_amount_rows_available"] == 1
+    assert exact.data["net_amount_rows_total"] == 1
+
+
 def test_survey_provider_skeleton(conn):
     from analysis.institutional.survey_provider import SurveyProvider
     p = SurveyProvider(akshare_adapter=_NullAdapter())
     res = p.get("000001.SZ")
     assert res.data_status == "unavailable"
+
+
+def test_survey_provider_does_not_store_unidentified_tushare_rows(conn, monkeypatch):
+    from analysis.institutional.survey_provider import SurveyProvider
+    from data_store import survey_repo, tushare_client
+
+    class _IncompletePro:
+        def stk_surv(self, **_kwargs):
+            return pd.DataFrame({
+                "ts_code": ["600460.SH", "600460.SH", "600001.SH"],
+                "surv_date": ["20261203", "not-a-date", "20261203"],
+                "rece_org": ["真实参与方", "日期无效", "错股票参与方"],
+                "org_type": ["基金管理公司", "基金管理公司", "基金管理公司"],
+            })
+
+    monkeypatch.setattr(tushare_client, "get_pro", lambda: _IncompletePro())
+    monkeypatch.setattr(tushare_client, "to_ts_code", lambda code: code)
+    provider = SurveyProvider(_NullAdapter())
+    provider._fetch_tushare("600460.SH", purpose="historical_research")
+
+    saved = survey_repo.get_by_code("600460.SH")
+    assert len(saved) == 1
+    assert saved.iloc[0]["survey_date"] == "2026-12-03"
+    assert saved.iloc[0]["inst_name"] == "真实参与方"
+    assert saved.iloc[0]["source_id"] == "tushare_pro"
+    assert saved.iloc[0]["source_record_id"]
+    assert "2 行缺有效股票代码、调研日期或真实参与机构名称" in provider._last_error
+
+
+def test_survey_provider_uses_eastmoney_adapter_first_and_persists_lineage(conn):
+    from datetime import date, timedelta
+    from analysis.institutional.survey_provider import SurveyProvider
+    from data_store import survey_repo
+
+    event_day = (date.today() - timedelta(days=3)).isoformat()
+    notice_day = (date.today() - timedelta(days=2)).isoformat()
+
+    class _EastmoneyAdapter:
+        def __init__(self):
+            self.calls = []
+
+        def fetch(self, key, ts_code, *, start_date):
+            self.calls.append((key, ts_code, start_date))
+            return pd.DataFrame([{
+                "SECUCODE": "600460.SH", "SECURITY_CODE": "600460",
+                "RECEIVE_START_DATE": event_day, "NOTICE_DATE": notice_day,
+                "RECEIVE_OBJECT": "华夏基金管理有限公司",
+                "RECEIVE_WAY_EXPLAIN": "现场调研", "RECEIVE_PLACE": "公司会议室",
+            }])
+
+    adapter = _EastmoneyAdapter()
+    result = SurveyProvider(adapter).get("600460.SH", days=90)
+
+    assert result.data_status == "stale"
+    assert len(adapter.calls) == 1
+    assert adapter.calls[0][0:2] == ("jgdy_stock", "600460.SH")
+    assert len(result.data["recent_90d"]) == 1
+    saved = survey_repo.get_by_code("600460.SH", verified_only=True).iloc[0]
+    assert saved["source_id"] == "eastmoney"
+    assert saved["notice_date"] == notice_day
+    assert saved["survey_date"] == event_day
+    assert saved["source_record_id"]
+    assert saved["raw_payload_json"]
+
+
+def test_survey_provider_reports_eastmoney_verified_empty_without_fake_row(conn):
+    from analysis.institutional.survey_provider import SurveyProvider
+    from data_store import sentiment_repo, survey_repo
+
+    class _EmptyAdapter:
+        def __init__(self):
+            self.calls = 0
+
+        def fetch(self, key, ts_code, *, start_date):
+            self.calls += 1
+            assert key == "jgdy_stock"
+            return pd.DataFrame(columns=["SECURITY_CODE", "RECEIVE_START_DATE"])
+
+    adapter = _EmptyAdapter()
+    provider = SurveyProvider(adapter)
+    result = provider.get("600460.SH", days=90)
+
+    assert result.data_status == "fresh"
+    assert result.data["recent_90d"] == []
+    assert result.data["coverage"]["status"] == "verified_empty"
+    assert "成功查询、窗口内无记录" in result.reason
+    assert survey_repo.get_by_code("600460.SH").empty
+    cached, _updated = sentiment_repo.get("jgdy_query_coverage", "600460.SH")
+    assert cached["status"] == "verified_empty"
+
+    local = provider.get("600460.SH", days=90, allow_fetch=False)
+    assert local.data_status == "fresh"
+    assert local.data["coverage"]["source_id"] == "eastmoney"
+    assert local.data["coverage"]["window_start"] == result.data["coverage"]["window_start"]
+    local_bare_code = provider.get("600460", days=90, allow_fetch=False)
+    assert local_bare_code.data_status == "fresh"
+    assert local_bare_code.data["coverage"]["status"] == "verified_empty"
+    assert adapter.calls == 1
 
 
 def test_fund_holdings_provider_skeleton(conn):
@@ -129,6 +393,135 @@ def test_cyq_provider_skeleton(conn):
     p = CyqProvider(akshare_adapter=_NullAdapter())
     res = p.get("000001.SZ")
     assert res.data_status == "unavailable"
+
+
+def test_cyq_local_snapshot_mode_exposes_latest_sync_failure(conn, monkeypatch):
+    from contextlib import contextmanager
+
+    from analysis.institutional import cyq_provider
+    from data_store import connection, sync_log_repo
+
+    @contextmanager
+    def _readonly_test_conn():
+        yield conn
+
+    monkeypatch.setattr(connection, "readonly_conn", _readonly_test_conn)
+    monkeypatch.setattr(cyq_provider, "require_source_rights", lambda *_a, **_k: None)
+    monkeypatch.setattr(sync_log_repo, "get_conn", lambda: conn)
+    sync_log_repo.append(
+        "cyq", "600460.SH", "2026-12-07T01:35:48", "failed", rows=0,
+        error="Eastmoney 临时限流；Tushare Pro 未初始化",
+    )
+
+    class _NoFetchAdapter:
+        def fetch(self, *_a, **_k):
+            pytest.fail("local snapshot page must not retry the adapter")
+
+    result = cyq_provider.CyqProvider(_NoFetchAdapter()).get(
+        "600460.SH", allow_fetch=False,
+    )
+
+    assert result.data_status == "unavailable"
+    assert "2026-12-07T01:35:48" in result.reason
+    assert "Eastmoney 临时限流" in result.reason
+    assert "Tushare Pro 未初始化" in result.reason
+
+
+def test_cyq_provider_rights_denial_precedes_shared_cache_and_fetch(monkeypatch):
+    """未获准时不能读取来源不明的共享缓存，也不能调用任一上游。"""
+    from analysis.institutional import cyq_provider
+
+    calls = []
+
+    def deny(source_id, *_args, **_kwargs):
+        calls.append(source_id)
+        raise PermissionError(f"blocked {source_id}")
+
+    class _ForbiddenAdapter:
+        def fetch(self, *_args, **_kwargs):
+            pytest.fail("rights denial must precede provider network access")
+
+    monkeypatch.setattr(cyq_provider, "require_source_rights", deny)
+    provider = cyq_provider.CyqProvider(akshare_adapter=_ForbiddenAdapter())
+    monkeypatch.setattr(
+        provider, "_cache_get",
+        lambda _code: pytest.fail("rights denial must precede shared-cache reads"),
+    )
+
+    result = provider.get("600460.SH")
+
+    assert calls == ["eastmoney", "tushare_pro"]
+    assert result.data_status == "unavailable"
+    assert "来源权限未通过" in result.reason
+
+
+def test_cyq_provider_reports_eastmoney_and_tushare_blockers_separately(monkeypatch):
+    from analysis.institutional import cyq_provider
+    from data_store.akshare_adapter import AkshareUnavailable
+
+    def rights(source_id, *_args, **_kwargs):
+        if source_id == "tushare_pro":
+            raise PermissionError("tushare source contract pending")
+
+    class _RateLimitedAdapter:
+        def fetch(self, *_args, **_kwargs):
+            raise AkshareUnavailable("Eastmoney temporary IP rate limit")
+
+    monkeypatch.setattr(cyq_provider, "require_source_rights", rights)
+    provider = cyq_provider.CyqProvider(_RateLimitedAdapter())
+    monkeypatch.setattr(provider, "_cache_get", lambda _code: None)
+
+    result = provider.get("600460.SH", allow_fetch=True)
+
+    assert result.data_status == "unavailable"
+    assert "Eastmoney：Eastmoney temporary IP rate limit" in result.reason
+    assert "Tushare Pro：来源权限未通过：tushare source contract pending" in result.reason
+    assert result.reason.count("Eastmoney temporary IP rate limit") == 1
+
+
+def test_cyq_eastmoney_cache_is_not_suppressed_by_blocked_tushare(monkeypatch):
+    from analysis.institutional import cyq_provider
+
+    def rights(source_id, *_args, **_kwargs):
+        if source_id == "tushare_pro":
+            raise PermissionError("tushare contract pending")
+
+    class _ForbiddenAdapter:
+        def fetch(self, *_args, **_kwargs):
+            pytest.fail("fresh authorized Eastmoney cache should short-circuit fetch")
+
+    monkeypatch.setattr(cyq_provider, "require_source_rights", rights)
+    provider = cyq_provider.CyqProvider(_ForbiddenAdapter())
+    monkeypatch.setattr(provider, "_latest_completed_session_date", lambda: "2026-12-07")
+    monkeypatch.setattr(provider, "_cache_get", lambda _code: ({
+        "as_of": "2026-12-07", "data_source": "eastmoney_stock_cyq_em",
+    }, cyq_provider.time.time()))
+
+    result = provider.get("600460.SH", allow_fetch=False)
+
+    assert result.data_status == "fresh"
+    assert result.data["data_source"] == "eastmoney_stock_cyq_em"
+
+
+def test_cyq_cache_with_blocked_source_provenance_is_not_consumed(monkeypatch):
+    from analysis.institutional import cyq_provider
+
+    def rights(source_id, *_args, **_kwargs):
+        if source_id == "tushare_pro":
+            raise PermissionError("tushare contract pending")
+
+    monkeypatch.setattr(cyq_provider, "require_source_rights", rights)
+    provider = cyq_provider.CyqProvider(_BreakerAdapter("should-not-fetch-in-local-mode"))
+    monkeypatch.setattr(provider, "_cache_get", lambda _code: ({
+        "as_of": "2026-12-07", "data_source": "tushare_cyq_perf",
+    }, cyq_provider.time.time()))
+    monkeypatch.setattr(cyq_provider.sync_log_repo, "latest", lambda *_args: None)
+
+    result = provider.get("600460.SH", allow_fetch=False)
+
+    assert result.data_status == "unavailable"
+    assert "发现筹码缓存但因来源/权限无法核验而拒绝使用" in result.reason
+    assert "tushare_pro" in result.reason and "tushare contract pending" in result.reason
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +554,7 @@ def test_fund_provider_fetches_and_saves(conn):
     # 按持股市值降序：基金B(3e7) 在前
     assert rows[0]["fund_name"] == "基金B"
     assert res.data["total_nv_pct"] == 3.0           # 1.0 + 2.0
+    assert rows[0]["ts_code"] == "600519"            # 与页面的六位代码键一致
 
 
 class _BreakerAdapter:
@@ -181,6 +575,63 @@ def test_fund_provider_reason_surfaces_breaker(conn):
     assert "熔断" in res.reason                       # 英文异常被翻成中文条件
 
 
+def test_fund_provider_checks_source_rights_before_fetch(conn, monkeypatch):
+    from analysis.institutional import fund_holdings_provider
+    from analysis.institutional.fund_holdings_provider import FundHoldingsProvider
+    from data_store.source_rights_gate import RightsDecision, SourceRightsBlocked
+
+    class _MustNotFetchAdapter:
+        calls = 0
+        def fetch(self, *_args, **_kwargs):
+            self.calls += 1
+            raise AssertionError("adapter must not run when source access is blocked")
+
+    decision = RightsDecision(
+        allowed=False,
+        reason_code="SOURCE_ACCESS_NOT_CONFIRMED",
+        source_id="eastmoney",
+        dataset="fundamental",
+        frequency="snapshot",
+        purpose="historical_research",
+        checked_at="2026-12-07T00:00:00+00:00",
+    )
+    monkeypatch.setattr(
+        fund_holdings_provider,
+        "require_source_rights",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(SourceRightsBlocked(decision)),
+    )
+    adapter = _MustNotFetchAdapter()
+    result = FundHoldingsProvider(adapter).get(
+        "600519.SH", purpose="historical_research",
+    )
+
+    assert result.data_status == "unavailable"
+    assert "SOURCE_ACCESS_NOT_CONFIRMED" in result.reason
+    assert adapter.calls == 0
+
+
+def test_fund_provider_does_not_treat_missing_nv_ratio_as_zero(conn):
+    from analysis.institutional.fund_holdings_provider import FundHoldingsProvider
+
+    class _MissingRatioAdapter:
+        def fetch(self, key, **_kwargs):
+            assert key == "fund_stock_holder"
+            return pd.DataFrame({
+                "基金名称": ["基金A", "基金B"],
+                "基金代码": ["001", "002"],
+                "持仓数量": [100, 200],
+                "持股市值": [1e7, 2e7],
+                "占净值比例": [1.5, None],
+                "截止日期": ["2026-09-30", "2026-09-30"],
+            })
+
+    result = FundHoldingsProvider(_MissingRatioAdapter()).get("600520.SH")
+
+    assert result.data_status == "stale"
+    assert len(result.data["rows"]) == 2
+    assert result.data["total_nv_pct"] is None
+
+
 class _CyqAdapter:
     def fetch(self, key, *a, **kw):
         assert key == "cyq"
@@ -193,9 +644,10 @@ class _CyqAdapter:
         })
 
 
-def test_cyq_provider_fetches_and_summarizes(conn):
+def test_cyq_provider_fetches_and_summarizes(conn, monkeypatch):
     from analysis.institutional.cyq_provider import CyqProvider
     p = CyqProvider(akshare_adapter=_CyqAdapter())
+    monkeypatch.setattr(p, "_latest_completed_session_date", lambda: "2026-05-29")
     res = p.get("000001.SZ")
     assert res.data_status == "fresh"
     d = res.data
@@ -207,21 +659,79 @@ def test_cyq_provider_fetches_and_summarizes(conn):
     assert len(d["trend_30d"]) == 2
 
 
-def test_cyq_provider_fresh_cache_skips_fetch(conn):
+def test_cyq_provider_keeps_but_marks_old_source_date_stale(conn, monkeypatch):
+    from analysis.institutional.cyq_provider import CyqProvider
+
+    provider = CyqProvider(akshare_adapter=_CyqAdapter())
+    monkeypatch.setattr(provider, "_latest_completed_session_date", lambda: "2026-06-01")
+
+    result = provider.get("000001.SZ")
+
+    assert result.data_status == "stale"
+    assert result.data["as_of"] == "2026-05-29"
+    assert "与最新完整交易日 2026-06-01 不一致" in result.reason
+
+
+def test_cyq_summary_sorts_reversed_vendor_rows_by_date():
+    from analysis.institutional.cyq_provider import CyqProvider
+
+    frame = pd.DataFrame({
+        "日期": ["2026-06-01", "2026-05-29"],
+        "获利比例": [0.31, 0.29], "平均成本": [11.35, 11.10],
+        "90成本-低": [10.4, 10.0], "90成本-高": [12.6, 12.0], "90集中度": [0.0957, 0.09],
+        "70成本-低": [10.8, 10.5], "70成本-高": [11.6, 11.5], "70集中度": [0.036, 0.045],
+    })
+
+    result = CyqProvider(akshare_adapter=None)._summarize(frame)
+
+    assert result["as_of"] == "2026-06-01"
+    assert result["profit_ratio_pct"] == 31.0
+    assert result["trend_30d"][0]["date"] == "2026-05-29"
+    assert result["trend_30d"][-1]["date"] == "2026-06-01"
+
+
+def test_cyq_provider_fresh_cache_skips_fetch(conn, monkeypatch):
     """30min 内命中缓存：不再调 adapter（用会抛错的 adapter 验证未被调用）。"""
     from data_store import sentiment_repo
-    sentiment_repo.set_("cyq_em", {"as_of": "2026-05-29", "concentration_90_pct": 15.0}, "000001.SZ")
+    sentiment_repo.set_("cyq_em", {
+        "as_of": "2026-05-29", "concentration_90_pct": 15.0,
+        "data_source": "eastmoney_stock_cyq_em",
+    }, "000001.SZ")
     from analysis.institutional.cyq_provider import CyqProvider
     p = CyqProvider(akshare_adapter=_BreakerAdapter("should-not-be-called"))
+    monkeypatch.setattr(p, "_latest_completed_session_date", lambda: "2026-05-29")
     res = p.get("000001.SZ")
     assert res.data_status == "fresh"
     assert res.data["concentration_90_pct"] == 15.0
 
 
+def test_cyq_provider_bare_page_code_reads_canonical_collector_cache(conn, monkeypatch):
+    """Page bare codes must read the same canonical cache key as the collector."""
+    from data_store import sentiment_repo
+
+    sentiment_repo.set_("cyq_em", {
+        "as_of": "2026-12-08", "concentration_90_pct": 23.26,
+        "profit_ratio_pct": 54.18,
+        "data_source": "eastmoney_stock_cyq_em",
+    }, "600460.SH")
+    from analysis.institutional.cyq_provider import CyqProvider
+    provider = CyqProvider(akshare_adapter=_BreakerAdapter("page must use local cache"))
+    monkeypatch.setattr(provider, "_latest_completed_session_date", lambda: "2026-12-08")
+
+    result = provider.get("600460", allow_fetch=False)
+
+    assert result.data_status == "fresh"
+    assert result.data["data_source"] == "eastmoney_stock_cyq_em"
+    assert result.data["concentration_90_pct"] == 23.26
+
+
 def test_cyq_provider_serves_stale_cache_on_fetch_failure(conn, monkeypatch):
     """缓存过期且取数失败时，降级返回旧缓存(stale)+原因，而非整体 unavailable。"""
     from data_store import sentiment_repo
-    sentiment_repo.set_("cyq_em", {"as_of": "2026-05-20", "concentration_90_pct": 9.0}, "000001.SZ")
+    sentiment_repo.set_("cyq_em", {
+        "as_of": "2026-05-20", "concentration_90_pct": 9.0,
+        "data_source": "eastmoney_stock_cyq_em",
+    }, "000001.SZ")
     from analysis.institutional import cyq_provider
     # 把时钟拨到 TTL 之外，迫使重新取数
     monkeypatch.setattr(cyq_provider.time, "time", lambda: 10 ** 12)
@@ -310,7 +820,9 @@ def test_cyq_provider_tushare_fallback(conn, monkeypatch):
     from data_store import tushare_client
     monkeypatch.setattr(tushare_client, "get_pro", lambda: _FakeProCyq())
     from analysis.institutional.cyq_provider import CyqProvider
-    res = CyqProvider(akshare_adapter=_NullAdapter()).get("000001.SZ")
+    provider = CyqProvider(akshare_adapter=_NullAdapter())
+    monkeypatch.setattr(provider, "_latest_completed_session_date", lambda: "2026-06-01")
+    res = provider.get("000001.SZ")
     assert res.data_status == "fresh"
     d = res.data
     assert d["as_of"] == "2026-06-01"              # 最新一行（按 trade_date 升序取末行）
@@ -335,7 +847,7 @@ class _FakeProSurvey:
             "fund_visitors": ["--", "--"],
             "rece_place": ["深圳", "广州、深圳"],
             "rece_mode": ["业绩说明会,电话会议", "路演活动,实地会议"],
-            "rece_org": ["境内外投资者", "境内投资者"],
+            "rece_org": ["华夏基金管理有限公司", "易方达基金管理有限公司"],
             "org_type": ["--", "--"],
             "comp_rece": ["--", "--"],
         })
@@ -353,7 +865,7 @@ def test_survey_provider_tushare_fallback(conn, monkeypatch):
     assert len(events) == 2
     recent = (today - _d.timedelta(days=5)).isoformat()
     e0 = next(e for e in events if e["survey_date"] == recent)
-    assert e0["inst_name"] == "境内外投资者"
+    assert e0["inst_name"] == "华夏基金管理有限公司"
     assert e0["reception"] == "业绩说明会,电话会议"
 
 
@@ -382,11 +894,7 @@ class _FakeProSurveyNaN:
 
 
 def test_survey_provider_tolerates_nan_text_columns(conn, monkeypatch):
-    """NaN 是 truthy，``x or ""`` 拦不住它 —— 落库前必须归一成空串。
-
-    未归一时 ``float('nan').replace(...)`` 抛 AttributeError，该异常会一路冒到
-    _compute_full_payload 外，把整个个股分析套件(含综合总览)打成 success=False。
-    """
+    """NaN 文本不崩溃，缺实际机构名称的行不会被机构类型补成有效记录。"""
     import datetime as _d
     today = _d.date.today()
     from data_store import tushare_client
@@ -395,14 +903,9 @@ def test_survey_provider_tolerates_nan_text_columns(conn, monkeypatch):
     res = SurveyProvider(akshare_adapter=_NullAdapter()).get("000001.SZ", days=90)
     assert res.data_status == "stale"
     events = {e["survey_date"]: e for e in res.data["recent_90d"]}
-    recent = events[(today - _d.timedelta(days=5)).isoformat()]
     older = events[(today - _d.timedelta(days=40)).isoformat()]
-    # 缺失项落库为 NULL（读回是 None/NaN，API 边界的 _json_safe 统一收成 null）
-    assert pd.isna(recent["topic"])                 # rece_place NaN → 空
+    assert len(events) == 1                           # rece_org 缺失的近期行已剔除
     assert pd.isna(older["reception"])              # rece_mode NaN → 空
-    # 有值的项不能被误伤
-    assert recent["reception"] == "路演活动,现场"
-    assert recent["inst_name"] == "基金管理公司"      # rece_org NaN → 退 org_type
     assert older["topic"] == "深圳"
     assert older["inst_name"] == "鹏华基金"
 

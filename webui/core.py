@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 import urllib.parse
 import warnings
 import webbrowser
@@ -83,7 +84,9 @@ from webui.services.capital_flow_monitor_service import CapitalFlowMonitorServic
 from webui.services.paper_trading_service import PaperTradingService
 from webui.services.paper_auto_follow_service import PaperAutoFollowService
 from webui.services.notification_events import NotificationEventService
-from webui.services.stock_push_service import StockPushService
+from webui.services.stock_push_service import (
+    SINGLE_REVIEW_ENTRYPOINT, StockPushService, trusted_review_mode_for_job,
+)
 from webui.services.scoring_health_service import ScoringHealthService
 from webui.services.db_backup_service import DbBackupService
 from webui.services.command_center_service import CommandCenterService
@@ -93,11 +96,171 @@ from data_store import opportunity_repo
 
 logger = logging.getLogger(__name__)
 
+
+def _normalize_market_cloud_trade_date(value):
+    """Normalize a requested market-cloud session without silently downgrading it."""
+    text = str(value or '').strip()
+    if not text:
+        return ''
+    compact = re.sub(r'\D', '', text)
+    if len(compact) != 8:
+        return ''
+    try:
+        datetime.datetime.strptime(compact, '%Y%m%d')
+    except ValueError:
+        return ''
+    return compact
+
+
+def _verify_market_snapshot_target_universe(rows, manifest, trade_date):
+    """Verify snapshot coverage against a dated, source-backed target roster.
+
+    A broad row-count floor is only a provider minimum. It is not evidence that
+    all eligible Shanghai/Shenzhen main-board non-ST securities are present.
+    The verifier therefore requires an explicit point-in-time roster and exact
+    identity evidence before a scan may be called full-market.
+    """
+    from data_store.stock_universe import is_sh_sz_mainboard_code, is_st_security_name
+
+    requested_day = _normalize_market_cloud_trade_date(trade_date)
+    result = {
+        "status": "unverified",
+        "target_universe": "shenzhen_shanghai_mainboard_non_st",
+        "as_of": requested_day or None,
+        "expected_n": None,
+        "observed_n": None,
+        "missing_n": None,
+        "unexpected_n": None,
+        "missing_codes_sample": [],
+        "unexpected_codes_sample": [],
+        "reason_code": "dated_target_roster_provider_not_connected",
+    }
+    if not requested_day:
+        result["reason_code"] = "target_trade_date_invalid"
+        return result
+    if not isinstance(manifest, dict):
+        result["status"] = "not_connected"
+        return result
+
+    reported_status = str(manifest.get("status") or "").strip().lower()
+    if reported_status in {"not_connected", "not_collected", "source_incomplete", "source_error"}:
+        result["status"] = reported_status
+        result["reason_code"] = str(manifest.get("reason_code") or {
+            "not_connected": "dated_target_roster_provider_not_connected",
+            "not_collected": "dated_target_roster_not_collected",
+            "source_incomplete": "dated_target_roster_source_incomplete",
+            "source_error": "dated_target_roster_source_error",
+        }[reported_status])
+        if manifest.get("source"):
+            result["source"] = str(manifest.get("source"))
+        return result
+
+    manifest_day = _normalize_market_cloud_trade_date(
+        manifest.get("trade_date") or manifest.get("as_of")
+    )
+    roster = manifest.get("expected_roster")
+    source = str(manifest.get("source") or "").strip()
+    version = str(manifest.get("source_version") or manifest.get("version") or "").strip()
+    evidence_ref = str(manifest.get("evidence_sha256") or manifest.get("evidence_id") or "").strip()
+    if (manifest.get("complete") is not True
+            or manifest.get("target_universe") != result["target_universe"]
+            or manifest_day != requested_day
+            or not source or not version or not evidence_ref
+            or not isinstance(roster, list) or not roster):
+        result["status"] = "source_incomplete"
+        result["reason_code"] = str(manifest.get("reason_code") or "dated_target_roster_evidence_invalid")
+        return result
+
+    expected_codes = set()
+    for item in roster:
+        if not isinstance(item, dict):
+            result["status"] = "source_incomplete"
+            result["reason_code"] = "dated_target_roster_row_invalid"
+            return result
+        raw_code = item.get("ts_code") or item.get("code") or item.get("symbol")
+        code = re.sub(r"\D", "", str(raw_code or ""))
+        identity_day = _normalize_market_cloud_trade_date(
+            item.get("identity_as_of") or item.get("status_as_of")
+        )
+        status = str(item.get("status") or "").strip().lower()
+        name = str(item.get("name") or item.get("stock_name") or "").strip()
+        verified_non_st = (
+            status == "verified_non_st"
+            or (item.get("is_st") is False and identity_day == requested_day)
+        )
+        if (len(code) != 6 or not is_sh_sz_mainboard_code(code)
+                or identity_day != requested_day or not verified_non_st
+                or is_st_security_name(name) or code in expected_codes):
+            result["status"] = "source_incomplete"
+            result["reason_code"] = "dated_target_roster_row_unverified_or_duplicated"
+            return result
+        expected_codes.add(code)
+
+    observed_target_codes = set()
+    unexpected_codes = set()
+    for item in rows or []:
+        if not isinstance(item, dict):
+            result["status"] = "incomplete"
+            result["reason_code"] = "snapshot_row_invalid"
+            return result
+        if _normalize_market_cloud_trade_date(item.get("trade_date")) != requested_day:
+            result["status"] = "incomplete"
+            result["reason_code"] = "snapshot_row_date_mismatch"
+            return result
+        raw_code = item.get("code") or item.get("ts_code") or item.get("symbol")
+        code = re.sub(r"\D", "", str(raw_code or ""))
+        if len(code) != 6 or not is_sh_sz_mainboard_code(code):
+            continue
+        name = str(item.get("name") or item.get("stock_name") or "").strip()
+        if is_st_security_name(name):
+            continue
+        if code in expected_codes:
+            observed_target_codes.add(code)
+        else:
+            unexpected_codes.add(code)
+
+    missing = sorted(expected_codes - observed_target_codes)
+    unexpected = sorted(unexpected_codes)
+    result.update({
+        "status": "complete" if not missing and not unexpected else "incomplete",
+        "source": source,
+        "source_version": version,
+        "evidence_ref": evidence_ref,
+        "expected_n": len(expected_codes),
+        "observed_n": len(observed_target_codes),
+        "missing_n": len(missing),
+        "unexpected_n": len(unexpected),
+        "missing_codes_sample": missing[:20],
+        "unexpected_codes_sample": unexpected[:20],
+        "reason_code": None if not missing and not unexpected else "target_universe_coverage_mismatch",
+    })
+    return result
+
+
+def _json_safe(value):
+    """Convert nested runtime values into JSON-safe primitives."""
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return value.isoformat()
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    if pd.isna(value) if not isinstance(value, (dict, list, tuple, set, str, bytes)) else False:
+        return None
+    return value
+
 PROJECT_ROOT = project_root()
 USER_ROOT = user_root()
 ensure_user_subdirs(USER_ROOT)
 # WebUI与桌面使用相同持久数据目录；显式数据库/数据目录设置仍优先。
 os.environ.setdefault("KRONOS_DATA_DIR", str(USER_ROOT / "data"))
+os.environ.setdefault("KRONOS_CONFIG_DIR", str(USER_ROOT / "config"))
 RESULTS_DIR = results_dir()
 REPORT_DIRS = {
     "results": RESULTS_DIR,
@@ -108,9 +271,127 @@ PRIMARY_OPPORTUNITY_REPORT_RE = re.compile(r"^opportunity_top10_\d{8}_\d{6}\.md$
 
 CONFIGURATION_SERVICE = RuntimeConfigurationService(PROJECT_ROOT, USER_ROOT)
 JOB_STORE = JobStore(USER_ROOT / "data" / "webui_jobs.sqlite")
+JOB_SERVICE = BackgroundJobService(JOB_STORE, sanitizer=lambda value: _json_safe(value))
 ANALYSIS_JOB_PARSER = AnalysisJobRequestParser()
 STOCK_KLINE_SERVICE = build_default_stock_kline_service(USER_ROOT / "data")
 PREDICTION_HISTORY_SERVICE = PredictionHistoryService(USER_ROOT / "data" / "prediction_history.json")
+
+
+def _update_job(job_id, **updates):
+    """Keep legacy task workers on the account-scoped background-job service."""
+    return JOB_SERVICE.update(job_id, **updates)
+
+
+def _append_job_log(job_id, message):
+    """Append worker progress through the same account-scoped job service."""
+    return JOB_SERVICE.append_log(job_id, message)
+
+
+def _get_job_snapshot(job_id=None):
+    """Return a JSON-safe task snapshot for the Robyn routes and desktop UI."""
+    snapshot = JOB_SERVICE.snapshot(job_id, limit=20)
+    reconcile = globals().get("_reconcile_completed_opportunity_job")
+    config = None
+
+    def present(job):
+        nonlocal config
+        if callable(reconcile):
+            job = reconcile(job)
+        if not isinstance(job, dict) or not isinstance(job.get("result"), dict):
+            return job
+        result = job["result"]
+        if not isinstance(result.get("stocks"), list):
+            return job
+        if config is None:
+            config = STOCK_PUSH_SERVICE.config()
+        review_mode = trusted_review_mode_for_job(
+            job.get('type'), job.get('params'), job_id=job.get('id'),
+        )
+        stocks = [
+            {**stock, "admission": STOCK_PUSH_SERVICE.admission_for_result(
+                stock, config, review_mode=review_mode,
+            )}
+            for stock in result["stocks"]
+            if isinstance(stock, dict)
+        ]
+        return {
+            **job,
+            "result": {
+                **result,
+                "stocks": stocks,
+                "displayed_admitted_count": sum(
+                    bool(stock["admission"].get("eligible")) for stock in stocks
+                ),
+                "review_thresholds": {
+                    "min_rank_percentile": config["min_rank_percentile"],
+                    "max_risk": config["max_risk"],
+                },
+            },
+        }
+
+    if job_id:
+        return present(snapshot)
+    return [present(job) for job in (snapshot or [])]
+
+
+def _get_job_summary_snapshot(limit=20):
+    """Read compact task status for polling; full results load only on demand."""
+    summaries = JOB_SERVICE.list_recent_summaries(limit=limit)
+    return [
+        {**job, 'logs': (job.get('logs') or [])[-30:], 'result': None}
+        for job in summaries if isinstance(job, dict)
+    ]
+
+
+def _review_source_counts(score_detail, evidence):
+    """Count only materials actually present in the review evidence payload."""
+    counts = {}
+    seen = {}
+    verified = {}
+    evidence = evidence if isinstance(evidence, dict) else {}
+    for item in evidence.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        item_id = str(item.get("id") or item.get("title") or "").strip()
+        if not item_id:
+            continue
+        references = item.get("references") if isinstance(item.get("references"), list) else []
+        if not references:
+            references = [{"source": item.get("source")}]
+        for reference in references:
+            if not isinstance(reference, dict):
+                continue
+            source = str(reference.get("source") or item.get("source") or "").strip()
+            if not source:
+                continue
+            source_seen = seen.setdefault(source, set())
+            if item_id in source_seen:
+                continue
+            source_seen.add(item_id)
+            counts[source] = len(source_seen)
+            if item.get("counted"):
+                verified.setdefault(source, set()).add(item_id)
+
+    detail = score_detail if isinstance(score_detail, dict) else {}
+    sentiment = (detail.get("details") or {}).get("sentiment") or {}
+    guba = sentiment.get("guba_sentiment") or {}
+    if isinstance(guba, dict) and not guba.get("excluded") and guba.get("total_posts") is not None:
+        try:
+            counts["东方财富股吧（评论样本）"] = max(0, int(guba.get("total_posts") or 0))
+        except (TypeError, ValueError):
+            pass
+    return [
+        {
+            "platform": source,
+            "count": count,
+            "verified_count": len(verified.get(source, set())),
+            "excluded_count": max(0, count - len(verified.get(source, set()))),
+            "unit": "条评论样本" if source == "东方财富股吧（评论样本）" else "条资料",
+        }
+        for source, count in sorted(counts.items(), key=lambda row: row[0])
+    ]
+
+
 STOCK_FEEDBACK_SERVICE = StockFeedbackService(USER_ROOT / "data" / "stock_feedback.json")
 OFFICIAL_POLICY_SERVICE = OfficialPolicyService()
 MARKET_INTELLIGENCE_SERVICE = MarketIntelligenceService()
@@ -206,7 +487,7 @@ def _command_center_item_from_row(row):
         'stock_code': code,
         'name': row.get('name'),
         'stock_name': row.get('name'),
-        'score': _safe_float(row.get('total_score'), 0.0) or 0.0,
+        'score': _safe_float(row.get('total_score'), None),
         'rating': row.get('rating'),
         'sector': row.get('sector'),
         'sector_code': row.get('sector_code'),
@@ -264,7 +545,7 @@ def _command_center_report(date=None):
         for row in rows:
             item = _command_center_item_from_row(row)
             code = item['code']
-            if not code:
+            if not code or item['score'] is None:
                 continue
             prev = merged.get(code)
             if prev is None or item['score'] > prev['score']:
@@ -280,10 +561,10 @@ def _command_center_report(date=None):
     }
 
 
-def _market_pulse_index_bars(symbols, datalen=160):
+def _market_pulse_index_bars(symbols, datalen=160, as_of=None):
     from analysis import market_regime
 
-    return market_regime.get_index_bars(symbols, datalen=datalen)
+    return market_regime.get_index_bars(symbols, datalen=datalen, as_of=as_of)
 
 
 def _market_pulse_index_quotes(symbols):
@@ -332,10 +613,225 @@ def market_pulse_payload(as_of=None):
 
 
 def _trading_plan_kline(code):
+    from data_store.stock_universe import require_current_stock_universe
+    code = require_current_stock_universe(code)
     payload, error = STOCK_KLINE_SERVICE.get_payload(code, period="daily", limit=240)
     if error:
         raise ValueError(error)
     return payload or {}
+
+
+def _get_historical_qfq_kline_payload(stock_code, as_of, limit=500):
+    """Read a source-bound QFQ stream available by an exact historical cutoff.
+
+    This endpoint is cache-only. It never fetches newer data to fill a historical
+    replay and never falls back to the current canonical series.
+    """
+    from data_store.market_data_service import get_daily
+
+    codes = normalize_stock_codes([stock_code])
+    if not codes:
+        return {
+            "code": str(stock_code or ""), "available": False, "records": [],
+            "price_adjustment": "unknown", "data_stale": True,
+            "message": "历史回看股票代码无效。",
+        }, None
+    code = codes[0]
+    try:
+        cutoff = pd.Timestamp(as_of)
+        if pd.isna(cutoff) or cutoff.tzinfo is None:
+            raise ValueError("需要带时区的精确截止时间")
+        cutoff = cutoff.tz_convert("Asia/Shanghai")
+    except (TypeError, ValueError, OverflowError) as exc:
+        return {
+            "code": code, "available": False, "records": [],
+            "price_adjustment": "unknown", "data_stale": True,
+            "message": f"历史回看截止时间无效：{exc}",
+        }, None
+
+    cutoff_date = cutoff.date().isoformat()
+    start = (cutoff.date() - datetime.timedelta(days=730)).isoformat()
+    try:
+        frame, metadata = get_daily(
+            code, start, cutoff_date,
+            purpose="historical_research", allow_fetch=False,
+            as_of=cutoff.isoformat(), required_adjustment_mode="qfq",
+            allow_partial=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — retain the actual local PIT rejection
+        return {
+            "code": code, "available": False, "records": [],
+            "purpose": "historical_research", "price_adjustment": "unknown",
+            "data_stale": True,
+            "message": f"截止时点前没有可用的本地前复权批次：{type(exc).__name__}: {exc}",
+        }, None
+
+    metadata = metadata if isinstance(metadata, dict) else {}
+    contract = metadata.get("adjustment_contract")
+    contract = contract if isinstance(contract, dict) else {}
+    parameters = contract.get("parameters")
+    parameters = parameters if isinstance(parameters, dict) else {}
+    anchor = str(parameters.get("adjustment_anchor_date") or "")[:10]
+    basis = str(contract.get("basis_reference") or "")
+    refs = contract.get("_observation_batches")
+    refs = refs if isinstance(refs, list) else []
+    receipt_cutoff = cutoff.tz_convert("UTC")
+    receipt_times = []
+    for ref in refs:
+        if not isinstance(ref, dict) or not ref.get("received_at") or not ref.get("batch_id"):
+            return {
+                "code": code, "available": False, "records": [],
+                "purpose": "historical_research", "price_adjustment": "unknown",
+                "data_stale": True,
+                "message": "历史回看来源批次缺少接收时间或批次编号。",
+            }, None
+        try:
+            received = pd.Timestamp(ref["received_at"])
+            if received.tzinfo is None or received.tz_convert("UTC") > receipt_cutoff:
+                return {
+                    "code": code, "available": False, "records": [],
+                    "purpose": "historical_research", "price_adjustment": "unknown",
+                    "data_stale": True,
+                    "message": "历史回看批次晚于所选时点收到，已阻止未来信息进入回放。",
+                }, None
+            receipt_times.append(received.tz_convert("UTC"))
+        except (TypeError, ValueError, OverflowError):
+            return {
+                "code": code, "available": False, "records": [],
+                "purpose": "historical_research", "price_adjustment": "unknown",
+                "data_stale": True,
+                "message": "历史回看来源批次接收时间无法核验。",
+            }, None
+
+    if (
+        contract.get("adjustment_mode") != "qfq"
+        or contract.get("basis_reference_status") != "known"
+        or not anchor or anchor > cutoff_date
+        or basis != f"front_adjusted_as_of_{anchor}"
+        or not refs
+    ):
+        return {
+            "code": code, "available": False, "records": [],
+            "purpose": "historical_research", "price_adjustment": "unknown",
+            "data_stale": True,
+            "message": "历史回看没有同一来源、已知前复权基准且可追溯接收时点的行情合同。",
+        }, None
+
+    if (
+        frame is None or getattr(frame, "empty", True)
+        or metadata.get("coverage_status") != "complete"
+        or int(metadata.get("missing_session_count") or 0) != 0
+    ):
+        return {
+            "code": code, "available": False, "records": [],
+            "purpose": "historical_research", "price_adjustment": "qfq",
+            "adjustment_contract": {k: v for k, v in contract.items() if not str(k).startswith("_")},
+            "coverage_status": metadata.get("coverage_status"),
+            "missing_session_count": metadata.get("missing_session_count"),
+            "data_stale": True,
+            "message": "历史回看行情覆盖不完整；未使用在线补采或较新数据补齐。",
+        }, None
+
+    stamps = pd.to_datetime(frame.get("timestamps"), errors="coerce")
+    if stamps.isna().any() or str(stamps.max().date()) != cutoff_date:
+        return {
+            "code": code, "available": False, "records": [],
+            "purpose": "historical_research", "price_adjustment": "qfq",
+            "data_stale": True,
+            "message": f"历史回看行情未覆盖截止交易日 {cutoff_date}。",
+        }, None
+
+    records = []
+    for row in frame.sort_values("timestamps").to_dict(orient="records"):
+        stamp = pd.Timestamp(row.pop("timestamps"))
+        records.append({
+            "date": stamp.date().isoformat(),
+            **{field: _safe_float(row.get(field), None) for field in ("open", "high", "low", "close", "volume", "amount")},
+        })
+    safe_limit = safe_int(limit, 500, minimum=30, maximum=500) or 500
+    return {
+        "code": code, "period": "daily", "purpose": "historical_research",
+        "source": str(contract.get("source") or "unknown"),
+        "source_observation_refs": refs,
+        "data_received_at": max(receipt_times).isoformat() if receipt_times else None,
+        "data_as_of": cutoff_date, "data_stale": False,
+        "price_adjustment": "qfq", "price_adjustment_evidence": basis,
+        "adjustment_contract": {k: v for k, v in contract.items() if not str(k).startswith("_")},
+        "coverage_status": metadata.get("coverage_status"),
+        "missing_session_count": metadata.get("missing_session_count"),
+        "provenance_status": "verified_observation_batch_as_of_cutoff",
+        "cache_status": metadata.get("cache_status"),
+        "cache_source": "immutable_observation",
+        "available": True,
+        "records": records[-safe_limit:],
+    }, None
+
+def _get_stock_kline_payload(
+    stock_code, period="daily", limit=120, *, force_refresh=False,
+    purpose=None, prefer_adjusted=False, enforce_research_universe=False, as_of=None,
+):
+    """Keep the Robyn route contract wired to the shared K-line service."""
+    if enforce_research_universe:
+        from data_store.stock_universe import require_current_stock_universe
+
+        stock_code = require_current_stock_universe(stock_code)
+    if purpose == "historical_research":
+        return _get_historical_qfq_kline_payload(stock_code, as_of, limit)
+
+    options = {}
+    if force_refresh:
+        options["force_refresh"] = True
+    if purpose is not None:
+        options["purpose"] = purpose
+    if prefer_adjusted:
+        options["prefer_adjusted"] = True
+    payload, error = STOCK_KLINE_SERVICE.get_payload(
+        stock_code, period=period, limit=limit, **options
+    )
+    from webui.services.jvquant_fallback_service import supplement
+
+    codes = normalize_stock_codes([stock_code])
+    if codes and not prefer_adjusted:
+        safe_limit = safe_int(limit, 120, minimum=30, maximum=500) or 120
+        payload = supplement(codes[0], period, safe_limit, payload)
+        if payload and payload.get("available"):
+            error = None
+    return payload, error
+
+
+def _latest_stock_quote(stock_code):
+    """Read the process quote cache without inventing missing values or times."""
+    code = str(stock_code or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        return {"available": False, "code": code, "price": None, "change_pct": None,
+                "volume": None, "quote_time": None, "updated_at": None,
+                "fetched_at": None, "source": None}
+    prefix = "sh" if code.startswith("6") else "sz"
+    quote = (market_state.get("real_data_cache") or {}).get(prefix + code) or {}
+    if not quote:
+        quote = next((
+            item for item in (market_state.get("stocks") or [])
+            if str(item.get("code") or "").strip().zfill(6) == code
+        ), {})
+
+    price = _safe_float(quote.get("price"), None) if isinstance(quote, dict) else None
+    available = price is not None and price > 0
+    return {
+        "available": available,
+        "code": code,
+        "name": str((quote or {}).get("name") or ""),
+        "price": round(price, 2) if available else None,
+        "change_pct": _safe_float((quote or {}).get("change_pct", (quote or {}).get("change")), None)
+        if available else None,
+        "volume": _safe_float((quote or {}).get("volume"), None) if available else None,
+        "quote_time": (quote or {}).get("provider_published_at") or (quote or {}).get("quote_time")
+        if available else None,
+        # updated_at is a cache-write time, not proof of the provider's quote time.
+        "updated_at": None,
+        "fetched_at": (quote or {}).get("received_at") or (quote or {}).get("fetched_at")
+        if available else None,
+        "source": (quote or {}).get("source") or None,
+    }
 
 
 TRADING_PLAN_SERVICE = TradingPlanService(
@@ -550,6 +1046,219 @@ def init_market():
     print(f"Market initialized with {len(market_state['stocks'])} stocks.")
 
 
+def _online_quote_for_analysis(stock_code):
+    """Fetch one review quote through source-gated providers and keep its cutoff.
+
+    A provider may publish the last available quote from an earlier session.
+    Preserve that source cutoff for the page; do not relabel fetch time as quote
+    time or require the quote date to equal the machine's current date.
+    """
+    code = re.sub(r"\D", "", str(stock_code or "").strip())
+    if len(code) > 6 or not code:
+        return None, "股票代码无效，已停止本次研判。"
+    code = code.zfill(6)
+
+    from data_store.source_rights_gate import check_source_rights
+
+    allowed_sources = []
+    blocked = []
+    for source_id in ("eastmoney", "tencent"):
+        decision = check_source_rights(
+            source_id=source_id,
+            dataset="quote",
+            purpose="current_review",
+            frequency="realtime",
+        )
+        if decision.allowed:
+            allowed_sources.append(source_id)
+        else:
+            blocked.append(f"{source_id}:{decision.reason_code}")
+    if not allowed_sources:
+        return None, "在线行情来源未通过数据权限校验：" + ", ".join(blocked)
+
+    try:
+        quote_map = WATCHLIST_SERVICE.quotes(
+            [code], purpose="current_review", allowed_sources=allowed_sources
+        ) or {}
+    except Exception as exc:  # noqa: BLE001 — review must fail closed
+        logger.warning("在线行情适配器失败 (%s): %s", code, type(exc).__name__)
+        return None, f"在线行情请求失败：{str(exc)[:160]}"
+    quote = quote_map.get(code) if isinstance(quote_map, dict) else None
+    if not isinstance(quote, dict):
+        detail = ("；未通过来源门禁：" + ", ".join(blocked)) if blocked else ""
+        return None, "在线行情适配器未返回该股票的有效报价" + detail + "。"
+
+    price = _safe_float(quote.get("price"), None)
+    if price is None or not math.isfinite(price) or price <= 0:
+        return None, "在线行情源未返回有限且大于零的价格，已停止本次研判。"
+    source = str(quote.get("source") or "").strip().lower()
+    if source not in allowed_sources:
+        return None, "在线行情来源与已通过门禁的来源不匹配，已停止本次研判。"
+
+    raw_as_of = (
+        quote.get("provider_published_at")
+        or quote.get("quote_time")
+        or quote.get("quote_at")
+        or quote.get("data_as_of")
+        or quote.get("quote_date")
+    )
+    if not raw_as_of:
+        return None, "在线行情缺少供应商时点，已停止本次研判。"
+    try:
+        from zoneinfo import ZoneInfo
+
+        shanghai = ZoneInfo("Asia/Shanghai")
+        if isinstance(raw_as_of, datetime.datetime):
+            as_of = raw_as_of
+        elif isinstance(raw_as_of, datetime.date):
+            as_of = raw_as_of
+        else:
+            stamp = str(raw_as_of).strip()
+            try:
+                as_of = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except ValueError:
+                as_of = datetime.date.fromisoformat(stamp[:10])
+        now_local = datetime.datetime.now(shanghai)
+        if isinstance(as_of, datetime.datetime):
+            if as_of.tzinfo is None or as_of.utcoffset() is None:
+                as_of = as_of.replace(tzinfo=shanghai)
+            else:
+                as_of = as_of.astimezone(shanghai)
+            if as_of > now_local + datetime.timedelta(minutes=5):
+                return None, "在线行情供应商时点晚于当前时间，已停止本次研判。"
+            data_as_of = as_of.isoformat(timespec="seconds")
+            quote_date = as_of.date().isoformat()
+        else:
+            if as_of > now_local.date():
+                return None, "在线行情日期晚于当前日期，已停止本次研判。"
+            data_as_of = as_of.isoformat()
+            quote_date = as_of.isoformat()
+        stated_date = str(quote.get("quote_date") or "").strip()
+        if stated_date and stated_date[:10] != quote_date:
+            return None, "在线行情日期与供应商时点不一致，已停止本次研判。"
+    except (TypeError, ValueError, OverflowError):
+        return None, "在线行情供应商时点格式无效，已停止本次研判。"
+
+    return {
+        **quote,
+        "code": code,
+        "price": price,
+        "quote_date": quote_date,
+        "data_as_of": data_as_of,
+        "source": source,
+        "received_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "online_verified": True,
+    }, None
+
+
+def _stock_context_payload(stock_code, stock_name=""):
+    """Build the quick-review context from source-gated quotes and local records."""
+    codes = normalize_stock_codes([stock_code])
+    if not codes:
+        return None, "股票代码无效"
+    code = codes[0]
+
+    quote, quote_error = _online_quote_for_analysis(code)
+    quote_available = isinstance(quote, dict)
+    if quote_available:
+        quote = {
+            **quote,
+            "available": True,
+            "quote_time": quote.get("data_as_of") or quote.get("quote_time"),
+            "fetched_at": quote.get("received_at"),
+        }
+    else:
+        quote = {
+            "available": False,
+            "price": None,
+            "change_pct": None,
+            "source": None,
+            "quote_time": None,
+            "fetched_at": None,
+        }
+
+    name = str((quote or {}).get("name") or stock_name or "").strip()
+    sector = ""
+    boards = []
+    sector_status = {"status": "unavailable", "reason": "本地行业映射不可用"}
+    try:
+        from data_store.sector_map_repo import build_map
+        from zoneinfo import ZoneInfo
+
+        sector_as_of = datetime.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        sector_entries = build_map(
+            as_of=sector_as_of,
+            purpose="current_review",
+        ).get(code, [])
+        industries = [value for value, kind in sector_entries if kind == "行业"]
+        boards = list(dict.fromkeys(value for value, _kind in sector_entries if value))
+        sector = industries[0] if industries else ""
+        sector_status = {
+            "status": "available" if sector_entries else "no_local_mapping",
+            "as_of": sector_as_of,
+            "reason": None if sector_entries else "本地映射中没有该股票的行业或概念记录",
+        }
+    except Exception as exc:  # noqa: BLE001 — context enrichment cannot fail the page
+        logger.warning("读取个股本地板块映射失败 (%s): %s", code, type(exc).__name__)
+        sector_status["reason"] = f"本地板块映射读取失败：{type(exc).__name__}"
+
+    news = []
+    news_status = {"status": "unavailable", "count": 0, "reason": "本地关联资讯库不可用"}
+    try:
+        from data_store import stock_related_news_repo
+
+        snapshot = stock_related_news_repo.latest_for_code(code) or {}
+        for item in (snapshot.get("items") or [])[:6]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            source = str(item.get("source") or "").strip()
+            url = str(item.get("url") or "").strip()
+            if not title or not source or not url.startswith(("http://", "https://")):
+                continue
+            excerpt = str(item.get("source_excerpt") or "").strip()
+            excerpt_kind = str(item.get("source_excerpt_kind") or "").strip()
+            news.append({
+                "title": title,
+                "platform": source,
+                "url": url,
+                # Only expose a body excerpt when it came from extracted CNINFO PDF text.
+                "summary": excerpt if excerpt_kind == "cninfo_pdf_text" else "",
+                "source_excerpt_kind": excerpt_kind or None,
+                "published_at": item.get("published_at"),
+                "status": "stored_source_link",
+            })
+        news_status = {
+            "status": "available" if news else "no_local_records",
+            "count": len(news),
+            "fetched_at": snapshot.get("fetched_at"),
+            "reason": None if news else "本地关联资讯库当前没有该股票的有效来源记录",
+        }
+    except Exception as exc:  # noqa: BLE001 — context enrichment cannot fail the page
+        logger.warning("读取个股本地关联资讯失败 (%s): %s", code, type(exc).__name__)
+        news_status["reason"] = f"本地关联资讯读取失败：{type(exc).__name__}"
+
+    return {
+        "success": True,
+        "stock": {
+            "code": code,
+            "name": name,
+            "name_source": (quote or {}).get("source") if name and quote_available else ("user_input" if name else None),
+            "sector": sector,
+            "sector_label": "行业/概念",
+            "boards": boards,
+            "sector_source": "local_sector_map" if boards else None,
+        },
+        "quote": quote,
+        "news": news,
+        "availability": {
+            "quote": {"status": "available" if quote_available else "unavailable", "reason": quote_error},
+            "sector": sector_status,
+            "news": news_status,
+        },
+    }, None
+
+
 def _parse_tencent_quote_line(line):
     if '="' not in line:
         return None, None
@@ -570,6 +1279,7 @@ def _parse_tencent_quote_line(line):
     if change is None and price is not None and prev_close is not None:
         change = price - prev_close
 
+    fetched_at = _format_datetime()
     return api_code, {
         "code": api_code,
         "name": name,
@@ -578,7 +1288,11 @@ def _parse_tencent_quote_line(line):
         "change_pct": change_pct,
         "available": price is not None,
         "source": "tencent",
-        "updated_at": _format_datetime(),
+        # Tencent gives this response's fetch time here, not a verified exchange
+        # quote timestamp. Keep the two concepts separate for callers.
+        "fetched_at": fetched_at,
+        "quote_time": None,
+        "updated_at": fetched_at,
     }
 
 
@@ -826,83 +1540,221 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
                    if job.get("type") == "stock_push_scan"
                    and job.get("status") in {"queued", "running"}), None)
     if active:
+        active_manual = bool((active.get('params') or {}).get('manual_scan'))
+        if manual and not active_manual:
+            return {
+                "success": False,
+                "already_running": True,
+                "manual_blocked_by_scheduled": True,
+                "job": active,
+                "error": f"自选定时研判任务 {active.get('id')} 正在运行；本次手动全市场筛股未启动。",
+            }
         return {"success": True, "already_running": True, "job": active}
 
     watchlist = WATCHLIST_SERVICE.list_items()
-    def _sh_sz_code(value):
+    from data_store.stock_universe import is_current_stock_universe_member
+
+    def _sh_sz_code(value, name=""):
         code = re.sub(r"\D", "", str(value or ""))
-        # Shanghai/Shenzhen A shares: main board, STAR and ChiNext.
-        return code if len(code) == 6 and code.startswith(("60", "68", "00", "30")) else ""
+        return code if is_current_stock_universe_member(code, name) else ""
 
     codes = list(dict.fromkeys(
-        _sh_sz_code(item.get("code")) for item in watchlist
-        if _sh_sz_code(item.get("code"))
+        _sh_sz_code(item.get("code"), item.get("name")) for item in watchlist
+        if _sh_sz_code(item.get("code"), item.get("name"))
     ))
+    watchlist_code_count = len(codes)
     supplement_count = 0
     market_screen_codes = []
     market_screen_universe_count = 0
     market_source = "unavailable"
     market_trade_date = ""
     market_sector_plan = []
-    # Screen the Shanghai/Shenzhen A-share snapshot. Sector representatives are
-    # used to prioritize the subsequent full-market review, never to drop candidates.
+    market_stock_names = {}
+    market_scan = {
+        'scope': 'full_market_eod',
+        'status': 'unavailable',
+        'source_minimum_status': 'not_checked',
+        'target_universe_coverage': None,
+        'snapshot_use': 'not_available',
+        'as_of': None,
+        'source': None,
+        'source_row_count': 0,
+        'main_board_row_count': 0,
+        'screened_count': 0,
+        'candidate_count': 0,
+        'watchlist_count': len(codes),
+        'reason_code': 'snapshot_not_checked',
+        'reason': '尚未获取到可核验的盘后全市场快照。',
+    }
+    # Full-market recommendation scans are PIT EOD only. A failed historical
+    # request must not fall through to an intraday dashboard or live quote.
     try:
         from webui.services import stock_screener_service
-        cloud = _market_cloud_payload(limit=6000)
-        market_source = str(cloud.get("source") or "unknown")
-        market_trade_date = str(cloud.get("trade_date") or "")
-        # The market-cloud providers can also return Beijing/B-share instruments.
-        # Restrict the candidate universe to Shanghai and Shenzhen A-share prefixes.
-        sh_sz_rows = [row for row in (cloud.get("stocks") or [])
-                      if isinstance(row, dict) and _sh_sz_code(row.get("code"))]
-        screened = stock_screener_service.screen(
-            {"market": {"boards": ["main", "star", "chinext"],
-                        "exclude_st": True, "exclude_limit_up": True},
-             "sort": "main_net_wan", "limit": 0},
-            market_rows_fn=lambda: sh_sz_rows,
-        )
-        market_screen_universe_count = int(screened.get("base_count") or len(sh_sz_rows))
-        cloud_flow_by_code = {
-            _sh_sz_code(row.get("code")): _safe_float(row.get("main_net_inflow"), None)
-            for row in sh_sz_rows if _sh_sz_code(row.get("code"))
-        }
-        screened_rows = list(screened.get("stocks") or [])
-        screened_rows.sort(
-            key=lambda item: (
-                cloud_flow_by_code.get(_sh_sz_code(item.get("code")))
-                if cloud_flow_by_code.get(_sh_sz_code(item.get("code"))) is not None
-                else _safe_float(item.get("main_net_wan"), -1e30)
-            ),
-            reverse=True,
-        )
-        market_screen_codes = list(dict.fromkeys(
-            _sh_sz_code(item.get("code")) for item in screened_rows
-            if _sh_sz_code(item.get("code"))
-        ))
-        market_sector_plan = _build_market_sector_triage_plan(sh_sz_rows, market_screen_codes)
-        existing = set(codes)
-        for candidate_code in market_screen_codes:
-            if len(codes) >= 10:
-                break
-            if candidate_code not in existing:
-                codes.append(candidate_code)
-                existing.add(candidate_code)
-                supplement_count += 1
-        # Append a small set of liquid sector representatives to the initial batch.
-        # They provide a first-pass sector read before the worker expands entire boards.
-        for sector in market_sector_plan:
-            for candidate_code in sector['representative_codes']:
-                if candidate_code not in existing:
-                    codes.append(candidate_code)
-                    existing.add(candidate_code)
+        from data_store.official_calendar import latest_completed_session
+        from zoneinfo import ZoneInfo
+
+        completed_session = latest_completed_session(datetime.datetime.now(ZoneInfo('Asia/Shanghai')))
+        if not completed_session:
+            market_scan.update({
+                'reason_code': 'official_calendar_unavailable',
+                'reason': '本地官方交易日历没有可确认的最近已完成交易日。',
+            })
+        else:
+            market_trade_date = completed_session
+            market_scan['as_of'] = completed_session
+            cloud = _market_cloud_payload(limit=6000, force_refresh=True, trade_date=completed_session)
+            raw_rows = [row for row in (cloud.get('stocks') or []) if isinstance(row, dict)]
+            market_source = str(cloud.get('source') or '')
+            market_scan['source'] = market_source or None
+            market_scan['source_row_count'] = len(raw_rows)
+            row_validation = cloud.get('row_validation') if isinstance(cloud.get('row_validation'), dict) else {}
+            market_scan['row_validation'] = row_validation
+            observed_dates = {
+                _normalize_market_cloud_trade_date(row.get('trade_date'))
+                for row in raw_rows if row.get('trade_date')
+            }
+            source_error = str(cloud.get('error') or '').strip()
+            if not raw_rows:
+                market_scan.update({
+                    'reason_code': source_error or 'market_source_returned_no_rows',
+                    'reason': f'{completed_session} 的盘后全市场日线源没有返回可用记录。',
+                })
+            elif observed_dates != {re.sub(r'\D', '', completed_session)}:
+                market_scan.update({
+                    'status': 'incomplete',
+                    'reason_code': 'market_snapshot_date_mismatch',
+                    'reason': '行情源返回日期与本地官方日历确认的盘后日期不一致。',
+                })
+            else:
+                # 3,000 rows are only the provider's minimum response floor.
+                # Full-market status additionally requires an independently
+                # verifiable target-date main-board non-ST roster.
+                from webui.services.market_intelligence import MARKET_CLOUD_MINIMUM_ROWS
+
+                if int(row_validation.get('unique_rows') or len(raw_rows)) < min(6000, MARKET_CLOUD_MINIMUM_ROWS):
+                    market_scan.update({
+                        'status': 'incomplete',
+                        'source_minimum_status': 'below_minimum',
+                        'reason_code': 'market_snapshot_coverage_below_threshold',
+                        'snapshot_use': 'unavailable',
+                        'reason': f'盘后快照唯一记录不足 {MARKET_CLOUD_MINIMUM_ROWS} 条最低门槛。',
+                    })
+                else:
+                    market_scan['source_minimum_status'] = 'met'
+                    market_scan['snapshot_use'] = 'research_sample_only'
+                    sh_sz_rows = [row for row in raw_rows
+                                  if _sh_sz_code(row.get('code'), row.get('name'))]
+                    coverage = _verify_market_snapshot_target_universe(
+                        raw_rows, cloud.get('universe_coverage'), completed_session,
+                    )
+                    market_scan['target_universe_coverage'] = coverage
+                    market_stock_names = {
+                        _sh_sz_code(row.get('code'), row.get('name')):
+                            str(row.get('name') or row.get('stock_name') or '').strip()
+                        for row in sh_sz_rows
+                        if _sh_sz_code(row.get('code'), row.get('name'))
+                        and str(row.get('name') or row.get('stock_name') or '').strip()
+                    }
+                    screened = stock_screener_service.screen(
+                        {"market": {"boards": ["main"],
+                                    "exclude_st": True, "exclude_limit_up": True},
+                         "sort": "main_net_wan", "limit": 0},
+                        market_rows_fn=lambda: sh_sz_rows,
+                    )
+                    market_screen_universe_count = int(screened.get("base_count") or len(sh_sz_rows))
+                    cloud_flow_by_code = {
+                        _sh_sz_code(row.get("code")): _safe_float(row.get("main_net_inflow"), None)
+                        for row in sh_sz_rows if _sh_sz_code(row.get("code"))
+                    }
+                    screened_rows = list(screened.get("stocks") or [])
+                    screened_rows.sort(
+                        key=lambda item: (
+                            cloud_flow_by_code.get(_sh_sz_code(item.get("code")))
+                            if cloud_flow_by_code.get(_sh_sz_code(item.get("code"))) is not None
+                            else _safe_float(item.get("main_net_wan"), -1e30)
+                        ),
+                        reverse=True,
+                    )
+                    research_screen_codes = list(dict.fromkeys(
+                        _sh_sz_code(item.get("code"), item.get("name")) for item in screened_rows
+                        if _sh_sz_code(item.get("code"), item.get("name"))
+                    ))
+                    market_scan.update({
+                        'main_board_row_count': len(sh_sz_rows),
+                        'screened_count': market_screen_universe_count,
+                        'research_candidate_count': len(research_screen_codes),
+                    })
+                    if coverage.get('status') == 'complete':
+                        market_scan.update({
+                            'status': 'complete',
+                            'snapshot_use': 'verified_target_universe',
+                            'reason_code': None,
+                            'reason': None,
+                            'candidate_count': len(research_screen_codes),
+                        })
+                        market_screen_codes = research_screen_codes
+                        market_sector_plan = _build_market_sector_triage_plan(sh_sz_rows, market_screen_codes)
+                        existing = set(codes)
+                        for candidate_code in market_screen_codes:
+                            if len(codes) >= 10:
+                                break
+                            if candidate_code not in existing:
+                                codes.append(candidate_code)
+                                existing.add(candidate_code)
+                                supplement_count += 1
+                        for sector in market_sector_plan:
+                            for candidate_code in sector['representative_codes']:
+                                if candidate_code not in existing:
+                                    codes.append(candidate_code)
+                                    existing.add(candidate_code)
+                    else:
+                        coverage_explanation = {
+                            'not_connected': '目标日全市场证券身份名单来源尚未接入',
+                            'not_collected': '目标日全市场证券身份名单尚未采集',
+                            'source_incomplete': '证券身份名单来源或点时状态不完整',
+                            'source_error': '证券身份名单来源请求失败',
+                            'incomplete': (
+                                f"目标日名单与行情快照不一致（缺 {coverage.get('missing_n')} 只，"
+                                f"快照外 {coverage.get('unexpected_n')} 只）"
+                            ),
+                            'unverified': '目标日全市场证券身份名单未核验',
+                        }.get(coverage.get('status'), '目标日全市场证券身份名单未核验')
+                        market_scan.update({
+                            'status': 'coverage_unverified',
+                            'reason_code': coverage.get('reason_code') or 'target_universe_coverage_unverified',
+                            'reason': (
+                                f'盘后快照达到行情源最低门槛（{len(raw_rows)} 条），但目标日沪深主板非 ST 名单'
+                                f'未能独立核验：{coverage_explanation}；仅作为快照样本研究，'
+                                '不扩展或覆盖正式推荐快照。'
+                            ),
+                            'candidate_count': 0,
+                        })
     except Exception as exc:  # noqa: BLE001 — retain watchlist candidates if market source fails
         logger.warning("全市场候选初筛失败，继续研判自选股: %s", exc)
+        market_scan.update({
+            'status': 'unavailable',
+            'reason_code': type(exc).__name__,
+            'reason': f'盘后全市场筛选异常：{type(exc).__name__}。',
+        })
+    market_scan['watchlist_count'] = watchlist_code_count
     if not codes:
-        return {"success": False, "error": "沪深自选股为空，且沪深全市场初筛没有返回候选股票。"}
+        return {
+            "success": False,
+            "error": "自选名单为空，且没有可用的完整盘后全市场快照；全市场筛选未完成。",
+            "market_scan": market_scan,
+        }
+
+    from webui.services.stock_scan_candidates import split_scan_candidates
+
+    initial_codes, expansion_codes = split_scan_candidates(
+        codes, market_screen_codes, initial_limit=100,
+    )
 
     params, error = ANALYSIS_JOB_PARSER.batch_params({
-        "stock_codes": codes[:100],
-        "data_types": ["comprehensive", "sentiment"],
+        "stock_codes": initial_codes,
+        # comprehensive already contains sentiment_data; requesting a second
+        # sentiment pass repeats the same network adapters and slows the job.
+        "data_types": ["comprehensive"],
         "filter_strategy": "balanced",
         "max_concurrent": 5,
         "skip_scoring": False,
@@ -912,14 +1764,95 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
     params["update_recommendations"] = True
     params["manual_scan"] = bool(manual)
     params["candidate_supplement_count"] = supplement_count
-    params["market_expansion_codes"] = [code for code in market_screen_codes if code not in set(codes)]
+    params["market_expansion_codes"] = expansion_codes
+    # Preserve the complete initial watchlist/selected-candidate cohort even
+    # when the first execution batch is capped at 100.
+    requested_tail = codes[len(initial_codes):]
+    params["candidate_requested_codes_normalized"] = list(dict.fromkeys([
+        *(params.get("candidate_requested_codes_normalized") or []), *requested_tail,
+    ]))
+    params["candidate_requested_codes_raw"] = list(dict.fromkeys([
+        *(params.get("candidate_requested_codes_raw") or []), *requested_tail,
+    ]))
+    params["stock_names"] = {
+        **{
+            re.sub(r"\D", "", str(item.get("code") or "")): str(item.get("name") or item.get("stock_name") or "").strip()
+            for item in watchlist
+            if re.sub(r"\D", "", str(item.get("code") or ""))
+            and str(item.get("name") or item.get("stock_name") or "").strip()
+        },
+        **market_stock_names,
+    }
     params["market_screen_count"] = market_screen_universe_count
     params["market_candidate_count"] = len(market_screen_codes)
+    params["market_research_candidate_count"] = int(market_scan.get('research_candidate_count') or 0)
     params["market_sector_plan"] = market_sector_plan
     params["market_source"] = market_source
     params["market_trade_date"] = market_trade_date
+    params["scan_scope"] = "full_market" if market_scan.get('status') == 'complete' else "submitted_batch"
+    params["market_scan"] = market_scan
     job = JOB_SERVICE.start("stock_push_scan", params, _run_batch_analysis_job)
     return {"success": True, "already_running": False, "job": JOB_SERVICE.get(job["id"])}
+
+
+def start_existing_page_candidate_refresh() -> dict:
+    """Re-review only the currently displayed candidates; never screen the market."""
+    active = next((job for job in JOB_SERVICE.list_recent(50)
+                   if job.get("type") == "stock_push_scan"
+                   and job.get("status") in {"queued", "running"}), None)
+    if active:
+        return {"success": True, "already_running": True, "job": active}
+
+    snapshot = STOCK_PUSH_SERVICE.snapshot()
+    visible = (snapshot.get("items") or []) + (snapshot.get("fallback_items") or [])
+    rows_by_code = {}
+    for item in visible:
+        if not isinstance(item, dict):
+            continue
+        code = re.sub(r"\D", "", str(item.get("code") or ""))
+        if len(code) == 6:
+            rows_by_code.setdefault(code, item)
+    codes = list(rows_by_code)
+    if not codes:
+        return {"success": False, "error": "当前页面没有可复核的候选股票。"}
+
+    prior = next((job for job in JOB_SERVICE.list_recent(50)
+                  if job.get("type") == "stock_push_scan"
+                  and (job.get("params") or {}).get("scan_scope") == "existing_page_candidates"
+                  and (job.get("params") or {}).get("market_trade_date")), None)
+    trade_day = str((prior.get("params") or {}).get("market_trade_date") or "").strip() if prior else ""
+    if not trade_day:
+        return {"success": False, "error": "页面候选缺少已核验的行情日期，拒绝猜测日期后启动复核。"}
+
+    params, error = ANALYSIS_JOB_PARSER.batch_params({
+        "stock_codes": codes[:10],
+        # comprehensive already contains sentiment_data; keep one acquisition.
+        "data_types": ["comprehensive"],
+        "filter_strategy": "balanced",
+        "max_concurrent": 5,
+        "skip_scoring": False,
+    })
+    if not params or error:
+        return {"success": False, "error": error or "无法生成页面候选复核参数。"}
+    params.update({
+        "update_recommendations": True,
+        "manual_scan": True,
+        "market_expansion_codes": codes[1:],
+        "scan_scope": "existing_page_candidates",
+        "market_source": "existing_page_candidates",
+        "market_trade_date": trade_day,
+        "market_screen_count": len(codes),
+        "market_candidate_count": len(codes),
+        "candidate_supplement_count": 0,
+        "market_sector_plan": [],
+        "stock_names": {
+            code: str(item.get("name") or item.get("stock_name") or "").strip()
+            for code, item in rows_by_code.items()
+        },
+    })
+    job = JOB_SERVICE.start("stock_push_scan", params, _run_batch_analysis_job)
+    return {"success": True, "already_running": False, "scope": "existing_page_candidates",
+            "candidate_count": len(codes), "job": JOB_SERVICE.get(job["id"])}
 
 
 def start_stock_push_scheduler():
@@ -1225,3401 +2158,608 @@ def _safe_float(value, default=0.0):
         return default
 
 
-def _format_datetime(ts=None):
-    if ts is None:
-        dt = datetime.datetime.now()
-    elif isinstance(ts, (int, float)):
-        dt = datetime.datetime.fromtimestamp(ts)
-    elif isinstance(ts, datetime.datetime):
-        dt = ts
-    else:
-        return str(ts)
-    return dt.strftime('%Y-%m-%d %H:%M:%S')
+def _format_datetime(value=None):
+    """Format timestamps without inventing a time for unparseable values."""
+    if value is None:
+        return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        return value.strftime('%Y-%m-%d %H:%M:%S') if isinstance(value, datetime.datetime) else value.isoformat()
+    if isinstance(value, (int, float)) and math.isfinite(float(value)):
+        return datetime.datetime.fromtimestamp(float(value)).strftime('%Y-%m-%d %H:%M:%S')
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.datetime.fromisoformat(text.replace('Z', '+00:00'))
+        return parsed.astimezone().strftime('%Y-%m-%d %H:%M:%S') if parsed.tzinfo else parsed.strftime('%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return text
+
+
+def _report_url(path):
+    """Build a route URL only for files inside a configured report directory."""
+    if not path:
+        return None
+    try:
+        target = Path(path).resolve()
+        for key, directory in REPORT_DIRS.items():
+            root = Path(directory).resolve()
+            try:
+                relative = target.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            if relative.parts and all(part not in {'', '.', '..'} for part in relative.parts):
+                return '/analysis-reports/' + urllib.parse.quote(f'{key}/{relative.as_posix()}', safe='/')
+    except (OSError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _latest_files(directory, pattern, limit=10):
+    try:
+        root = Path(directory)
+        if not root.is_dir():
+            return []
+        files = [path for path in root.glob(pattern) if path.is_file()]
+        files.sort(key=lambda path: path.stat().st_mtime, reverse=True)
+        return files[:max(0, int(limit))]
+    except (OSError, TypeError, ValueError):
+        return []
 
 
 def _load_market_intelligence(force_refresh=False):
     return MARKET_INTELLIGENCE_SERVICE.load(force_refresh=bool(force_refresh))
 
 
-def _normalize_stock_codes(raw_codes):
-    return normalize_stock_codes(raw_codes)
-
-
-def _stock_code_key(value):
-    codes = normalize_stock_codes([value])
-    return codes[0] if codes else str(value or '').strip()
-
-
-def _holdings_news_index(positions, intelligence=None):
-    """逐只持仓扫描市场情报,返回 ``{code6: [{platform, title}, ...]}``(每只去重+封顶)。
-
-    名称/代码匹配只在此处做(纯函数 ``score_holdings_relevance`` 不做模糊匹配)。
-    名称子串匹配加最小长度门限(≥3)以压假阳性,代码命中始终可信;``platform``
-    名须与 ``risk_opportunity_engine.NEWS_PLATFORM_WEIGHTS`` 的键一致。
-    """
-    intelligence = intelligence if intelligence is not None else _load_market_intelligence()
-    cap = 5
-
-    def _matches(code6, name, text):
-        if not text:
-            return False
-        if code6 and code6 in text:
-            return True
-        return bool(name) and len(name) >= 3 and name in text
-
-    jinshi = intelligence.get('jinshi') or []
-    hot_stocks = (intelligence.get('eastmoney') or {}).get('hot_stocks') or []
-    em_news = intelligence.get('eastmoney_news') or []
-    sina_news = intelligence.get('sina_news') or []
-    ths_news = intelligence.get('ths_news') or []
-    flash_sources = (
-        ('东财快讯', em_news),
-        ('新浪快讯', sina_news),
-        ('同花顺快讯', ths_news),
-    )
-
-    rows = {}
-    for pos in positions or []:
-        code6 = _stock_code_key(pos.get('ts_code') or pos.get('code'))
-        name = str(pos.get('name') or pos.get('stock_name') or '').strip()
-        hits = []
-        seen = set()
-
-        def add(platform, title):
-            title = str(title or '').strip()
-            key = (platform, title)
-            if title and key not in seen and len(hits) < cap:
-                seen.add(key)
-                hits.append({'platform': platform, 'title': title})
-
-        for it in jinshi:
-            text = f"{it.get('title') or ''} {it.get('source') or ''}"
-            if _matches(code6, name, text):
-                add('金十快讯', it.get('title'))
-        for it in hot_stocks:
-            row_code = str(it.get('code') or '').zfill(6)
-            if (code6 and row_code == code6) or (name and name == str(it.get('name') or '')):
-                add('东财人气热度', f"{name or code6} 资金热度")
-        for platform, source in flash_sources:
-            for it in source:
-                if _matches(code6, name, str(it.get('title') or '')):
-                    add(platform, it.get('title'))
-
-        if hits:
-            rows[code6] = hits
-    return rows
-
-
-
-def _json_obj(value, default=None):
-    if default is None:
-        default = {}
-    if value in (None, ''):
-        return default
-    if isinstance(value, (dict, list)):
-        return value
-    try:
-        return json.loads(value)
-    except (TypeError, ValueError):
-        return default
-
-
-def _json_safe(value):
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, (datetime.datetime, datetime.date)):
-        return value.isoformat()
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.floating,)):
-        return float(value)
-    if pd.isna(value) if not isinstance(value, (dict, list, tuple, set, str, bytes)) else False:
-        return None
-    return value
-
-
-JOB_SERVICE = BackgroundJobService(JOB_STORE, sanitizer=lambda value: _json_safe(value))
-
-
-def _latest_files(directory, pattern, limit=10):
-    if not directory.exists():
-        return []
-    files = [path for path in directory.glob(pattern) if path.is_file()]
-    return sorted(files, key=lambda item: item.stat().st_mtime, reverse=True)[:limit]
-
-
-def _latest_primary_opportunity_reports(limit=1):
-    """Return dashboard-ready Top榜 reports, excluding source-specific long-form files."""
-    candidates = _latest_files(RESULTS_DIR, 'opportunity_top10_*.md', limit=80)
-    reports = [
-        path for path in candidates
-        if PRIMARY_OPPORTUNITY_REPORT_RE.match(path.name)
-    ]
-    return reports[:limit]
-
-
-def _latest_primary_opportunity_report_since(since_ts, tolerance=2.0):
-    """Return the newest dashboard-ready Top榜 report produced after a job started."""
-    for path in _latest_primary_opportunity_reports(limit=20):
-        try:
-            if path.stat().st_mtime + tolerance >= since_ts:
-                return path
-        except OSError:
-            continue
-    return None
-
-
-def _report_url(path):
-    if not path:
-        return None
-    report_path = Path(path)
-    if not report_path.is_absolute():
-        report_path = PROJECT_ROOT / report_path
-    try:
-        resolved = report_path.resolve()
-    except OSError:
-        return None
-
-    for key, directory in REPORT_DIRS.items():
-        try:
-            relative = resolved.relative_to(directory.resolve())
-            return f"/analysis-reports/{key}/{relative.as_posix()}"
-        except ValueError:
-            continue
-    return None
-
-
-_OPPORTUNITY_TERMINAL_LOG_MARKERS = (
-    '自动参数优化默认关闭',
-    'KRONOS_SKIP_AUTO_OPTIMIZE',
-    '自动优化已生效',
-    '自动优化未生效',
-    '自动回测失败',
-)
-
-
-def _log_path_after_label(logs, label):
-    prefix = f"{label}:"
-    for line in reversed(logs or []):
-        text = str(line)
-        if prefix not in text:
-            continue
-        value = text.split(prefix, 1)[1].strip()
-        return value or ''
-    return ''
-
-
-def _opportunity_completion_result_from_logs(job):
-    logs = [str(line) for line in (job.get('logs') or [])]
-    joined = '\n'.join(logs)
-    if '投资机会挖掘完成' not in joined or '报表路径:' not in joined:
-        return None
-    if '挖掘结果已入库' not in joined:
-        return None
-    if not any(marker in joined for marker in _OPPORTUNITY_TERMINAL_LOG_MARKERS):
-        return None
-
-    report_path = _log_path_after_label(logs, '报表路径')
-    top_report_raw = _log_path_after_label(logs, 'Top榜路径')
-    top_report_path = Path(top_report_raw) if top_report_raw else None
-    params = job.get('params') or {}
-    source = str(params.get('source') or 'multi').strip() or 'multi'
-    source_label = {
-        'multi': '多源综合',
-        'heat': '仅热度榜',
-        'moneyflow_dc': '资金流向榜单',
-        'sector_hot': '热门板块成分股',
-    }.get(source, source)
-    stock_codes = params.get('stock_codes') or []
-    mode = 'specified_pool' if stock_codes else 'market_scan'
-    mode_label = '指定股票池' if stock_codes else '全市场扫描'
-    return {
-        'report_path': report_path,
-        'report_file': Path(report_path).name if report_path else '',
-        'report_url': _report_url(report_path) if report_path else None,
-        'top_report_path': str(top_report_path) if top_report_path else '',
-        'top_report_file': top_report_path.name if top_report_path else '',
-        'top_report_url': _report_url(top_report_path) if top_report_path else None,
-        'mode': mode,
-        'mode_label': mode_label,
-        'source': source,
-        'source_label': source_label,
-        'params': {
-            'limit': params.get('limit'),
-            'workers': params.get('workers'),
-            'source': source,
-            'stock_codes': stock_codes,
-        },
-    }
-
-
-def _reconcile_completed_opportunity_job(job):
-    if not job or job.get('type') != 'opportunity_discovery':
-        return job
-    if job.get('status') not in ('queued', 'running'):
-        return job
-    result = _opportunity_completion_result_from_logs(job)
-    if not result:
-        return job
-
-    logs = list(job.get('logs') or [])
-    stamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    if not any('任务完成状态已根据已生成报告自动校正' in str(line) for line in logs):
-        logs.append(f"{stamp} 任务完成状态已根据已生成报告自动校正")
-    return JOB_SERVICE.update(
-        job['id'],
-        status='finished',
-        finished_at=datetime.datetime.now().isoformat(),
-        result=result,
-        logs=logs,
-    ) or job
-
-
-def _reconcile_completed_opportunity_jobs_on_startup():
-    try:
-        active_jobs = JOB_STORE.list_by_status(('queued', 'running'), limit=200)
-    except Exception:  # noqa: BLE001
-        active_jobs = []
-    for job in active_jobs:
-        _reconcile_completed_opportunity_job(job)
-
-
-_reconcile_completed_opportunity_jobs_on_startup()
-
-
-def mark_interrupted_jobs_on_boot() -> int:
-    """把共享任务库里 running/queued 的任务标记「后台进程已重启,任务已中断」。
-
-    只能在真正作为后端服务启动时调用(robyn_app 的 startup 钩子)。过去挂在模块
-    import 期:任何 import webui.core 的进程(pytest 收集、CLI 脚本、并行的 dev
-    实例)都会误杀打包 App 正在跑的任务——2026-07-24 实际误杀过一次机会挖掘。
-    KRONOS_SKIP_INTERRUPT_MARK=1 供 dev 服与打包 App 并行时跳过标记。
-    """
-    if str(os.environ.get('KRONOS_SKIP_INTERRUPT_MARK', '')).strip().lower() in ('1', 'true', 'yes', 'on'):
-        return 0
-    return JOB_SERVICE.mark_interrupted_jobs()
-
-
-def reveal_in_file_manager(path) -> bool:
-    """在系统文件管理器(Finder/资源管理器)里定位已导出的文件,best-effort。
-
-    打包 App 的 WKWebView 不会触发 ``Content-Disposition: attachment`` 下载,而主窗口
-    导航到本机后端的 http 源(127.0.0.1:7070)之后又拿不到 Tauri IPC —— 浏览器侧任何
-    下载方式(``<a download>``/隐藏 iframe/``location.href``)都静默失效,这正是「点击
-    导出 Excel 无反应」的真因。导出文件本身已写到结果目录,故改由本机后端直接把它在
-    文件管理器里选中:既绕过 WKWebView 的下载限制,也不依赖 Tauri IPC,dev 与打包态
-    行为一致。
-
-    安全护栏:只允许定位由我们自己生成、位于 :data:`REPORT_DIRS` 之内的文件,避免本
-    函数沦为任意文件打开器。返回是否成功唤起文件管理器。
-    """
-    try:
-        resolved = Path(path).expanduser().resolve()
-    except (TypeError, ValueError, OSError):
-        return False
-    if not resolved.is_file():
-        return False
-
-    within_allowed = False
-    for directory in REPORT_DIRS.values():
-        try:
-            resolved.relative_to(Path(directory).resolve())
-            within_allowed = True
-            break
-        except (ValueError, OSError):
-            continue
-    if not within_allowed:
-        return False
-
-    if sys.platform == "darwin":
-        cmd = ["/usr/bin/open", "-R", str(resolved)]
-    elif sys.platform.startswith("win"):
-        # explorer 选中单个文件:/select 后必须紧跟逗号且不留空格。
-        cmd = ["explorer", f"/select,{resolved}"]
-    else:  # Linux/其它:xdg-open 不支持选中单个文件,退而打开所在目录。
-        opener = shutil.which("xdg-open")
-        if not opener:
-            return False
-        cmd = [opener, str(resolved.parent)]
-
-    try:
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return True
-    except (OSError, ValueError):
-        return False
-
-
-def _strip_markup(value):
-    text = unescape(str(value or ''))
-    text = re.sub(r'<[^>]+>', '', text)
-    text = text.replace('**', '').replace('&nbsp;', ' ')
-    text = re.sub(r'\s+', ' ', text)
-    return text.strip()
-
-
-def _truncate_text(value, limit=180):
-    text = _strip_markup(value)
-    if len(text) <= limit:
-        return text
-    return text[:limit - 1].rstrip() + '…'
-
-
-def _extract_detail_section(detail, title):
-    pattern = rf'【{re.escape(title)}】([^【]+)'
-    match = re.search(pattern, detail or '')
-    return _strip_markup(match.group(1)).strip('；; ') if match else ''
-
-
-# 报告 详细分析 单元格中合法的顶层 【…】 区块标签（其余 【…】 视为正文内嵌）。
-_KNOWN_DETAIL_LABELS = {
-    '概览', '涨幅', '板块', '量化', '技术', '基本面', '情绪资金', '消息',
-    '关键加减分', '入选原因', '最新动态', '高级', '历史重复入选', '风险提示',
-}
-
-
-def _extract_all_detail_sections(detail):
-    """Extract every 【label】value section from a packed 详细分析 cell, in order.
-
-    Standard reports pack all rich fields (涨幅/板块/量化/技术/基本面/情绪资金/消息/
-    关键加减分/入选原因/最新动态/高级…) into one table cell separated by 【】 markers.
-    News/dynamics text frequently embeds its own 【…】 markers (e.g. 【股商异动】 or a
-    quoted headline); those are NOT top-level fields, so any 【label】 outside the known
-    section set is folded back into the preceding section's value rather than becoming a
-    spurious field/column. Returns an ordered list of {'label', 'value'}.
-    """
-    sections = []
-    for label, value in re.findall(r'【([^】]+)】([^【]+)', detail or ''):
-        clean_value = _strip_markup(value).strip('；; ')
-        clean_label = _strip_markup(label)
-        if not clean_label or not clean_value:
-            continue
-        if clean_label in _KNOWN_DETAIL_LABELS or not sections:
-            sections.append({'label': clean_label, 'value': clean_value})
-        else:
-            prev = sections[-1]
-            prev['value'] = f"{prev['value']} 【{clean_label}】{clean_value}".strip()
-    return sections
-
-
-def _parse_rating(detail):
-    overview = _extract_detail_section(detail, '概览')
-    match = re.search(r'评级\s*([A-Z]\+?|S|C)', overview)
-    return match.group(1) if match else ''
-
-
-def _parse_recommendation(detail):
-    overview = _extract_detail_section(detail, '概览')
-    match = re.search(r'建议[:：]\s*([^；;，,]+)', overview)
-    return _strip_markup(match.group(1)) if match else ''
-
-
-def _parse_sector(detail):
-    sector = _extract_detail_section(detail, '板块')
-    return re.split(r'[（(]', sector, maxsplit=1)[0].strip() if sector else ''
-
-
-def _parse_quant_models(detail):
-    quant = _extract_detail_section(detail, '量化')
-    match = re.search(r'模型\[([^\]]+)\]', quant)
-    if not match:
-        return []
-    models = [
-        _strip_markup(item)
-        for item in re.split(r'[,，/、\s]+', match.group(1))
-        if _strip_markup(item) and _strip_markup(item) not in {'无', '-', '—'}
-    ]
-    return models[:8]
-
-
-def _html_table_rows(markdown):
-    rows = []
-    for row_html in re.findall(r'<tr[^>]*>(.*?)</tr>', markdown or '', flags=re.I | re.S):
-        cells = re.findall(r'<t[dh][^>]*>(.*?)</t[dh]>', row_html, flags=re.I | re.S)
-        if len(cells) < 5:
-            continue
-        cleaned = [_strip_markup(cell) for cell in cells]
-        if cleaned[0] in {'排名', '#'} or cleaned[1] in {'代码', '股票代码'}:
-            continue
-        rows.append(cleaned)
-    return rows
-
-
-def _markdown_table_rows(markdown):
-    rows = []
-    for raw_line in str(markdown or '').splitlines():
-        line = raw_line.strip()
-        if not line.startswith('|') or '---' in line:
-            continue
-        cells = [_strip_markup(cell) for cell in line.strip('|').split('|')]
-        if len(cells) < 5 or cells[0] in {'排名', '#'} or cells[1] in {'代码', '股票代码'}:
-            continue
-        rows.append(cells)
-    return rows
-
-
-def _parse_opportunity_report(path):
-    report_path = Path(path)
-    try:
-        content = report_path.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        content = ''
-
-    rows = _html_table_rows(content) or _markdown_table_rows(content)
-    items = []
-    for cells in rows:
-        rank_raw, code, name, score_raw = cells[0], cells[1], cells[2], cells[3]
-        # 详细分析是第 5 列起唯一带 【…】 的那格 —— 2026-07-29 起排名表在
-        # 「综合得分」与「详细分析」之间插入了「表现标记」列,列位不再固定。
-        # 昨日复盘 / 置信度表同为 5+ 列但没有 【…】(第 5 格是价格/描述),整行跳过。
-        detail = next((cell for cell in cells[4:] if '【' in (cell or '')), '')
-        if not detail:
-            continue
-        code_match = re.search(r'\d{6}', code)
-        if not code_match:
-            continue
-        score_match = re.search(r'-?\d+(?:\.\d+)?', score_raw)
-        score = float(score_match.group(0)) if score_match else 0.0
-        reason = _extract_detail_section(detail, '入选原因') or _truncate_text(detail, 180)
-        quant = _extract_detail_section(detail, '量化')
-        degraded = '数据降级' in (detail or '') or '无历史数据' in (detail or '') or 'degraded' in (detail or '').lower()
-        item = {
-            'rank': _safe_int(rank_raw, len(items) + 1, minimum=1),
-            'code': code_match.group(0),
-            'stock_code': code_match.group(0),
-            'name': _strip_markup(name),
-            'stock_name': _strip_markup(name),
-            'score': score,
-            'rating': _parse_rating(detail),
-            'recommendation': _parse_recommendation(detail),
-            'sector': _parse_sector(detail),
-            'industry': _parse_sector(detail),
-            'technical': _extract_detail_section(detail, '技术'),
-            'quant': quant,
-            'sentiment': _extract_detail_section(detail, '情绪资金'),
-            'risk': _extract_detail_section(detail, '关键加减分'),
-            'reason': reason,
-            'summary': reason,
-            'quant_models': _parse_quant_models(detail),
-            'fields': _extract_all_detail_sections(detail),
-            'degraded': degraded,
-            'has_local_kline': False,
-        }
-        items.append(item)
-
-    market_env = ''
-    risk_match = re.search(r'<p[^>]*>\s*⚠️\s*<strong>(.*?)</strong>', content, flags=re.S)
-    if risk_match:
-        market_env = _strip_markup(risk_match.group(1))
-    if not market_env:
-        env_match = re.search(r'市场环境[^\n]*', content)
-        if env_match:
-            market_env = _strip_markup(env_match.group(0))
-    if not market_env:
-        heading_match = re.search(r'##\s*([^\n]+)', content)
-        market_env = _strip_markup(heading_match.group(1)) if heading_match else '已解析最新机会挖掘报告'
-
-    # 报告头的机器可读运行元信息(评分规则版本/来源/配置哈希),用于前端区分 run
-    run_meta = {}
-    meta_match = re.search(r'<!--\s*kronos-run-meta\s+(\{.*?\})\s*-->', content, flags=re.S)
-    if meta_match:
-        try:
-            run_meta = json.loads(meta_match.group(1))
-        except (ValueError, TypeError):
-            run_meta = {}
-
-    degraded_count = len([item for item in items if item.get('degraded')])
-
-    return {
-        'file': report_path.name,
-        'url': _report_url(report_path),
-        'updated_at': _format_datetime(report_path.stat().st_mtime) if report_path.exists() else '--',
-        'market_env': market_env,
-        'run_meta': run_meta,
-        'degraded_count': degraded_count,
-        'all_degraded': bool(items) and degraded_count == len(items),
-        'items': items,
-    }
-
-
-def load_opportunity_report_cards(file):
-    """Parse a SPECIFIC opportunity report (by filename) into same-style rich cards.
-
-    Security: only a bare filename inside RESULTS_DIR is accepted (Path(...).name
-    strips any traversal), and only ``opportunity_top10_*.md`` reports are served.
-    Returns None when the file is invalid or missing so the route can answer 404.
-    """
-    name = Path(str(file or '')).name
-    if not name.startswith('opportunity_top10_') or not name.endswith('.md'):
-        return None
-    target = RESULTS_DIR / name
-    if not target.is_file():
-        return None
-    parsed = _parse_opportunity_report(target)
-    hot_sector = _load_hot_sector_snapshot_summary()
-    run_payload = _load_opportunity_run_payload(parsed['file'])
-    items = _merge_opportunity_items(parsed['items'], (run_payload or {}).get('items'))
-    latest_report = {
-        'file': parsed['file'],
-        'url': parsed['url'],
-        'updated_at': parsed['updated_at'],
-        'run_meta': parsed.get('run_meta') or {},
-        'degraded_count': parsed.get('degraded_count', 0),
-        'all_degraded': parsed.get('all_degraded', False),
-    }
-    if run_payload:
-        latest_report.update({
-            'run_id': (run_payload.get('run') or {}).get('id'),
-            'run_item_count': len(run_payload.get('items') or []),
-        })
-    return {
-        'file': parsed['file'],
-        'url': parsed['url'],
-        'updated_at': parsed['updated_at'],
-        'market_env': parsed['market_env'],
-        'count': len(items),
-        'latest_report': latest_report,
-        'degraded_count': parsed.get('degraded_count', 0),
-        'all_degraded': parsed.get('all_degraded', False),
-        'items': items,
-        'cards': items,
-        'canvas': _build_opportunity_canvas(items, latest_report, parsed['market_env'], hot_sector),
-        'hot_sector': hot_sector,
-    }
-
-
-def _opportunity_tag_sections(item):
-    """Extract label/value sections for the desktop opportunity canvas.
-
-    Returns every 【…】 section parsed from the report (概览/涨幅/板块/量化/技术/
-    基本面/情绪资金/消息/关键加减分/入选原因/最新动态/高级/历史重复入选…) so the
-    canvas detail panel and the Excel export show the full, fine-grained content.
-    Previously this was capped at 10 sections, which silently dropped 涨幅/概览/
-    历史重复入选.
-    """
-    preferred = [
-        '概览', '入选原因', '涨幅', '板块', '量化', '技术', '基本面',
-        '情绪资金', '消息', '关键加减分', '最新动态', '高级', '历史重复入选',
-    ]
-    fields = item.get('fields') if isinstance(item, dict) else []
-    by_label = {}
-    if isinstance(fields, list):
-        for field in fields:
-            if not isinstance(field, dict):
-                continue
-            label = str(field.get('label') or '').strip()
-            value = _strip_markup(field.get('value') or '')
-            if label and value and label not in by_label:
-                by_label[label] = value
-
-    fallback_pairs = [
-        ('入选原因', item.get('reason') or item.get('summary')),
-        ('板块', item.get('sector') or item.get('industry')),
-        ('量化', item.get('quant')),
-        ('技术', item.get('technical')),
-        ('情绪资金', item.get('sentiment')),
-        ('关键加减分', item.get('risk')),
-    ]
-    for label, value in fallback_pairs:
-        value = _strip_markup(value or '')
-        if value and label not in by_label:
-            by_label[label] = value
-
-    sections = []
-    for label in preferred:
-        value = by_label.get(label)
-        if value:
-            sections.append({
-                'label': label,
-                'value': value,
-                'summary': _truncate_text(value, 96),
-            })
-    for label, value in by_label.items():
-        if label not in preferred and value:
-            sections.append({
-                'label': label,
-                'value': value,
-                'summary': _truncate_text(value, 96),
-            })
-    # Keep every parsed section (a generous safety cap guards against pathological
-    # input). Do NOT truncate to 10 — that used to drop 涨幅/概览/历史重复入选.
-    return sections[:40]
-
-
-def _opportunity_canvas_views():
-    return [
-        {'id': 'hierarchy', 'label': '层级', 'description': '报告 → 板块 → 股票 → 分析内容'},
-        {'id': 'score_rank', 'label': '排名', 'description': '全部股票按综合评分降序'},
-        {'id': 'sector', 'label': '板块', 'description': '按板块聚合股票关系'},
-        {'id': 'business_tag', 'label': '标签', 'description': '按概念 / 板块 / 股票等业务标签组织关系'},
-        {'id': 'hot_sector', 'label': '热门', 'description': '前十大热门板块全量关系'},
-        {'id': 'funds', 'label': '资金', 'description': '按主力净流入维度聚合'},
-        {'id': 'dragon_tiger', 'label': '龙虎榜', 'description': '热门板块与龙虎榜命中关系'},
-    ]
-
-
-def _empty_opportunity_canvas(reason='暂无机会挖掘报告'):
-    return {
-        'title': '投资机会分析',
-        'subtitle': reason,
-        'levels': ['报告', '板块', '股票', '分析内容'],
-        'views': _opportunity_canvas_views(),
-        'nodes': [{
-            'id': 'root',
-            'type': 'root',
-            'level': 0,
-            'title': '投资机会分析',
-            'subtitle': reason,
-            'detail': reason,
-            'tags': [],
-        }],
-        'edges': [],
-        'stats': {
-            'sectors': 0,
-            'stocks': 0,
-            'tags': 0,
-            'analysis': 0,
-        },
-    }
-
-
-def _load_hot_sector_snapshot_summary(snapshot_id=None):
-    try:
-        from data_store import hot_sector_repo
-        snapshot = hot_sector_repo.get_snapshot(snapshot_id)
-        if not snapshot:
-            return None
-        boards = hot_sector_repo.boards_for_snapshot(snapshot['id'])
-        return {
-            'snapshot': snapshot,
-            'boards': boards,
-            'stats': {
-                'boards': len(boards),
-                'stocks': int(snapshot.get('stock_count') or 0),
-                'relations': int(snapshot.get('relation_count') or 0),
-            },
-        }
-    except Exception as exc:
-        logger.debug(f"加载热门板块快照失败: {exc}")
-        return None
-
-
-def list_hot_sector_snapshots(limit=50):
-    """Historical hot-sector snapshots for the opportunity discovery page."""
-    try:
-        from data_store import hot_sector_repo
-        limit = _safe_int(limit, 50, minimum=1, maximum=200) or 50
-        return hot_sector_repo.list_snapshots(limit=limit)
-    except Exception as exc:
-        logger.debug(f"加载热门板块历史快照失败: {exc}")
-        return []
-
-
-def hot_sector_stocks_payload(snapshot_id=None, board_code=None, limit=200, offset=0):
-    try:
-        from data_store import hot_sector_repo
-        snapshot = hot_sector_repo.get_snapshot(snapshot_id)
-        if not snapshot:
-            return {'snapshot': None, 'stocks': [], 'relations': [], 'has_more': False}
-        sid = int(snapshot['id'])
-        limit = _safe_int(limit, 200, minimum=1, maximum=1000) or 200
-        offset = _safe_int(offset, 0, minimum=0, maximum=1000000) or 0
-        rows = hot_sector_repo.stocks_for_snapshot(
-            sid,
-            board_code=board_code,
-            limit=limit + 1,
-            offset=offset,
-        )
-        has_more = len(rows) > limit
-        stocks = _overlay_board_realtime(rows[:limit], board_code)
-        relations = hot_sector_repo.relations_for_snapshot(
-            sid,
-            board_code=board_code,
-            limit=1000,
-        )
-        return {
-            'snapshot': snapshot,
-            'stocks': stocks,
-            'relations': relations,
-            'has_more': has_more,
-            'next_offset': offset + len(stocks),
-        }
-    except Exception as exc:
-        return {'snapshot': None, 'stocks': [], 'relations': [], 'has_more': False, 'error': str(exc)}
-
-
-def export_hot_sector_snapshot(snapshot_id=None):
-    from data_store import hot_sector_repo
-    snapshot = hot_sector_repo.get_snapshot(snapshot_id)
-    if not snapshot:
-        return None
-    sid = int(snapshot['id'])
-
-    # 逐股评分:关联到该快照的最近一次挖掘 run,按代码映射成 {code: opportunity_item}。
-    scores = {}
-    try:
-        from data_store import opportunity_repo
-        run = opportunity_repo.run_for_hot_sector_snapshot(sid)
-        if run:
-            for item in opportunity_repo.items_for_run(int(run['id'])):
-                code = str(item.get('code') or '')
-                if code:
-                    scores[code] = item
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"关联机会评分失败(导出降级为无评分): {exc}")
-
-    # 实时报价:回填快照里为空的 现价/涨跌幅/主力净流入(东财→腾讯→Tushare 多源)。
-    quotes = {}
-    try:
-        from webui.services import star_orbit_service
-        codes = [str(s.get('code') or '') for s in hot_sector_repo.stocks_for_snapshot(sid, limit=100000)]
-        quotes = star_orbit_service._quote_overlay([c for c in codes if c]) or {}
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"实时报价回填失败(导出降级为快照原值): {exc}")
-
-    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    path = RESULTS_DIR / f"hot_sector_snapshot_{sid}_{timestamp}.xlsx"
-    out = hot_sector_repo.export_snapshot_excel(sid, path, scores=scores, quotes=quotes)
-    return {
-        'file': out.name,
-        'path': str(out),
-        'url': _report_url(out),
-        'snapshot_id': sid,
-    }
-
-
-def _load_opportunity_run_payload(report_file=None, run_id=None):
-    """Load full scored stocks from the structured opportunity run store.
-
-    ``run_id`` 优先(画布按日切换按 run 精确取);否则按 ``report_file`` 匹配;
-    都没有则取最近一次 run。
-    """
-    try:
-        from data_store import opportunity_repo
-        run = None
-        if run_id is not None and hasattr(opportunity_repo, 'get_run'):
-            run = opportunity_repo.get_run(run_id)
-        if not run and report_file and hasattr(opportunity_repo, 'run_for_report_file'):
-            run = opportunity_repo.run_for_report_file(report_file)
-        if not run and report_file:
-            for candidate in opportunity_repo.list_runs(limit=80):
-                if Path(str(candidate.get('report_file') or '')).name == Path(str(report_file)).name:
-                    run = candidate
-                    break
-        if not run and not report_file and run_id is None:
-            run = opportunity_repo.latest_run()
-        if not run:
-            return None
-        rows = opportunity_repo.items_for_run(int(run['id']))
-        return {
-            'run': run,
-            'items': [_opportunity_item_from_run_row(row) for row in rows],
-        }
-    except Exception as exc:
-        logger.debug(f"加载机会挖掘全量 run 明细失败: {exc}")
-        return None
-
-
-def _hot_sector_snapshot_for_date(date=None):
-    """Pick the hot-sector snapshot best matching ``date`` (YYYY-MM-DD).
-
-    精确匹配该日 ``trade_date``(无则 ``created_at`` 当日);否则回退到 ``<= date``
-    最近一条;``date`` 为空时取最新快照。返回 ``_load_hot_sector_snapshot_summary``
-    结构或 None。
-    """
-    try:
-        from data_store import hot_sector_repo
-        snapshots = hot_sector_repo.list_snapshots(limit=200) or []
-    except Exception as exc:
-        logger.debug(f"列出热门板块快照失败: {exc}")
-        return None
-    if not snapshots:
-        return None
-
-    def _eff_date(snap):
-        td = str(snap.get('trade_date') or '').strip()
-        if td:
-            return td[:10]
-        return str(snap.get('created_at') or '')[:10]
-
-    target = str(date or '').strip()[:10]
-    if not target:
-        return _load_hot_sector_snapshot_summary(snapshots[0].get('id'))
-
-    # list_snapshots 已按 created_at DESC 排序;先找精确日,再找 <= target 最近一条
-    exact = next((s for s in snapshots if _eff_date(s) == target), None)
-    if exact:
-        return _load_hot_sector_snapshot_summary(exact.get('id'))
-    earlier = [s for s in snapshots if _eff_date(s) and _eff_date(s) <= target]
-    if earlier:
-        chosen = max(earlier, key=_eff_date)
-        return _load_hot_sector_snapshot_summary(chosen.get('id'))
-    return None
-
-
-def opportunity_canvas_payload(run_id=None, date=None):
-    """Build a canvas payload for a SPECIFIC run/day (画布按日切换)。
-
-    优先 ``run_id``,否则 ``date`` 当日最新 run,都没有则最近一次 run。
-    返回 ``{canvas, run, hot_sector, date, degraded_count}``;无对应 run 返回 None
-    (路由据此回 404)。
-    """
-    try:
-        from data_store import opportunity_repo
-    except Exception as exc:
-        logger.debug(f"opportunity_repo 不可用: {exc}")
-        return None
-
-    run = None
-    if run_id is not None:
-        run = opportunity_repo.get_run(run_id) if hasattr(opportunity_repo, 'get_run') else None
-    elif date:
-        runs = opportunity_repo.list_runs(run_date=str(date)[:10], limit=1)
-        run = runs[0] if runs else None
-    else:
-        run = opportunity_repo.latest_run()
-    if not run:
-        return None
-
-    rid = int(run['id'])
-    run_payload = _load_opportunity_run_payload(run_id=rid)
-    run_items = (run_payload or {}).get('items') or []
-
-    # 报告文件存在则解析(取 market_env + 富文本分节);否则降级为最小 meta
-    report_name = Path(str(run.get('report_file') or '')).name
-    parsed = None
-    if report_name and PRIMARY_OPPORTUNITY_REPORT_RE.match(report_name):
-        report_path = RESULTS_DIR / report_name
-        if report_path.is_file():
-            try:
-                parsed = _parse_opportunity_report(report_path)
-            except Exception as exc:
-                logger.warning(f"按日画布解析报告失败: {exc}")
-                parsed = None
-
-    market_env = parsed.get('market_env') if parsed else ''
-    parsed_items = parsed.get('items') if parsed else []
-    items = _merge_opportunity_items(parsed_items, run_items)
-
-    run_date = str(run.get('run_date') or run.get('run_at') or '')[:10]
-    latest_report = {
-        'file': report_name or (parsed or {}).get('file') or '',
-        'url': _report_url(RESULTS_DIR / report_name) if report_name else None,
-        'updated_at': (parsed or {}).get('updated_at') or run.get('run_at') or '--',
-        'run_id': rid,
-        'run_at': run.get('run_at'),
-        'run_item_count': len(run_items),
-    }
-    # 热门板块快照:优先 run 记录的 snapshot_id,否则按日匹配
-    run_extra = _json_obj(run.get('extra_json'), {})
-    hot_sector = None
-    snap_id = run_extra.get('hot_sector_snapshot_id')
-    if snap_id:
-        hot_sector = _load_hot_sector_snapshot_summary(snap_id)
-    if not hot_sector:
-        hot_sector = _hot_sector_snapshot_for_date(run_date)
-
-    degraded_count = sum(1 for it in items if isinstance(it, dict) and it.get('degraded'))
-    canvas = _build_opportunity_canvas(items, latest_report, market_env, hot_sector)
-    return {
-        'canvas': canvas,
-        'run': {
-            'id': rid,
-            'run_at': run.get('run_at'),
-            'run_date': run_date,
-            'source': run.get('source'),
-            'mode': run.get('mode'),
-            'item_count': run.get('item_count') if run.get('item_count') is not None else len(run_items),
-            'report_file': report_name,
-        },
-        'hot_sector': hot_sector,
-        'date': run_date,
-        'degraded_count': degraded_count,
-    }
-
-
-def stock_financial_statements(code, force_refresh=False):
-    """个股财务三大表:默认读缓存(财报低频更新,不频繁联网);缺失/强制刷新才取数并落库。
-
-    返回 {code, statements:{balance,income,cashflow}, source, as_of, cached, error?}。
-    """
-    code = str(code or "").strip()
-    if not code:
-        return {"code": "", "statements": {"balance": [], "income": [], "cashflow": []},
-                "source": None, "as_of": None, "cached": False, "error": "缺少股票代码"}
-    try:
-        from data_store import financial_statements_repo as repo
-    except Exception as exc:
-        logger.debug(f"financial_statements_repo 不可用: {exc}")
-        repo = None
-
-    def _from_cache():
-        if not repo:
-            return None
-        statements = {stype: repo.statements_for(code, stype, limit=8)
-                      for stype in ("balance", "income", "cashflow")}
-        if not any(statements.values()):
-            return None
-        all_rows = [r for stype in statements for r in statements[stype]]
-        as_of = max((r.get("created_at") or "" for r in all_rows), default="") or None
-        source = next((r.get("source") for r in all_rows if r.get("source")), None)
-        return {"code": code, "statements": statements, "source": source,
-                "as_of": as_of, "cached": True}
-
-    if not force_refresh:
-        cached = _from_cache()
-        if cached:
-            return cached
-
-    fetched = None
-    try:
-        from analysis import financial_statements_provider as provider
-        fetched = provider.fetch_three_statements(code)
-    except Exception as exc:
-        logger.warning(f"财务三大表取数失败 {code}: {exc}")
-
-    if fetched and repo:
-        ts_code = None
-        try:
-            from data_store import tushare_client
-            ts_code = tushare_client.to_ts_code(code)
-        except Exception:
-            ts_code = None
-        for stype in ("balance", "income", "cashflow"):
-            try:
-                repo.save_statements(code, stype, fetched.get(stype) or [],
-                                     source=fetched.get("source"), ts_code=ts_code)
-            except Exception as exc:
-                logger.debug(f"财务报表落库失败 {code}/{stype}: {exc}")
-        cached = _from_cache()
-        if cached:
-            cached["cached"] = False  # 本次为新取数
-            return cached
-    if fetched:
-        return {"code": code,
-                "statements": {s: fetched.get(s, []) for s in ("balance", "income", "cashflow")},
-                "source": fetched.get("source"), "as_of": None, "cached": False}
-    return {"code": code, "statements": {"balance": [], "income": [], "cashflow": []},
-            "source": None, "as_of": None, "cached": False, "error": "暂无财务数据"}
-
-
-def _format_score_parts(scores):
-    # 评分分项 EN→CN(与 lumo_desktop_app.js 维度字典 / _SCORE_PART_COLUMNS 对齐),
-    # 覆盖全部分项,避免 momentum/volume_health/liquidity/events/dragon_tiger 等裸键
-    # 直接以英文显示在「个股机会」快速信息里(用户看不懂)。
-    labels = {
-        'sector': '板块',
-        'technical': '技术',
-        'quantitative': '量化',
-        'fundamental': '基本面',
-        'sentiment': '情绪',
-        'news': '消息',
-        'event': '事件',
-        'events': '事件',
-        'moneyflow': '资金',
-        'momentum': '动量',
-        'volume_health': '量能',
-        'liquidity': '流动性',
-        'dragon_tiger': '龙虎榜',
-    }
-    parts = []
-    if isinstance(scores, dict):
-        for key, value in scores.items():
-            n = _safe_float(value, None)
-            label = labels.get(str(key), str(key))
-            parts.append(f"{label}:{n:.1f}" if n is not None else f"{label}:{value}")
-    return '，'.join(parts)
-
-
-def _format_signal_parts(signals):
-    labels = {
-        'chase': '追高风险',
-        'rsi': 'RSI',
-        'day_change': '当日涨幅',
-        'change_3d': '3日涨幅',
-        'change_5d': '5日涨幅',
-        'sell_signals': '卖出信号',
-        'quant_score': '量化分',
-    }
-    parts = []
-    if isinstance(signals, dict):
-        for key in ['chase', 'rsi', 'day_change', 'change_3d', 'change_5d', 'sell_signals', 'quant_score']:
-            if key not in signals or signals.get(key) in (None, ''):
-                continue
-            n = _safe_float(signals.get(key), None)
-            label = labels.get(key, key)
-            parts.append(f"{label}:{n:.1f}" if n is not None else f"{label}:{signals.get(key)}")
-        exclusions = signals.get('exclusions')
-        if isinstance(exclusions, list) and exclusions:
-            parts.append(f"过滤标记:{'、'.join(str(item) for item in exclusions[:5])}")
-    return '，'.join(parts)
-
-
-def _format_outcome_markers(signals) -> str:
-    """入选后表现标记 → 一行文本(见 analysis/outcome_markers.py)。旧版 run 无此字段返回空串。
-
-    只出「体质分层 + 命中的标记」, 不复述回测数字 —— 回测是标定这些规则的依据,
-    不是给用户看的结论。
-    """
-    if not isinstance(signals, dict):
-        return ''
-    markers = signals.get('markers')
-    if not isinstance(markers, list) or not markers:
-        return ''
-    con = signals.get('constitution') or {}
-    badges = '、'.join(f"{m.get('emoji', '')}{m.get('label', '')}" for m in markers[:4])
-    grade = con.get('grade') or ''
-    if not grade:
-        return badges
-    summary = con.get('summary') or ''
-    head = f"{grade}（{summary}）" if summary else grade
-    return f"{head}：{badges}"
-
-
-def _opportunity_item_from_run_row(row):
-    row = dict(row or {})
-    scores = _json_obj(row.get('scores_json'), {})
-    signals = _json_obj(row.get('signals_json'), {})
-    code = _stock_code_key(row.get('code'))
-    score = _safe_float(row.get('total_score'), 0.0) or 0.0
-    fields = []
-    score_parts = _format_score_parts(scores)
-    signal_parts = _format_signal_parts(signals)
-    if score_parts:
-        fields.append({'label': '评分分项', 'value': score_parts})
-    if signal_parts:
-        fields.append({'label': '风险信号', 'value': signal_parts})
-    marker_parts = _format_outcome_markers(signals)
-    if marker_parts:
-        fields.append({'label': '表现标记', 'value': marker_parts})
-    if row.get('source'):
-        _src = str(row.get('source'))
-        fields.append({'label': '候选来源', 'value': _CANVAS_SOURCE_LABELS.get(_src, _src)})
-    if row.get('source_detail'):
-        fields.append({'label': '来源细节', 'value': str(row.get('source_detail'))})
-    if row.get('sector'):
-        fields.append({'label': '板块', 'value': str(row.get('sector'))})
-    sector_rank = _safe_int(row.get('sector_rank'), None, minimum=1)
-    sector_stock_rank = _safe_int(row.get('sector_stock_rank'), None, minimum=1)
-    if sector_rank or sector_stock_rank:
-        fields.append({
-            'label': '板块排名',
-            'value': f"板块#{sector_rank or '--'} · 成分股#{sector_stock_rank or '--'}",
-        })
-    if row.get('change_pct') not in (None, ''):
-        fields.append({'label': '涨幅', 'value': f"{_safe_float(row.get('change_pct'), 0.0):.2f}%"})
-    rank = _safe_int(row.get('item_rank'), None, minimum=1)
-    sector_name = row.get('sector') or ''
-    return {
-        'rank': rank,
-        'report_rank': rank,
-        'code': code,
-        'stock_code': code,
-        'name': row.get('name') or code,
-        'stock_name': row.get('name') or code,
-        'score': score,
-        'rating': row.get('rating') or '',
-        'recommendation': '',
-        'sector': sector_name,
-        'industry': sector_name,
-        'technical': '',
-        'quant': score_parts,
-        'sentiment': '',
-        'risk': signal_parts,
-        'reason': row.get('source_detail') or f"全量机会挖掘第 {rank or '--'} 名，综合评分 {score:.2f}。",
-        'summary': row.get('source_detail') or f"全量机会挖掘第 {rank or '--'} 名，综合评分 {score:.2f}。",
-        'quant_models': [],
-        'fields': fields,
-        'score_breakdown': scores if isinstance(scores, dict) else {},
-        'signals': signals if isinstance(signals, dict) else {},
-        'source': row.get('source') or '',
-        'source_detail': row.get('source_detail') or '',
-        'sector_code': row.get('sector_code') or '',
-        'sector_rank': sector_rank,
-        'sector_stock_rank': sector_stock_rank,
-        'change_pct': _safe_float(row.get('change_pct'), None),
-        'degraded': bool(row.get('degraded')),
-        'has_local_kline': False,
-        'from_run_store': True,
-    }
-
-
-def _merge_opportunity_items(parsed_items, run_items):
-    """Use full run rows as the source of truth, preserving parsed rich sections."""
-    parsed_by_code = {
-        _stock_code_key(item.get('stock_code') or item.get('code')): item
-        for item in (parsed_items or [])
-        if isinstance(item, dict)
-    }
-    if not run_items:
-        return sorted(
-            list(parsed_items or []),
-            key=lambda item: _safe_float(item.get('score'), 0.0) or 0.0,
-            reverse=True,
-        )
-    merged = []
-    for item in run_items:
-        if not isinstance(item, dict):
-            continue
-        code = _stock_code_key(item.get('stock_code') or item.get('code'))
-        parsed = dict(parsed_by_code.get(code) or {})
-        base_fields = [dict(field) for field in parsed.get('fields') or [] if isinstance(field, dict)]
-        existing_labels = {field.get('label') for field in base_fields}
-        for field in item.get('fields') or []:
-            if isinstance(field, dict) and field.get('label') not in existing_labels:
-                base_fields.append(dict(field))
-                existing_labels.add(field.get('label'))
-        merged_item = {
-            **parsed,
-            **item,
-            'sector': parsed.get('sector') or parsed.get('industry') or item.get('sector') or '',
-            'industry': parsed.get('industry') or parsed.get('sector') or item.get('industry') or '',
-            'technical': parsed.get('technical') or item.get('technical') or '',
-            'sentiment': parsed.get('sentiment') or item.get('sentiment') or '',
-            'recommendation': parsed.get('recommendation') or item.get('recommendation') or '',
-            'quant_models': parsed.get('quant_models') or item.get('quant_models') or [],
-            'fields': base_fields,
-            'reason': parsed.get('reason') or item.get('reason') or '',
-            'summary': parsed.get('summary') or item.get('summary') or '',
-        }
-        merged.append(merged_item)
-    return sorted(
-        merged,
-        key=lambda item: _safe_float(item.get('score'), 0.0) or 0.0,
-        reverse=True,
-    )
-
-
-def _hot_sector_stock_membership_index(hot_sector):
-    snapshot = (hot_sector or {}).get('snapshot') or {}
-    sid = snapshot.get('id')
-    if not sid:
-        return {}
-    try:
-        from data_store import hot_sector_repo
-        boards = {
-            str(board.get('board_code') or ''): board
-            for board in ((hot_sector or {}).get('boards') or hot_sector_repo.boards_for_snapshot(int(sid)))
-            if board.get('board_code')
-        }
-        relation_rows = hot_sector_repo.relations_for_snapshot(int(sid), limit=100000)
-        relations_by_pair = defaultdict(list)
-        for rel in relation_rows:
-            key = (_stock_code_key(rel.get('code')), str(rel.get('board_code') or ''))
-            relations_by_pair[key].append(rel)
-        by_code = defaultdict(list)
-        for row in hot_sector_repo.stocks_for_snapshot(int(sid), limit=100000):
-            code = _stock_code_key(row.get('code'))
-            board_code = str(row.get('board_code') or '')
-            if not code or not board_code:
-                continue
-            board = boards.get(board_code) or {}
-            rels = relations_by_pair.get((code, board_code), [])
-            lhb_hit = bool(row.get('lhb_trade_date')) or any(
-                str(rel.get('relation_type') or '').lower() in {'dragon_tiger', 'lhb'}
-                for rel in rels
-            )
-            by_code[code].append({
-                'snapshot_id': int(sid),
-                'board_code': board_code,
-                'board_name': board.get('board_name') or board_code,
-                'board_type': board.get('board_type') or '',
-                'board_rank': _safe_int(board.get('board_rank'), None, minimum=1),
-                'stock_rank': _safe_int(row.get('stock_rank'), None, minimum=1),
-                'candidate_rank': _safe_int(row.get('candidate_rank'), None, minimum=1),
-                'main_net_inflow': _safe_float(row.get('main_net_inflow'), None),
-                'main_net_inflow_text': row.get('main_net_inflow_text') or '',
-                'change_pct': _safe_float(row.get('change_pct'), None),
-                'lhb_trade_date': row.get('lhb_trade_date') or '',
-                'lhb_buy_amount': _safe_float(row.get('lhb_buy_amount'), None),
-                'lhb_sell_amount': _safe_float(row.get('lhb_sell_amount'), None),
-                'lhb_net_amount': _safe_float(row.get('lhb_net_amount'), None),
-                'lhb_reason': row.get('lhb_reason') or '',
-                'lhb_hit': lhb_hit,
-                'relation_count': len(rels),
-                'relation_types': sorted({
-                    str(rel.get('relation_type') or '')
-                    for rel in rels
-                    if rel.get('relation_type')
-                }),
-            })
-        for rows in by_code.values():
-            rows.sort(key=lambda item: (
-                item.get('board_rank') or 9999,
-                item.get('stock_rank') or 9999,
-                item.get('board_name') or '',
-            ))
-        return dict(by_code)
-    except Exception as exc:
-        logger.debug(f"加载热门板块成分股关联失败: {exc}")
-        return {}
-
-
-def fetch_board_constituents(board_code, limit=60):
-    """东财板块成分股实时快照(clist ``fs=b:BKxxxx``)。
-
-    仅对东财 ``BK`` 板块码有效;非 BK(如 Tushare ``.DC`` 兜底码)直接返回 ``[]``,
-    由调用方降级 —— 不硬拼 ``fs``。返回 fetch_eastmoney_clist 原始行
-    (``code/name/price/change_pct/main_net_inflow/main_net_inflow_text/...``)。
-    本机/网络被掐时会抛错或返回空,由调用方兜底。
-    """
-    code = str(board_code or '').strip().upper()
-    if not code.startswith('BK'):
-        return []
-    return MARKET_INTELLIGENCE_SERVICE.fetch_eastmoney_clist(
-        fs=f'b:{code}', fid='f3', limit=int(limit or 60))
-
-
-def _board_stock_row(s):
-    """成分股行统一精简为弹窗所需字段(东财主路/星轨兜底同形)。"""
-    return {
-        'code': s.get('code'),
-        'name': s.get('name'),
-        'price': s.get('price'),
-        'change_pct': s.get('change_pct'),
-        'main_net_inflow': s.get('main_net_inflow'),
-        'main_net_inflow_text': s.get('main_net_inflow_text') or '',
-    }
-
-
-def board_stocks_payload(code, name='', limit=60):
-    """板块成分股弹窗 payload(行情台/行业热力/画布板块芯片 → 成分股列表)。
-
-    东财 clist 主路失败/空(BK 码)→ 复用星轨成分股三层兜底
-    :func:`star_orbit_service.board_constituents`(东财双路由 → Tushare ``dc_member``
-    EOD 归属 + 实时报价叠加 → 本地关联缓存);兜底命中 → ``degraded=False`` 并透传
-    ``note/source/stale/quoted/as_of``。仍全空/非东财来源 → ``degraded=True`` +
-    ``note``,``stocks=[]``,不报错。
-    """
-    code = str(code or '').strip()
-    name = str(name or '').strip()
-    stocks = []
-    try:
-        rows = fetch_board_constituents(code, limit=limit) if code else []
-    except Exception as exc:
-        logger.debug(f"拉取板块成分股失败 {code}: {exc}")
-        rows = []
-    stocks = [_board_stock_row(s) for s in rows]
-    note = ''
-    extra = {}
-    if not stocks and code.upper().startswith('BK'):
-        # 东财主路挂了(网络/限流)→ 星轨三层兜底(东财直连↔默认路由 → Tushare
-        # dc_member → star_orbit_board_member 缓存),命中则叠加实时报价后同形返回。
-        try:
-            from webui.services import star_orbit_service
-            fb = star_orbit_service.board_constituents(code, name, limit=limit) or {}
-        except Exception as exc:
-            logger.debug(f"星轨兜底拉板块成分股失败 {code}: {exc}")
-            fb = {}
-        stocks = [_board_stock_row(s) for s in (fb.get('stocks') or [])]
-        if stocks:
-            note = str(fb.get('note') or '')
-            extra = {k: fb[k] for k in ('source', 'stale', 'quoted', 'as_of') if k in fb}
-    degraded = not stocks
-    if not stocks:
-        if code and not code.upper().startswith('BK'):
-            note = '该板块非东财来源,暂无实时成分股,请用外链查看。'
-        else:
-            note = '东财成分股暂不可用(网络/限流),请用外链查看或稍后重试。'
-    payload = {
-        'board': {'code': code, 'name': name},
-        'stocks': stocks,
-        'count': len(stocks),
-        'degraded': degraded,
-        'note': note,
-    }
-    payload.update(extra)
-    return payload
-
-
-def _overlay_board_realtime(stocks, board_code=None):
-    """读时叠加实时报价(价/涨跌/主力净流入),修复快照内成分股字段为空。
-
-    数据源走 :func:`star_orbit_service._quote_overlay` —— 东财 ``ulist.np``(全字段,
-    绕系统代理)→ 腾讯 ``qt.gtimg.cn``(仅价/涨跌)→ Tushare ``moneyflow_dc`` 多源兜底,
-    按 6 位代码匹配。相比旧实现走 ``push2`` 的 ``clist``(本机/限流时常 http000 全空),
-    这条链本机即便 push2 被掐也可达。只填补缺失/为空字段,不覆盖快照已记录的非空值;
-    拉取失败/无匹配 → 原样返回(降级)。``board_code`` 仅用于日志。
-    """
-    if not stocks:
-        return stocks
-    codes = [c for c in (_stock_code_key((s if isinstance(s, dict) else dict(s)).get('code'))
-                         for s in stocks) if c]
-    if not codes:
-        return stocks
-    try:
-        from webui.services import star_orbit_service
-        quotes = star_orbit_service._quote_overlay(codes)
-    except Exception as exc:
-        logger.debug(f"成分股实时叠加失败 {board_code}: {exc}")
-        quotes = {}
-    out = []
-    for s in stocks:
-        row = s if isinstance(s, dict) else dict(s)
-        quote = quotes.get(_stock_code_key(row.get('code'))) if quotes else None
-        if quote:
-            if row.get('change_pct') in (None, 0, 0.0) and quote.get('change_pct') is not None:
-                row['change_pct'] = quote['change_pct']
-            if row.get('price') in (None, 0, 0.0) and quote.get('price') is not None:
-                row['price'] = quote['price']
-            if row.get('main_net_inflow') in (None, 0, 0.0) and quote.get('main_net_inflow') is not None:
-                row['main_net_inflow'] = quote['main_net_inflow']
-        # 主力净流入有数值时清掉快照里的占位符文案('—'/'--'),交给前端按数值统一格式化
-        # ——否则 ``text || format(number)`` 中真truthy的 '—' 会盖掉刚叠加上的数值。
-        if row.get('main_net_inflow') not in (None, 0, 0.0):
-            if str(row.get('main_net_inflow_text') or '').strip() in ('', '—', '--'):
-                row['main_net_inflow_text'] = ''
-        out.append(row)
-    return out
-
-
-# 选股来源(screening source)的中文标签。这些是「为什么这只股票进入候选池」的来源标记,
-# 不是真正的行业/板块名称;当个股缺少 sector/industry 又没有热门板块归属时,画布过去会
-# 直接把英文 source key(如 capital_flow_in)当板块名展示。改为映射成可读中文,未知来源
-# 统一归到「未识别板块」,避免内部键名泄漏到 UI。
-_CANVAS_SOURCE_LABELS = {
-    'capital_flow_in': '资金流入候选',
-    'capital_flow_out': '资金流出候选',
-    'dragon_tiger': '龙虎榜候选',
-    'oversold_rebound': '超跌反弹候选',
-    'heat': '热门股候选',
-    'moneyflow_dc': '资金流候选',
-    'eastmoney_enhanced': '东财候选',
-    'tonghuashun': '同花顺候选',
-}
-
-
-def _canvas_sector_fallback(source):
-    """Map an internal screening-source key to a readable Chinese label.
-
-    Unknown / empty sources collapse to '未识别板块' so raw English keys never
-    surface as board names on the canvas.
-    """
-    key = str(source or '').strip()
-    if not key:
-        return '未识别板块'
-    return _CANVAS_SOURCE_LABELS.get(key, '未识别板块')
-
-
-def _prepare_opportunity_canvas_items(items, hot_sector=None):
-    """Normalize, rank and enrich opportunity items before canvas construction."""
-    membership_index = _hot_sector_stock_membership_index(hot_sector)
-    prepared = []
-    for raw in sorted(
-        [item for item in (items or []) if isinstance(item, dict)],
-        key=lambda item: _safe_float(item.get('score'), 0.0) or 0.0,
-        reverse=True,
-    ):
-        item = dict(raw)
-        code = _stock_code_key(item.get('stock_code') or item.get('code'))
-        memberships = [dict(row) for row in membership_index.get(code, [])]
-        sector = (item.get('sector') or item.get('industry') or '').strip()
-        if not sector and memberships:
-            sector = memberships[0].get('board_name') or ''
-        if not sector:
-            sector = _canvas_sector_fallback(item.get('source'))
-        item.update({
-            'code': code,
-            'stock_code': code,
-            'sector': sector,
-            'industry': item.get('industry') or sector,
-            'hot_sector_memberships': memberships,
-            'hot_sector_count': len(memberships),
-            'hot_sector_rank_summary': '；'.join(
-                f"{m.get('board_name') or m.get('board_code')} 板块#{m.get('board_rank') or '--'} / 成分股#{m.get('stock_rank') or '--'}"
-                for m in memberships[:4]
-            ),
-            'lhb_hit': any(m.get('lhb_hit') for m in memberships),
-            'lhb_relation_count': sum(int(m.get('relation_count') or 0) for m in memberships),
-        })
-        prepared.append(item)
-
-    for rank, item in enumerate(prepared, start=1):
-        item['score_rank'] = rank
-        item.setdefault('report_rank', item.get('rank') or rank)
-
-    by_sector = defaultdict(list)
-    for item in prepared:
-        by_sector[item.get('sector') or '未识别板块'].append(item)
-    for sector_items in by_sector.values():
-        sector_items.sort(key=lambda item: _safe_float(item.get('score'), 0.0) or 0.0, reverse=True)
-        for rank, item in enumerate(sector_items, start=1):
-            item['sector_rank'] = rank
-            item['sector_peer_count'] = len(sector_items)
-    return prepared
-
-
-def _excel_scalar(value):
-    if isinstance(value, (dict, list, tuple, set)):
-        return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, (datetime.datetime, datetime.date)):
-        return value.isoformat()
-    return value
-
-
-# 评分分项 / 风险信号 字段的中文列名（与 _format_score_parts/_format_signal_parts 对齐）
-_SCORE_PART_COLUMNS = {
-    'sector': '板块分',
-    'technical': '技术分',
-    'quantitative': '量化分',
-    'fundamental': '基本面分',
-    'sentiment': '情绪分',
-    'news': '消息分',
-    'event': '事件分',
-    'events': '事件分',
-    'moneyflow': '资金分',
-    'momentum': '动量分',
-    'volume_health': '量能分',
-    'liquidity': '流动性分',
-    'dragon_tiger': '龙虎榜分',
-}
-# 去重后的评分分项列顺序（event/events 同名只保留一列）。
-_SCORE_PART_COLUMN_ORDER = list(dict.fromkeys(_SCORE_PART_COLUMNS.values()))
-_SIGNAL_COLUMNS = {
-    'chase': '追高风险',
-    'rsi': 'RSI',
-    'day_change': '当日涨幅%',
-    'change_3d': '3日涨幅%',
-    'change_5d': '5日涨幅%',
-    'sell_signals': '卖出信号',
-    'quant_score': '量化总分',
-}
-# 全量明细表中完整文本字段的列顺序（与报告 【…】 区块一致）。
-OPPORTUNITY_DETAIL_FIELD_ORDER = [
-    '概览', '入选原因', '涨幅', '板块', '量化', '技术', '基本面',
-    '情绪资金', '消息', '关键加减分', '最新动态', '高级', '历史重复入选',
-]
-
-
-def _write_excel_sheet(writer, sheet_name, rows, columns=None, style=None):
-    """Write rows (list of dicts) to a worksheet without crashing on empty data.
-
-    pandas 3.0 removed ``DataFrame.applymap``; this uses ``DataFrame.map`` (added in
-    pandas 2.1, and the project pins ``pandas>=2.2.3``) to JSON-serialise non-scalar
-    cells. When ``columns`` is given it becomes the exact leading schema: requested
-    columns always appear (missing ones are added empty) so every export has a stable
-    column set, and any extra keys are appended after them so nothing is silently
-    dropped. An empty sheet still writes its header row. When ``style`` (a declarative
-    spec from ``opportunity_excel``) is given, ``_style_worksheet`` renders it.
-    """
-    df = pd.DataFrame(rows or [])
-    if columns:
-        extras = [c for c in df.columns if c not in columns]
-        df = df.reindex(columns=list(columns) + extras)
-    if not df.empty:
-        df = df.map(_excel_scalar)
-    df.to_excel(writer, sheet_name=sheet_name, index=False)
-    if style:
-        _style_worksheet(writer.sheets[sheet_name], style)
-
-
-# 着色调色板（CN 习惯：红涨绿跌；评分蓝深→灰浅；风险越危险越橙红；建议买入红/观望黄/回避灰）。
-_XL_FILLS = {
-    'red': 'FFF4CCCC', 'green': 'FFD9EAD3', 'yellow': 'FFFFF2CC', 'gray': 'FFEFEFEF',
-    'orange': 'FFFCE5CD', 'deep_blue': 'FFC9DAF8', 'blue': 'FFD0E2F3', 'light_blue': 'FFE8F0FB',
-}
-
-
-def _xl_num(value):
-    """Coerce a cell value to float for threshold colouring, else None."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _xl_rule_color(rule, value):
-    """Map a declarative color rule + cell value to a palette key (or None)."""
-    kind = rule.get('kind')
-    if kind == 'updown':
-        v = _xl_num(value)
-        if v is None or v == 0:
-            return None
-        return 'red' if v > 0 else 'green'
-    if kind == 'score':
-        v = _xl_num(value)
-        if v is None:
-            return None
-        if v >= 85:
-            return 'deep_blue'
-        if v >= 78:
-            return 'blue'
-        if v >= 70:
-            return 'light_blue'
-        return 'gray'
-    if kind == 'action':
-        s = str(value or '')
-        if s in ('买入', '分批建仓', '偏多信号'):
-            return 'red'
-        if s in ('观望', '分批止盈', '中性信号'):
-            return 'yellow'
-        if s in ('卖出', '偏空信号'):
-            return 'green'
-        if s in ('回避', '止损', '数据不足'):
-            return 'gray'
-        if s == '研究观察（未验证）':
-            return 'light_blue'
-        return None
-    if kind == 'risk':
-        v = _xl_num(value)
-        if v is None:
-            return None
-        if rule.get('metric') == 'drawdown':
-            if v <= -20:
-                return 'red'
-            if v <= -15:
-                return 'orange'
-        return None
-    return None
-
-
-def _style_worksheet(ws, style_spec):
-    """Apply a declarative style spec (header/freeze/number-format/colour/width) in place."""
-    if not style_spec:
-        return
-    from openpyxl.styles import PatternFill, Font
-    from openpyxl.utils import get_column_letter
-
-    max_row = ws.max_row or 1
-    header = [c.value for c in ws[1]] if max_row >= 1 else []
-    col_index = {name: i + 1 for i, name in enumerate(header)}
-
-    if style_spec.get('header_bold'):
-        head_fill = PatternFill('solid', fgColor='FFF2F2F2')
-        for cell in ws[1]:
-            cell.font = Font(bold=True)
-            cell.fill = head_fill
-
-    if style_spec.get('freeze_panes'):
-        ws.freeze_panes = style_spec['freeze_panes']
-
-    for col in style_spec.get('percent_columns', []):
-        idx = col_index.get(col)
-        if idx:
-            for row in range(2, max_row + 1):
-                ws.cell(row=row, column=idx).number_format = '0.0"%"'
-    for col in style_spec.get('price_columns', []):
-        idx = col_index.get(col)
-        if idx:
-            for row in range(2, max_row + 1):
-                ws.cell(row=row, column=idx).number_format = '#,##0.00'
-
-    fill_cache = {}
-    for rule in style_spec.get('color_rules', []):
-        idx = col_index.get(rule.get('column'))
-        if not idx:
-            continue
-        for row in range(2, max_row + 1):
-            cell = ws.cell(row=row, column=idx)
-            key = _xl_rule_color(rule, cell.value)
-            if not key:
-                continue
-            fill = fill_cache.get(key)
-            if fill is None:
-                fill = fill_cache[key] = PatternFill('solid', fgColor=_XL_FILLS[key])
-            cell.fill = fill
-
-    # 列宽按内容估算并设上限（中文按 ~2 宽计）。
-    for i, name in enumerate(header, start=1):
-        width = len(str(name or '')) + 2
-        for row in range(2, min(max_row, 200) + 1):
-            val = ws.cell(row=row, column=i).value
-            if val is not None:
-                cells = sum(2 if ord(ch) > 127 else 1 for ch in str(val))
-                width = max(width, cells + 1)
-        ws.column_dimensions[get_column_letter(i)].width = min(width, 42)
-
-
-
-def _parse_change_breakdown(text):
-    """从「当日:-2.91%，3日:+13.71%，5日:+4.24%」文本解析结构化涨幅。"""
-    out = {}
-    for cn, key in (('当日', '当日涨幅'), ('3日', '3日涨幅'), ('5日', '5日涨幅')):
-        match = re.search(rf'{cn}\s*[:：]\s*([+-]?\d+(?:\.\d+)?%?)', text or '')
-        if match:
-            out[key] = match.group(1)
-    return out
-
-
-def _stock_change_columns(node, analysis_map):
-    """优先用 run-store 数值信号，缺失时回退到 涨幅 文本解析。"""
-    signals = node.get('signals') if isinstance(node.get('signals'), dict) else {}
-    parsed = _parse_change_breakdown(analysis_map.get('涨幅', ''))
-
-    def pick(signal_key, parsed_key):
-        value = signals.get(signal_key)
-        if value not in (None, ''):
-            return value
-        return parsed.get(parsed_key)
-
-    return {
-        '当日涨幅': pick('day_change', '当日涨幅'),
-        '3日涨幅': pick('change_3d', '3日涨幅'),
-        '5日涨幅': pick('change_5d', '5日涨幅'),
-    }
-
-
-def _expand_labeled_dict(raw, label_map):
-    """把 {'sector': 53, ...} 展开成 {'板块分': 53, ...}（保留未知键的原名）。"""
-    out = {}
-    if isinstance(raw, dict):
-        for key, value in raw.items():
-            out[label_map.get(str(key), str(key))] = value
-    return out
-
-
-def export_opportunity_canvas_excel():
-    """Export the current opportunity canvas even when no hot-sector snapshot exists."""
-    opportunity = _load_latest_opportunities()
-    canvas = opportunity.get('canvas') or _empty_opportunity_canvas()
-    latest_report = opportunity.get('latest_report') or {}
-    timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
-    path = RESULTS_DIR / f"opportunity_canvas_{timestamp}.xlsx"
-    path.parent.mkdir(parents=True, exist_ok=True)
-
-    node_rows = []
-    stock_rows = []
-    stock_detail_rows = []
-    analysis_rows = []
-    membership_rows = []
-    for node in canvas.get('nodes') or []:
-        node_rows.append({
-            'id': node.get('id'),
-            'type': node.get('type'),
-            'title': node.get('title'),
-            'subtitle': node.get('subtitle'),
-            'stock_code': node.get('stock_code'),
-            'stock_name': node.get('stock_name'),
-            'sector': node.get('sector'),
-            'score': node.get('score'),
-            'score_rank': node.get('score_rank'),
-            'sector_rank': node.get('sector_rank'),
-            'board_code': node.get('board_code'),
-            'board_rank': node.get('board_rank'),
-            'detail': node.get('detail'),
-            'tags': '、'.join(str(tag) for tag in node.get('tags') or []),
-        })
-        if node.get('type') == 'stock':
-            analysis_map = {
-                str(sec.get('label')): sec.get('value')
-                for sec in node.get('analysis') or []
-                if isinstance(sec, dict) and sec.get('label')
-            }
-            change_cols = _stock_change_columns(node, analysis_map)
-            score_cols = _expand_labeled_dict(node.get('score_breakdown'), _SCORE_PART_COLUMNS)
-            signal_cols = _expand_labeled_dict(node.get('signals'), _SIGNAL_COLUMNS)
-            key_signal_cols = {k: signal_cols.get(k) for k in ('追高风险', 'RSI', '卖出信号', '量化总分')}
-            base_cols = {
-                '全量排名': node.get('score_rank') or node.get('report_rank'),
-                '报告排名': node.get('report_rank'),
-                '代码': node.get('stock_code'),
-                '名称': node.get('stock_name'),
-                '所属板块': node.get('sector'),
-                '板块内排名': node.get('sector_rank'),
-                '板块候选数': node.get('sector_peer_count'),
-                '综合评分': node.get('score'),
-                '评级': node.get('rating'),
-                '候选来源': node.get('source'),
-                '来源细节': node.get('source_detail'),
-            }
-            hot_cols = {
-                '相关热门板块数': node.get('hot_sector_count'),
-                '热门板块排名摘要': node.get('hot_sector_rank_summary'),
-                '龙虎榜命中': '是' if node.get('lhb_hit') else '否',
-                '龙虎榜关系数': node.get('lhb_relation_count'),
-                '是否降级': '是' if node.get('degraded') else '否',
-            }
-            # 排名表:基础 + 涨幅 + 评分分项 + 关键信号 + 热门板块
-            stock_rows.append({**base_cols, **change_cols, **score_cols, **key_signal_cols, **hot_cols})
-            # 全量明细表:排名表所有列 + 量化模型 + 每个分析字段完整文本 + 分析摘要
-            detail_row = {**base_cols, **change_cols, **score_cols, **key_signal_cols, **hot_cols}
-            detail_row['量化模型'] = '、'.join(str(m) for m in node.get('quant_models') or [])
-            for label in OPPORTUNITY_DETAIL_FIELD_ORDER:
-                if label in analysis_map:
-                    detail_row[label] = analysis_map[label]
-            for label, value in analysis_map.items():
-                if label not in detail_row:
-                    detail_row[label] = value
-            detail_row['分析摘要'] = node.get('detail')
-            stock_detail_rows.append(detail_row)
-            for section in node.get('analysis') or []:
-                analysis_rows.append({
-                    '代码': node.get('stock_code'),
-                    '名称': node.get('stock_name'),
-                    '全量排名': node.get('score_rank') or node.get('report_rank'),
-                    '字段': section.get('label'),
-                    '内容': section.get('value'),
-                })
-            for membership in node.get('hot_sector_memberships') or []:
-                membership_rows.append({
-                    '代码': node.get('stock_code'),
-                    '名称': node.get('stock_name'),
-                    '热门板块代码': membership.get('board_code'),
-                    '热门板块名称': membership.get('board_name'),
-                    '板块排名': membership.get('board_rank'),
-                    '成分股排名': membership.get('stock_rank'),
-                    '主力净流入': membership.get('main_net_inflow'),
-                    '主力净流入文本': membership.get('main_net_inflow_text'),
-                    '涨跌幅': membership.get('change_pct'),
-                    '龙虎榜命中': '是' if membership.get('lhb_hit') else '否',
-                    '龙虎榜日期': membership.get('lhb_trade_date'),
-                    '龙虎榜买入额': membership.get('lhb_buy_amount'),
-                    '龙虎榜净额': membership.get('lhb_net_amount'),
-                    '龙虎榜原因': membership.get('lhb_reason'),
-                    '关联关系数': membership.get('relation_count'),
-                    '关系类型': '、'.join(membership.get('relation_types') or []),
-                })
-
-    edge_rows = [
-        {
-            'from': edge.get('from'),
-            'to': edge.get('to'),
-            'relation': edge.get('relation') or '',
-        }
-        for edge in canvas.get('edges') or []
-    ]
-    sector_rows = [
-        {
-            'id': node.get('id'),
-            '名称': node.get('title'),
-            '类型': node.get('type'),
-            '股票数': node.get('count') or node.get('stock_count'),
-            '最高评分': node.get('top_score'),
-            '板块排名': node.get('board_rank'),
-            '主力净流入': node.get('main_net_inflow'),
-            '龙虎榜关系': node.get('relation_count'),
-        }
-        for node in canvas.get('nodes') or []
-        if node.get('type') in {'sector', 'hot_board', 'hot_sector'}
-    ]
-
-    # 按需复算：对每只入选股票调用个股分析同款引擎（5 分钟 LRU），逐股 best-effort。
-    # 复算失败/超预算/超上限均回退报告文本基线，不让导出崩溃（spec §2/§7）。
-    from webui import opportunity_excel
-    try:
-        suite_limit = int(os.environ.get('KRONOS_OPP_EXCEL_SUITE_LIMIT', '30'))
-    except (TypeError, ValueError):
-        suite_limit = 30
-    suite_sheets, suite_coverage = opportunity_excel.build_suite_sheets(
-        canvas,
-        suite_fetcher=lambda code: STOCK_SUITE_SERVICE.get_suite(code or ''),
-        suite_limit=suite_limit,
-    )
-
-    run_meta = latest_report.get('run_meta') if isinstance(latest_report.get('run_meta'), dict) else {}
-    total_suite = max(suite_coverage.get('total_stocks', 0), 1)
-    report_rows = [{
-        '报告文件': latest_report.get('file'),
-        '报告URL': latest_report.get('url'),
-        '更新时间': latest_report.get('updated_at'),
-        '市场环境': opportunity.get('market_env'),
-        '股票数': len(stock_rows),
-        '板块数': (canvas.get('stats') or {}).get('sectors'),
-        '分析节点数': (canvas.get('stats') or {}).get('analysis'),
-        '降级股票数': sum(1 for row in stock_detail_rows if row.get('是否降级') == '是'),
-        '龙虎榜命中数': sum(1 for row in stock_detail_rows if row.get('龙虎榜命中') == '是'),
-        '热门板块关联数': len(membership_rows),
-        '复算成功数': suite_coverage.get('succeeded'),
-        '复算失败数': suite_coverage.get('failed'),
-        '超预算跳过数': suite_coverage.get('skipped_over_budget'),
-        '超上限跳过数': suite_coverage.get('skipped_over_limit'),
-        '复算覆盖率': f"{suite_coverage.get('succeeded', 0) / total_suite * 100:.0f}%",
-        '规则版本': run_meta.get('ruleset_version'),
-        '配置哈希': run_meta.get('config_hash'),
-        'run_id': latest_report.get('run_id'),
-        'run_item_count': latest_report.get('run_item_count'),
-        '导出时间': timestamp,
-    }]
-
-    # 排名/明细两张表共用的列顺序:基础 → 涨幅 → 评分分项 → 关键信号 → 热门板块
-    stock_rank_columns = (
-        ['全量排名', '报告排名', '代码', '名称', '所属板块', '板块内排名', '板块候选数',
-         '综合评分', '评级', '候选来源', '来源细节', '当日涨幅', '3日涨幅', '5日涨幅']
-        + _SCORE_PART_COLUMN_ORDER
-        + ['追高风险', 'RSI', '卖出信号', '量化总分',
-           '相关热门板块数', '热门板块排名摘要', '龙虎榜命中', '龙虎榜关系数', '是否降级']
-    )
-    stock_detail_columns = stock_rank_columns + ['量化模型'] + OPPORTUNITY_DETAIL_FIELD_ORDER + ['分析摘要']
-
-    # 写入顺序即阅读动线（spec §4）：投资速览 → 报告信息(+覆盖率) → 雷达/风控/量化/筹码
-    # → 原有排名/明细/分析/板块/热门/画布 → 术语表与图例。新增 6 张 sheet 自带样式规格。
-    suite_by_name = {s['name']: s for s in suite_sheets}
-
-    def _write_suite(name):
-        spec = suite_by_name.get(name)
-        if spec:
-            _write_excel_sheet(writer, name, spec['rows'], columns=spec['columns'],
-                               style=spec.get('style'))
-
-    with pd.ExcelWriter(path, engine='openpyxl') as writer:
-        _write_suite('投资速览')
-        _write_excel_sheet(writer, '报告信息', report_rows)
-        _write_suite('评分雷达')
-        _write_suite('风控执行计划')
-        _write_suite('量化模型矩阵')
-        _write_suite('筹码与机构')
-        _write_excel_sheet(writer, '股票排名', stock_rows, columns=stock_rank_columns)
-        _write_excel_sheet(writer, '股票全量明细', stock_detail_rows, columns=stock_detail_columns)
-        _write_excel_sheet(writer, '分析内容', analysis_rows)
-        _write_excel_sheet(writer, '板块汇总', sector_rows)
-        _write_excel_sheet(writer, '热门板块关联', membership_rows, columns=[
-            '代码', '名称', '热门板块代码', '热门板块名称', '板块排名', '成分股排名',
-            '主力净流入', '主力净流入文本', '涨跌幅', '龙虎榜命中', '龙虎榜日期',
-            '龙虎榜买入额', '龙虎榜净额', '龙虎榜原因', '关联关系数', '关系类型',
-        ])
-        _write_excel_sheet(writer, '画布节点', node_rows)
-        _write_excel_sheet(writer, '画布关系', edge_rows)
-        _write_suite('术语表与图例')
-
-    return {
-        'file': path.name,
-        'path': str(path),
-        'url': _report_url(path),
-    }
-
-
-def _build_opportunity_canvas(items, latest_report=None, market_env='', hot_sector=None):
-    """Build a report -> sector -> stock -> tag graph for the desktop canvas."""
-    items = _prepare_opportunity_canvas_items(items, hot_sector)
-    if not items:
-        canvas = _empty_opportunity_canvas('暂无可展示的投资机会分析内容')
-        if hot_sector:
-            _append_hot_sector_canvas_nodes(canvas, hot_sector)
-        return canvas
-
-    nodes = [{
-        'id': 'root',
-        'type': 'root',
-        'level': 0,
-        'title': '投资机会分析',
-        'subtitle': (latest_report or {}).get('file') or '最新报告',
-        'detail': market_env or '已解析最新机会挖掘报告',
-        'tags': ['报告', f"{len(items)}只股票"],
-    }]
-    edges = []
-    sector_map = {}
-    sector_stats = {}
-
-    for item in items:
-        sector = (item.get('sector') or item.get('industry') or '未识别板块').strip()
-        stat = sector_stats.setdefault(sector, {'count': 0, 'top_score': 0.0})
-        stat['count'] += 1
-        stat['top_score'] = max(stat['top_score'], _safe_float(item.get('score'), 0.0) or 0.0)
-
-    sorted_sectors = sorted(
-        sector_stats.items(),
-        key=lambda kv: (-kv[1]['top_score'], kv[0]),
-    )
-    for sector_index, (sector, stat) in enumerate(sorted_sectors, start=1):
-        sector_id = f"sector-{sector_index}"
-        sector_map[sector] = sector_id
-        nodes.append({
-            'id': sector_id,
-            'type': 'sector',
-            'level': 1,
-            'title': sector,
-            'subtitle': f"{stat['count']}只股票 · 最高{stat['top_score']:.2f}",
-            'detail': f"{sector}板块共入选{stat['count']}只股票，最高评分{stat['top_score']:.2f}。",
-            'tags': ['板块', f"Top{sector_index}"],
-            'sector': sector,
-            'count': stat['count'],
-            'top_score': round(stat['top_score'], 2),
-        })
-        edges.append({'from': 'root', 'to': sector_id})
-
-    tag_count = 0
-    stock_hot_edges = []
-    for stock_index, item in enumerate(items, start=1):
-        code = item.get('stock_code') or item.get('code') or ''
-        name = item.get('stock_name') or item.get('name') or code or '股票'
-        sector = (item.get('sector') or item.get('industry') or '未识别板块').strip()
-        sector_id = sector_map.get(sector)
-        stock_id = f"stock-{stock_index}-{code or stock_index}"
-        score = _safe_float(item.get('score'), 0.0) or 0.0
-        sections = _opportunity_tag_sections(item)
-        report_rank = _safe_int(item.get('report_rank') or item.get('rank'), stock_index, minimum=1) or stock_index
-        score_rank = _safe_int(item.get('score_rank'), stock_index, minimum=1) or stock_index
-        sector_rank = _safe_int(item.get('sector_rank'), None, minimum=1)
-        sector_peer_count = _safe_int(item.get('sector_peer_count'), None, minimum=1)
-        memberships = item.get('hot_sector_memberships') or []
-        hot_sector_tags = []
-        if memberships:
-            first_membership = memberships[0]
-            hot_sector_tags.append(
-                f"{first_membership.get('board_name') or first_membership.get('board_code')}#{first_membership.get('stock_rank') or '--'}"
-            )
-        if item.get('lhb_hit'):
-            hot_sector_tags.append('龙虎榜')
-        nodes.append({
-            'id': stock_id,
-            'type': 'stock',
-            'level': 2,
-            'title': f"{name} {code}".strip(),
-            'subtitle': f"全量#{score_rank} · 板块#{sector_rank or '--'} · {item.get('rating') or '评分'} · {score:.2f}",
-            'detail': item.get('reason') or item.get('summary') or item.get('recommendation') or '',
-            'tags': ([item.get('rating') or '评分', f"{score:.1f}", f"全量#{score_rank}"] + hot_sector_tags)[:5],
-            'stock_code': code,
-            'stock_name': name,
-            'sector': sector,
-            'score': round(score, 2),
-            'rating': item.get('rating') or '',
-            'report_rank': report_rank,
-            'score_rank': score_rank,
-            'sector_rank': sector_rank,
-            'sector_peer_count': sector_peer_count,
-            'source': item.get('source') or '',
-            'source_detail': item.get('source_detail') or '',
-            'degraded': bool(item.get('degraded')),
-            'quant_models': item.get('quant_models') or [],
-            'change_pct': item.get('change_pct'),
-            'score_breakdown': item.get('score_breakdown') or {},
-            'signals': item.get('signals') or {},
-            'hot_sector_memberships': memberships,
-            'hot_sector_count': len(memberships),
-            'hot_sector_rank_summary': item.get('hot_sector_rank_summary') or '',
-            'lhb_hit': bool(item.get('lhb_hit')),
-            'lhb_relation_count': int(item.get('lhb_relation_count') or 0),
-            'analysis': sections,
-        })
-        if sector_id:
-            edges.append({'from': sector_id, 'to': stock_id})
-        for membership in memberships[:10]:
-            board_code = membership.get('board_code')
-            if board_code:
-                stock_hot_edges.append({
-                    'from': stock_id,
-                    'to': f"hot-board-{board_code}",
-                    'relation': 'stock_hot_board',
-                })
-
-        for tag_index, section in enumerate(sections[:8], start=1):
-            tag_count += 1
-            tag_id = f"tag-{stock_index}-{tag_index}"
-            nodes.append({
-                'id': tag_id,
-                'type': 'tag',
-                'level': 3,
-                'title': section['label'],
-                'subtitle': section['summary'],
-                'detail': section['value'],
-                'tags': ['分析内容'],
-                'stock_code': code,
-                'stock_name': name,
-                'sector': sector,
-                'label': section['label'],
-            })
-            edges.append({'from': stock_id, 'to': tag_id})
-
-    canvas = {
-        'title': '投资机会分析',
-        'subtitle': (latest_report or {}).get('file') or '最新报告',
-        'levels': ['报告', '板块', '股票', '分析内容'],
-        'views': _opportunity_canvas_views(),
-        'nodes': nodes,
-        'edges': edges,
-        'stats': {
-            'sectors': len(sorted_sectors),
-            'stocks': len(items),
-            'tags': tag_count,
-            'analysis': tag_count,
-        },
-    }
-    if hot_sector:
-        _append_hot_sector_canvas_nodes(canvas, hot_sector)
-        existing_ids = {node.get('id') for node in canvas.get('nodes') or []}
-        for edge in stock_hot_edges:
-            if edge['from'] in existing_ids and edge['to'] in existing_ids:
-                canvas['edges'].append(edge)
-        canvas['stats']['stock_hot_board_edges'] = len([
-            edge for edge in stock_hot_edges
-            if edge['from'] in existing_ids and edge['to'] in existing_ids
-        ])
-    return canvas
-
-
-def _append_hot_sector_canvas_nodes(canvas, hot_sector):
-    snapshot = (hot_sector or {}).get('snapshot') or {}
-    boards = (hot_sector or {}).get('boards') or []
-    if not snapshot:
-        return canvas
-    root_id = 'hot-sector-root'
-    canvas.setdefault('nodes', []).append({
-        'id': root_id,
-        'type': 'hot_sector',
-        'level': 1,
-        'title': '热门板块全量',
-        'subtitle': f"快照 {snapshot.get('id')} · {snapshot.get('stock_count') or 0}只成分股",
-        'detail': '记录前十大热门板块下全部成分股排名、主力净流入和龙虎榜关联。',
-        'tags': ['全量快照', f"{snapshot.get('relation_count') or 0}条关系"],
-        'stock_count': int(snapshot.get('stock_count') or 0),
-        'relation_count': int(snapshot.get('relation_count') or 0),
-        'snapshot_id': snapshot.get('id'),
-        'created_at': snapshot.get('created_at'),
-        'drilldown': {
-            'type': 'hot_sector_snapshot',
-            'snapshot_id': snapshot.get('id'),
-        },
-    })
-    canvas.setdefault('edges', []).append({'from': 'root', 'to': root_id})
-    for index, board in enumerate(boards[:10], start=1):
-        board_id = f"hot-board-{board.get('board_code') or index}"
-        stock_count = int(board.get('stock_count') or 0)
-        rel_count = int(board.get('relation_count') or 0)
-        canvas['nodes'].append({
-            'id': board_id,
-            'type': 'hot_board',
-            'level': 2,
-            'title': board.get('board_name') or board.get('board_code') or '热门板块',
-            'subtitle': f"#{board.get('board_rank') or index} · {stock_count}只 · 涨跌{board.get('change_pct') or 0}%",
-            'detail': f"主力净流入 {board.get('main_net_inflow') or '—'}；龙虎榜关联 {rel_count} 条。",
-            'tags': [board.get('board_type') or '板块', f"{stock_count}只"],
-            'board_code': board.get('board_code'),
-            'board_rank': board.get('board_rank') or index,
-            'board_type': board.get('board_type'),
-            'stock_count': stock_count,
-            'relation_count': rel_count,
-            'main_net_inflow': board.get('main_net_inflow'),
-            'change_pct': board.get('change_pct'),
-            'snapshot_id': snapshot.get('id'),
-            'drilldown': {
-                'type': 'hot_sector_stocks',
-                'snapshot_id': snapshot.get('id'),
-                'board_code': board.get('board_code'),
-            },
-        })
-        canvas['edges'].append({'from': root_id, 'to': board_id})
-    stats = canvas.setdefault('stats', {})
-    stats['hot_sector_boards'] = len(boards)
-    stats['hot_sector_stocks'] = int(snapshot.get('stock_count') or 0)
-    stats['hot_sector_relations'] = int(snapshot.get('relation_count') or 0)
-    return canvas
-
-
-def _build_quant_model_summary(items):
-    model_meta = {
-        'RSI': ('量化', '超买超卖', '相对强弱指标触发的拐点或风险信号'),
-        'MACD': ('量化', '趋势动能', 'MACD 金叉、背离或趋势确认信号'),
-        'KDJ': ('量化', '短线拐点', 'KDJ 低位/高位拐点和短线动能信号'),
-        '布林': ('量化', '波动突破', '布林带突破、收敛或回归信号'),
-        '均线': ('技术', '趋势结构', '多周期均线趋势与支撑压力结构'),
-    }
-    summary = {}
-    for item in items or []:
-        for name in item.get('quant_models') or []:
-            entry = summary.setdefault(name, {
-                'name': name,
-                'count': 0,
-                'category': model_meta.get(name, ('量化', '信号确认', '来自机会挖掘报告的量化模型触发'))[0],
-                'focus': model_meta.get(name, ('量化', '信号确认', '来自机会挖掘报告的量化模型触发'))[1],
-                'description': model_meta.get(name, ('量化', '信号确认', '来自机会挖掘报告的量化模型触发'))[2],
-                'examples': [],
-            })
-            entry['count'] += 1
-            code = item.get('code') or item.get('stock_code') or ''
-            # 收录全部触发该模型且有代码的个股(供桌面端「点击模型→相关个股」弹窗定位)；上限放宽避免大报告被截断。
-            if code and len(entry['examples']) < 80:
-                entry['examples'].append({
-                    'code': code,
-                    'name': item.get('name') or item.get('stock_name') or '',
-                    'score': item.get('score'),
-                    'sector': item.get('sector') or item.get('industry') or '',
-                })
-    return sorted(summary.values(), key=lambda item: item['count'], reverse=True)
-
-
-def _report_date_label(filename):
-    """从 opportunity_top10_YYYYMMDD_HHMMSS.md 提取「MM-DD」用于标注数据来源日期。"""
-    match = re.search(r'_(\d{4})(\d{2})(\d{2})_', filename or '')
-    if match:
-        return f"{match.group(2)}-{match.group(3)}"
-    return ''
-
-
-def _fallback_quant_models(exclude_name=None, scan_limit=12):
-    """扫描最近的机会报告，返回首个「确有量化模型信号」的 (quant_models, note)。
-
-    最新报告若处于降级态(取数限流导致全部「模型[无]」)，量化模型摘要会为空。
-    此时回退到最近一份有效报告填充该卡片，并以 note 标注数据来源日期，避免误导为今日数据。
-    """
-    for path in _latest_primary_opportunity_reports(limit=scan_limit):
-        if exclude_name and path.name == exclude_name:
-            continue
-        try:
-            parsed = _parse_opportunity_report(path)
-        except Exception:
-            continue
-        models = _build_quant_model_summary(parsed['items'])
-        if models:
-            label = _report_date_label(path.name)
-            note = f"今日挖掘暂无量化信号，下方为最近一次有效挖掘（{label}）的模型摘要" if label \
-                else "今日挖掘暂无量化信号，下方为最近一次有效挖掘的模型摘要"
-            return models, note
-    return None
-
-
-def _market_symbol_for_code(stock_code):
-    code = str(stock_code or '').strip().zfill(6)
-    if code.startswith(('43', '83', '87', '92')):
-        return {'lower': 'bj', 'upper': 'BJ', 'code': code}
-    if code.startswith(('6', '9')):
-        return {'lower': 'sh', 'upper': 'SH', 'code': code}
-    return {'lower': 'sz', 'upper': 'SZ', 'code': code}
-
-
-def _xueqiu_symbol(stock_code):
-    market = _market_symbol_for_code(stock_code)
-    return f"{market['upper']}{market['code']}"
-
-
-def _stock_external_links(stock_code, stock_name=''):
-    market = _market_symbol_for_code(stock_code)
-    code = market['code']
-    symbol = _xueqiu_symbol(code)
-    keyword = (stock_name or code).strip() or code
-    encoded_keyword = urllib.parse.quote(keyword)
-    encoded_code = urllib.parse.quote(code)
-    return {
-        'xueqiu_stock': f'https://xueqiu.com/S/{symbol}',
-        'xueqiu_search': f'https://xueqiu.com/k?q={encoded_keyword}',
-        'jiuyangongshe_home': 'https://www.jiuyangongshe.com/',
-        'jiuyangongshe_search': f'https://www.jiuyangongshe.com/search?keyword={encoded_keyword}',
-        'eastmoney_quote': f'https://quote.eastmoney.com/{market["lower"]}{code}.html',
-        'eastmoney_guba': f'https://guba.eastmoney.com/list,{encoded_code}.html',
-        'eastmoney_news_search': f'https://so.eastmoney.com/news/s?keyword={encoded_keyword}',
-        'eastmoney_report_search': f'https://so.eastmoney.com/report/s?keyword={encoded_keyword}',
-        'ths_news_search': f'https://news.10jqka.com.cn/tapp/search/index/?keyword={encoded_keyword}',
-        'sina_quote': f'https://finance.sina.com.cn/realstock/company/{market["lower"]}{code}/nc.shtml',
-    }
-
-
-def _fetch_tencent_quote_on_demand(api_code):
-    """按需拉取单只股票的腾讯实时行情(qt.gtimg.cn)。
-
-    个股分析等场景的目标股票通常不在固定监控集(ALL_REAL_CODES)里,real_data_cache
-    必然未命中,导致行情(价格/涨幅)显示「--」。这里复用大盘行情同款的 gtimg 接口与
-    _parse_tencent_quote_line 解析,对任意 A 股代码即时取价。
-
-    返回与 real_data_cache 同构的 dict(约定: 'change' 字段存的是涨跌幅%),失败返回 None。
-    """
-    if not api_code:
-        return None
-    try:
-        content = request_text(
-            f"http://qt.gtimg.cn/q={api_code}",
-            headers={'User-Agent': 'Mozilla/5.0'},
-            timeout=5,
-            encoding='gbk',
-            errors='ignore',
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"按需实时行情拉取失败 {api_code}: {exc}")
-        return None
-    for line in (content or '').strip().split(';'):
-        _code, quote = _parse_tencent_quote_line(line)
-        if quote and quote.get('available'):
-            return {
-                'name': quote.get('name'),
-                'price': quote.get('price'),
-                'change': quote.get('change_pct'),  # real_data_cache 约定: change 存涨跌幅%
-                'volume': quote.get('volume'),
-                'source': 'tencent',
-                'updated_at': quote.get('updated_at'),
-            }
-    return None
-
-
-def _latest_stock_quote(stock_code):
-    code = str(stock_code or '').strip().zfill(6)
-    api_code = f'{_market_symbol_for_code(code)["lower"]}{code}'
-    quote = market_state.get('real_data_cache', {}).get(api_code) or {}
-    if not quote:
-        stock = next(
-            (
-                item for item in market_state.get('stocks', [])
-                if str(item.get('code') or '').zfill(6) == code
-            ),
-            None,
-        )
-        if stock:
-            quote = {
-                'name': stock.get('name'),
-                'price': stock.get('price'),
-                'change': stock.get('change'),
-                'volume': stock.get('volume'),
-                'source': 'market_monitor',
-            }
-    if not quote:
-        # 不在固定监控集 → 缓存未命中,按需直接取腾讯实时行情
-        quote = _fetch_tencent_quote_on_demand(api_code) or {}
-    if not quote:
-        return None
-    return {
-        'code': code,
-        'name': quote.get('name') or '',
-        'price': round(_safe_float(quote.get('price'), 0.0), 2),
-        'change_pct': round(_safe_float(quote.get('change'), 0.0), 2),
-        'volume': _safe_float(quote.get('volume'), 0.0),
-        'source': quote.get('source') or 'tencent',
-        'updated_at': quote.get('updated_at') or _format_datetime(market_state.get('last_update')),
-    }
-
-
-def _online_quote_for_analysis(stock_code):
-    """Fetch a quote from an online provider for this analysis request.
-
-    This deliberately bypasses the dashboard's in-memory quote cache. Historical
-    OHLCV may come from the local database, but a stock analysis must not be
-    returned when today's online quote cannot be verified on a trading day.
-    """
-    code = str(stock_code or '').strip().zfill(6)
-    try:
-        quote_map = WATCHLIST_SERVICE.quotes([code]) or {}
-    except Exception as exc:  # noqa: BLE001 — fail closed at the analysis boundary
-        return None, f'在线行情请求失败：{str(exc)[:160]}'
-    quote = quote_map.get(code) if isinstance(quote_map, dict) else None
-    if not isinstance(quote, dict):
-        return None, '在线行情源未返回该股票的当日行情，已停止本次研判。'
-    price = _safe_float(quote.get('price'), 0.0)
-    quote_date = str(quote.get('quote_date') or '').strip()
-    if price <= 0 or not quote_date:
-        return None, '在线行情源未返回有效价格或行情日期，已停止本次研判。'
-
-    # On an open trading day, require the provider's date to be today's date.
-    # Before the session starts, local historical bars may be used; after the
-    # session starts (including lunch/after close), today's quote is mandatory.
-    try:
-        from zoneinfo import ZoneInfo
-        from data_store import calendar_repo
-
-        now = datetime.datetime.now(ZoneInfo('Asia/Shanghai'))
-        today = now.date().isoformat()
-        calendar_dates = set(calendar_repo.open_days())
-        is_open_day = today.replace('-', '') in calendar_dates if calendar_dates else now.weekday() < 5
-        if is_open_day and now.time() >= datetime.time(9, 30) and quote_date != today:
-            return None, f'在线行情日期为 {quote_date}，尚未取得 {today} 的行情，已停止本次研判。'
-    except Exception as exc:  # noqa: BLE001 — calendar failure cannot authorize stale data
-        logger.warning('无法核验交易日行情日期 (%s): %s', code, exc)
-        return None, '交易日/行情日期校验失败，已停止本次研判。'
-
-    return {
-        **quote,
-        'code': code,
-        'price': price,
-        'source': quote.get('source') or 'online_quote_provider',
-        'received_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
-        'online_verified': True,
-    }, None
-
-
-def _stock_kline_summary(kline_payload):
-    records = (kline_payload or {}).get('records') or []
-    if not records:
-        return {
-            'available': False,
-            'message': (kline_payload or {}).get('message') or '暂无K线数据',
-        }
-    first = records[0]
-    last = records[-1]
-    highs = [_safe_float(row.get('high'), None) for row in records]
-    lows = [_safe_float(row.get('low'), None) for row in records]
-    volumes = [_safe_float(row.get('volume'), 0.0) or 0.0 for row in records]
-    highs = [value for value in highs if value is not None]
-    lows = [value for value in lows if value is not None]
-    first_close = _safe_float(first.get('close'), None)
-    last_close = _safe_float(last.get('close'), None)
-    change_pct = None
-    if first_close and last_close is not None:
-        change_pct = round((last_close / first_close - 1) * 100, 2)
-    return {
-        'available': True,
-        'records': len(records),
-        'source': (kline_payload or {}).get('source') or '--',
-        'latest_date': last.get('date'),
-        'latest_close': last_close,
-        'latest_change_pct': _safe_float(last.get('pct_chg'), 0.0),
-        'range_change_pct': change_pct,
-        'range_high': max(highs) if highs else None,
-        'range_low': min(lows) if lows else None,
-        'avg_volume': round(sum(volumes) / len(volumes), 2) if volumes else None,
-    }
-
-
-def _report_matches_stock(report, stock_code, stock_name=''):
-    code = str(stock_code or '').strip().zfill(6)
-    name = _strip_markup(stock_name or '')
-    text = ' '.join([
-        str(report.get('file') or ''),
-        str(report.get('type') or ''),
-        str(report.get('url') or ''),
-    ])
-    if code in text or (name and name in text):
-        return True
-    path = report.get('_path')
-    if not path:
-        return False
-    try:
-        report_path = Path(path)
-        if not report_path.is_file() or report_path.stat().st_size > 3 * 1024 * 1024:
-            return False
-        content = report_path.read_text(encoding='utf-8', errors='ignore')
-    except OSError:
-        return False
-    return code in content or (name and name in content)
-
-
-def _load_stock_report_history(stock_code, stock_name='', limit=8):
-    reports = []
-    for report in _report_history_candidates(limit=40):
-        if _report_matches_stock(report, stock_code, stock_name):
-            reports.append({key: value for key, value in report.items() if key != '_path'})
-        if len(reports) >= limit:
-            break
-    return reports
-
-
-def _stock_row_code(row):
-    for column in ['股票代码', 'stock_code', 'code', '代码', 'symbol', 'ts_code']:
-        if column in row and row[column] not in (None, ''):
-            codes = normalize_stock_codes([row[column]])
-            if codes:
-                return codes[0]
-    for value in row.values():
-        codes = normalize_stock_codes([value])
-        if codes:
-            return codes[0]
-    return ''
-
-
-def _stock_batch_fields(row):
-    preferred = [
-        '综合评分', '评级', '建议', '量化', '技术', '位置',
-        '量价', '情绪', '板块', 'total_score', 'rating',
-        'recommendation', 'score',
-    ]
-    fields = []
-    seen = set()
-    for column in preferred + list(row.keys()):
-        if column in seen or column not in row:
-            continue
-        seen.add(column)
-        value = row.get(column)
-        if value is None or value == '':
-            continue
-        if isinstance(value, float) and math.isnan(value):
-            continue
-        fields.append({'label': str(column), 'value': str(value)})
-        if len(fields) >= 12:
-            break
-    return fields
-
-
-def _load_stock_batch_results(stock_code, limit=5):
-    code = str(stock_code or '').strip().zfill(6)
-    results = []
-    for csv_path in _latest_files(RESULTS_DIR, 'batch_results_*.csv', limit=20):
-        try:
-            df = pd.read_csv(csv_path, dtype=str).fillna('')
-        except Exception:
-            continue
-        for _, series in df.iterrows():
-            row = series.to_dict()
-            if _stock_row_code(row) != code:
-                continue
-            results.append({
-                'file': csv_path.name,
-                'updated_at': _format_datetime(csv_path.stat().st_mtime),
-                'url': _report_url(csv_path),
-                'fields': _stock_batch_fields(row),
-            })
-            break
-        if len(results) >= limit:
-            break
-    return results
-
-
-def _stock_social_sources(stock_code, stock_name=''):
-    code = str(stock_code or '').strip().zfill(6)
-    name = _strip_markup(stock_name or '')
-    links = _stock_external_links(code, name)
-    return [
-        {
-            'platform': '雪球',
-            'title': f'{name or code} 雪球个股页',
-            'summary': '社区讨论、组合关注、公告和行情聚合入口',
-            'url': links['xueqiu_stock'],
-            'status': 'external_link',
-        },
-        {
-            'platform': '雪球',
-            'title': f'{name or code} 雪球搜索',
-            'summary': '按名称检索近期讨论和长文',
-            'url': links['xueqiu_search'],
-            'status': 'external_link',
-        },
-        {
-            'platform': '韭研公社',
-            'title': f'{name or code} 韭研公社检索',
-            'summary': '主题投研、事件线索和热帖入口',
-            'url': links['jiuyangongshe_search'],
-            'status': 'external_link',
-        },
-        {
-            'platform': '东方财富股吧',
-            'title': f'{name or code} 股吧讨论',
-            'summary': '散户讨论、异动解读和消息反馈',
-            'url': links['eastmoney_guba'],
-            'status': 'external_link',
-        },
-    ]
-
-
-def _stock_news_sources(stock_code, stock_name='', limit=8):
-    code = str(stock_code or '').strip().zfill(6)
-    name = _strip_markup(stock_name or '')
-    keywords = {code}
-    if name:
-        keywords.add(name)
-    items = []
-
-    def add_item(platform, title, summary='', url='', status='cached'):
-        clean_title = _truncate_text(title, 120)
-        if not clean_title:
-            return
-        key = (platform, clean_title, url)
-        if any((row['platform'], row['title'], row.get('url', '')) == key for row in items):
-            return
-        items.append({
-            'platform': platform,
-            'title': clean_title,
-            'summary': _truncate_text(summary, 160),
-            'url': url,
-            'status': status,
-        })
-
-    intelligence = _load_market_intelligence()
-    for item in intelligence.get('jinshi') or []:
-        text = ' '.join([str(item.get('title') or ''), str(item.get('source') or '')])
-        if any(keyword and keyword in text for keyword in keywords):
-            add_item(
-                item.get('source') or '金十数据',
-                item.get('title') or '',
-                item.get('time') or '',
-                item.get('url') or '',
-            )
-
-    for item in (intelligence.get('eastmoney') or {}).get('hot_stocks') or []:
-        row_code = str(item.get('code') or '').zfill(6)
-        if row_code == code or (name and name == str(item.get('name') or '')):
-            add_item(
-                '东方财富',
-                f"{item.get('name') or code} 资金热度",
-                f"涨跌幅 {item.get('change_pct', '--')}% · 主力净流入 {item.get('main_net_inflow_text', '--')}",
-                _stock_external_links(code, name)['eastmoney_quote'],
-            )
-
-    opportunity = _load_latest_opportunities()
-    match = next(
-        (
-            item for item in opportunity.get('items', [])
-            if str(item.get('stock_code') or item.get('code') or '').zfill(6) == code
-        ),
-        None,
-    )
-    if match:
-        add_item(
-            '本地机会报告',
-            match.get('reason') or match.get('summary') or f'{name or code} 入选机会榜',
-            f"{match.get('rating') or '--'} · 评分 {match.get('score', '--')} · {match.get('recommendation') or ''}",
-            (opportunity.get('latest_report') or {}).get('url') or '',
-        )
-
-    links = _stock_external_links(code, name)
-    fallback_links = [
-        ('东方财富新闻', f'{name or code} 新闻搜索', '个股新闻、公告和异动解读检索入口', links['eastmoney_news_search']),
-        ('东方财富研报', f'{name or code} 研报搜索', '券商研报、评级变化和深度研究检索入口', links['eastmoney_report_search']),
-        ('同花顺资讯', f'{name or code} 同花顺资讯', '同花顺新闻、公告和互动信息检索入口', links['ths_news_search']),
-    ]
-    for platform, title, summary, url in fallback_links:
-        if len(items) >= limit:
-            break
-        add_item(platform, title, summary, url, status='external_link')
-
-    return items[:limit]
-
-
-def _stock_context_payload(stock_code, stock_name=''):
-    codes = normalize_stock_codes([stock_code])
-    if not codes:
-        return None, 'Invalid stock code'
-    code = codes[0]
-    opportunity = _load_latest_opportunities()
-    opportunity_match = next(
-        (
-            item for item in opportunity.get('items', [])
-            if str(item.get('stock_code') or item.get('code') or '').zfill(6) == code
-        ),
-        None,
-    )
-    # 行情按需取一次复用(缓存未命中会触发一次网络请求,避免名称兜底与 quote 字段各拉一次)
-    latest_quote = _latest_stock_quote(code)
-    def valid_name(value):
-        value = _strip_markup(value or '').strip()
-        if not value or value == code or re.fullmatch(r'测试股票\d*', value):
-            return ''
-        if value.lower() in {'nan', 'none', 'null', 'n/a', 'na', 'unknown'} or value in {'未知'}:
-            return ''
-        return value
-
-    resolved_name = next((name for name in (
-        valid_name(stock_name),
-        valid_name((opportunity_match or {}).get('stock_name')),
-        valid_name((opportunity_match or {}).get('name')),
-        valid_name((latest_quote or {}).get('name')),
-    ) if name), '')
-    sector = (
-        (opportunity_match or {}).get('sector')
-        or (opportunity_match or {}).get('industry')
-        or ''
-    )
-    # 标题副行需要「股票名称 · 关联板块」。机会报告未命中该股时 name/sector 全空、且从无 boards 字段，
-    # 副行便退化成「代码 · --」。这里回退到 sector_api 补齐：get_stock_sector_info 先命中本地 Tushare
-    # 行业缓存(5519 只，即时返回名称+行业)，get_stock_boards 走东财 F10 取行业+概念题材(带本地缓存)。
-    # 两者各自 try/except 降级(返回空/[])，不阻断上下文装配；仅在缺名称或行业时才触发 sector_info 查询。
-    boards: list = []
-    try:
-        from analysis.sector_api import get_stock_boards, get_stock_sector_info
-
-        if not resolved_name or not sector:
-            info = get_stock_sector_info(code) or {}
-            if not resolved_name:
-                resolved_name = (info.get('stock_name') or '').strip()
-            if not sector:
-                sector = (info.get('sector_name') or info.get('industry') or '').strip()
-        boards = [str(b).strip() for b in (get_stock_boards(code, limit=6) or []) if str(b).strip()]
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"个股板块/行业兜底失败 {code}: {exc}")
-    kline_payload, kline_error = _get_stock_kline_payload(code, limit=240)
-    if kline_error:
-        kline_payload = {
-            'code': code,
-            'available': False,
-            'records': [],
-            'message': kline_error,
-        }
-    trading_clients = TRADING_CLIENT_SERVICE.discover_clients(refresh=False)
-    clients = [
-        client for client in trading_clients.get('clients', [])
-        if (client.get('capabilities') or {}).get('stock')
-    ]
-    return {
-        'success': True,
-        'stock': {
-            'code': code,
-            'name': resolved_name,
-            'sector': sector,
-            'boards': boards,
-            'symbol': _xueqiu_symbol(code),
-            'market': _market_symbol_for_code(code),
-        },
-        'quote': latest_quote,
-        'opportunity': opportunity_match,
-        'opportunity_report': opportunity.get('latest_report'),
-        'analysis_results': _load_stock_batch_results(code),
-        'kline_summary': _stock_kline_summary(kline_payload),
-        'reports': _load_stock_report_history(code, resolved_name),
-        'news': _stock_news_sources(code, resolved_name),
-        'social': _stock_social_sources(code, resolved_name),
-        'external_links': _stock_external_links(code, resolved_name),
-        'trading_clients': {
-            'platform': trading_clients.get('platform'),
-            'generated_at': trading_clients.get('generated_at'),
-            'clients': clients,
-        },
-    }, None
-
-
-def _load_latest_opportunities():
-    run_payload = _load_opportunity_run_payload()
-    run = (run_payload or {}).get('run') or {}
-    run_extra = _json_obj(run.get('extra_json'), {}) if run else {}
-    run_hot_sector_id = run_extra.get('hot_sector_snapshot_id')
-    hot_sector = _load_hot_sector_snapshot_summary(run_hot_sector_id) if run_hot_sector_id else None
-    if not hot_sector:
-        hot_sector = _load_hot_sector_snapshot_summary()
-    reports = _latest_primary_opportunity_reports(limit=1)
-    if run_payload:
-        run_report = Path(str((run_payload.get('run') or {}).get('report_file') or '')).name
-        if run_report and PRIMARY_OPPORTUNITY_REPORT_RE.match(run_report):
-            run_report_path = RESULTS_DIR / run_report
-            if run_report_path.is_file():
-                reports = [run_report_path]
-    if not reports and not run_payload:
-        canvas = _empty_opportunity_canvas('暂无机会挖掘报告')
-        if hot_sector:
-            _append_hot_sector_canvas_nodes(canvas, hot_sector)
-        return {
-            'latest_report': None,
-            'market_env': '暂无机会挖掘报告',
-            'items': [],
-            'canvas': canvas,
-            'hot_sector': hot_sector,
-            'quant_models': [],
-            'stats': {
-                'total': 0,
-                'strong_count': 0,
-                'average_score': 0,
-                'top_score': 0,
-            },
-        }
-
-    parsed = None
-    if reports:
-        try:
-            parsed = _parse_opportunity_report(reports[0])
-        except Exception as exc:
-            logger.warning(f"解析机会报告失败: {exc}")
-            if not run_payload:
-                canvas = _empty_opportunity_canvas('机会报告解析失败')
-                if hot_sector:
-                    _append_hot_sector_canvas_nodes(canvas, hot_sector)
-                return {
-                    'latest_report': {
-                        'file': reports[0].name,
-                        'url': _report_url(reports[0]),
-                        'updated_at': _format_datetime(reports[0].stat().st_mtime),
-                    },
-                    'market_env': '机会报告解析失败，已降级为空视图',
-                    'items': [],
-                    'canvas': canvas,
-                    'hot_sector': hot_sector,
-                    'quant_models': [],
-                    'stats': {
-                        'total': 0,
-                        'strong_count': 0,
-                        'average_score': 0,
-                        'top_score': 0,
-                    },
-                }
-    if parsed is None:
-        run = (run_payload or {}).get('run') or {}
-        parsed = {
-            'file': Path(str(run.get('report_file') or '')).name or '',
-            'url': _report_url(RESULTS_DIR / Path(str(run.get('report_file') or '')).name) if run.get('report_file') else None,
-            'updated_at': run.get('run_at') or '--',
-            'market_env': '已加载最新全量机会挖掘 run 明细',
-            'run_meta': {},
-            'degraded_count': 0,
-            'all_degraded': False,
-            'items': [],
-        }
-    all_degraded = bool(parsed.get('all_degraded'))
-    raw_items = parsed['items']
-    if all_degraded and not run_payload:
-        raw_count = len(raw_items)
-        canvas = _empty_opportunity_canvas('最新机会报告全部候选数据降级')
-        if hot_sector:
-            _append_hot_sector_canvas_nodes(canvas, hot_sector)
-        return {
-            'latest_report': {
-                'file': parsed['file'],
-                'url': parsed['url'],
-                'updated_at': parsed['updated_at'],
-                'run_meta': parsed.get('run_meta') or {},
-                'degraded_count': parsed.get('degraded_count', 0),
-                'all_degraded': True,
-            },
-            'market_env': f"最新机会报告数据降级({raw_count}/{raw_count})，量化和技术评分不可用，请重新运行机会挖掘。",
-            'empty_reason': "最新机会报告全部候选缺少有效历史行情数据，已隐藏诊断性 Top 榜，避免误当正常推荐。",
-            'items': [],
-            'canvas': canvas,
-            'hot_sector': hot_sector,
-            'quant_models': [],
-            'quant_models_note': '',
-            'stats': {
-                'total': 0,
-                'strong_count': 0,
-                'average_score': 0,
-                'top_score': 0,
-            },
-        }
-
-    items = _merge_opportunity_items(raw_items, (run_payload or {}).get('items'))
-    run = (run_payload or {}).get('run') or {}
-    run_meta = dict(parsed.get('run_meta') or {})
-    for key in ['run_at', 'source', 'candidate_limit', 'ruleset_version', 'config_hash', 'mode']:
-        if run.get(key) and key not in run_meta:
-            run_meta[key] = run.get(key)
-    latest_report = {
-        'file': parsed['file'],
-        'url': parsed['url'],
-        'updated_at': parsed['updated_at'],
-        'run_meta': run_meta,
-        'degraded_count': parsed.get('degraded_count', 0),
-        'all_degraded': False,
-    }
-    if run:
-        latest_report.update({
-            'run_id': run.get('id'),
-            'run_item_count': len((run_payload or {}).get('items') or []),
-            'run_at': run.get('run_at'),
-        })
-    scores = [_safe_float(item.get('score'), 0.0) or 0.0 for item in items]
-    strong_count = len([score for score in scores if score >= 80])
-    quant_models = _build_quant_model_summary(items)
-    quant_models_note = ''
-    if not quant_models:
-        fallback = _fallback_quant_models(exclude_name=parsed['file'])
-        if fallback:
-            quant_models, quant_models_note = fallback
-    return {
-        'latest_report': latest_report,
-        'market_env': parsed['market_env'],
-        'empty_reason': '',
-        'items': items,
-        'canvas': _build_opportunity_canvas(items, latest_report, parsed['market_env'], hot_sector),
-        'hot_sector': hot_sector,
-        'quant_models': quant_models,
-        'quant_models_note': quant_models_note,
-        'stats': {
-            'total': len(items),
-            'strong_count': strong_count,
-            'average_score': round(sum(scores) / len(scores), 2) if scores else 0,
-            'top_score': round(max(scores), 2) if scores else 0,
-        },
-    }
-
-
 def _real_sector_rows(intelligence):
-    """板块动量：从东财真实行业板块构造（中文名 + 真实涨跌幅 + 主力净流入）。"""
+    """Expose only supplier-returned sector rows; do not synthesize missing sectors."""
     boards = ((intelligence or {}).get('eastmoney') or {}).get('industry_boards') or []
     rows = []
     for board in boards:
-        name = board.get('name')
-        if not name:
+        if not isinstance(board, dict) or not board.get('name'):
             continue
-        change = round(_safe_float(board.get('change_pct'), 0.0) or 0.0, 2)
+        change = _safe_float(board.get('change_pct'), None)
         rows.append({
-            'name': name,                       # 中文板块名，如「半导体」
-            'key': board.get('code'),           # 东财板块代码 BK....
+            'name': board.get('name'),
+            'key': board.get('code'),
             'code': board.get('code'),
             'board_code': board.get('code'),
-            'avg_change': change,
-            'monitored_count': 0,
+            'avg_change': round(change, 2) if change is not None else None,
+            'monitored_count': None,
             'main_net_inflow_text': board.get('main_net_inflow_text'),
-            'is_hot': change >= 2.0,
-            'leader': None,                      # 领涨股本期后置（spec §10）
+            'is_hot': bool(change is not None and change >= 2.0),
+            'leader': None,
+            'data_source': board.get('source') or 'eastmoney',
+            'data_as_of': board.get('data_as_of') or board.get('updated_at'),
         })
     return rows
 
 
 def _build_market_dashboard(force_market_refresh=False):
+    """Build the dashboard from current quote state and live-source intelligence."""
     stocks = market_state.get('stocks', [])
-    real_stocks = [stock for stock in stocks if stock.get('real_api_code')]
-    top_movers = sorted(
-        real_stocks,
-        key=lambda stock: _safe_float(stock.get('change'), 0.0),
-        reverse=True,
-    )[:8]
-
-    intelligence = (
-        _load_market_intelligence(force_refresh=True)
-        if force_market_refresh else _load_market_intelligence()
-    )
-    # 板块动量：完全由东财真实行业板块驱动（按当日涨跌幅热度降序，含主力净流入）。
-    # 不写死板块——拉取失败时返回空（前端显示「暂无数据」），不回退合成板块。
-    sector_rows = _real_sector_rows(intelligence)
-
-    index_last_update = market_state.get("index_last_update")
-    index_is_fresh = bool(index_last_update and (time.time() - index_last_update <= 600))
-    raw_indices = market_state.get("indices", {}) if index_is_fresh else {}
+    intelligence = _load_market_intelligence(force_refresh=force_market_refresh)
+    index_last_update = market_state.get('index_last_update')
+    index_is_fresh = bool(index_last_update and time.time() - index_last_update <= 600)
+    raw_indices = market_state.get('indices', {}) if index_is_fresh else {}
     indices = []
-    for code, fallback_name in REAL_INDEX_CODES.items():
+    for code, name in REAL_INDEX_CODES.items():
         quote = raw_indices.get(code)
-        if quote:
+        if isinstance(quote, dict) and quote.get('price') is not None and quote.get('change_pct') is not None:
             indices.append({
-                "code": code,
-                "name": quote.get("display_name") or fallback_name,
-                "price": round(_safe_float(quote.get("price"), 0.0), 2),
-                "change": round(_safe_float(quote.get("change"), 0.0), 2),
-                "change_pct": round(_safe_float(quote.get("change_pct"), 0.0), 2),
-                "available": True,
-                "source": quote.get("source", "tencent"),
-                "updated_at": quote.get("updated_at"),
+                'code': code, 'name': quote.get('display_name') or name,
+                'price': _safe_float(quote.get('price'), None),
+                'change': _safe_float(quote.get('change'), None),
+                'change_pct': _safe_float(quote.get('change_pct'), None),
+                'available': True, 'source': quote.get('source') or 'tencent',
+                'updated_at': quote.get('updated_at'),
             })
         else:
             indices.append({
-                "code": code,
-                "name": fallback_name,
-                "price": None,
-                "change": None,
-                "change_pct": None,
-                "available": False,
-                "source": "tencent",
-                "updated_at": None,
+                'code': code, 'name': name, 'price': None, 'change': None,
+                'change_pct': None, 'available': False, 'source': 'tencent',
+                'updated_at': None,
             })
-
-    primary_index = next((item for item in indices if item["code"] == "sh000001"), indices[0] if indices else None)
-
+    primary = next((row for row in indices if row['code'] == 'sh000001'), None)
+    real_stocks = [item for item in stocks if isinstance(item, dict) and item.get('real_api_code')]
+    top_movers = sorted(
+        real_stocks,
+        key=lambda item: _safe_float(item.get('change'), float('-inf')),
+        reverse=True,
+    )[:8]
     return {
-        'index': primary_index.get("price") if primary_index else None,
-        'index_change': primary_index.get("change_pct") if primary_index else None,
-        'primary_index': primary_index,
+        'index': primary.get('price') if primary else None,
+        'index_change': primary.get('change_pct') if primary else None,
+        'primary_index': primary,
         'indices': indices,
-        'index_available': bool(primary_index and primary_index.get("available")),
-        'index_last_update': _format_datetime(index_last_update) if index_last_update else None,
+        'index_available': bool(primary and primary.get('available')),
+        'index_last_update': _format_datetime(index_last_update) if index_is_fresh else None,
         'total_particles': len(stocks),
-        'monitored_count': len(real_stocks),
-        'limit_up_count': len([stock for stock in real_stocks if stock.get('isLimitUp')]),
-        'last_update': _format_datetime(market_state.get('last_update', time.time())),
+        'monitored_count': len(real_stocks) if index_is_fresh else 0,
+        'limit_up_count': sum(bool(item.get('isLimitUp')) for item in real_stocks) if index_is_fresh else 0,
+        'last_update': _format_datetime(market_state.get('last_update')),
         'top_movers': [
             {
-                'code': stock.get('code'),
-                'name': stock.get('name'),
-                'price': round(_safe_float(stock.get('price'), 0.0), 2),
-                'change': round(_safe_float(stock.get('change'), 0.0), 2),
-                'sector': SECTORS[stock.get('sectorId', 0)]['name'] if stock.get('sectorId') is not None else '',
+                'code': item.get('code'), 'name': item.get('name'),
+                'price': _safe_float(item.get('price'), None),
+                'change': _safe_float(item.get('change'), None),
+                'sector': (SECTORS[item.get('sectorId', 0)]['name']
+                           if isinstance(item.get('sectorId'), int)
+                           and 0 <= item.get('sectorId', -1) < len(SECTORS) else ''),
             }
-            for stock in top_movers
-        ],
-        'sectors': sector_rows,
-        'news': market_state.get('news', [])[:8],
+            for item in top_movers
+        ] if index_is_fresh else [],
+        'sectors': _real_sector_rows(intelligence),
+        'news': market_state.get('news', [])[:8] if index_is_fresh else [],
         'intelligence': intelligence,
+        'data_status': 'available' if index_is_fresh else 'stale_or_unavailable',
     }
 
 
-def _normalize_market_cloud_trade_date(value):
-    text = str(value or '').strip()
-    if not text:
-        return ''
-    compact = re.sub(r'\D', '', text)
-    if len(compact) != 8:
-        return ''
-    try:
-        datetime.datetime.strptime(compact, '%Y%m%d')
-    except ValueError:
-        return ''
-    return compact
-
-
 def _market_cloud_payload(force_refresh=False, limit=5000, trade_date=None):
+    """Return market-cloud rows and explicitly identify the quote-date contract.
+
+    A requested historical/EOD date is fail-closed: if it is malformed, empty,
+    or the provider returns rows from another date, it never falls through to a
+    live dashboard/realtime quote. Calls without a date retain the dashboard's
+    existing current-market behavior.
+    """
     limit = _safe_int(limit, 5000, minimum=100, maximum=6000) or 5000
-    normalized_trade_date = _normalize_market_cloud_trade_date(trade_date)
+    raw_trade_date = str(trade_date or '').strip()
+    normalized_trade_date = _normalize_market_cloud_trade_date(raw_trade_date)
+    if raw_trade_date and not normalized_trade_date:
+        return {
+            'generated_at': datetime.datetime.now().isoformat(),
+            'source': None,
+            'error': 'invalid_trade_date',
+            'requested_trade_date': raw_trade_date,
+            'trade_date': None,
+            'stocks': [],
+            'indices': [],
+            'primary_index': None,
+            'sectors': [],
+            'dashboard': None,
+        }
+
     error = None
     try:
         stocks = MARKET_INTELLIGENCE_SERVICE.fetch_market_cloud_stocks(
             limit=limit,
             force_refresh=bool(force_refresh),
             trade_date=normalized_trade_date or None,
-        )
-    except Exception as exc:
+        ) or []
+    except Exception as exc:  # noqa: BLE001 — expose provider failure to the caller
         stocks = []
-        error = str(exc)
+        error = f'{type(exc).__name__}: {exc}'
 
-    dashboard = _build_market_dashboard(force_market_refresh=force_refresh)
-    source = (stocks[0].get('source') if stocks and isinstance(stocks[0], dict) else None)
+    row_validation = {
+        'requested_trade_date': normalized_trade_date or None,
+        'received_rows': len(stocks), 'unique_rows': len(stocks),
+        'duplicate_rows': 0, 'invalid_rows': 0, 'conflicting_codes': 0,
+    }
+    observed_dates = set()
+    if normalized_trade_date:
+        unique_by_code = {}
+        conflicts = set()
+        for row in stocks:
+            if not isinstance(row, dict):
+                row_validation['invalid_rows'] += 1
+                continue
+            row_date = _normalize_market_cloud_trade_date(row.get('trade_date'))
+            raw_code = row.get('code') or row.get('ts_code') or row.get('symbol')
+            code = re.sub(r'\D', '', str(raw_code or ''))
+            if row_date:
+                observed_dates.add(row_date)
+            if not row_date or row_date != normalized_trade_date or len(code) != 6:
+                row_validation['invalid_rows'] += 1
+                continue
+            existing = unique_by_code.get(code)
+            if existing is None:
+                unique_by_code[code] = row
+                continue
+            row_validation['duplicate_rows'] += 1
+            comparable_fields = (
+                'trade_date', 'open', 'high', 'low', 'price', 'close',
+                'change_pct', 'pct_change', 'name', 'stock_name', 'volume',
+                'amount', 'turnover_rate', 'market_cap', 'main_net_inflow',
+                'main_net_wan', 'industry',
+            )
+            if any(str(existing.get(key)) != str(row.get(key)) for key in comparable_fields):
+                conflicts.add(code)
+        row_validation['conflicting_codes'] = len(conflicts)
+        row_validation['unique_rows'] = len(unique_by_code)
+        if row_validation['invalid_rows'] or conflicts:
+            if observed_dates and observed_dates != {normalized_trade_date}:
+                error = 'provider_trade_date_mismatch'
+            else:
+                error = ('eod_rows_invalid_or_missing_date' if row_validation['invalid_rows']
+                         else 'eod_duplicate_code_conflict')
+            stocks = []
+        else:
+            stocks = list(unique_by_code.values())
+        if not stocks and not error:
+            error = 'provider_returned_no_rows'
+
+    universe_coverage = None
+    if normalized_trade_date:
+        # This optional metadata must come from an explicit source-backed,
+        # dated roster provider. Row count/name filtering is never promoted to
+        # a full target-universe claim.
+        coverage_provider = getattr(
+            MARKET_INTELLIGENCE_SERVICE, "market_cloud_universe_coverage", None,
+        )
+        if not callable(coverage_provider):
+            universe_coverage = {
+                "status": "not_connected",
+                "reason_code": "dated_target_roster_provider_not_connected",
+            }
+        else:
+            try:
+                candidate = coverage_provider(normalized_trade_date)
+                universe_coverage = candidate if isinstance(candidate, dict) else {
+                    "status": "not_collected",
+                    "reason_code": "dated_target_roster_not_collected",
+                }
+            except Exception as exc:  # noqa: BLE001 — unavailable roster remains unverified
+                logger.warning("目标日股票池覆盖证据不可用: %s", type(exc).__name__)
+                universe_coverage = {
+                    "status": "source_error",
+                    "reason_code": "dated_target_roster_source_error",
+                    "error_type": type(exc).__name__,
+                }
+
+    dashboard = None
+    if not normalized_trade_date:
+        dashboard = _build_market_dashboard(force_market_refresh=force_refresh)
+    source = stocks[0].get('source') if stocks and isinstance(stocks[0], dict) else None
     return {
         'generated_at': datetime.datetime.now().isoformat(),
-        'source': source or ('tushare_market_cloud' if normalized_trade_date else ('market_cloud' if stocks else 'dashboard_fallback')),
-        'error': error,
+        'source': source or ('market_cloud' if stocks else 'unavailable'),
+        'error': error or (None if stocks else 'provider_returned_no_rows'),
         'requested_trade_date': normalized_trade_date,
-        'trade_date': (
-            stocks[0].get('trade_date')
-            if stocks and isinstance(stocks[0], dict) and stocks[0].get('trade_date')
-            else normalized_trade_date
-        ),
+        'trade_date': (next(iter(observed_dates)) if len(observed_dates) == 1 else normalized_trade_date or None),
+        'row_validation': row_validation,
+        'universe_coverage': universe_coverage,
         'stocks': stocks,
-        'indices': dashboard.get('indices') or [],
-        'primary_index': dashboard.get('primary_index'),
-        'sectors': dashboard.get('sectors') or [],
+        'indices': (dashboard or {}).get('indices') or [],
+        'primary_index': (dashboard or {}).get('primary_index'),
+        'sectors': (dashboard or {}).get('sectors') or [],
         'dashboard': dashboard,
     }
 
 
-def _get_stock_kline_payload(stock_code, period='daily', limit=120, *, force_refresh=False, purpose=None, prefer_adjusted=False):
-    options = {}
-    if force_refresh:
-        options['force_refresh'] = True
-    if purpose is not None:
-        options['purpose'] = purpose
-    if prefer_adjusted:
-        options['prefer_adjusted'] = True
-    payload, error = STOCK_KLINE_SERVICE.get_payload(stock_code, period=period, limit=limit, **options)
-    from webui.services.jvquant_fallback_service import supplement
-    codes = normalize_stock_codes([stock_code])
-    if codes and not prefer_adjusted:
-        payload = supplement(codes[0], period, safe_int(limit, 120, minimum=30, maximum=500) or 120, payload)
-        if payload and payload.get('available'):
-            error = None
-    return payload, error
-
-
-def _intraday_review_payload(stock_code, stock_name='', industry='', *, now=None):
-    """Display observed minute bars and assess eligible closed bars separately."""
-    from zoneinfo import ZoneInfo
-
-    from webui.services.intraday_prediction_service import _evidence_class
-
-    tz = ZoneInfo('Asia/Shanghai')
-    current = now or datetime.datetime.now(tz)
-    current = current.replace(tzinfo=tz) if current.tzinfo is None else current.astimezone(tz)
-    codes = normalize_stock_codes([stock_code])
-    if not codes:
-        return None, 'Invalid stock code'
-    code = codes[0]
-    # Keep enough history to compare each bar's volume with the same intraday
-    # slot from prior sessions; the chart itself can remain on a shorter window.
-    kline, error = _get_stock_kline_payload(
-        code, period='5m', limit=500, force_refresh=True, purpose='display_history'
-    )
-    if error:
-        return None, error
-    kline = kline or {}
-    observations = []
-    for row in kline.get('records') or []:
-        raw_time = str(row.get('date') or '') if isinstance(row, dict) else ''
-        if len(raw_time) < 16:
-            continue
-        try:
-            stamp = datetime.datetime.fromisoformat(raw_time)
-        except ValueError:
-            continue
-        stamp = stamp.replace(tzinfo=tz) if stamp.tzinfo is None else stamp.astimezone(tz)
-        if stamp <= current:
-            observations.append((stamp, row))
-    if not observations:
-        return None, '未获取到带有效时间的5分钟行情，停止分析预测。'
-    observations.sort(key=lambda item: item[0])
-    records = [row for _, row in observations]
-    observed_at = observations[-1][0].strftime('%Y-%m-%d %H:%M:%S')
-    convention = kline.get('bar_timestamp_convention') or 'unknown'
-    source = kline.get('source') or kline.get('cache_source') or 'unknown'
-    stale = bool(kline.get('data_stale'))
-    context = INTRADAY_REVIEW_SERVICE.snapshot(code, name=stock_name, industry=industry)
-    context = dict(context)
-    context['bar_timestamp_convention'] = convention
-    review = analyze_intraday_entry(records, context=context, now=current)
-    anchor = review.get('latest_bar_at')
-    allow_forecast = (
-        not stale and bool(anchor) and convention == 'end'
-        and review.get('state') not in {'data_stale', 'outside_session', 'data_insufficient', 'unavailable'}
-    )
-    # Store only as-of closed-bar features. Later refreshes backfill actual
-    # same-session returns. Each model output has its own validation gate;
-    # failed heads remain unavailable while live forecasts are frozen for review.
-    try:
-        review['prediction_model'] = collect_intraday_prediction_sample(
-            code, records, anchor if not stale and convention == 'end' else None,
-            input_metadata=kline,
-            allow_forecast=allow_forecast,
-        )
-        model = review['prediction_model']
-        if not model.get('prediction_available') and not model.get('frozen_snapshot'):
-            if context['bar_timestamp_convention'] != 'end':
-                model['model_status'] = 'unknown_timestamp_convention'
-                model['action']['reason'] = '分钟K时间口径尚未确认，暂停新预测；不把未收完的K线当作收盘证据。'
-            elif review.get('state') in {'data_stale', 'outside_session', 'data_insufficient', 'unavailable'}:
-                model['model_status'] = review['state']
-                model['action']['reason'] = review.get('summary') or review.get('label') or model['action']['reason']
-    except Exception as exc:  # collection must never break the existing review panel
-        logger.warning('盘中预测样本采集失败 (%s): %s', code, exc)
-        review['prediction_model'] = {
-            'model_status': 'collection_unavailable', 'prediction_available': False,
-            'action': {'code': 'no_new_entry', 'label': '暂不依据本模块新开仓',
-                       'reason': '预测样本采集暂不可用，当前不提供未经验证的涨跌判断。'},
-            'sample_count': None, 'labeled_sample_count': None, 'trade_days': None,
-            'horizons': {str(minutes): {'minutes': minutes, 'probability': None, 'state': 'unavailable'}
-                         for minutes in (5, 15, 30, 60)},
-        }
-    from analysis.intraday_entry_review import attach_probability_assessment
-    review = attach_probability_assessment(review, review.get('prediction_model') or {})
-    review.update({
-        'code': code,
-        'name': stock_name or (kline or {}).get('name') or '',
-        'industry': context.get('industry') or industry or '',
-        'kline_available': bool(kline.get('available')),
-        'current_session_closed_bar_available': bool(anchor and not stale),
-        'data_as_of': observed_at,
-        'trend_records': records[-96:],
-        'kline_source': source,
-        'kline_provenance': {
-            'source': source,
-            'received_at': kline.get('data_received_at') or kline.get('received_at'),
-            'bar_timestamp_convention': convention,
-            'price_adjustment': kline.get('adjustment_method') or kline.get('adjustment') or 'unknown',
-            'synthetic': _evidence_class(records, source) == 'synthetic_test_only',
-            'stale': stale,
-        },
-        'quote_updated_at': kline.get('quote_updated_at'),
-        'quote_applied': bool((kline.get('quote') or {}).get('applied')),
-        'event_status': context.get('event_status') or 'pending',
-        'event_updated_at': context.get('updated_at'),
-        'source_errors': context.get('source_errors') or [],
-        'event_note': context.get('event_note') or '正在收集政策、公告和行业资讯；数据源不可用时不会用猜测填充。',
-    })
-    return {'success': True, 'data': review}, None
-
-
-def _load_batch_summary():
-    batch_results = _latest_files(RESULTS_DIR, 'batch_results_*.csv', limit=5)
-    batch_details = _latest_files(RESULTS_DIR, 'batch_details_*.json', limit=5)
-    batch_predictions = _latest_files(RESULTS_DIR, 'batch_prediction_*.csv', limit=8)
-
-    analysis_runs = []
-    for csv_path in batch_results:
-        rows = 0
-        top_score = 0
-        try:
-            df = pd.read_csv(csv_path)
-            rows = int(len(df))
-            if not df.empty:
-                score_col = next((col for col in ['综合评分', 'score', 'total_score'] if col in df.columns), None)
-                if score_col:
-                    top_score = round(float(pd.to_numeric(df[score_col], errors='coerce').max()), 2)
-        except Exception:
-            pass
-        analysis_runs.append({
-            'file': csv_path.name,
-            'updated_at': _format_datetime(csv_path.stat().st_mtime),
-            'rows': rows,
-            'top_score': top_score,
-            'url': _report_url(csv_path),
-        })
-
-    detail_runs = []
-    for json_path in batch_details:
-        summary = {}
-        try:
-            summary = json.loads(json_path.read_text(encoding='utf-8'))
-        except Exception:
-            summary = {}
-        detail_runs.append({
-            'file': json_path.name,
-            'updated_at': _format_datetime(json_path.stat().st_mtime),
-            'summary': summary,
-            'url': _report_url(json_path),
-        })
-
-    prediction_runs = []
-    for csv_path in batch_predictions:
-        rows = 0
-        try:
-            rows = int(len(pd.read_csv(csv_path)))
-        except Exception:
-            rows = 0
-        prediction_runs.append({
-            'file': csv_path.name,
-            'updated_at': _format_datetime(csv_path.stat().st_mtime),
-            'rows': rows,
-            'url': _report_url(csv_path),
-        })
-
+def _load_latest_opportunities():
+    """The homepage uses only currently admitted push candidates, never legacy score reports."""
+    snapshot = STOCK_PUSH_SERVICE.snapshot()
+    items = [
+        {**item, 'rank': index + 1, 'score': None, 'rating': None}
+        for index, item in enumerate(snapshot.get('items') or [])
+        if isinstance(item, dict)
+    ]
+    enabled = snapshot.get('enabled') is True
     return {
-        'analysis_runs': analysis_runs,
-        'detail_runs': detail_runs,
-        'prediction_runs': prediction_runs,
-        'analysis_count': len(batch_results),
-        'prediction_count': len(batch_predictions),
+        'latest_report': None,
+        'market_env': ('正式推荐扫描已关闭' if not enabled else
+                       f'当前通过正式推荐准入 {len(items)} 只' if items else
+                       '本轮没有股票通过正式推荐准入'),
+        'items': items,
+        'canvas': None,
+        'hot_sector': None,
+        'quant_models': [],
+        'stats': {
+            'total': len(items), 'strong_count': len(items),
+            'average_score': None, 'top_score': None,
+        },
     }
 
 
-def _report_history_candidates(limit=12):
-    patterns = [
-        ('机会挖掘HTML', RESULTS_DIR, 'opportunity_discovery_*.html'),
-        ('机会Top榜', RESULTS_DIR, 'opportunity_top10_*.md'),
-        ('个股分析报告', RESULTS_DIR, 'lumo_analysis_*.html'),
-        ('重大利好挖掘', PROJECT_ROOT / 'integrated_results', 'major_positive_news_*.html'),
-    ]
-    reports = []
-    for label, directory, pattern in patterns:
-        for path in _latest_files(directory, pattern, limit=limit):
-            reports.append({
-                'type': label,
-                'file': path.name,
-                'updated_at': _format_datetime(path.stat().st_mtime),
-                'url': _report_url(path),
-                'size_kb': round(path.stat().st_size / 1024, 1),
-                '_path': str(path),
-            })
+def _load_batch_summary():
+    """Summarize persisted job state; do not reopen retired score CSVs."""
+    jobs = JOB_SERVICE.list_recent_summaries(limit=30)
+    analysis_types = {'batch_analysis', 'daily_review_batch', 'stock_push_scan'}
+    prediction_types = {'prediction', 'batch_prediction', 'daily_forecast'}
 
-    reports.sort(key=lambda item: item['updated_at'], reverse=True)
-    return reports[:limit]
+    def compact(job):
+        return {
+            'file': f"任务 {job.get('id')}",
+            'updated_at': _format_datetime(job.get('finished_at') or job.get('started_at') or job.get('created_at')),
+            'status': job.get('status'),
+            'url': None,
+            'top_score': None,
+            'rows': None,
+        }
+
+    analysis_runs = [compact(job) for job in jobs if job.get('type') in analysis_types][:8]
+    prediction_runs = [compact(job) for job in jobs if job.get('type') in prediction_types][:8]
+    return {
+        'analysis_runs': analysis_runs,
+        'detail_runs': [],
+        'prediction_runs': prediction_runs,
+        'analysis_count': len(analysis_runs),
+        'prediction_count': len(prediction_runs),
+    }
 
 
 def _load_report_history(limit=12):
-    return [
-        {key: value for key, value in item.items() if key != '_path'}
-        for item in _report_history_candidates(limit=limit)
+    patterns = [
+        ('个股分析报告', 'results', 'lumo_analysis_*.html'),
+        ('正式预测结果', 'results', 'daily_forecast_*.json'),
     ]
+    reports = []
+    for label, root_key, pattern in patterns:
+        directory = REPORT_DIRS.get(root_key)
+        if directory is None:
+            continue
+        for path in _latest_files(directory, pattern, limit=limit):
+            try:
+                reports.append({
+                    'type': label, 'file': path.name,
+                    'updated_at': _format_datetime(path.stat().st_mtime),
+                    'url': _report_url(path),
+                    'size_kb': round(path.stat().st_size / 1024, 1),
+                })
+            except OSError:
+                continue
+    reports.sort(key=lambda item: item.get('updated_at') or '', reverse=True)
+    return reports[:max(0, int(limit))]
 
 
 def _module_health():
+    """Report initialized runtime services, not data completeness or model validity."""
     modules = [
-        ('投资机会挖掘', 'scripts.run_opportunity_discovery', '热门股、多源候选、漏斗过滤、报告生成'),
-        ('异步批量分析', 'analysis.batch_processor', '批量采集、并发评分、结果汇总'),
-        ('机会评分器', 'analysis.opportunity_scorer', '量化、技术、情绪、板块、事件综合打分'),
-        ('专业个股分析', 'analysis.professional_stock_analyzer', '基本面、行业对比、风险过滤'),
-        ('资金情绪分析', 'analysis.investor_sentiment', '主力资金、龙虎榜、市场情绪、股吧情绪'),
-        ('Kronos预测模型', 'model', 'K线预测与多模型推理'),
+        ('单股研判服务', 'webui.services.stock_suite_service.STOCK_SUITE_SERVICE', STOCK_SUITE_SERVICE is not None,
+         '服务对象已加载；每只股票的数据来源与覆盖仍需单独核验。'),
+        ('市场指数与板块服务', 'webui.services.market_pulse_service.MARKET_PULSE_SERVICE', MARKET_PULSE_SERVICE is not None,
+         '服务对象已加载；指数/板块状态以实际数据时点和降级标记为准。'),
+        ('资讯聚合服务', 'webui.services.market_intelligence.MARKET_INTELLIGENCE_SERVICE', MARKET_INTELLIGENCE_SERVICE is not None,
+         '服务对象已加载；单条资讯仍按来源、发布时间和核验状态判断。'),
+        ('正式推荐准入', 'webui.services.stock_push_service.STOCK_PUSH_SERVICE', STOCK_PUSH_SERVICE.config().get('enabled') is True,
+         '准入扫描开关状态；关闭时不生成推荐。'),
+        ('Kronos模型', 'model', MODEL_AVAILABLE and predictor is not None,
+         '仅表示模型权重已加载，不表示预测已校准。'),
     ]
-    health = []
-    for name, module_name, scope in modules:
-        try:
-            __import__(module_name)
-            status = 'ready'
-        except Exception:
-            status = 'degraded'
-        health.append({
-            'name': name,
-            'module': module_name,
-            'scope': scope,
-            'status': status,
-        })
-    return health
-
-
-def _update_job(job_id, **updates):
-    JOB_SERVICE.update(job_id, **updates)
-
-
-def _append_job_log(job_id, message):
-    JOB_SERVICE.append_log(job_id, message)
-
-
-class _JobLogHandler(logging.Handler):
-    """Forward selected Python logger messages into the WebUI job log."""
-
-    def __init__(self, job_id):
-        super().__init__(level=logging.INFO)
-        self.job_id = job_id
-        self._last_message = None
-
-    def emit(self, record):
-        try:
-            message = record.getMessage()
-            message = " / ".join(line.strip() for line in str(message).splitlines() if line.strip())
-            if not message or message == self._last_message:
-                return
-            self._last_message = message
-            if len(message) > 700:
-                message = f"{message[:697]}..."
-            _append_job_log(self.job_id, message)
-        except Exception:
-            pass
-
-
-class _JobLogCapture:
-    def __init__(self, job_id, logger_names):
-        self.handler = _JobLogHandler(job_id)
-        self.logger_names = logger_names
-        self.loggers = []
-
-    def __enter__(self):
-        self.handler.setFormatter(logging.Formatter('%(message)s'))
-        for name in self.logger_names:
-            logger = logging.getLogger(name)
-            logger.addHandler(self.handler)
-            self.loggers.append(logger)
-        return self
-
-    def __exit__(self, exc_type, exc, traceback):
-        for logger in self.loggers:
-            logger.removeHandler(self.handler)
-        self.loggers.clear()
-
-
-def _get_job_snapshot(job_id=None):
-    snapshot = JOB_SERVICE.snapshot(job_id, limit=20)
-    config = STOCK_PUSH_SERVICE.config()
-
-    def present(job):
-        job = _reconcile_completed_opportunity_job(job)
-        if not isinstance(job, dict) or not isinstance(job.get('result'), dict):
-            return job
-        result = job['result']
-        if not isinstance(result.get('stocks'), list):
-            return job
-        stocks = [{**stock, 'admission': STOCK_PUSH_SERVICE.admission_for_result(stock, config)}
-                  for stock in result['stocks'] if isinstance(stock, dict)]
-        return {**job, 'result': {**result, 'stocks': stocks,
-                'displayed_admitted_count': sum(stock['admission']['eligible'] for stock in stocks),
-                'review_thresholds': {'min_score': config['min_decision_score'], 'max_risk': config['max_risk']}}}
-    if job_id:
-        return present(snapshot)
-    return [present(job) for job in (snapshot or [])]
-
-
-def _run_opportunity_job(job_id, params):
-    _update_job(job_id, status='running', started_at=datetime.datetime.now().isoformat())
-    run_started_ts = time.time()
-    limit = _safe_int(params.get('limit'), 100, minimum=5, maximum=500) or 100
-    workers = _safe_int(params.get('workers'), 10, minimum=1, maximum=32) or 10
-    source = str(params.get('source') or 'multi').strip() or 'multi'
-    stock_codes = params.get('stock_codes') or []
-    source_label = {
-        'multi': '多源综合',
-        'heat': '仅热度榜',
-        'moneyflow_dc': '资金流向榜单',
-        'sector_hot': '热门板块成分股',
-    }.get(source, source)
-    mode = 'specified_pool' if stock_codes else 'market_scan'
-    mode_label = '指定股票池' if stock_codes else '全市场扫描'
-    stock_hint = f" · 股票 {','.join(stock_codes)}" if stock_codes else ''
-    _append_job_log(
-        job_id,
-        f'开始执行投资机会挖掘 ({mode_label} · 来源 {source_label} · 条数 {limit} · 线程 {workers}{stock_hint})',
-    )
-    tracker = None
-    try:
-        from scripts.run_opportunity_discovery import OpportunityDiscovery
-        from webui.services.discovery_progress import DiscoveryProgressTracker
-
-        tracker = DiscoveryProgressTracker(
-            writer=lambda p: _update_job(job_id, progress=p),
-            max_workers=workers,
-        )
-        with _JobLogCapture(job_id, ['scripts.run_opportunity_discovery']):
-            discovery = OpportunityDiscovery(max_workers=workers, progress_hook=tracker)
-            report_path = discovery.run(
-                limit=limit,
-                test_codes=stock_codes or None,
-                source=source,
-            )
-            generated_top_report = getattr(discovery.report_generator, 'latest_top_report_path', '') or ''
-        report_file = Path(report_path).name if report_path else ''
-        top_report_path = None
-        if generated_top_report:
-            top_report_path = Path(generated_top_report)
-        elif report_file.startswith('opportunity_top10_') and report_file.endswith('.md'):
-            top_report_path = Path(report_path)
-        else:
-            top_report_path = _latest_primary_opportunity_report_since(run_started_ts)
-        result = {
-            'report_path': str(report_path) if report_path else '',
-            'report_file': report_file,
-            'report_url': _report_url(report_path) if report_path else None,
-            'top_report_path': str(top_report_path) if top_report_path else '',
-            'top_report_file': top_report_path.name if top_report_path else '',
-            'top_report_url': _report_url(top_report_path) if top_report_path else None,
-            'mode': mode,
-            'mode_label': mode_label,
-            'source': source,
-            'source_label': source_label,
-            'params': {
-                'limit': limit,
-                'workers': workers,
-                'source': source,
-                'stock_codes': stock_codes,
-            },
-        }
-        _append_job_log(job_id, f"机会挖掘完成: {result['report_path'] or '未生成报告'}")
-        if tracker is not None:
-            tracker.finalize(ok=True)
-        _update_job(
-            job_id,
-            status='finished',
-            finished_at=datetime.datetime.now().isoformat(),
-            result=result,
-        )
-        # ── 通知 + 自动跟单钩子(best-effort,绝不影响任务成败)──
-        try:
-            NOTIFICATION_EVENTS.push(
-                'opportunity_done',
-                '机会挖掘任务完成',
-                f"报告 {result['top_report_file'] or result['report_file'] or '未生成'} 已生成",
-                payload={'report_file': result['top_report_file'] or result['report_file']},
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            if top_report_path:
-                follow = AUTO_FOLLOW_SERVICE.follow_report(
-                    _parse_opportunity_report(top_report_path),
-                    report_file=top_report_path.name,
-                )
-                if follow.get('enabled'):
-                    _append_job_log(
-                        job_id,
-                        f"自动跟单: 新建 {follow['placed']} 笔次日开盘买单(幂等跳过 {follow['skipped']})",
-                    )
-        except Exception as exc:  # noqa: BLE001
-            _append_job_log(job_id, f'自动跟单失败(不影响挖掘结果): {exc}')
-    except Exception as exc:
-        _append_job_log(job_id, f'机会挖掘失败: {exc}')
-        if tracker is not None:
-            tracker.finalize(ok=False)
-        _update_job(
-            job_id,
-            status='failed',
-            finished_at=datetime.datetime.now().isoformat(),
-            error=str(exc),
-        )
-
-
-def _review_source_counts(score_detail, evidence):
-    """Summarize only source records present in this stock's review payload.
-
-    News/evidence counts are de-duplicated per source using the evidence item id;
-    Personal forum comments are excluded from quick-review sentiment and are never
-    counted as collected evidence.
-    External search links are intentionally not counted as collected material.
-    """
-    counts = {}
-    seen = {}
-    verified = {}
-    evidence = evidence if isinstance(evidence, dict) else {}
-    for item in evidence.get('items') or []:
-        if not isinstance(item, dict):
-            continue
-        item_id = str(item.get('id') or item.get('title') or '').strip()
-        if not item_id:
-            continue
-        references = item.get('references') if isinstance(item.get('references'), list) else []
-        if not references:
-            references = [{'source': item.get('source')}]
-        for reference in references:
-            if not isinstance(reference, dict):
-                continue
-            source = str(reference.get('source') or item.get('source') or '').strip()
-            if not source:
-                continue
-            source_seen = seen.setdefault(source, set())
-            if item_id in source_seen:
-                continue
-            source_seen.add(item_id)
-            counts[source] = len(source_seen)
-            if item.get('counted'):
-                verified.setdefault(source, set()).add(item_id)
-
-    detail = score_detail if isinstance(score_detail, dict) else {}
-    sentiment = (detail.get('details') or {}).get('sentiment') or {}
-    guba = sentiment.get('guba_sentiment') or {}
-    if isinstance(guba, dict) and not guba.get('excluded') and guba.get('total_posts') is not None:
-        try:
-            counts['东方财富股吧（评论样本）'] = max(0, int(guba.get('total_posts') or 0))
-        except (TypeError, ValueError):
-            pass
     return [
-        {'platform': source, 'count': count,
-         'verified_count': len(verified.get(source, set())),
-         'excluded_count': max(0, count - len(verified.get(source, set()))),
-         'unit': '条评论样本' if source == '东方财富股吧（评论样本）' else '条资料'}
-        for source, count in sorted(counts.items(), key=lambda row: row[0])
+        {'name': name, 'module': module, 'scope': scope,
+         'status': 'ready' if ready else 'degraded'}
+        for name, module, ready, scope in modules
     ]
 
 
-def _stocks_from_result_df(result_df, limit=50, details=None):
-    """抽取本批所有已评分股票，供快速研判展示通过状态、原因和数据覆盖率。"""
+def _read_local_unlock_supply(code, *, as_of_date=None, observation_cutoff_at=None):
+    """Read the exact-date, pre-cutoff EOD unlock schedule without network IO."""
+    try:
+        from data_store.unlock_schedule_repo import read_unlock_schedule_window
+
+        snapshot = read_unlock_schedule_window(
+            code,
+            as_of_date=as_of_date,
+            observation_cutoff_at=observation_cutoff_at,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("本地解禁快照读取失败 %s: %s", code, exc)
+        return {
+            "status": "unavailable",
+            "label": "本地解禁快照读取失败",
+            "reason": "local_snapshot_read_failed",
+        }
+    if not isinstance(snapshot, dict):
+        return {
+            "status": "not_connected",
+            "label": "本地没有已核验的解禁快照",
+            "reason": "local_snapshot_missing",
+        }
+
+    completeness = str(snapshot.get("completeness_status") or "unknown")
+    as_of = str(snapshot.get("as_of_date") or "未知日期")
+    source = str(snapshot.get("source_id") or "来源未知")
+    if snapshot.get("status") == "available" and completeness == "verified_upcoming":
+        next_date = str(snapshot.get("next_unlock_date") or "日期未提供")
+        next_ratio = _safe_float(snapshot.get("next_unlock_ratio"), None)
+        max_date = str(snapshot.get("window_max_unlock_date") or "未知")
+        max_ratio = _safe_float(snapshot.get("window_max_unlock_ratio"), None)
+        ratio_label = (
+            f"，最近一笔 {next_ratio:.2f}%" if next_ratio is not None
+            else "，最近一笔比例未知"
+        )
+        max_label = (
+            f"；来源全量未来排期最大单笔 {max_ratio:.2f}%（{max_date}）"
+            if max_ratio is not None else "；最大单笔比例未知"
+        )
+        return {
+            **snapshot,
+            "status": "available",
+            "label": (
+                f"下一解禁 {next_date}{ratio_label}{max_label}"
+                f"（{source}，快照 {as_of}，接收 {snapshot.get('received_at') or '未知'}）"
+            ),
+            "reason": None,
+        }
+    if snapshot.get("status") == "available" and completeness == "verified_empty":
+        return {
+            **snapshot,
+            "status": "available",
+            "label": (
+                f"已核验来源全量未来排期无解禁记录"
+                f"（{source}，快照 {as_of}，接收 {snapshot.get('received_at') or '未知'}）"
+            ),
+            "reason": None,
+        }
+    return {
+        **snapshot,
+        "status": "unverified",
+        "label": f"解禁风险未知：{snapshot.get('reason') or completeness}（{source}，快照 {as_of}）",
+        "reason": snapshot.get("reason") or "unlock_snapshot_not_verified",
+    }
+
+
+def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
+    """Read complete, locally persisted and verified QFQ bars for short-term review.
+
+    This is deliberately local-only: page rendering must not start an adapter
+    fetch.  The shared market-data service enforces the current-review source
+    contract and source-rights gate; this helper adds the exact cutoff and
+    coverage checks needed by the 1–5 day PIT engine.
+    """
+    from data_store.market_data_service import get_daily
+
+    code = str(stock_code or "").strip().split(".")[0].zfill(6)
+    if len(code) != 6 or not code.isdigit():
+        return [], "unknown", {
+            "status": "unavailable", "reason_code": "stock_code_invalid",
+            "reason": "股票代码格式无效。",
+        }
+
+    cutoff = None
+    raw_cutoff = str(as_of or "").strip()
+    if raw_cutoff:
+        try:
+            cutoff = datetime.date.fromisoformat(raw_cutoff[:10]).isoformat()
+        except ValueError:
+            return [], "unknown", {
+                "status": "unavailable", "reason_code": "review_cutoff_invalid",
+                "reason": f"研判截止日期格式无效：{raw_cutoff}。",
+            }
+    try:
+        from webui.services.capture_kline_service import _expected_latest_eod_session
+        latest_completed_cutoff = _expected_latest_eod_session(
+            datetime.datetime.now(datetime.timezone.utc)
+        )
+    except Exception as exc:  # noqa: BLE001 — return the actual local-read failure
+        return [], "unknown", {
+            "status": "unavailable", "reason_code": "review_cutoff_unavailable",
+            "reason": f"无法核验最近完整交易日：{type(exc).__name__}: {exc}",
+        }
+    if not latest_completed_cutoff:
+        return [], "unknown", {
+            "status": "unavailable", "reason_code": "review_cutoff_unavailable",
+            "reason": "本地交易日历无法确定最近完整交易日。",
+        }
+    # A live quote/fundamental row can be dated today before today's EOD bar exists.
+    if cutoff is None or cutoff > latest_completed_cutoff:
+        cutoff = latest_completed_cutoff
+
+    start = (datetime.date.fromisoformat(cutoff) - datetime.timedelta(days=730)).isoformat()
+    try:
+        frame, metadata = get_daily(
+            code, start, cutoff,
+            purpose="current_review", allow_fetch=False,
+            as_of=cutoff, required_adjustment_mode="qfq", allow_partial=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — retain source/rights/calendar failure for the page
+        return [], "unknown", {
+            "status": "unavailable",
+            "reason_code": "local_verified_qfq_read_failed",
+            "reason": f"本地前复权行情未通过读取门禁：{type(exc).__name__}: {exc}",
+        }
+
+    metadata = metadata if isinstance(metadata, dict) else {}
+    contract = metadata.get("adjustment_contract")
+    contract = contract if isinstance(contract, dict) else {}
+    parameters = contract.get("parameters")
+    parameters = parameters if isinstance(parameters, dict) else {}
+    source = str(contract.get("source") or metadata.get("source") or "").strip()
+    anchor = str(parameters.get("adjustment_anchor_date") or "")[:10]
+    basis_reference = str(contract.get("basis_reference") or "")
+    verified_contract = bool(
+        source and source.lower() not in {"unknown", "none"}
+        and contract.get("adjustment_mode") == "qfq"
+        and contract.get("basis_reference_status") == "known"
+        and anchor and anchor <= cutoff
+        and basis_reference == f"front_adjusted_as_of_{anchor}"
+        and parameters.get("included_completed_session") == anchor
+        and contract.get("_basis_trust") == "verified_qfq_contract"
+    )
+    if not verified_contract:
+        return [], source or "unknown", {
+            "status": "unavailable",
+            "reason_code": "qfq_source_basis_unverified",
+            "reason": "本地行情来源、前复权基准或核验合同不完整。",
+            "source": source or None,
+            "adjustment_mode": contract.get("adjustment_mode"),
+            "basis_reference": basis_reference or None,
+            "basis_reference_status": contract.get("basis_reference_status"),
+            "adjustment_anchor_date": anchor or None,
+        }
+
+    coverage_complete = bool(
+        metadata.get("coverage_status") == "complete"
+        and int(metadata.get("missing_session_count") or 0) == 0
+        and not metadata.get("unresolved_ranges")
+        and metadata.get("data_stale") is not True
+    )
+    if frame is None or getattr(frame, "empty", True):
+        return [], source, {
+            "status": "unavailable", "reason_code": "qfq_history_empty",
+            "reason": "来源合同已核验，但本地前复权日线为空。",
+            "source": source, "adjustment_mode": "qfq",
+            "basis_reference": basis_reference,
+            "basis_reference_status": "known",
+            "adjustment_anchor_date": anchor,
+        }
+
+    frame = frame.copy()
+    if "timestamps" not in frame.columns:
+        return [], source, {
+            "status": "unavailable", "reason_code": "qfq_date_field_missing",
+            "reason": "本地前复权日线没有交易日期字段。", "source": source,
+        }
+    stamps = pd.to_datetime(frame["timestamps"], errors="coerce")
+    frame = frame.loc[stamps.notna() & (stamps.dt.strftime("%Y-%m-%d") <= cutoff)].copy()
+    frame["timestamps"] = pd.to_datetime(frame["timestamps"], errors="coerce")
+    frame = frame.sort_values("timestamps").drop_duplicates("timestamps", keep="last")
+    last_date = frame["timestamps"].iloc[-1].date().isoformat() if not frame.empty else None
+    if not coverage_complete or last_date != cutoff:
+        return [], source, {
+            "status": "unavailable",
+            "reason_code": "qfq_history_incomplete_or_stale",
+            "reason": (
+                f"本地前复权日线覆盖不完整或未到研判截止日：截止 {cutoff}，"
+                f"最新 {last_date or '无'}，缺失交易日 {metadata.get('missing_session_count')}。"
+            ),
+            "source": source, "adjustment_mode": "qfq",
+            "basis_reference": basis_reference,
+            "basis_reference_status": "known",
+            "adjustment_anchor_date": anchor,
+            "coverage_status": metadata.get("coverage_status"),
+            "missing_session_count": metadata.get("missing_session_count"),
+            "data_as_of": last_date,
+        }
+
+    records = []
+    for row in frame.to_dict(orient="records"):
+        stamp = row.pop("timestamps", None)
+        row["date"] = stamp.date().isoformat() if hasattr(stamp, "date") else str(stamp)[:10]
+        records.append(row)
+    status = {
+        "status": "available", "reason_code": None, "reason": None,
+        "source": source, "adjustment_mode": "qfq",
+        "basis_reference": basis_reference,
+        "basis_reference_status": "known",
+        "adjustment_anchor_date": anchor,
+        "verification": parameters.get("verification"),
+        "verified_contract": True,
+        "coverage_status": "complete", "missing_session_count": 0,
+        "data_as_of": last_date, "bar_count": len(records),
+    }
+    return records, source, status
+
+
+def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=None,
+                           stock_names=None, market_pulse=None, review_mode="unknown"):
+    """附加研判结果；全量处理候选，旧评分和展示上限不截断复核池。"""
     if result_df is None or getattr(result_df, 'empty', True) or '股票代码' not in result_df.columns:
         return [], 0
-    passed_count = int((result_df.get('过滤状态') == '通过').sum()) if '过滤状态' in result_df.columns else 0
+    passed_count = 0
     stocks = []
     from analysis.review_evidence import build_review_evidence
     details = details if isinstance(details, dict) else {}
+    stock_names = stock_names if isinstance(stock_names, dict) else {}
+    market_pulse = market_pulse if isinstance(market_pulse, dict) else {}
+    failed_market_data = {
+        str(error.get('stock_code') or ''): error['market_data_provenance']
+        for error in (details.get('scoring_errors') or [])
+        if isinstance(error, dict) and isinstance(error.get('market_data_provenance'), dict)
+    }
     review_config = STOCK_PUSH_SERVICE.config()
 
     def clean_text(value):
@@ -4671,6 +2811,11 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
             candidate = clean_text(srow.get(key))
             if candidate and candidate != code and candidate.lower() not in {'unknown', '未知'}:
                 return candidate
+        # The batch job already validates names before analysis. Use that same
+        # identity map when model result rows omit the display name.
+        candidate = clean_text(stock_names.get(code))
+        if candidate and candidate != code and candidate.lower() not in {'unknown', '未知'}:
+            return candidate
         # 评分异常或原模型筛选失败行经常不带名称。复用现有行情缓存/腾讯兜底
         # 补名称；只读取 quote.name，不把实时价格等字段混入本次评分结果。
         try:
@@ -4682,9 +2827,15 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
             logger.debug(f'快速研判股票名称补全失败 {code}: {exc}')
         return code
 
-    for _, srow in result_df.head(limit).iterrows():
+    from data_store.stock_universe import current_stock_universe_rejection
+    for _, srow in result_df.iterrows():
         code = str(srow.get('股票代码') or '').strip()
         if not code:
+            continue
+        if current_stock_universe_rejection(code):
+            continue
+        stock_name = resolve_stock_name(srow, code)
+        if current_stock_universe_rejection(code, stock_name):
             continue
         rating = srow.get('评级')
         rating = str(rating).strip() if rating is not None else ''
@@ -4698,6 +2849,12 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
         sector_detail = score_detail_map.get('sector') if isinstance(score_detail_map.get('sector'), dict) else {}
         sector_name = clean_text(sector_detail.get('sector_name') or sector_detail.get('industry'))
         sector_source = clean_text(sector_detail.get('data_source') or sector_detail.get('source'))
+        sector_as_of = clean_text(sector_detail.get('data_as_of') or sector_detail.get('as_of'))
+        try:
+            sector_day = datetime.date.fromisoformat(sector_as_of[:10])
+            sector_clock_valid = sector_day <= datetime.date.today()
+        except (TypeError, ValueError):
+            sector_clock_valid = False
         sector_error = clean_text(sector_detail.get('error'))
         sector_score = _safe_float((score_detail.get('scores') or {}).get('sector'), None)
         leader = sector_detail.get('leader_stock') if isinstance(sector_detail.get('leader_stock'), dict) else {}
@@ -4707,7 +2864,16 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
         guba = sentiment_detail.get('guba_sentiment') or {}
         guba_meta = guba.get('proxy_metadata') or {}
         capital_flow = sentiment_detail.get('capital_flow') or {}
+        scored_dragon_tiger = score_detail_map.get('dragon_tiger') if isinstance(score_detail_map.get('dragon_tiger'), dict) else {}
         dragon_tiger = sentiment_detail.get('dragon_tiger') or {}
+        if (not dragon_tiger or dragon_tiger.get('data_status') in (None, '', 'unknown', 'not_collected', 'unavailable')) and scored_dragon_tiger:
+            dragon_tiger = {
+                **dragon_tiger,
+                'data_status': scored_dragon_tiger.get('status') or scored_dragon_tiger.get('data_status') or dragon_tiger.get('data_status'),
+                'data_source': ' / '.join(scored_dragon_tiger.get('source_ids') or []) or scored_dragon_tiger.get('data_source') or dragon_tiger.get('data_source'),
+                'last_date': scored_dragon_tiger.get('last_date') or dragon_tiger.get('last_date'),
+                'has_records': bool(scored_dragon_tiger.get('on_list')),
+            }
         flow_status = capital_flow.get('data_status') or 'unknown'
         flow_has_snapshot = (
             flow_status in ('available', 'fresh', 'stale')
@@ -4716,12 +2882,22 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
         )
         liquidity_detail = score_detail_map.get('liquidity') if isinstance(score_detail_map.get('liquidity'), dict) else {}
         fundamental_detail = score_detail_map.get('fundamental') if isinstance(score_detail_map.get('fundamental'), dict) else {}
+        unlock_provenance = (
+            score_detail.get('market_data_provenance')
+            if isinstance(score_detail.get('market_data_provenance'), dict) else {}
+        )
+        unlock_supply = _read_local_unlock_supply(
+            code,
+            as_of_date=clean_text(srow.get('指标日期')),
+            observation_cutoff_at=unlock_provenance.get('observation_cutoff_at'),
+        )
         legacy_pe_label = clean_text(srow.get('PE(当前口径)') or srow.get('PE(TTM)'))
         pe_basis = clean_text(srow.get('PE口径')) or '口径未确认'
         sector_context = {
             'available': bool(sector_name and sector_name.lower() not in {'n/a', 'na', 'unknown', '综合', '未知'}
                               and not sector_error and not sector_detail.get('degraded')
-                              and sector_detail.get('available') is not False
+                              and sector_detail.get('available') is True
+                              and sector_clock_valid
                               and sector_detail.get('data_scope') != 'market'
                               and sector_source not in (None, '', 'default', 'none', 'market_average', 'tushare_moneyflow_mkt_dc')),
             'name': sector_name,
@@ -4730,6 +2906,7 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
             'turnover_rate': _safe_float(sector_detail.get('turnover_rate'), None),
             'sentiment': clean_text(sector_detail.get('overall')),
             'source': sector_source,
+            'data_as_of': sector_as_of or None,
             'error': sector_error,
             'leader': {
                 'name': clean_text(leader.get('name') or leader.get('stock_name')),
@@ -4737,44 +2914,44 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'change_pct': _safe_float(leader.get('change_pct'), None),
             },
         }
-        legacy_score = _safe_float(srow.get('综合评分'), None)
-        decision_score = _safe_float(srow.get('研判分(未校准)'), None)
-        partial_decision_score = _safe_float(srow.get('部分研判分(可用分项)'), None)
-        partial_score_weight_pct = _safe_float(srow.get('部分研判有效权重(%)'), None)
-        stored_decision_status = clean_text(srow.get('70/20/10评分状态'))
-        decision_coverage_map = parse_json_map(srow.get('70/20/10分项覆盖'))
-        decision_missing_dimensions = parse_json_list(srow.get('70/20/10缺失分项'))
-        information_score = _safe_float(srow.get('信息情绪分'), None)
         raw_processing_status = clean_text(srow.get('研判处理状态') or srow.get('过滤状态') or '状态未知')
-        if decision_score is not None:
-            if stored_decision_status == 'partial':
-                processing_status = '70/20/10 研判分已生成，但分项覆盖不完整'
-                missing_note = '、'.join(decision_missing_dimensions) or '分项覆盖低于完整口径'
-                decision_score_status_note = (
-                    f'部分覆盖；缺项：{missing_note}；这是规则排序分，非上涨概率'
-                )
-            else:
-                processing_status = '70/20/10 研判分已生成（未校准）'
-                decision_score_status_note = '规则排序分，非上涨概率'
-        elif partial_decision_score is not None:
-            processing_status = '完整 70/20/10 分缺项；已显示可用分项部分参考分'
-            weight_label = f'{partial_score_weight_pct:.0f}%' if partial_score_weight_pct is not None else '未知'
-            decision_score_status_note = (
-                f'部分参考分；原权重覆盖 {weight_label}，缺项不参与合成；不可与完整分直接比较'
-            )
-        elif legacy_score is not None and information_score is None:
-            processing_status = '原模型已评分；70/20/10 研判分因信息与情绪覆盖不足未合成'
-            decision_score_status_note = '信息与情绪维度有效覆盖不足；原模型分见右侧'
-        elif legacy_score is not None:
-            processing_status = '原模型已评分；70/20/10 研判分因关键分项不足未合成'
-            decision_score_status_note = '关键分项覆盖不足；原模型分见右侧'
-        else:
-            processing_status = raw_processing_status
-            decision_score_status_note = '评分异常或输入数据不足；请查看本轮处理原因'
+        processing_status = raw_processing_status
+        score_status_note = ''
+        fallback_meta = score_detail.get('quick_review_fallback')
+        fallback_detail = (
+            fallback_meta.get('detail')
+            if isinstance(fallback_meta, dict) and fallback_meta.get('status') == 'unavailable'
+            else None
+        )
+        if fallback_detail:
+            score_status_note = _review_data_reason_text(fallback_detail)
+        elif raw_processing_status == '最新日线缺失':
+            score_status_note = '最新已完成交易日行情缺失；未生成短线研判。'
+        elif raw_processing_status == '行情校验未通过':
+            score_status_note = '行情范围、新鲜度或读取状态未能确认；请查看本轮处理原因。'
+        elif raw_processing_status == '复权口径未确认':
+            score_status_note = '前复权来源或基准未通过核验；请查看本轮处理原因。'
+        elif raw_processing_status == '评分异常':
+            score_status_note = '研判输入或处理异常；请查看本轮处理原因。'
 
+        review_contexts = details.get('review_contexts')
+        review_context = review_contexts.get(code) if isinstance(review_contexts, dict) else None
+
+        daily_review = ((details.get('daily_reviews') or {}).get('by_code') or {}).get(code) or {}
+        share_snapshot_values = tuple(
+            _safe_float(srow.get(key), None)
+            for key in ('总股本(股)', '流通股本(股)', '自由流通股本(股)')
+        )
+        share_snapshot_available = any(value is not None for value in share_snapshot_values)
+        share_data_as_of = clean_text(srow.get('股本数据日期'))
         stocks.append({
             'code': code,
-            'name': resolve_stock_name(srow, code),
+            'candidate_diagnostics': daily_review.get('candidate_diagnostics'),
+            'market_data_provenance': failed_market_data.get(code) or score_detail.get('market_data_provenance'),
+            'batch_candidate_attempt': daily_review.get('batch_candidate_attempt'),
+            'daily_forecast': daily_review.get('daily_forecast'),
+            'daily_review_error': details.get('daily_review_error'),
+            'name': stock_name,
             'evidence': evidence,
             'source_counts': _review_source_counts(score_detail, evidence),
             'filter_status': str(srow.get('过滤状态') or '已分析'),
@@ -4785,36 +2962,15 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'trade_date': clean_text(srow.get('证券状态交易日')),
                 'source': clean_text(srow.get('证券状态来源')),
             } if srow.get('证券交易状态') else None,
-            'score': legacy_score,
-            'legacy_score_status': 'complete' if legacy_score is not None else 'incomplete',
-            'decision_score_status': stored_decision_status or (
-                'full' if decision_score is not None
-                else 'partial' if partial_decision_score is not None
-                else 'unavailable'
-            ),
-            'decision_score_status_note': decision_score_status_note,
-            'decision_score_contract_version': clean_text(srow.get('70/20/10评分合同版本')) or None,
-            'decision_score_coverage_pct': decision_coverage_map,
-            'decision_score_missing_dimensions': decision_missing_dimensions,
-            'decision_score_effective_weights': parse_json_map(srow.get('70/20/10有效权重')),
-            'comparable_cohort_id': clean_text(srow.get('70/20/10可比组ID')) or None,
-            'rating': rating or None,
-            'decision_score': decision_score,
-            'partial_score': partial_decision_score,
-            'partial_score_weight_pct': partial_score_weight_pct,
-            'score_validation_status': str(srow.get('评分证据状态') or 'research_only'),
-            'score_validation_note': str(srow.get('评分证据说明') or ''),
-            'information_score': _safe_float(srow.get('信息情绪分'), None),
-            'technical_score': _safe_float(srow.get('技术分'), None),
-            'technical_breakdown': parse_json_map(srow.get('技术分项')),
-            'technical_audit_notes': parse_json_list(srow.get('技术审查提示')),
+            'review_context': review_context or {},
+            'structure_factors': score_detail_map.get('structure_factors') if isinstance(score_detail_map.get('structure_factors'), dict) else None,
+            'structure_factors_meta': score_detail_map.get('structure_factors_meta') if isinstance(score_detail_map.get('structure_factors_meta'), dict) else None,
             'sector_context': sector_context,
             'risk': _safe_float(srow.get('风险分(规则)'), None),
             'risk_band': str(srow.get('风险等级') or '未知'),
             'market_regime': str(srow.get('市场周期') or 'unknown'),
             'market_cycle_detail': str(srow.get('市场周期依据') or ''),
-            'coverage': str(srow.get('研判覆盖率') or ''),
-            'total_coverage_pct': _safe_float(srow.get('加权覆盖率(%)'), None),
+            'coverage': '',
             'sentiment_proxy': {
                 'data_status': sentiment_detail.get('data_status') or sentiment_proxy.get('data_status') or 'unavailable',
                 'proxy_type': sentiment_proxy.get('proxy_type') or '当前旧版情绪分是启发式代理分，不是校准概率',
@@ -4865,12 +3021,6 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                     '退潮高风险', '重复高开低走风险',
                 },
             },
-            'up_probability_5d': _safe_float(srow.get('5日上涨概率(历史)'), None),
-            'down_probability_5d': _safe_float(srow.get('5日下跌概率(历史)'), None),
-            'flat_probability_5d': _safe_float(srow.get('5日平盘概率(历史)'), None),
-            'forecast_health': _safe_float(srow.get('方向命中参考(历史)'), None),
-            'forecast_sample_count': _safe_int(srow.get('概率历史样本数'), 0),
-            'forecast_basis': str(srow.get('概率样本口径') or '暂无足够历史样本'),
             'health_indicators': {
                 'pe_ttm_label': legacy_pe_label if pe_basis == 'TTM' else None,
                 'pe_label': legacy_pe_label,
@@ -4882,6 +3032,9 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'pe_data_freshness_status': clean_text(srow.get('PE数据新鲜度')) or 'receipt_time_unrecorded',
                 'pb': _safe_float(srow.get('PB'), None),
                 'ps_ttm': _safe_float(srow.get('PS(TTM)'), None),
+                'ps_data_source': clean_text(srow.get('PS数据来源')),
+                'ps_data_as_of': clean_text(srow.get('PS数据日期')),
+                'ps_data_received_at': clean_text(srow.get('PS数据接收时间')),
                 'turnover_rate': _safe_float(srow.get('换手率(%)'), None),
                 'turnover_rate_free': _safe_float(srow.get('自由流通换手率(%)'), None),
                 'total_market_cap_yi': _safe_float(srow.get('总市值(亿元)'), None),
@@ -4890,8 +3043,13 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'circulating_shares': _safe_float(srow.get('流通股本(股)'), None),
                 'free_float_shares': _safe_float(srow.get('自由流通股本(股)'), None),
                 'share_data_source': clean_text(srow.get('股本数据来源')),
-                'share_data_as_of': clean_text(srow.get('股本数据日期')),
-                'share_data_freshness_status': clean_text(srow.get('股本数据新鲜度')) or 'receipt_time_unrecorded',
+                'share_data_as_of': share_data_as_of,
+                'share_data_status': clean_text(srow.get('股本数据状态')) or ('available' if share_snapshot_available else 'missing'),
+                'share_data_freshness_status': clean_text(srow.get('股本数据新鲜度')) or (
+                    'missing' if not share_snapshot_available else
+                    'source_date_known_receipt_time_unrecorded' if share_data_as_of else
+                    'source_date_missing_or_invalid'
+                ),
                 'share_count_unit': 'shares',
                 'average_amount_20d_wan': _safe_float(liquidity_detail.get('avg_amount_20d_wan'), None),
                 'average_turnover_rate_20d_pct': _safe_float(liquidity_detail.get('avg_turnover_20d'), None),
@@ -4902,12 +3060,27 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'liquidity_scoring_note': clean_text(liquidity_detail.get('scoring_caveat')),
                 'valuation_rule_status': clean_text(fundamental_detail.get('valuation_rule_status')) or 'research_only_heuristic',
                 'valuation_rule_caveat': clean_text(fundamental_detail.get('valuation_rule_caveat')),
-                'unlock_supply_status': 'not_connected',
+                'unlock_supply_status': unlock_supply.get('status'),
+                'unlock_supply_label': unlock_supply.get('label'),
+                'unlock_supply_reason': unlock_supply.get('reason'),
                 'roe_pct': _safe_float(srow.get('ROE(%)'), None),
                 'revenue_yoy_pct': _safe_float(srow.get('营收同比(%)'), None),
                 'net_profit_yoy_pct': _safe_float(srow.get('净利同比(%)'), None),
                 'gross_margin_pct': _safe_float(srow.get('毛利率(%)'), None),
                 'debt_ratio_pct': _safe_float(srow.get('资产负债率(%)'), None),
+                'financial_report_date': clean_text(srow.get('财报报告期')),
+                'financial_report_source': clean_text(srow.get('财报指标来源')),
+                'financial_report_source_id': clean_text(srow.get('财报来源标识')),
+                'financial_report_source_url': clean_text(srow.get('财报原文链接')),
+                'financial_report_published_at': clean_text(srow.get('财报披露日期')),
+                'financial_report_received_at': clean_text(srow.get('财报接收时间')),
+                'financial_cashflow_source': clean_text(srow.get('现金流来源')),
+                'financial_cashflow_source_id': clean_text(srow.get('现金流来源标识')),
+                'financial_cashflow_received_at': clean_text(srow.get('现金流接收时间')),
+                'financial_report_lineage_status': clean_text(srow.get('财报指标血缘状态')) or 'missing',
+                'net_profit_yi': _safe_float(srow.get('净利润(亿元)'), None),
+                'operating_cash_flow_yi': _safe_float(srow.get('经营现金流(亿元)'), None),
+                'cash_flow_report_date': clean_text(srow.get('经营现金流报告期')),
                 'available_count': _safe_int(str(srow.get('健康指标覆盖') or '0/15').split('/', 1)[0], 0),
                 'total_count': _safe_int(str(srow.get('健康指标覆盖') or '0/15').split('/', 1)[-1], 15),
                 'data_source': clean_text(srow.get('指标来源')),
@@ -4922,9 +3095,6 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
                 'data_quality_warnings': parse_json_list(srow.get('健康数据质量提示')),
             },
         })
-        # Human labels assess review usefulness, not market direction. Keep the
-        # feedback beside the immutable model score; it never changes admission.
-        stocks[-1] = STOCK_FEEDBACK_SERVICE.decorate_stock(stocks[-1])
         fundamental_details = ((score_detail.get('details') or {}).get('fundamental') or {})
         financial_quality = fundamental_details.get('financial_quality') or {}
         report_data = fundamental_details.get('financial_reports') or {}
@@ -4935,76 +3105,485 @@ def _stocks_from_result_df(result_df, limit=50, details=None):
             financial_quality,
             report_date=(financial_quality.get('report_date') or report_data.get('report_date')),
         )
-        stocks[-1]['admission'] = STOCK_PUSH_SERVICE.admission_for_result(stocks[-1], review_config)
-        stocks[-1]['recommendation_policy_shadow'] = STOCK_PUSH_SERVICE.admission_policy_shadow_for_result(
-            stocks[-1], review_config
+        try:
+            from analysis.short_term_data_driven_engine import build_short_term_data_driven_review
+            _st_bars, _st_src, _st_history_status = _load_local_pit_bars_for_short_term(
+                code, as_of=clean_text(srow.get('指标日期')),
+            )
+            _st_unlock = _read_local_unlock_supply(
+                code,
+                as_of_date=clean_text(srow.get('指标日期')),
+                observation_cutoff_at=unlock_provenance.get('observation_cutoff_at'),
+            )
+            # Use only the separately sourced, date-aligned index snapshot.
+            # A legacy scoring row's market-cycle label is not an input to the
+            # current short-term model.
+            _regime_code = str(market_pulse.get('level') or market_pulse.get('regime') or 'unknown').strip().lower()
+            if _regime_code not in ('risk_on', 'neutral', 'caution', 'risk_off'):
+                _regime_code = 'unknown'
+            _st_score_data = {**(score_detail if isinstance(score_detail, dict) else {}), 'sector_context': stocks[-1].get('sector_context') or {}}
+            from analysis.short_heat_assessment import assess_short_heat
+            _st_short_heat = assess_short_heat(_st_score_data)
+            # Keep the visible heat card and the hard-redline gate on the same
+            # raw, observed inputs; do not reuse the retired weighted assessment row.
+            stocks[-1]['short_heat'] = _st_short_heat
+            stocks[-1]['short_term_data_driven'] = build_short_term_data_driven_review(
+                stock_code=code,
+                stock_name=stocks[-1].get('name') or '',
+                historical_data=_st_bars,
+                historical_source=_st_src,
+                historical_data_status=_st_history_status,
+                score_data=_st_score_data,
+                decision_assessment={'short_heat': _st_short_heat},
+                health_indicators=stocks[-1]['health_indicators'],
+                unlock_supply=_st_unlock,
+                market_pulse={'regime': _regime_code},
+            )
+        except Exception as _st_exc:
+            logger.warning('short_term_data_driven skipped for %s: %s', code, _st_exc)
+            stocks[-1]['short_term_data_driven'] = None
+        short_review = stocks[-1].get('short_term_data_driven') or {}
+        short_calibration = short_review.get('calibration') if isinstance(short_review, dict) else {}
+        short_calibration = short_calibration if isinstance(short_calibration, dict) else {}
+        short_horizon = str(short_calibration.get('primary_horizon') or '')
+        short_primary = short_calibration.get(short_horizon) if isinstance(short_calibration.get(short_horizon), dict) else {}
+        short_action = short_review.get('action_summary') if isinstance(short_review.get('action_summary'), dict) else {}
+        stocks[-1]['short_term_rank_percentile'] = _safe_float(short_primary.get('composite_percentile'), None)
+        stocks[-1]['short_term_primary_horizon'] = short_horizon or None
+        stocks[-1]['short_term_data_as_of'] = clean_text((short_primary.get('date_range') or {}).get('as_of')) or None
+
+        stocks[-1]['processing_status'] = str(
+            short_action.get('label') or '1-5日数据驱动研判不可用'
         )
+        # The research replay is displayed separately from the live PIT result.
+        # It must never promote this row into a formally validated recommendation.
+        stocks[-1]['short_term_validation_status'] = 'research_only'
+        stocks[-1]['short_term_validation_note'] = '历史回放和研究期样本外结果不替代冻结后的正式验证。'
+        admission = STOCK_PUSH_SERVICE.admission_for_result(
+            stocks[-1], review_config, review_mode=review_mode,
+        )
+        admission = admission if isinstance(admission, dict) else {}
+        stocks[-1]['admission'] = admission
+        admission_label = clean_text(admission.get('label'))
+        if not admission_label:
+            if admission.get('eligible') is True:
+                admission_label = '当前推荐准入通过'
+            elif admission.get('eligible') is False:
+                admission_label = '当前推荐准入未通过'
+            else:
+                admission_label = '当前推荐准入状态待核验'
+        admission_reasons = admission.get('reasons')
+        if not isinstance(admission_reasons, (list, tuple)):
+            admission_reasons = [admission.get('reason')] if admission.get('reason') else []
+        admission_reason_text = '；'.join(
+            clean_text(reason) for reason in admission_reasons if clean_text(reason)
+        )
+        stocks[-1]['current_admission_status'] = admission_label
+        stocks[-1]['current_admission_reasons'] = [
+            clean_text(reason) for reason in admission_reasons if clean_text(reason)
+        ]
+        # Compatibility fields used by the existing UI now reflect only the
+        # current KG admission, never the retired legacy-score filter.
+        stocks[-1]['filter_status'] = admission_label
+        stocks[-1]['filter_reason'] = admission_reason_text
+        stocks[-1]['recommendation_policy_shadow'] = None
+        try:
+            from webui.services.short_term_replay_service import load_latest_short_term_replay
+
+            historical_replay = load_latest_short_term_replay(code, USER_ROOT)
+            if historical_replay:
+                stocks[-1]['historical_replay'] = historical_replay
+        except Exception as _replay_exc:  # noqa: BLE001 — replay display cannot alter live review
+            logger.warning('retrospective replay display skipped for %s: %s', code, _replay_exc)
+        from webui.services.quick_review_observability import build_quick_review_observability
+        stocks[-1]['quick_review_observability'] = build_quick_review_observability(
+            stocks[-1], srow, score_detail,
+        )
+    passed_count = sum(
+        1 for stock in stocks
+        if isinstance(stock.get('admission'), dict) and stock['admission'].get('eligible') is True
+    )
     return stocks, passed_count
 
 
+def _sync_review_rows_from_final_result_df(review_rows, result_df, details=None):
+    """Copy final risk and market-context diagnostics into the page snapshot."""
+    if not isinstance(review_rows, list) or result_df is None or result_df.empty:
+        return review_rows
+    if '股票代码' not in result_df.columns:
+        return review_rows
+
+    def _display_text(value):
+        if value is None:
+            return None
+        text = str(value).strip()
+        return None if text.lower() in {'', 'nan', 'none', 'n/a', '-'} else text
+
+    final_rows = {}
+    for _, row in result_df.iterrows():
+        code = str(row.get('股票代码') or '').strip()
+        if code:
+            final_rows[code] = row
+
+    details = details if isinstance(details, dict) else {}
+    passed = details.get('passed') if isinstance(details.get('passed'), dict) else {}
+    failed = details.get('failed') if isinstance(details.get('failed'), dict) else {}
+    from webui.services.quick_review_observability import build_quick_review_observability
+
+    for stock in review_rows:
+        if not isinstance(stock, dict):
+            continue
+        code = str(stock.get('code') or '').strip()
+        row = final_rows.get(code)
+        if row is None:
+            continue
+
+        stock['risk'] = _safe_float(row.get('风险分(规则)'), None)
+        stock['risk_band'] = _display_text(row.get('风险等级')) or '未知'
+        stock['market_regime'] = _display_text(row.get('市场周期')) or 'unknown'
+        stock['market_cycle_detail'] = _display_text(row.get('市场周期依据')) or ''
+        stock['coverage'] = _display_text(row.get('研判覆盖率')) or ''
+        stock['risk_factors'] = [
+            item.strip() for item in str(row.get('主要风险因子') or '').split('、') if item.strip()
+        ]
+
+        score_detail = passed.get(code)
+        if not isinstance(score_detail, dict):
+            failed_item = failed.get(code)
+            score_detail = failed_item.get('full_result') if isinstance(failed_item, dict) else None
+        stock['quick_review_observability'] = build_quick_review_observability(
+            stock, row, score_detail if isinstance(score_detail, dict) else {},
+        )
+    return review_rows
+
+
+def _build_batch_review_processor(processor_class, params, job_id):
+    """Build a scoring worker that cannot switch market sources mid-run.
+
+    Any permitted adapter refresh is performed by the explicit preflight above.
+    BatchProcessor freezes the observation receipt cutoff after its collection
+    phase; scoring then consumes only traceable local observations available by
+    that cutoff. Missing or invalid QFQ remains unavailable.
+    """
+    return processor_class(
+        max_concurrent=params['max_concurrent'],
+        collection_timeout=params['collection_timeout'],
+        scoring_timeout=params['scoring_timeout'],
+        enable_progress_bar=False,
+        allow_market_fetch=False,
+        scoring_run_id=str(job_id),
+    )
+
+
+def _batch_market_input_refs(details):
+    """Project each scorer's exact frozen QFQ observation identity for P4a."""
+    if not isinstance(details, dict):
+        return {}
+    results = {}
+    for bucket in (details.get('passed'), details.get('failed')):
+        if not isinstance(bucket, dict):
+            continue
+        for raw_code, value in bucket.items():
+            code = str(raw_code or '').strip().zfill(6)
+            score = value.get('full_result') if isinstance(value, dict) and isinstance(value.get('full_result'), dict) else value
+            provenance = score.get('market_data_provenance') if isinstance(score, dict) else None
+            if not isinstance(provenance, dict):
+                continue
+            source = str(provenance.get('source') or '').strip()
+            batch_refs = provenance.get('observation_batch_refs')
+            if not isinstance(batch_refs, list):
+                continue
+            normalized_refs = []
+            for ref in batch_refs:
+                if not isinstance(ref, dict):
+                    continue
+                normalized_refs.append({
+                    'code': code,
+                    'source': source,
+                    'batch_id': str(ref.get('batch_id') or ''),
+                    'payload_sha256': str(ref.get('payload_sha256') or '').lower(),
+                    'received_at': ref.get('received_at'),
+                })
+            results[code] = {
+                'code': code,
+                'source': source,
+                'trade_date': provenance.get('trade_date') or str(provenance.get('data_as_of') or '')[:10],
+                'adjustment_mode': provenance.get('adjustment_mode'),
+                'basis_reference_status': provenance.get('basis_reference_status'),
+                'basis_reference': provenance.get('basis_reference'),
+                'data_as_of': str(provenance.get('data_as_of') or '')[:10],
+                'input_sha256': str(provenance.get('input_sha256') or '').lower(),
+                'observation_cutoff_at': provenance.get('observation_cutoff_at'),
+                'observation_batch_refs': normalized_refs,
+            }
+    return results
+
+
 def _run_batch_analysis_job(job_id, params):
-    _update_job(job_id, status='running', started_at=datetime.datetime.now().isoformat())
+    job_record = JOB_SERVICE.get(job_id) or {}
+    review_mode = trusted_review_mode_for_job(
+        job_record.get('type'), params, job_id=job_id,
+    )
+    batch_started_at = datetime.datetime.now().isoformat()
+    market_scan = params.get('market_scan') if isinstance(params.get('market_scan'), dict) else {}
+    scan_progress = {
+        'kind': 'stock_push_scan',
+        'manual_scan': bool(params.get('manual_scan')),
+        'scan_scope': str(params.get('scan_scope') or 'submitted_batch'),
+        **market_scan,
+        'phase': 'analysis_running',
+        'processed_stock_count': 0,
+    }
+    _update_job(job_id, status='running', started_at=batch_started_at, progress=scan_progress)
     _append_job_log(job_id, '开始执行批量分析')
+    if params.get('update_recommendations') and market_scan:
+        if market_scan.get('status') == 'complete':
+            _append_job_log(
+                job_id,
+                f"盘后全市场筛选已完成：数据日 {market_scan.get('as_of') or '未知'}，"
+                f"来源 {market_scan.get('source') or '未知'}，主板非 ST 快照 {market_scan.get('main_board_row_count', 0)} 只，"
+                f"初筛候选 {market_scan.get('candidate_count', 0)} 只。",
+            )
+        else:
+            watchlist_count = int(market_scan.get('watchlist_count') or len(params.get('stock_codes') or []))
+            reason = str(market_scan.get('reason') or '盘后全市场快照不可用或不完整。')
+            _append_job_log(job_id, f"全市场筛选未完成，仅处理名单 {watchlist_count} 只；原因：{reason}")
+    from data_store.stock_universe import current_stock_universe_rejection
+    submitted_codes = list(params.get('stock_codes') or [])
+    expansion_codes = [str(code).strip() for code in params.get('market_expansion_codes') or [] if str(code).strip()]
+    stock_names = {
+        str(code).strip(): str(name or '').strip()
+        for code, name in (params.get('stock_names') or {}).items()
+        if str(code).strip()
+    }
+
+    def _usable_security_name(code, name):
+        value = str(name or '').strip()
+        return bool(value and value != str(code).strip() and value.lower() not in {
+            'nan', 'none', '<na>', 'unknown', '未知', '名称待获取',
+        })
+
+    all_codes = list(dict.fromkeys([str(code).strip() for code in submitted_codes + expansion_codes if str(code).strip()]))
+    in_board_codes = [code for code in all_codes if not current_stock_universe_rejection(code)]
+    names_missing = [code for code in in_board_codes if not _usable_security_name(code, stock_names.get(code))]
+    quote_names = {}
+    try:
+        for offset in range(0, len(names_missing), 100):
+            quote_names.update(WATCHLIST_SERVICE.quotes(names_missing[offset:offset + 100]) or {})
+    except Exception as exc:  # noqa: BLE001 — unresolved identity must never enter screening
+        logger.warning('批量研判前无法核验证券简称: %s', exc)
+    for code in names_missing:
+        quote = quote_names.get(code) or {}
+        name = quote.get('name') if isinstance(quote, dict) else ''
+        if _usable_security_name(code, name):
+            stock_names[code] = str(name).strip()
+
+    rejected_codes = list(params.get('excluded_stock_codes') or [])
+    preflight_exclusion_reasons = {
+        str(code).strip(): 'upstream_excluded'
+        for code in rejected_codes if str(code).strip()
+    }
+    unverified_codes = []
+    unverified_reasons = {}
+    for code in in_board_codes:
+        name = stock_names.get(code, '')
+        if not _usable_security_name(code, name):
+            unverified_codes.append(code)
+            unverified_reasons[code] = 'security_name_unverified'
+        else:
+            rejection = current_stock_universe_rejection(code, name)
+            if rejection:
+                rejected_codes.append(code)
+                preflight_exclusion_reasons[code] = rejection
+    for code in all_codes:
+        rejection = current_stock_universe_rejection(code)
+        if rejection:
+            rejected_codes.append(code)
+            preflight_exclusion_reasons.setdefault(str(code), rejection)
+    rejected_codes = list(dict.fromkeys(rejected_codes))
+    rejected_set = set(rejected_codes)
+    unverified_set = set(unverified_codes)
+    params['stock_names'] = stock_names
+    params['stock_codes'] = [str(code).strip() for code in submitted_codes
+                             if str(code).strip() not in rejected_set and str(code).strip() not in unverified_set]
+    params['market_expansion_codes'] = [code for code in expansion_codes
+                                        if code not in rejected_set and code not in unverified_set]
+    params['candidate_requested_codes_normalized'] = [
+        str(code).strip() for code in params.get('candidate_requested_codes_normalized') or []
+        if str(code).strip() in set(params['stock_codes'])
+    ]
+    if rejected_codes:
+        params['excluded_stock_codes'] = rejected_codes
+        _append_job_log(job_id, f"当前研判范围为沪深主板非 ST；范围外代码已排除 {len(rejected_codes)} 只")
+    if unverified_codes:
+        params['unverified_stock_codes'] = list(dict.fromkeys(unverified_codes))
+        _append_job_log(job_id, f"证券简称未能核实；已跳过 {len(unverified_codes)} 只代码，不进入批量筛选或推荐")
+    if not params['stock_codes']:
+        error = (
+            '证券身份无法核实，批量筛选与推荐未启动。'
+            if unverified_codes else '暂无此股票信息（非沪深主板或 ST）'
+        )
+        _update_job(
+            job_id, status='failed', finished_at=datetime.datetime.now().isoformat(),
+            error=error,
+        )
+        return
     market_pulse = {}
     sector_triage = []
     assessments = {}
+    admission_by_code = {}
     if params.get('update_recommendations'):
-        source_names = {
-            'eastmoney_market_cloud': '东方财富行情云图',
-            'tushare_market_cloud': 'TuShare 行情云图',
-            'sina_market_cloud': '新浪行情云图',
-        }
-        source_label = source_names.get(str(params.get('market_source') or ''),
-                                        str(params.get('market_source') or '行情源不可用'))
-        _append_job_log(
-            job_id,
-            f"沪深选股范围：上证/深证 A 股；行情来源：{source_label}，数据日 {params.get('market_trade_date') or '最新可用'}；"
-            f"全市场行情快照 {params.get('market_screen_count', 0)} 只，符合初筛条件的候选 {params.get('market_candidate_count', 0)} 只；"
-            f"先对 {len(params.get('market_sector_plan') or [])} 个活跃行业各抽取4只代表股做板块温度检查，仅对通过温度门槛的板块扩展完整研判；"
-            "最终推荐仍按个股门槛独立判断",
-        )
+        if market_scan.get('status') == 'complete':
+            _append_job_log(
+                job_id,
+                f"沪深主板非 ST 本轮处理 {len(params.get('stock_codes') or []) + len(expansion_codes)} 只；"
+                f"按板块代表股顺序分批完整研判，最终推荐仍按个股准入独立判断。",
+            )
     try:
         import asyncio
         from analysis.batch_processor import BatchProcessor
 
-        processor = BatchProcessor(
-            max_concurrent=params['max_concurrent'],
-            collection_timeout=params['collection_timeout'],
-            scoring_timeout=params['scoring_timeout'],
-            enable_progress_bar=False,
+        allow_on_demand_market_fetch = (
+            not bool(params.get('pit_mode'))
+            and not bool(params.get('history_end'))
+            and not bool(params.get('market_expansion_codes'))
         )
+        if allow_on_demand_market_fetch and params.get('stock_codes'):
+            try:
+                from data_store.review_qfq_fallback import ensure_verified_qfq_for_review
+
+                ensure_verified_qfq_for_review(
+                    params['stock_codes'],
+                    progress_callback=lambda message: _append_job_log(job_id, message),
+                )
+            except Exception as exc:  # noqa: BLE001 — let scoring/review surface any remaining gap
+                logger.warning("按需补齐前复权日线失败: %s", exc)
+                _append_job_log(job_id, f"按需补齐前复权日线异常（将回退常规链路）：{type(exc).__name__}: {exc}")
+        processor = _build_batch_review_processor(BatchProcessor, params, job_id)
         processor.set_progress_callback(lambda message: _append_job_log(job_id, message))
 
+        processor_requested_codes = list(params['stock_codes'])
         result_df, details, stats = asyncio.run(processor.process_batch(
-            params['stock_codes'],
+            processor_requested_codes,
             data_types=params['data_types'],
             filter_strategy=params['filter_strategy'],
             skip_scoring=params['skip_scoring'],
         ))
 
-        # 70/20/10 是附加研判排序，不覆盖既有过滤结果。市场环境每批只取一次，
-        # 并把指数状态、数据覆盖率和规则风险写进 CSV 与首屏结果。
-        if result_df is not None and not result_df.empty and not params['skip_scoring']:
-            from analysis.decision_framework import build_decision_assessment
+        postprocess_excluded_codes = []
+        postprocess_exclusion_reasons = {}
+        if result_df is not None and not result_df.empty:
+            identity_columns = ('股票名称', '股票简称', '证券名称', '证券简称', '名称', 'stock_name', 'name')
+            excluded_result_codes = []
+            keep_rows = []
+            for _, candidate in result_df.iterrows():
+                code = str(candidate.get('股票代码') or '').strip()
+                name = ''
+                for column in identity_columns:
+                    if column not in result_df.columns:
+                        continue
+                    value = candidate.get(column)
+                    if value is None:
+                        continue
+                    candidate_name = str(value).strip()
+                    if candidate_name and candidate_name.lower() not in {'nan', 'none', '<na>'}:
+                        name = candidate_name
+                        break
+                rejected = current_stock_universe_rejection(code, name)
+                keep_rows.append(not rejected)
+                if rejected and code:
+                    excluded_result_codes.append(code)
+                    postprocess_exclusion_reasons[code] = rejected
+            if excluded_result_codes:
+                excluded_result_codes = list(dict.fromkeys(excluded_result_codes))
+                postprocess_excluded_codes = list(excluded_result_codes)
+                result_df = result_df.loc[keep_rows].copy().reset_index(drop=True)
+                rejected_set = set(excluded_result_codes)
+                params['stock_codes'] = [code for code in params.get('stock_codes') or []
+                                         if str(code).strip() not in rejected_set]
+                params['candidate_requested_codes_normalized'] = [
+                    code for code in params.get('candidate_requested_codes_normalized') or []
+                    if str(code).strip() not in rejected_set
+                ]
+                params['excluded_stock_codes'] = list(dict.fromkeys(
+                    [*(params.get('excluded_stock_codes') or []), *excluded_result_codes]
+                ))
+                if isinstance(details, dict):
+                    for bucket in ('passed', 'failed'):
+                        if isinstance(details.get(bucket), dict):
+                            for code in excluded_result_codes:
+                                details[bucket].pop(code, None)
+                _append_job_log(
+                    job_id,
+                    f"名称核验发现范围外或 ST 股票，已从后续批量研判、日线复核和推荐中排除 {len(excluded_result_codes)} 只",
+                )
 
-            try:
-                market_pulse = MARKET_PULSE_SERVICE.payload()
-            except Exception as exc:  # noqa: BLE001 — 指数数据不可用时明确降级
-                logger.warning("快速研判获取市场周期失败: %s", exc)
-                market_pulse = {"level": "unknown"}
+        # Build standalone evidence, risk, heat, and market-context outputs.
+        # This path intentionally does not combine them into a review score.
+        if result_df is not None and not result_df.empty and not params['skip_scoring']:
+            from analysis.review_context import build_review_context
+
+            history_day = params.get('history_start') or params.get('history_end')
+            historical_review = bool(history_day or params.get('pit_mode'))
+            market_pulse = {"level": "unknown"}
+            review_as_of = None
+            if not historical_review:
+                try:
+                    # Use the completed session after the close-data grace period.
+                    from zoneinfo import ZoneInfo
+                    from data_store.connection import readonly_conn
+
+                    shanghai_now = datetime.datetime.now(ZoneInfo('Asia/Shanghai'))
+                    eligible_day = shanghai_now.date()
+                    if shanghai_now.time() < datetime.time(15, 5):
+                        eligible_day -= datetime.timedelta(days=1)
+                    eligible_key = eligible_day.strftime('%Y%m%d')
+                    with readonly_conn() as conn:
+                        row = (conn.execute(
+                            'SELECT cal_date FROM trade_calendar '
+                            'WHERE is_open=1 AND cal_date<=? ORDER BY cal_date DESC LIMIT 1',
+                            (eligible_key,),
+                        ).fetchone() if conn is not None else None)
+                    review_as_of = str(row[0]) if row else None
+                    if review_as_of and len(review_as_of) == 8:
+                        review_as_of = (
+                            f'{review_as_of[:4]}-{review_as_of[4:6]}-{review_as_of[6:8]}'
+                        )
+                    if not review_as_of:
+                        raise RuntimeError('本地交易日历没有可用的最近完整交易日')
+                    market_pulse = dict(MARKET_PULSE_SERVICE.payload(as_of=review_as_of))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("快速研判获取市场周期失败: %s", exc)
 
             try:
                 from webui.services.market_seasonality_service import market_calendar_context
 
-                calendar_effect = market_calendar_context(as_of=params.get('history_start'))
+                calendar_anchor = history_day if historical_review else review_as_of
+                calendar_effect = (
+                    market_calendar_context(as_of=calendar_anchor) if calendar_anchor else {}
+                )
                 market_pulse['calendar_effect'] = calendar_effect
-                # Historical-window review uses only index bars known by the
-                # selected start date; never carry today's bull/bear label back.
-                historical_regime = calendar_effect.get('historical_regime') or {}
-                if params.get('history_start') and historical_regime.get('level'):
-                    market_pulse['level'] = historical_regime['level']
-                    market_pulse['as_of'] = {**(market_pulse.get('as_of') or {}),
-                                             'index': params.get('history_start')}
+                index_as_of = (market_pulse.get('as_of') or {}).get('index')
+                if (not historical_review and review_as_of and index_as_of
+                        and str(index_as_of)[:10] < review_as_of):
+                    stale_note = (
+                        f'指数收盘数据止于 {str(index_as_of)[:10]}，'
+                        f'目标完整交易日为 {review_as_of}；最新一日缺口保留，'
+                        '周期分项只描述已取得的指数日线。'
+                    )
+                    prior_summary = str(calendar_effect.get('summary') or '').strip()
+                    calendar_effect['summary'] = ' '.join(
+                        part for part in (stale_note, prior_summary) if part
+                    )
+                if historical_review:
+                    historical_regime = calendar_effect.get('historical_regime') or {}
+                    market_pulse['level'] = historical_regime.get('level') or 'unknown'
+                    market_pulse['as_of'] = {'index': historical_regime.get('as_of')}
+                    if historical_regime.get('status') == 'insufficient_current_indices':
+                        actual = historical_regime.get('as_of') or '无可用记录'
+                        expected = historical_regime.get('expected_as_of') or '待核实'
+                        note = f'指数覆盖不足，目标交易日 {expected}，本地最新 {actual}。'
+                        calendar_effect['summary'] = ' '.join(filter(None, [note, calendar_effect.get('summary')]))
             except Exception as exc:  # noqa: BLE001 — missing month history stays visible
                 logger.warning("读取历史月份效应失败: %s", exc)
                 market_pulse['calendar_effect'] = {
@@ -5016,447 +3595,184 @@ def _run_batch_analysis_job(job_id, params):
             passed_details = (details or {}).get('passed') or {}
             failed_details = (details or {}).get('failed') or {}
             for code, score_data in passed_details.items():
-                assessments[str(code)] = build_decision_assessment(score_data, market_pulse)
+                assessments[str(code)] = build_review_context(score_data, market_pulse)
             for code, failure in failed_details.items():
                 full_result = failure.get('full_result') if isinstance(failure, dict) else None
                 if isinstance(full_result, dict):
-                    assessments[str(code)] = build_decision_assessment(full_result, market_pulse)
+                    assessments[str(code)] = build_review_context(full_result, market_pulse)
 
-            # Sector representatives set scan priority only. Their scores must not
-            # gate away the rest of the Shanghai/Shenzhen market: every screened
-            # candidate still receives the same independent stock-level review.
-            if params.get('update_recommendations') and params.get('market_expansion_codes'):
-                push_config = STOCK_PUSH_SERVICE.config()
-
-                def _recommendable_count(frame, assessed):
-                    if frame is None or frame.empty:
-                        return 0
-                    qualified_codes = set()
-                    for _, candidate_row in frame.iterrows():
-                        if str(candidate_row.get('过滤状态') or '') != '通过':
-                            continue
-                        code = str(candidate_row.get('股票代码') or '').strip()
-                        candidate_assessment = assessed.get(code) or {}
-                        coverage_parts = candidate_assessment.get('coverage_pct') or {}
-                        coverage_total = (
-                            float(coverage_parts.get('information_sentiment', 0)) * 0.70
-                            + float(coverage_parts.get('technical', 0)) * 0.20
-                            + float(coverage_parts.get('market_cycle', 0)) * 0.10
-                        )
-                        admission = STOCK_PUSH_SERVICE.admission_for_result({
-                            'code': code,
-                            'filter_status': str(candidate_row.get('过滤状态') or ''),
-                            'decision_score': candidate_assessment.get('score'),
-                            'score_validation_status': candidate_assessment.get('score_validation_status', 'research_only'),
-                            'score_validation_note': candidate_assessment.get('score_validation_note', ''),
-                            'risk': candidate_assessment.get('risk'),
-                            'total_coverage_pct': coverage_total,
-                            'evidence': candidate_assessment.get('evidence'),
-                            'short_heat': candidate_assessment.get('short_heat'),
-                        }, push_config)
-                        if admission.get('eligible'):
-                            qualified_codes.add(code)
-                    return len(qualified_codes)
-
-                all_expansion_codes = [str(code).strip() for code in params.get('market_expansion_codes') or []
-                                       if str(code).strip()]
-                sector_plan = params.get('market_sector_plan') or []
-                if sector_plan:
-                    active_sector_codes = set()
-                    for sector in sector_plan:
-                        reps = [str(code).strip() for code in sector.get('representative_codes') or []]
-                        rep_results = []
-                        for code in reps:
-                            assessment = assessments.get(code) or {}
-                            components = assessment.get('components') or {}
-                            info = (components.get('information_sentiment') or {}).get('score')
-                            tech = (components.get('technical') or {}).get('score')
-                            score = assessment.get('score')
-                            complete = assessment.get('status') == 'complete'
-                            rep_results.append({
-                                'code': code,
-                                'score': _safe_float(score, None),
-                                'information_score': _safe_float(info, None),
-                                'technical_score': _safe_float(tech, None),
-                                'complete': complete,
-                            })
-                        qualified_proxies = [row for row in rep_results if row['complete']
-                                             and row['score'] is not None and row['score'] >= 60
-                                             and row['technical_score'] is not None and row['technical_score'] >= 50]
-                        breadth = _safe_float(sector.get('positive_breadth_pct'), 0.0) or 0.0
-                        avg_change = _safe_float(sector.get('avg_change_pct'), -999.0)
-                        avg_flow = _safe_float(sector.get('avg_main_net_inflow'), None)
-                        market_gate = ((breadth >= 50 and avg_change is not None and avg_change >= 0)
-                                       or (breadth >= 60 and avg_flow is not None and avg_flow > 0))
-                        # A majority of independent stocks must show adequate total and
-                        # technical readings; one low-score stock is a warning, not a
-                        # reason to condemn its whole industry.
-                        proxy_majority = max(2, len(rep_results) // 2 + 1)
-                        active = len(rep_results) >= 3 and len(qualified_proxies) >= proxy_majority and market_gate
-                        if active:
-                            active_sector_codes.update(str(code).strip() for code in sector.get('member_codes') or [])
-                        sector_triage.append({
-                            'industry': str(sector.get('industry') or '未分类'),
-                            'candidate_count': _safe_int(sector.get('candidate_count'), 0),
-                            'positive_breadth_pct': breadth,
-                            'avg_change_pct': avg_change,
-                            'avg_main_net_inflow': avg_flow,
-                            'representatives': rep_results,
-                            'qualified_proxy_count': len(qualified_proxies),
-                            'market_gate': market_gate,
-                            'active': active,
-                            'decision': '优先完整研判该板块成分候选' if active else '保留候选，仍进入全市场完整研判',
-                        })
-                        status_text = '通过温度检查，优先研判' if active else '温度未通过，但保留候选继续研判'
-                        score_text = '、'.join(
-                            f"{row['code']}:{row['score'] if row['score'] is not None else '--'}分/技术{row['technical_score'] if row['technical_score'] is not None else '--'}"
-                            for row in rep_results
-                        ) or '代表股数据不足'
-                        _append_job_log(
-                            job_id,
-                            f"板块温度 · {sector_triage[-1]['industry']}：{status_text}；"
-                            f"上涨家数占比 {breadth:.1f}%、平均涨跌 {avg_change if avg_change is not None else '--'}%、"
-                            f"代表股 {score_text}；{sector_triage[-1]['decision']}",
-                        )
-                    priority_codes = [code for code in all_expansion_codes if code in active_sector_codes]
-                    remaining_codes = [code for code in all_expansion_codes if code not in active_sector_codes]
-                    expansion_codes = priority_codes + remaining_codes
-                    _append_job_log(
-                        job_id,
-                        f"板块温度排序完成：{sum(1 for item in sector_triage if item['active'])}/{len(sector_triage)} 个板块优先，"
-                        f"全市场 {len(expansion_codes)} 只扩展候选全部保留；其中 {len(priority_codes)} 只优先研判，"
-                        "行业温度不再淘汰其他板块候选。",
-                    )
-                else:
-                    # When industry labels are unavailable, retain the old broad scan
-                    # rather than silently dropping the market universe.
-                    expansion_codes = all_expansion_codes
-                    _append_job_log(job_id, '行情快照没有足够行业分类，无法可靠分组；本轮回退为原全市场候选扫描。')
-                batch_size = 50
-                for offset in range(0, len(expansion_codes), batch_size):
-                    qualified_so_far = _recommendable_count(result_df, assessments)
-                    batch_codes = expansion_codes[offset:offset + batch_size]
-                    if batch_codes:
-                        _append_job_log(
-                            job_id,
-                            f"沪深全市场行情快照 {params.get('market_screen_count', 0)} 只，初筛候选 "
-                            f"{params.get('market_candidate_count', 0)} 只；完整研判进度 "
-                            f"{min(offset, len(expansion_codes)) + len(params.get('stock_codes') or [])}/"
-                            f"{len(expansion_codes) + len(params.get('stock_codes') or [])}，当前达标 {qualified_so_far}，"
-                            f"开始完整研判第 {offset // batch_size + 1} 批（{len(batch_codes)} 只）",
-                        )
-                        expansion_processor = BatchProcessor(
-                            max_concurrent=params['max_concurrent'],
-                            collection_timeout=params['collection_timeout'],
-                            scoring_timeout=params['scoring_timeout'],
-                            enable_progress_bar=False,
-                        )
-                        expansion_processor.set_progress_callback(
-                            lambda message: _append_job_log(job_id, message)
-                        )
-                        expanded_df, expanded_details, expanded_stats = asyncio.run(expansion_processor.process_batch(
-                            batch_codes,
-                            data_types=params['data_types'],
-                            filter_strategy=params['filter_strategy'],
-                            skip_scoring=params['skip_scoring'],
-                        ))
-                        if expanded_df is not None and not expanded_df.empty:
-                            result_df = pd.concat([result_df, expanded_df], ignore_index=True)
-                            if not isinstance(details, dict):
-                                details = {}
-                            details.setdefault('passed', {}).update((expanded_details or {}).get('passed') or {})
-                            details.setdefault('failed', {}).update((expanded_details or {}).get('failed') or {})
-                            for code, score_data in ((expanded_details or {}).get('passed') or {}).items():
-                                assessments[str(code)] = build_decision_assessment(score_data, market_pulse)
-                            for code, failure in ((expanded_details or {}).get('failed') or {}).items():
-                                full_result = failure.get('full_result') if isinstance(failure, dict) else None
-                                if isinstance(full_result, dict):
-                                    assessments[str(code)] = build_decision_assessment(full_result, market_pulse)
-                            if stats and expanded_stats:
-                                for field in ('total_stocks', 'completed_stocks', 'failed_stocks', 'collection_success',
-                                              'collection_failed', 'collection_complete_success', 'collection_partial',
-                                              'collection_no_data', 'scoring_passed', 'scoring_failed', 'scoring_errors'):
-                                    setattr(stats, field, int(getattr(stats, field, 0)) + int(getattr(expanded_stats, field, 0)))
-                                stats.elapsed_seconds = float(stats.elapsed_seconds or 0) + float(expanded_stats.elapsed_seconds or 0)
-                                stats.avg_time_per_stock = (
-                                    stats.elapsed_seconds / stats.completed_stocks if stats.completed_stocks else 0
-                                )
-                                stats.end_time = expanded_stats.end_time
-                            _append_job_log(
-                                job_id,
-                                f"本批完整研判完成：新增分析 {len(expanded_df)} 只，累计分析 {len(result_df)} 只，"
-                                f"当前达标 {_recommendable_count(result_df, assessments)} 只；继续扫描以完成全市场排名",
-                            )
-                        else:
-                            _append_job_log(job_id, "本批沪深候选未返回可分析结果")
+            # The new review is performed for every candidate in the explicit
+            # market scan. No old composite score is used to gate or rank sectors.
+            expansion_codes = [str(code).strip() for code in params.get('market_expansion_codes') or []
+                               if str(code).strip()]
+            batch_size = 50
+            for offset in range(0, len(expansion_codes), batch_size):
+                batch_codes = expansion_codes[offset:offset + batch_size]
+                if not batch_codes:
+                    continue
+                processor_requested_codes.extend(batch_codes)
                 _append_job_log(
                     job_id,
-                    f"全市场候选研判结束：初筛候选 {params.get('market_candidate_count', 0)} 只，"
-                    f"完整研判 {len(result_df) if result_df is not None else 0} 只，"
-                    f"达到现行评分/风险/覆盖门槛 {_recommendable_count(result_df, assessments)} 只；"
-                    "单只股票仍须独立通过研判门槛，板块温度通过不等于个股推荐",
+                    f"沪深全市场行情快照 {params.get('market_screen_count', 0)} 只，初筛候选 "
+                    f"{params.get('market_candidate_count', 0)} 只；开始完整研判第 "
+                    f"{offset // batch_size + 1} 批（{len(batch_codes)} 只）",
                 )
-
-            try:
-                forecast_history, _forecast_source = SCORING_HEALTH_SERVICE._load_frame()
-                forecast_history = SCORING_HEALTH_SERVICE.prepare_direction_history(forecast_history)
-            except Exception as exc:  # noqa: BLE001 — 历史结果不可用时明确显示样本不足
-                logger.warning("读取方向概率历史样本失败: %s", exc)
-                forecast_history = None
-            directional_forecasts = {}
-            for _, row in result_df.iterrows():
-                code = str(row.get('股票代码') or '').strip()
-                directional_forecasts[code] = SCORING_HEALTH_SERVICE.directional_forecast(
-                    code, _safe_float(row.get('综合评分'), None), forecast_history
+                expansion_processor = BatchProcessor(
+                    max_concurrent=params['max_concurrent'],
+                    collection_timeout=params['collection_timeout'],
+                    scoring_timeout=params['scoring_timeout'],
+                    enable_progress_bar=False,
+                    allow_market_fetch=False,
+                    scoring_run_id=f"{job_id}-exp-{offset // batch_size + 1}",
+                    market_observation_cutoff_at=getattr(processor, 'market_observation_cutoff_at', None),
+                    market_observation_trade_date=getattr(processor, 'market_observation_trade_date', None),
                 )
+                expansion_processor.set_progress_callback(
+                    lambda message: _append_job_log(job_id, message)
+                )
+                expanded_df, expanded_details, expanded_stats = asyncio.run(expansion_processor.process_batch(
+                    batch_codes,
+                    data_types=params['data_types'],
+                    filter_strategy=params['filter_strategy'],
+                    skip_scoring=params['skip_scoring'],
+                ))
+                if expanded_df is None or expanded_df.empty:
+                    _append_job_log(job_id, "本批沪深候选未返回可分析结果")
+                    continue
+                result_df = pd.concat([result_df, expanded_df], ignore_index=True)
+                if not isinstance(details, dict):
+                    details = {}
+                details.setdefault('passed', {}).update((expanded_details or {}).get('passed') or {})
+                details.setdefault('failed', {}).update((expanded_details or {}).get('failed') or {})
+                for code, score_data in ((expanded_details or {}).get('passed') or {}).items():
+                    assessments[str(code)] = build_review_context(score_data, market_pulse)
+                for code, failure in ((expanded_details or {}).get('failed') or {}).items():
+                    full_result = failure.get('full_result') if isinstance(failure, dict) else None
+                    if isinstance(full_result, dict):
+                        assessments[str(code)] = build_review_context(full_result, market_pulse)
+                if stats and expanded_stats:
+                    for field in ('total_stocks', 'completed_stocks', 'failed_stocks', 'collection_success',
+                                  'collection_failed', 'collection_complete_success', 'collection_partial',
+                                  'collection_no_data', 'scoring_passed', 'scoring_failed', 'scoring_errors'):
+                        setattr(stats, field, int(getattr(stats, field, 0)) + int(getattr(expanded_stats, field, 0)))
+                    stats.elapsed_seconds = float(stats.elapsed_seconds or 0) + float(expanded_stats.elapsed_seconds or 0)
+                    stats.avg_time_per_stock = (
+                        stats.elapsed_seconds / stats.completed_stocks if stats.completed_stocks else 0
+                    )
+                    stats.end_time = expanded_stats.end_time
+                _append_job_log(
+                    job_id,
+                    f"本批完整研判完成：新增分析 {len(expanded_df)} 只，累计分析 {len(result_df)} 只；继续扫描剩余候选",
+                )
+            _append_job_log(
+                job_id,
+                f"全市场候选研判结束：初筛候选 {params.get('market_candidate_count', 0)} 只，"
+                f"完整研判 {len(result_df) if result_df is not None else 0} 只。",
+            )
+        # Freeze every requested unit before serial diagnostics. Recommendation
+        # filters and display limits never determine this denominator.
+        if not isinstance(details, dict):
+            details = {}
+        from webui.services.daily_review_batch_service import DailyReviewBatchService
+        daily_reviews = None
+        execution_codes = list(dict.fromkeys(
+            str(value).strip() for value in (
+                result_df['股票代码'].tolist()
+                if result_df is not None and '股票代码' in result_df.columns else []
+            ) if str(value).strip()
+        ))
+        requested_daily_codes = list(dict.fromkeys([
+            *(params.get('candidate_requested_codes_normalized') or params['stock_codes']),
+            *execution_codes,
+        ]))
+        blocked_daily_reason = (
+            'historical_candidate_requires_point_in_time_snapshot'
+            if params.get('history_start') or params.get('history_end') or params.get('pit_mode')
+            else 'collection_only_mode' if params.get('skip_scoring') else None
+        )
+        try:
+            daily_service = build_review_orchestration_service()
+            daily_reviews = DailyReviewBatchService(
+                daily_service.repository, daily_service.run_review,
+                candidate_model_snapshot_id=daily_service.candidate_model_snapshot_id,
+            ).run(
+                cohort_id='daily-batch-' + str(job_id), codes=requested_daily_codes,
+                executable_codes=execution_codes,
+                submitted_codes=[str(code) for code in (
+                    params.get('candidate_requested_codes_raw') or requested_daily_codes)],
+                blocked_reason=blocked_daily_reason,
+                market_input_refs=_batch_market_input_refs(details),
+                enforce_market_input_freeze=not bool(blocked_daily_reason),
+            )
+            details['daily_reviews'] = daily_reviews
+            _append_job_log(job_id, '日线候选逐只归档完成：' + json.dumps(daily_reviews['counts'], ensure_ascii=False))
+        except Exception as exc:
+            logger.exception('批量日线候选归档失败')
+            details['daily_review_error'] = {
+                'status': 'persistence_or_protocol_failed', 'error_type': type(exc).__name__,
+                'cohort_id': 'daily-batch-' + str(job_id),
+                'requested_count': len(requested_daily_codes),
+            }
+            _append_job_log(job_id, '日线候选归档未完成；保留已有记录，请查看任务日志。')
 
-            push_candidates = []
-            fallback_candidates = []
-            decision_members = []
-            passed_details = (details or {}).get('passed') or {}
-            failed_details = (details or {}).get('failed') or {}
-            push_config = STOCK_PUSH_SERVICE.config()
-            decision_inputs = {str(code): value for code, value in passed_details.items()}
-            for failed_code, failure in failed_details.items():
-                if isinstance(failure, dict) and isinstance(failure.get('full_result'), dict):
-                    decision_inputs[str(failed_code)] = failure['full_result']
-            for _, row in result_df.iterrows():
+        if result_df is not None and not result_df.empty and not params['skip_scoring']:
+            details['review_contexts'] = assessments
+            review_rows, passed_count = _stocks_from_result_df(
+                result_df, details=details,
+                stock_names=params.get('stock_names'),
+                market_pulse=market_pulse,
+                review_mode=review_mode,
+            )
+            review_by_code = {
+                str(stock.get('code') or ''): stock for stock in review_rows
+                if isinstance(stock, dict) and stock.get('code')
+            }
+            admission_by_code = {}
+            for row_index, row in result_df.iterrows():
                 code = str(row.get('股票代码') or '').strip()
                 if not code:
                     continue
-                assessment = assessments.get(code) or {}
-                original_filter_passed = str(row.get('过滤状态') or '') == '通过'
-                coverage = assessment.get('coverage_pct') or {}
-                total_coverage = (
-                    float(coverage.get('information_sentiment', 0)) * 0.70
-                    + float(coverage.get('technical', 0)) * 0.20
-                    + float(coverage.get('market_cycle', 0)) * 0.10
-                )
-                candidate = {
-                    'code': code,
-                    'name': row.get('股票名称') or row.get('名称') or code,
-                    'original_filter_passed': original_filter_passed,
-                    'filter_reason': str(row.get('未通过原因') or ''),
-                    'status': assessment.get('status'),
-                    'score': assessment.get('score'),
-                    'risk': assessment.get('risk'),
-                    'coverage_pct': total_coverage,
-                    'market_regime': (assessment.get('components') or {}).get('market_cycle', {}).get('label'),
-                    'risk_factors': [factor.get('name') for factor in assessment.get('risk_factors', []) if factor.get('name')],
-                    'short_heat': assessment.get('short_heat') or {},
-                    'framework': assessment.get('framework'),
-                    'score_validation_status': assessment.get('score_validation_status', 'research_only'),
-                    'score_validation_note': assessment.get('score_validation_note', ''),
-                    'evidence': assessment.get('evidence'),
-                    'forecast_up_pct': (directional_forecasts.get(code) or {}).get('up_pct'),
-                    'forecast_down_pct': (directional_forecasts.get(code) or {}).get('down_pct'),
-                    'forecast_flat_pct': (directional_forecasts.get(code) or {}).get('flat_pct'),
-                    'forecast_health_pct': (directional_forecasts.get(code) or {}).get('direction_hit_pct'),
-                    'forecast_sample_count': (directional_forecasts.get(code) or {}).get('sample_count'),
-                    'forecast_basis': (directional_forecasts.get(code) or {}).get('basis'),
-                }
-                qualification = STOCK_PUSH_SERVICE.admission_for_result({
-                    'code': code,
-                    'filter_status': str(row.get('过滤状态') or ''),
-                    'decision_score': assessment.get('score'),
-                    'score_validation_status': assessment.get('score_validation_status', 'research_only'),
-                    'score_validation_note': assessment.get('score_validation_note', ''),
-                    'risk': assessment.get('risk'),
-                    'total_coverage_pct': total_coverage,
-                    'evidence': assessment.get('evidence'),
-                    'short_heat': assessment.get('short_heat'),
-                }, push_config)
-                decision_members.append({
-                    'code': code,
-                    'original_filter_passed': original_filter_passed,
-                    'candidate_sources': [
-                        str(params.get('market_source') or 'batch_input'),
-                        *(['watchlist'] if code in set(params.get('stock_codes') or []) else []),
-                    ],
-                    # Keep the actual scored input and resulting assessment together;
-                    # source timestamps remain partial unless each upstream field is proven.
-                    'input_snapshot': {
-                        'row': row.to_dict(),
-                        'score_input': decision_inputs.get(code),
-                        'market_pulse': market_pulse,
-                        'trade_date': params.get('market_trade_date'),
-                    },
-                    'assessment': assessment,
-                    'qualification': qualification,
-                })
-                if original_filter_passed:
-                    push_candidates.append(candidate)
-                fallback_candidates.append(candidate)
-            try:
-                if decision_members and not params.get('skip_scoring'):
-                    from data_store.connection import get_conn
-                    from data_store.multi_day_decision_repo import (
-                        payload_hash, save_decision_snapshot,
-                    )
-                    from analysis.decision_framework import FRAMEWORK_VERSION
-
-                    frozen_at = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
-                    source_id = str(params.get('market_source') or 'batch_input')
-                    trade_date = str(params.get('market_trade_date') or frozen_at[:10])
-                    member_codes = [item['code'] for item in decision_members]
-                    universe_version = payload_hash({
-                        'source': source_id,
-                        'trade_date': trade_date,
-                        'screen_count': params.get('market_screen_count'),
-                        'candidate_codes_hash': payload_hash(member_codes),
-                    })
-                    ruleset_version = payload_hash({
-                        'filter_strategy': params.get('filter_strategy'),
-                        'data_types': params.get('data_types'),
-                        'skip_scoring': params.get('skip_scoring'),
-                        'admission_config': push_config,
-                    })
-                    snapshot_id = save_decision_snapshot(
-                        get_conn(), trade_date=trade_date,
-                        decision_cutoff_at=frozen_at,
-                        pool_type='research_observation', source_run_id=str(job_id),
-                        universe_version=universe_version,
-                        framework_version=FRAMEWORK_VERSION,
-                        ruleset_version=ruleset_version,
-                        config_hash=payload_hash({
-                            'filter_strategy': params.get('filter_strategy'),
-                            'data_types': params.get('data_types'),
-                            'skip_scoring': params.get('skip_scoring'),
-                        }),
-                        source_metadata={
-                            'market_source': source_id,
-                            'market_trade_date': trade_date,
-                            'market_screen_count': params.get('market_screen_count'),
-                            'market_candidate_count': params.get('market_candidate_count'),
-                            'candidate_supplement_count': params.get('candidate_supplement_count'),
-                            'market_pulse': market_pulse,
-                            'sector_triage': sector_triage,
-                            'member_codes_hash': payload_hash(member_codes),
-                            'input_lineage_note': 'upstream source receipt timestamps are not fully available',
-                        },
-                        members=decision_members, lineage_status='partial',
-                    )
-                    _append_job_log(job_id, f"多日研判输入与同池观察名单已冻结：{snapshot_id}（{len(decision_members)} 只；来源时间血缘 partial；不代表效果验证）")
-            except Exception as exc:  # noqa: BLE001 — snapshot failure is visible, does not rewrite scoring result
-                logger.exception("多日研判快照保存失败")
-                _append_job_log(job_id, f"多日研判快照保存失败：{type(exc).__name__}；本轮评分不作为可复现验证样本")
-            if params.get('update_recommendations'):
-                try:
-                    push_result = STOCK_PUSH_SERVICE.promote_assessed(
-                        push_candidates, batch_id=str(job_id), force=bool(params.get("manual_scan")),
-                        scanned_count=len(result_df),
-                        replace_snapshot=bool(params.get("market_expansion_codes")),
-                        fallback_candidates=(fallback_candidates if params.get("market_expansion_codes") else None),
-                    )
-                    if push_result.get('enabled'):
-                        if params.get('market_expansion_codes'):
-                            _append_job_log(
-                                job_id,
-                                f"全市场研判快照已更新：本轮样本外验证通过的正式推荐 {push_result.get('qualified_count', 0)} 只，"
-                                f"正式推荐榜 {push_result.get('slot_count', 0)} 只，研究观察候选 {len(push_result.get('fallback_items', []))} 只",
-                            )
-                        else:
-                            _append_job_log(job_id, f"推荐榜更新完成：本轮替换 {push_result.get('replaced', 0)} 个推荐位，当前展示 {push_result.get('slot_count', 0)} 只；更高分候选等待确认")
-                except Exception as exc:  # noqa: BLE001 — 榜单更新故障不能使分析任务失败
-                    logger.warning("研判推荐榜更新失败: %s", exc)
-                    _append_job_log(job_id, "推荐榜暂不可用，研判结果已正常保存")
-
-            admission_config = STOCK_PUSH_SERVICE.config()
-            for row_index, row in result_df.iterrows():
-                code = str(row.get('股票代码') or '').strip()
-                assessment = assessments.get(code) or {}
-                components = assessment.get('components') or {}
-                info = components.get('information_sentiment') or {}
-                tech = components.get('technical') or {}
-                cycle = components.get('market_cycle') or {}
-                coverage = assessment.get('coverage_pct') or {}
-                result_df.at[row_index, '研判分(未校准)'] = assessment.get('score')
-                result_df.at[row_index, '70/20/10评分状态'] = assessment.get('score_status', 'unavailable')
-                result_df.at[row_index, '70/20/10评分合同版本'] = assessment.get('score_contract_version', '')
-                result_df.at[row_index, '70/20/10分项覆盖'] = json.dumps(
-                    assessment.get('coverage_pct') or {}, ensure_ascii=False, sort_keys=True
-                )
-                result_df.at[row_index, '70/20/10缺失分项'] = json.dumps(
-                    assessment.get('missing_dimensions') or [], ensure_ascii=False
-                )
-                result_df.at[row_index, '70/20/10有效权重'] = json.dumps(
-                    (assessment.get('effective_weights') or {}).get('effective') or {},
-                    ensure_ascii=False, sort_keys=True,
-                )
-                result_df.at[row_index, '70/20/10可比组ID'] = assessment.get('comparable_cohort_id', '')
-                result_df.at[row_index, '部分研判分(可用分项)'] = assessment.get('partial_score')
-                result_df.at[row_index, '部分研判有效权重(%)'] = (
-                    assessment.get('partial_score_weight_pct')
-                    if assessment.get('partial_score') is not None else None
-                )
-                result_df.at[row_index, '评分证据状态'] = assessment.get('score_validation_status', 'research_only')
-                result_df.at[row_index, '评分证据说明'] = assessment.get('score_validation_note', '')
-                result_df.at[row_index, '信息情绪分'] = info.get('score')
-                result_df.at[row_index, '技术分'] = tech.get('score')
-                result_df.at[row_index, '技术分项'] = json.dumps(
-                    tech.get('labels') or {}, ensure_ascii=False
-                )
-                result_df.at[row_index, '技术审查提示'] = json.dumps(
-                    [*(tech.get('audit_notes') or []),
-                     *((assessment.get('short_heat') or {}).get('data_quality_warnings') or [])],
-                    ensure_ascii=False,
-                )
-                seasonal = cycle.get('seasonality') or {}
-                seasonal_label = seasonal.get('label') if seasonal.get('available') else ''
-                result_df.at[row_index, '市场周期'] = (
-                    f"{cycle.get('label', '未知')} · {seasonal_label}" if seasonal_label
-                    else cycle.get('label', '未知')
-                )
-                result_df.at[row_index, '市场周期依据'] = cycle.get('summary', '')
-                result_df.at[row_index, '风险分(规则)'] = assessment.get('risk')
-                result_df.at[row_index, '风险等级'] = assessment.get('risk_band', '未知')
-                result_df.at[row_index, '研判覆盖率'] = (
-                    f"信息{coverage.get('information_sentiment', 0):.0f}%/"
-                    f"技术{coverage.get('technical', 0):.0f}%/"
-                    f"周期{coverage.get('market_cycle', 0):.0f}%"
-                )
+                context = assessments.get(code) or {}
+                stock = review_by_code.get(code) or {}
+                admission = stock.get('admission') or {}
+                admission_by_code[code] = (None, admission)
+                result_df.at[row_index, '市场周期'] = context.get('market_regime_label', '未知')
+                result_df.at[row_index, '市场周期依据'] = context.get('market_cycle_detail', '')
+                result_df.at[row_index, '风险分(规则)'] = context.get('risk')
+                result_df.at[row_index, '风险等级'] = context.get('risk_band', '未知')
                 result_df.at[row_index, '主要风险因子'] = '、'.join(
-                    factor.get('name', '') for factor in assessment.get('risk_factors', [])
-                    if factor.get('name')
-                ) or ('风险信号不足' if assessment.get('risk') is None else '未触发规则风险')
-                short_heat = assessment.get('short_heat') or {}
-                result_df.at[row_index, '短线热度等级'] = short_heat.get('level', '数据不足')
+                    factor.get('name', '') for factor in context.get('risk_factors', [])
+                    if isinstance(factor, dict) and factor.get('name')
+                ) or ('风险信号不足' if context.get('risk') is None else '未触发规则风险')
+                heat = context.get('short_heat') or {}
+                result_df.at[row_index, '短线热度等级'] = heat.get('level', '数据不足')
                 result_df.at[row_index, '短线热度依据'] = '；'.join(
-                    [*short_heat.get('heat_evidence', []),
-                     *(item.get('detail', '') for item in short_heat.get('fade_evidence', []))]
-                ) or short_heat.get('summary', '短线热度数据不足。')
-                result_df.at[row_index, '短线热度拦截'] = bool(short_heat.get('block_recommendation'))
-                forecast = directional_forecasts.get(code) or {}
-                result_df.at[row_index, '5日上涨概率(历史)'] = forecast.get('up_pct')
-                result_df.at[row_index, '5日下跌概率(历史)'] = forecast.get('down_pct')
-                result_df.at[row_index, '5日平盘概率(历史)'] = forecast.get('flat_pct')
-                result_df.at[row_index, '方向命中参考(历史)'] = forecast.get('direction_hit_pct')
-                result_df.at[row_index, '概率历史样本数'] = forecast.get('sample_count')
-                result_df.at[row_index, '概率样本口径'] = forecast.get('basis') or '暂无足够历史样本'
-                total_coverage = (float(coverage.get('information_sentiment', 0)) * .7
-                                  + float(coverage.get('technical', 0)) * .2
-                                  + float(coverage.get('market_cycle', 0)) * .1)
-                admission = STOCK_PUSH_SERVICE.admission_for_result({
-                    'code': code, 'filter_status': str(row.get('过滤状态') or ''),
-                    'decision_score': assessment.get('score'), 'risk': assessment.get('risk'),
-                    'score_validation_status': assessment.get('score_validation_status', 'research_only'),
-                    'score_validation_note': assessment.get('score_validation_note', ''),
-                    'total_coverage_pct': total_coverage, 'evidence': assessment.get('evidence'),
-                    'short_heat': short_heat,
-                }, admission_config)
-                result_df.at[row_index, '加权覆盖率(%)'] = round(total_coverage, 2)
-                result_df.at[row_index, '研判结论'] = admission['label']
-                result_df.at[row_index, '研判未达标原因'] = '；'.join(admission['reasons'])
+                    [*(heat.get('heat_evidence') or []),
+                     *(item.get('detail', '') for item in heat.get('fade_evidence', [])
+                       if isinstance(item, dict))]
+                ) or heat.get('summary', '短线热度数据不足。')
+                result_df.at[row_index, '短线热度拦截'] = bool(heat.get('block_recommendation'))
+                if admission:
+                    result_df.at[row_index, '研判结论'] = admission.get('label') or '研判状态待核验'
+                    result_df.at[row_index, '研判未达标原因'] = '；'.join(admission.get('reasons') or [])
 
-            if '研判分(未校准)' in result_df.columns:
-                result_df['研判分(未校准)'] = pd.to_numeric(
-                    result_df['研判分(未校准)'], errors='coerce'
-                )
-                result_df = result_df.sort_values(
-                    ['研判分(未校准)', '综合评分'], ascending=[False, False], na_position='last'
-                )
-            _append_job_log(job_id, f"附加研判框架完成，市场周期：{market_pulse.get('level', 'unknown')}；旧筛选规则保持不变")
-
+            retired_score_columns = (
+                '综合评分', '评级', '研判分(未校准)', '部分研判分(可用分项)',
+                '部分研判有效权重(%)', '70/20/10评分状态', '70/20/10评分合同版本',
+                '70/20/10分项覆盖', '70/20/10缺失分项', '70/20/10有效权重',
+                '70/20/10可比组ID', '正式因子发布状态', '正式因子发布说明',
+                '研判原分', '获批因子修正量', '评分证据状态', '评分证据说明',
+                '信息情绪分', '技术分', '技术分项', '技术审查提示',
+                '研判覆盖率', '加权覆盖率(%)', '5日上涨概率(历史)',
+                '5日下跌概率(历史)', '5日平盘概率(历史)', '方向命中参考(历史)',
+                '概率历史样本数', '概率样本口径', '方向历史诊断',
+            )
+            result_df = result_df.drop(columns=list(retired_score_columns), errors='ignore')
+            _sync_review_rows_from_final_result_df(review_rows, result_df, details)
+            _append_job_log(
+                job_id,
+                '短线研判、正式预测与风险上下文已分别整理；旧综合评分和同分历史样本链路已停用。',
+            )
         csv_path = None
         json_path = None
         if result_df is not None:
@@ -5464,35 +3780,153 @@ def _run_batch_analysis_job(job_id, params):
                 result_df,
                 details,
                 output_dir=str(RESULTS_DIR),
+                run_context={
+                    'job_id': job_id,
+                    'started_at': batch_started_at,
+                    'request': {
+                        'stock_codes': submitted_codes,
+                        'market_expansion_codes': expansion_codes,
+                        'data_types': params.get('data_types'),
+                        'filter_strategy': params.get('filter_strategy'),
+                        'skip_scoring': params.get('skip_scoring'),
+                        'history_start': params.get('history_start'),
+                        'history_end': params.get('history_end'),
+                        'pit_mode': params.get('pit_mode'),
+                        'pit_decision_at': params.get('pit_decision_at'),
+                        'pit_feature_cutoff_at': params.get('pit_feature_cutoff_at'),
+                        'max_concurrent': params.get('max_concurrent'),
+                        'collection_timeout': params.get('collection_timeout'),
+                        'scoring_timeout': params.get('scoring_timeout'),
+                    },
+                    'submitted_codes': submitted_codes,
+                    'normalized_requested_codes': all_codes,
+                    'executable_codes': processor_requested_codes,
+                    'excluded_codes': rejected_codes,
+                    'preflight_exclusion_reasons': preflight_exclusion_reasons,
+                    'unverified_codes': unverified_codes,
+                    'unverified_reasons': unverified_reasons,
+                    'postprocess_excluded_codes': postprocess_excluded_codes,
+                    'postprocess_exclusion_reasons': postprocess_exclusion_reasons,
+                    'market_pulse': market_pulse,
+                },
             )
 
-        # 批量完成后抽取「通过」的个股，供前端完成卡直达个股分析（spec 模块 B）。
-        review_limit = (
-            int(len(result_df)) if result_df is not None and not params.get('market_expansion_codes')
-            else 50
-        )
-        review_rows, passed_count = _stocks_from_result_df(
-            result_df, limit=review_limit, details=details
-        )
-        scored_values = result_df.get('研判分(未校准)') if result_df is not None else None
-        if scored_values is None and result_df is not None:
-            scored_values = result_df.get('综合评分')
-        scored_count = (
-            int(pd.to_numeric(scored_values, errors='coerce').notna().sum())
-            if scored_values is not None else 0
-        )
-        partial_values = result_df.get('部分研判分(可用分项)') if result_df is not None else None
-        partial_scored_count = (
-            int(pd.to_numeric(partial_values, errors='coerce').notna().sum())
-            if partial_values is not None else 0
-        )
+        # Use the same provenance-checked short-term payload shown on the page
+        # for recommendation admission. Candidate rows without that result must
+        # never be passed as if they had completed the review.
+        if params.get('update_recommendations'):
+            try:
+                push_result = STOCK_PUSH_SERVICE.promote_assessed(
+                    review_rows, batch_id=str(job_id), force=bool(params.get("manual_scan")),
+                    scanned_count=len(result_df) if result_df is not None else 0,
+                    replace_snapshot=bool(params.get("market_expansion_codes")),
+                    fallback_candidates=(review_rows if params.get("market_expansion_codes") else None),
+                    scan_scope=str(params.get('scan_scope') or (
+                        'full_market' if params.get('market_expansion_codes') else 'submitted_batch'
+                    )),
+                    review_mode=review_mode,
+                    config=push_config,
+                )
+                if push_result.get('enabled'):
+                    if params.get('market_expansion_codes'):
+                        refresh_label = (
+                            '当前页面候选复核快照' if params.get('scan_scope') == 'existing_page_candidates'
+                            else '全市场研判快照'
+                        )
+                        _append_job_log(
+                            job_id,
+                            f"{refresh_label}已更新：本轮正式验证准入 {push_result.get('qualified_count', 0)} 只，"
+                            f"正式推荐榜 {push_result.get('slot_count', 0)} 只，研究观察候选 {len(push_result.get('fallback_items', []))} 只",
+                        )
+                    else:
+                        _append_job_log(
+                            job_id,
+                            f"推荐榜更新完成：正式验证准入 {push_result.get('qualified_count', 0)} 只，"
+                            f"当前正式推荐 {push_result.get('slot_count', 0)} 只",
+                        )
+            except Exception as exc:  # noqa: BLE001 — 榜单更新故障不能使分析任务失败
+                logger.warning("研判推荐榜更新失败: %s", exc)
+                _append_job_log(job_id, "推荐榜暂不可用，研判结果已正常保存")
+        stock_names = {}
+        if result_df is not None and not result_df.empty:
+            name_column = next((column for column in ('股票名称', '股票简称', '证券名称', '名称')
+                                if column in result_df.columns), None)
+            if name_column:
+                stock_names = {
+                    str(row.get('股票代码') or '').strip(): str(row.get(name_column) or '').strip()
+                    for _, row in result_df.iterrows()
+                    if str(row.get('股票代码') or '').strip()
+                }
+        from webui.services.daily_candidate_slot_service import build_daily_candidate_slot
 
+        daily_candidate_slots = []
+        daily_review_map = (daily_reviews.get('by_code') or {}) if isinstance(daily_reviews, dict) else {}
+        daily_manifest = daily_reviews.get('manifest') if isinstance(daily_reviews, dict) else {}
+        frozen_codes = daily_manifest.get('codes') if isinstance(daily_manifest, dict) else None
+        slot_codes = frozen_codes if isinstance(frozen_codes, list) else requested_daily_codes
+        raw_daily_review_error = details.get('daily_review_error') if isinstance(details, dict) else None
+        daily_review_error = raw_daily_review_error if isinstance(raw_daily_review_error, dict) else {}
+
+        # Fill names from the batch output first, then existing in-memory quote caches.
+        # Do not make one live quote request per requested stock just to render labels.
+        cached_stock_names = {}
+        for cache_key, quote in (market_state.get('real_data_cache') or {}).items():
+            if not isinstance(quote, dict):
+                continue
+            cache_code = ''.join(character for character in str(cache_key) if character.isdigit())
+            cache_name = str(quote.get('name') or '').strip()
+            if len(cache_code) == 6 and cache_name and cache_name.lower() not in {'nan', 'none', 'unknown', '未知'}:
+                cached_stock_names.setdefault(cache_code, cache_name)
+        for stock in market_state.get('stocks', []) or []:
+            if not isinstance(stock, dict):
+                continue
+            stock_code = ''.join(character for character in str(stock.get('code') or '') if character.isdigit())
+            stock_name = str(stock.get('name') or '').strip()
+            if len(stock_code) == 6 and stock_name and stock_name.lower() not in {'nan', 'none', 'unknown', '未知'}:
+                cached_stock_names.setdefault(stock_code, stock_name)
+        if result_df is not None and not result_df.empty:
+            name_column = next((column for column in ('股票名称', '股票简称', '证券名称', '名称')
+                                if column in result_df.columns), None)
+            if name_column:
+                for _, row in result_df.iterrows():
+                    stock_code = str(row.get('股票代码') or '').strip()
+                    stock_name = str(row.get(name_column) or '').strip()
+                    if stock_code and stock_name and stock_name.lower() not in {'nan', 'none', 'unknown', '未知'}:
+                        cached_stock_names[stock_code] = stock_name
+
+        # Reuse the batch's already validated security-name map for daily slots.
+        # Some scorer result rows only carry a code, which otherwise leaves the
+        # corresponding page card at "名称待获取" despite a verified name.
+        for stock_code, stock_name in stock_names.items():
+            normalized_code = ''.join(character for character in str(stock_code) if character.isdigit())
+            normalized_name = str(stock_name or '').strip()
+            if (len(normalized_code) == 6 and normalized_name
+                    and normalized_name != normalized_code
+                    and normalized_name.lower() not in {'nan', 'none', 'unknown', '未知', '名称待获取'}):
+                cached_stock_names.setdefault(normalized_code, normalized_name)
+
+        for stock in review_rows:
+            code = stock.get('code')
+            name = str(stock.get('name') or '').strip()
+            if code and name and name != code and name.lower() not in {
+                'nan', 'none', 'unknown', '未知', '名称待获取',
+            }:
+                cached_stock_names.setdefault(code, name)
+
+        for code in slot_codes:
+            item = daily_review_map.get(code) or {}
+            daily_candidate_slots.append(build_daily_candidate_slot(
+                code, cached_stock_names.get(code), item, daily_review_error,
+            ))
         result = {
             'rows': int(len(result_df)) if result_df is not None else 0,
             'requested_count': int(len(result_df)) if result_df is not None else 0,
-            'scored_count': scored_count,
-            'partial_scored_count': partial_scored_count,
-            'auto_load_three_day': bool(review_rows) and not bool(params.get('market_expansion_codes')),
+            'reviewed_count': sum(bool((stock.get('short_term_data_driven') or {}).get('action_summary')) for stock in review_rows),
+            'auto_load_three_day': (
+                bool(review_rows)
+                and len(review_rows) <= 5
+                and not bool(params.get('market_expansion_codes'))
+            ),
             'statistics': stats.to_dict() if stats else {},
             'csv_path': str(csv_path) if csv_path else '',
             'json_path': str(json_path) if json_path else '',
@@ -5502,7 +3936,21 @@ def _run_batch_analysis_job(job_id, params):
             'passed_count': passed_count,
             'stocks_truncated': (int(len(result_df)) if result_df is not None else 0) > len(review_rows),
             'market_sector_triage': sector_triage,
+            'daily_candidate_slots': daily_candidate_slots,
+            'daily_candidate_cohort': {
+                'cohort_id': daily_reviews['manifest']['cohort_id'],
+                'manifest_sha256': daily_reviews['manifest']['manifest_sha256'],
+                'counts': daily_reviews['counts'],
+            } if daily_reviews else None,
+            'daily_review_error': details.get('daily_review_error'),
         }
+        if market_scan:
+            market_scan_result = dict(market_scan)
+            market_scan_result['processed_stock_count'] = len(execution_codes)
+            market_scan_result['phase'] = 'analysis_finished'
+            result['market_scan'] = market_scan_result
+            scan_progress.update(market_scan_result)
+            _update_job(job_id, progress=scan_progress)
         if params.get('save_prediction_history'):
             snapshot = {
                 'rows': result['rows'],
@@ -5524,6 +3972,7 @@ def _run_batch_analysis_job(job_id, params):
             job_id,
             status='finished',
             finished_at=datetime.datetime.now().isoformat(),
+            progress={**scan_progress, 'phase': 'finished'},
             result=_json_safe(result),
         )
     except Exception as exc:
@@ -5532,6 +3981,7 @@ def _run_batch_analysis_job(job_id, params):
             job_id,
             status='failed',
             finished_at=datetime.datetime.now().isoformat(),
+            progress={**scan_progress, 'phase': 'failed'},
             error=str(exc),
         )
 
@@ -5887,12 +4337,18 @@ def _opportunity_jury_from_df(df):
         counts = count_quant_signals(df)
     except Exception as exc:  # noqa: BLE001
         return {'data_status': 'unavailable', 'reason': f'量化模型运行失败: {str(exc)[:80]}'}
-    buy = int(counts.get('buy_signal_count') or 0)
-    sell = int(counts.get('sell_signal_count') or 0)
-    hold = int(counts.get('hold_signal_count') or 0)
-    total = int(counts.get('total') or 0)
+    if counts.get('coverage_complete') is not True:
+        return {
+            'data_status': 'partial' if int(counts.get('total') or 0) > 0 else 'unavailable',
+            'reason': '量化模型信号不完整，未将缺失信号补成观望票',
+            'coverage': counts.get('signal_coverage'),
+        }
+    buy = int(counts['buy_signal_count'])
+    sell = int(counts['sell_signal_count'])
+    hold = int(counts['hold_signal_count'])
+    total = int(counts['total'])
     if total <= 0:
-        return {'data_status': 'unavailable', 'reason': '量化模型未产出信号'}
+        return {'data_status': 'unavailable', 'reason': '量化模型未产出可核验信号'}
     game = compute_volume_price_game_score(buy, total, sell)
     bullish = int(round(buy / total * 100))
     bearish = int(round(sell / total * 100))
@@ -6224,8 +4680,8 @@ DESKTOP_PAGES = {
         'subtitle': '物理AI/AI产业链同心轨道图:概念板块→A股个股,可增删板块与股票',
     },
     'reports': {
-        'title': '报告与健康',
-        'subtitle': '本地报告与模块运行状态',
+        'title': '历史报告',
+        'subtitle': '历史回测表现与本地研判报告',
     },
     'settings': {
         'title': '后台配置',
@@ -6364,9 +4820,10 @@ def _build_account_service(name, user_id):
     if name == "C6_CANDIDATE_SNAPSHOT_SERVICE":
         return C6CandidateSnapshotService(root / "data")
     if name == "STOCK_KLINE_SERVICE":
-        service = StockKlineService(root / "data")
-        service.set_quote_provider(_account_proxy("WATCHLIST_SERVICE").for_user(user_id).quotes)
-        return service
+        return build_default_stock_kline_service(
+            root / "data",
+            quote_provider=_account_proxy("WATCHLIST_SERVICE").for_user(user_id).quotes,
+        )
     if name == "PREDICTION_HISTORY_SERVICE":
         return PredictionHistoryService(root / "data" / "prediction_history.json")
     if name == "STOCK_FEEDBACK_SERVICE":
@@ -6439,6 +4896,13 @@ def _account_proxy(name):
 globals().update(_ACCOUNT_PROXIES)
 
 
+def mark_interrupted_jobs_on_boot() -> int:
+    """Mark persisted queued/running jobs only when the backend truly boots."""
+    if str(os.environ.get("KRONOS_SKIP_INTERRUPT_MARK", "")).strip().lower() in {"1", "true", "yes", "on"}:
+        return 0
+    return JOB_SERVICE.mark_interrupted_jobs()
+
+
 class _AccountPath:
     """PathLike facade that follows the active data root (shared by default)."""
     def __init__(self, relative):
@@ -6469,7 +4933,7 @@ REPORT_DIRS = {"results": _AccountPath("results"), "reports": _AccountPath("repo
 
 def build_review_orchestration_service(
     *, kline_fetcher=None, daily_forecast_service=None, repository=None,
-    clock=None, calendar_supplier=None, factor_calculator=None,
+    clock=None, calendar_supplier=None, factor_calculator=None, factor_release=None,
 ):
     """Build P4a dependencies in the active request/account context."""
     from analysis.daily_forecast_service import DailyForecastService
@@ -6478,10 +4942,42 @@ def build_review_orchestration_service(
     from webui.services.review_orchestration_service import ReviewOrchestrationService
     from zoneinfo import ZoneInfo
 
-    def application_kline_fetcher(code, *, period, limit, force_refresh=False, purpose=None):
+    if calendar_supplier is None:
+        def calendar_supplier(*, code, exchange, anchor_date, generated_at):
+            from data_store.official_calendar import SCHEDULE, calendar_rows
+
+            start = (datetime.date.fromisoformat(anchor_date) - datetime.timedelta(days=7)).isoformat()
+            end = (datetime.date.fromisoformat(anchor_date) + datetime.timedelta(days=14)).isoformat()
+            rows, schedule = calendar_rows(start, end)
+            if not rows:
+                return None
+            open_dates = [
+                f"{day[:4]}-{day[4:6]}-{day[6:8]}" for day, is_open in rows if is_open
+            ]
+            return {
+                "exchange": exchange,
+                "source": "official_exchange_calendar",
+                "version": str(schedule.get("version") or "unknown"),
+                "as_of": generated_at,
+                "covered_from": start,
+                "covered_through": end,
+                "open_dates": open_dates,
+                "complete": True,
+            }
+
+    def application_kline_fetcher(code, *, period, limit, force_refresh=False, purpose=None,
+                                  observation_cutoff_at=None, expected_trade_date=None):
         from copy import deepcopy
+        from data_store.stock_universe import require_current_stock_universe
+        try:
+            code = require_current_stock_universe(code)
+        except ValueError as exc:
+            return None, str(exc)
         result = STOCK_KLINE_SERVICE.get_payload(
-            code, period=period, limit=limit, force_refresh=force_refresh, purpose=purpose)
+            code, period=period, limit=limit, force_refresh=force_refresh, purpose=purpose,
+            local_only=(purpose == "current_review"),
+            observation_cutoff_at=observation_cutoff_at,
+            expected_trade_date=expected_trade_date)
         if not isinstance(result, tuple) or len(result) != 2:
             return None, "kline_fetcher_return_contract_invalid"
         payload, error = result
@@ -6499,12 +4995,37 @@ def build_review_orchestration_service(
     kwargs = {}
     if factor_calculator is not None:
         kwargs["factor_calculator"] = factor_calculator
+    candidate_model_snapshot_id = (
+        os.environ.get("LUMO_KG_CANDIDATE_MODEL_SNAPSHOT_ID", "").strip() or None
+    )
+
+
+    def candidate_model_loader(snapshot_id, anchor_at):
+        from webui.services.knowledge_graph_candidate_model_service import load_candidate_model_snapshot
+
+        return load_candidate_model_snapshot(
+            user_root=USER_ROOT,
+            token=os.environ.get("LUMO_RESEARCH_TOKEN", ""),
+            snapshot_id=snapshot_id,
+            anchor_at=anchor_at,
+        )
+
+    def candidate_archiver(**archive_request):
+        from webui.services.knowledge_graph_review_archive_service import archive_review_candidates
+        return archive_review_candidates(
+            user_root=USER_ROOT, token=os.environ.get("LUMO_RESEARCH_TOKEN", ""),
+            **archive_request,
+        )
+
     return ReviewOrchestrationService(
         kline_fetcher=kline_fetcher or application_kline_fetcher,
         daily_forecast_service=daily_forecast_service or DailyForecastService(),
         repository=repository or DailyForecastRepository(scoped_results_dir()),
         clock=clock or (lambda: datetime.datetime.now(ZoneInfo("Asia/Shanghai"))),
         calendar_supplier=calendar_supplier,
+        candidate_model_snapshot_id=candidate_model_snapshot_id,
+        candidate_model_loader=candidate_model_loader,
+        candidate_archiver=candidate_archiver,
         **kwargs,
     )
 
@@ -6513,6 +5034,10 @@ def run_daily_forecast(
     repository=None, clock=None, calendar_supplier=None, factor_calculator=None,
 ):
     """Run one explicitly scoped current or historical P4a review."""
+    from data_store.stock_universe import require_current_stock_universe
+    if not isinstance(request_payload, dict):
+        raise ValueError("日线研判请求必须包含股票代码。")
+    require_current_stock_universe(request_payload.get("code"))
     service = build_review_orchestration_service(
         kline_fetcher=kline_fetcher,
         daily_forecast_service=daily_forecast_service,

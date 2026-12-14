@@ -16,17 +16,34 @@ from analysis.panel.registry import load_personas
 _KEY_SECTIONS = ("main_force_deep", "chip_control", "quant_matrix")
 
 
-def _overall_status(inputs: Dict[str, Any], sections: Dict[str, Any]) -> str:
-    has_ohlcv = inputs.get("ohlcv") is not None and len(inputs.get("ohlcv")) >= 35
-    has_fundamental = bool(inputs.get("fundamental"))
+def _overall_status(
+    inputs: Dict[str, Any],
+    sections: Dict[str, Any],
+    analysts: list[dict[str, Any]],
+    indicators: list[dict[str, Any]],
+) -> str:
+    frame = inputs.get("ohlcv")
+    has_ohlcv = frame is not None and len(frame) >= 35
+    fundamental = inputs.get("fundamental") or {}
+    has_fundamental = any(value is not None for value in fundamental.values())
     statuses = [(sections.get(k) or {}).get("data_status") for k in _KEY_SECTIONS]
-    any_fresh = has_ohlcv or has_fundamental or any(s == "fresh" for s in statuses)
-    any_stale = any(s == "stale" for s in statuses)
-    if any_fresh:
+    has_section_evidence = any(status not in (None, "unavailable") for status in statuses)
+    if not (has_ohlcv or has_fundamental or has_section_evidence):
+        return "unavailable"
+
+    sources_complete = all(status == "fresh" for status in statuses)
+    analysts_complete = bool(analysts) and all(
+        not analyst.get("data_insufficient", True) for analyst in analysts
+    )
+    indicators_complete = bool(indicators) and all(
+        indicator.get("data_status") in ("fresh", "derived_unvalidated")
+        for indicator in indicators
+    )
+    if sources_complete and analysts_complete and indicators_complete:
         return "fresh"
-    if any_stale:
+    if any(status == "stale" for status in statuses) and not has_ohlcv and not has_fundamental:
         return "stale"
-    return "unavailable"
+    return "partial"
 
 
 def build_panel(inputs: Dict[str, Any], sections: Dict[str, Any]) -> Dict[str, Any]:
@@ -37,8 +54,9 @@ def build_panel(inputs: Dict[str, Any], sections: Dict[str, Any]) -> Dict[str, A
     personas = load_personas()
     analysts = evaluate_all(personas, features)
     style = classify_panel_style(features)
+    indicators = build_indicators(features)
     return {
-        "data_status": _overall_status(inputs, sections),
+        "data_status": _overall_status(inputs, sections, analysts, indicators),
         "last_updated": _dt.datetime.now().isoformat(timespec="seconds"),
         "note": features.get("confidence_note"),  # 短历史低置信标注（E6/§6.7）
         "style": style,
@@ -46,5 +64,5 @@ def build_panel(inputs: Dict[str, Any], sections: Dict[str, Any]) -> Dict[str, A
         "great_divide": compute_great_divide(analysts),
         "schools": compute_schools(analysts),
         "analysts": analysts,
-        "indicators": build_indicators(features),
+        "indicators": indicators,
     }

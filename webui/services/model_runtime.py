@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import os
 import hmac
+import math
 import re
 from dataclasses import dataclass
 import hashlib
@@ -225,8 +226,21 @@ def run_kronos_daily_bars(
         frame = pandas.DataFrame(records)
         frame["timestamps"] = pandas.to_datetime(frame["date"], errors="raise")
         columns = ["open", "high", "low", "close"]
-        if "volume" in frame.columns and frame["volume"].notna().all():
+        volume_is_complete = "volume" in frame.columns and frame["volume"].notna().all()
+        if volume_is_complete:
+            volume_values = [float(value) for value in frame["volume"].tolist()]
+            volume_is_complete = all(math.isfinite(value) and value >= 0 for value in volume_values)
+        if volume_is_complete:
             columns.append("volume")
+        available_features = ["open", "high", "low", "close"]
+        if volume_is_complete:
+            available_features.append("volume")
+        amount_is_complete = "amount" in frame.columns and frame["amount"].notna().all()
+        if amount_is_complete:
+            amount_values = [float(value) for value in frame["amount"].tolist()]
+            amount_is_complete = all(math.isfinite(value) and value >= 0 for value in amount_values)
+        if amount_is_complete:
+            available_features.append("amount")
         context_length = int(descriptor.get("context_length") or 512)
         if context_length < 21:
             raise ValueError("model context too short")
@@ -240,20 +254,90 @@ def run_kronos_daily_bars(
 
     prediction_parameters = {"pred_len": 3, "temperature": 0.6,
                              "top_p": 0.9, "sample_count": 10}
+    anchor_close = float(x_frame["close"].iloc[-1])
+    path_distribution = None
     try:
-        predicted = predictor.predict(
-            df=x_frame, x_timestamp=x_timestamp, y_timestamp=y_timestamp,
-            pred_len=3, T=0.6, top_p=0.9, sample_count=10,
-        )
+        if callable(getattr(predictor, "predict_batch", None)):
+            sample_dfs = predictor.predict_batch(
+                df_list=[x_frame] * 10,
+                x_timestamp_list=[x_timestamp] * 10,
+                y_timestamp_list=[y_timestamp] * 10,
+                pred_len=3, T=0.6, top_p=0.9, sample_count=1, verbose=False,
+            )
+            valid_paths = [
+                [float(df_i.iloc[idx]["close"]) for idx in range(3)]
+                for df_i in (sample_dfs or [])
+                if df_i is not None and len(df_i) >= 3 and "close" in df_i.columns
+            ]
+            if not valid_paths:
+                raise ValueError("kronos_daily_output_invalid")
+            bars = []
+            for day_idx in range(3):
+                vals = sorted(p[day_idx] for p in valid_paths)
+                n_v = len(vals)
+                mean_c = sum(vals) / n_v
+                p10_c = vals[max(0, min(n_v - 1, int(round(0.1 * (n_v - 1)))))]
+                p50_c = vals[n_v // 2] if n_v % 2 == 1 else (vals[n_v // 2 - 1] + vals[n_v // 2]) / 2.0
+                p90_c = vals[max(0, min(n_v - 1, int(round(0.9 * (n_v - 1)))))]
+                bars.append({
+                    "close": mean_c,
+                    "p10_close": p10_c,
+                    "p50_close": p50_c,
+                    "p90_close": p90_c,
+                })
+            if anchor_close > 0:
+                d3_rets = sorted(p[2] / anchor_close - 1.0 for p in valid_paths)
+                n_v = len(d3_rets)
+                pos_cnt = sum(1 for r in d3_rets if r > 0)
+                p10_r = d3_rets[max(0, min(n_v - 1, int(round(0.1 * (n_v - 1)))))]
+                p50_r = d3_rets[n_v // 2] if n_v % 2 == 1 else (d3_rets[n_v // 2 - 1] + d3_rets[n_v // 2]) / 2.0
+                p90_r = d3_rets[max(0, min(n_v - 1, int(round(0.9 * (n_v - 1)))))]
+                path_distribution = {
+                    "sample_count": n_v,
+                    "positive_path_count": pos_cnt,
+                    "positive_path_ratio": round(pos_cnt / n_v, 4),
+                    "p10_return": round(p10_r, 6),
+                    "p50_return": round(p50_r, 6),
+                    "p90_return": round(p90_r, 6),
+                    "spread_p90_p10": round(p90_r - p10_r, 6),
+                    "disclaimer": "10条模型采样路径分位数与正收益占比，仅反映模型内部分歧，非现实上涨概率",
+                }
+        else:
+            predicted = predictor.predict(
+                df=x_frame, x_timestamp=x_timestamp, y_timestamp=y_timestamp,
+                pred_len=3, T=0.6, top_p=0.9, sample_count=10,
+            )
+            if len(predicted) < 3 or "close" not in predicted.columns:
+                raise ValueError("kronos_daily_output_invalid")
+            bars = [{"close": float(predicted.iloc[index]["close"])} for index in range(3)]
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError("kronos_daily_inference_failed") from exc
-    try:
-        if len(predicted) < 3 or "close" not in predicted.columns:
-            raise ValueError("kronos_daily_output_invalid")
-        bars = [{"close": float(predicted.iloc[index]["close"])} for index in range(3)]
-    except (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError) as exc:
-        raise ValueError("kronos_daily_output_invalid") from exc
     descriptor["prediction_parameters"] = prediction_parameters
+    if path_distribution is not None:
+        descriptor["path_distribution"] = path_distribution
+    descriptor["input_feature_audit"] = {
+        "schema": "kronos-daily-ohlcv-v1",
+        "used": columns,
+        "used_for_point_estimate": columns,
+        "used_for_uncertainty": [],
+        "available_in_input": available_features,
+        "unavailable_in_input": [
+            feature for feature in ("volume", "amount") if feature not in available_features
+        ],
+        "unused_available": [feature for feature in available_features if feature not in columns],
+        "not_in_model_input": ["index", "sector", "news", "money_flow"],
+        "volume_unit": "shares" if "volume" in columns else None,
+        "excluded": {
+            **({} if "volume" in columns else {"volume": "missing_or_incomplete_or_invalid"}),
+            "amount": "not_supported_by_pretrained_kronos_ohlcv_schema",
+            "index": "not_in_kronos_daily_input_contract",
+            "sector": "not_in_kronos_daily_input_contract",
+            "news": "not_in_kronos_daily_input_contract",
+            "money_flow": "not_in_kronos_daily_input_contract",
+        },
+    }
     return bars, descriptor
 
 

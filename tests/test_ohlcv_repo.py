@@ -42,10 +42,21 @@ def test_upsert_is_idempotent_and_updates(tmp_db):
     df = _sample_df()
     ohlcv_repo.upsert_df("000001", "1d", df)
     df.loc[df.index[-1], "close"] = 999.0
+    df.loc[df.index[-1], "high"] = 999.0
     ohlcv_repo.upsert_df("000001", "1d", df)
     out = ohlcv_repo.load_dataframe("000001", "1d")
     assert out["close"].iloc[-1] == pytest.approx(999.0)
     assert ohlcv_repo.row_count("000001", "1d") == len(df)
+
+
+def test_invalid_ohlcv_is_rejected_before_database_write(tmp_db):
+    df = _sample_df(n=2)
+    df.loc[df.index[-1], "high"] = df.loc[df.index[-1], "close"] - 0.1
+
+    with pytest.raises(ValueError, match="high/low relationship"):
+        ohlcv_repo.upsert_df("000001", "1d", df)
+
+    assert ohlcv_repo.row_count("000001", "1d") == 0
 
 
 def test_load_returns_empty_when_no_data(tmp_db):

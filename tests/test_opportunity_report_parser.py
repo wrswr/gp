@@ -1,6 +1,7 @@
 import importlib
 import sqlite3
 import sys
+from pathlib import Path
 
 
 def _load_webui_core(tmp_path, monkeypatch):
@@ -135,6 +136,47 @@ def test_parse_opportunity_report_items_include_full_fields(tmp_path, monkeypatc
     # existing keys must remain intact (no regression for current callers)
     assert item["sector"] == "软件服务"
     assert item["quant_models"] == ["机器学习RF", "资金趋势"]
+
+
+def test_missing_opportunity_score_stays_unknown_in_report_and_run_rows(tmp_path, monkeypatch):
+    module = _load_webui_core(tmp_path, monkeypatch)
+    results_dir = tmp_path / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    report = results_dir / "opportunity_missing_score.md"
+    report.write_text(
+        "<table><tbody><tr><td>1</td><td>600460</td><td>士兰微</td><td></td>"
+        "<td>【概览】评分信息缺失；【入选原因】回归用例</td></tr></tbody></table>",
+        encoding="utf-8",
+    )
+
+    parsed = module._parse_opportunity_report(report)
+    assert parsed["items"][0]["score"] is None
+    assert module._command_center_item_from_row({
+        "code": "600460", "total_score": None,
+    })["score"] is None
+
+    from data_store import opportunity_repo
+    monkeypatch.setattr(opportunity_repo, "list_runs", lambda **_kwargs: [{
+        "id": 1, "report_file": "missing-score-run.md",
+    }])
+    monkeypatch.setattr(opportunity_repo, "items_for_run", lambda _run_id: [
+        {"code": "600460", "total_score": None},
+        {"code": "600519", "total_score": 0.0},
+    ])
+    command_center = module._command_center_report("2026-12-02")
+    assert [item["code"] for item in command_center["items"]] == ["600519"]
+
+    run_item = module._opportunity_item_from_run_row({
+        "code": "600460", "total_score": None, "item_rank": 1,
+    })
+    assert run_item["score"] is None
+    assert "综合评分 不可用" in run_item["reason"]
+    assert module._merge_opportunity_items(
+        [{"code": "600460", "score": None}, {"code": "600519", "score": 0.0}], [],
+    )[0]["score"] == 0.0
+
+    template = (Path(module.__file__).resolve().parent / "templates" / "stock_analysis_home.html").read_text(encoding="utf-8")
+    assert template.count("item.score == null || !Number.isFinite(Number(item.score)) ? '--'") == 2
 
 
 def test_load_opportunity_report_cards_by_file(tmp_path, monkeypatch):

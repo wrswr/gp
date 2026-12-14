@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 from typing import Any
+from data_store.stock_universe import current_stock_universe_rejection
 
 _PLACEHOLDER = "your_tushare_token_here"
 
@@ -32,6 +33,43 @@ def roster_path() -> Path:
     if not path.is_absolute():
         path = Path(__file__).resolve().parents[1] / path
     return path
+
+def priority_roster_path() -> Path:
+    configured = os.getenv("EOD_PRIORITY_ROSTER_PATH", "").strip()
+    path = Path(configured).expanduser() if configured else _base_dir() / "research" / "eod_roster" / "priority.json"
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parents[1] / path
+    return path
+
+
+def read_priority_roster() -> list[dict[str, Any]]:
+    """Read user-owned priority instruments without replacing dynamic candidates."""
+    path = priority_roster_path()
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if isinstance(value, dict):
+        value = value.get("priority_roster", value.get("roster", value.get("items", [])))
+    if not isinstance(value, list):
+        raise ValueError("priority roster must be a JSON list")
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in value:
+        row = dict(item) if isinstance(item, dict) else {"ts_code": str(item)}
+        status = str(row.get("status") or "active").strip().lower()
+        if status not in {"", "active", "enabled"}:
+            continue
+        code = _decision_code_to_ts_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+        name = row.get("name") or row.get("stock_name") or ""
+        if not code or current_stock_universe_rejection(code, name) or code in seen:
+            continue
+        seen.add(code)
+        row["ts_code"] = code
+        row["collection_priority"] = "user_portfolio"
+        rows.append(row)
+    return rows
+
 
 def read_expected_roster() -> list[Any]:
     path = roster_path()
@@ -59,55 +97,30 @@ def _decision_code_to_ts_code(value: object) -> str:
     return f"{digits}.{exchange}" if exchange else ""
 
 def resolve_expected_roster(trade_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Use a saved page roster, otherwise today's persisted decision candidates.
+    """Use the explicit saved roster; an empty list means the worker waits.
 
-    Empty roster is a normal waiting state: the worker does not query providers
-    until the day's selection task has produced a candidate snapshot.
+    EOD collection no longer reads the retired scoring snapshot tables. The
+    roster is user-selected through the collection control or written by a
+    scheduled caller that owns the stock selection contract.
     """
     manual = read_expected_roster()
     if manual:
-        rows = [dict(row) if isinstance(row, dict) else {"ts_code": str(row)} for row in manual]
-        return rows, {"status": "ready", "source": "manual_roster", "member_count": len(rows)}
-
-    try:
-        from data_store.connection import get_conn
-        from data_store.multi_day_decision_repo import latest_collection_candidates
-        selection = latest_collection_candidates(
-            get_conn(), trade_date, limit=int(os.getenv("EOD_CANDIDATE_LIMIT", "10")),
-        )
-    except Exception as exc:  # noqa: BLE001 — missing DB/snapshot means wait, not provider failure
-        return [], {
-            "status": "candidate_lookup_unavailable",
-            "source": "same_day_decision_snapshot",
-            "error_type": type(exc).__name__,
+        submitted = [dict(row) if isinstance(row, dict) else {"ts_code": str(row)} for row in manual]
+        rows = [row for row in submitted if not current_stock_universe_rejection(
+            row.get("ts_code") or row.get("code") or row.get("symbol"), row.get("name") or row.get("stock_name")
+        )]
+        return rows, {
+            "status": "ready" if rows else "empty_after_universe_filter",
+            "source": "manual_roster",
+            "member_count": len(rows),
+            "excluded_out_of_scope_count": len(submitted) - len(rows),
         }
-    if selection.get("status") != "ready":
-        return [], {"source": "same_day_decision_snapshot", **selection}
 
-    asof = str(selection.get("decision_cutoff_at") or selection.get("created_at") or "")
-    snapshot_id = str(selection.get("snapshot_id") or "")
-    rows = []
-    for member in selection.get("members", []):
-        code = _decision_code_to_ts_code(member.get("code"))
-        if not code:
-            continue
-        rows.append({
-            "ts_code": code,
-            "status": "active",
-            "status_available_at": asof,
-            "status_source": f"decision_snapshot:{snapshot_id}",
-        })
-    return rows, {
-        "source": "same_day_decision_snapshot",
-        "status": "ready" if rows else "empty_candidate_snapshot",
-        "snapshot_id": snapshot_id,
-        "trade_date": selection.get("trade_date"),
-        "pool_type": selection.get("pool_type"),
-        "lineage_status": selection.get("lineage_status"),
-        "source_run_id": selection.get("source_run_id"),
-        "snapshot_member_count": selection.get("snapshot_member_count"),
-        "member_count": len(rows),
-        "selection_policy": selection.get("selection_policy"),
+    return [], {
+        "status": "waiting_for_explicit_roster",
+        "source": "expected_roster",
+        "trade_date": str(trade_date or ""),
+        "member_count": 0,
     }
 
 def write_expected_roster(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -194,10 +207,11 @@ def configured_collection_sources() -> tuple[str, ...]:
     configured = os.getenv("EOD_COLLECTION_SOURCES", "").strip()
     submitted = [item.strip().lower() for item in configured.split(",") if item.strip()] if configured else list(load_daily_priority())
     selected: list[str] = []
-    free_sources = {"eastmoney", "sina", "pingan_terminal"}
+    free_sources = {"eastmoney", "sina", "pingan_terminal", "tushare_batch"}
     for source in submitted:
-        if source in free_sources and source in DAILY_OHLCV_SOURCES and source not in selected:
-            selected.append(source)
+        normalized = "tushare_batch" if source == "tushare" else source
+        if normalized in free_sources and (source in DAILY_OHLCV_SOURCES or normalized == "tushare_batch") and normalized not in selected:
+            selected.append(normalized)
     pingan_enabled = os.getenv("EOD_PINGAN_TERMINAL_ENABLED", "1").strip().lower() in {
         "1", "true", "yes", "on",
     }
@@ -217,7 +231,7 @@ def collector_preflight() -> list[str]:
 
         eligible = []
         for source in sources:
-            if source == "tushare" and not _token_configured():
+            if source == "tushare_batch" and not _token_configured():
                 continue
             if source_is_allowed(
                 None, source=source, use="fetch_and_cache", purpose="current_review", dataset="ohlcv:1d"

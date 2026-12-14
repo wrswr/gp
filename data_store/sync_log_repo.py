@@ -6,10 +6,12 @@ Records each data-sync invocation for observability.
 from __future__ import annotations
 
 import datetime as _dt
+import sqlite3
 from typing import Dict, Optional
 
 import pandas as pd
 
+from data_store import connection
 from data_store.connection import get_conn
 
 
@@ -63,6 +65,33 @@ def summary_last_24h(now_iso: Optional[str] = None) -> Dict[str, Dict[str, int]]
             result[src] = {}
         result[src][st] = cnt
     return result
+
+
+def latest(source: str, ts_code: str) -> Optional[Dict[str, object]]:
+    """Return the latest persisted sync result for one source and instrument.
+
+    This is a read-only diagnostic lookup. It lets local-only pages explain a
+    missing snapshot without retrying an upstream request.
+    """
+    try:
+        with connection.readonly_conn() as conn:
+            if conn is None:
+                return None
+            row = conn.execute(
+                """SELECT ran_at,status,rows,error FROM sync_log
+                   WHERE source=? AND ts_code=? ORDER BY ran_at DESC LIMIT 1""",
+                (_to_native(source), _to_native(ts_code)),
+            ).fetchone()
+    except (sqlite3.Error, OSError):
+        return None
+    if row is None:
+        return None
+    return {
+        "ran_at": row["ran_at"],
+        "status": row["status"],
+        "rows": row["rows"],
+        "error": row["error"],
+    }
 
 
 def _to_native(v):

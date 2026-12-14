@@ -6,10 +6,13 @@ concurrent readers don't block on the importer.
 from __future__ import annotations
 
 import os
+import hashlib
+import logging
 import shutil
 import sqlite3
 import sys
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional
@@ -21,6 +24,86 @@ _LEGACY_DB_NAME = "kronos_data.sqlite"
 _local = threading.local()
 _schema_lock = threading.Lock()
 _schema_applied: set[str] = set()
+_logger = logging.getLogger(__name__)
+
+
+def _safe_log_token(value: object | None) -> str:
+    if value is None:
+        return "-"
+    text = str(value)
+    token = "".join(
+        char if char.isascii() and (char.isalnum() or char in "-_.:") else "_"
+        for char in text
+    )[:64]
+    return token or "-"
+
+
+def _database_alias(conn: sqlite3.Connection) -> str:
+    try:
+        main_path = next(
+            (str(row[2] or "") for row in conn.execute("PRAGMA database_list")
+             if row[1] == "main"),
+            "",
+        )
+    except sqlite3.Error:
+        main_path = ""
+    normalized = os.path.normcase(os.path.abspath(main_path)) if main_path else ":memory:"
+    return hashlib.sha256(normalized.encode("utf-8", "replace")).hexdigest()[:12]
+
+
+@contextmanager
+def sqlite_write_scope(
+    conn: sqlite3.Connection, *, operation: str, correlation_id: object | None = None,
+):
+    """Log a bounded write operation without SQL text or bound parameter values.
+
+    The scope is intentionally explicit: callers wrap their savepoint/transaction
+    so a stalled or failed writer can be tied to a process, thread, DB alias, and
+    caller-provided opaque correlation ID.
+    """
+    operation_token = _safe_log_token(operation)
+    correlation_token = _safe_log_token(correlation_id)
+    database = _database_alias(conn)
+    pid = os.getpid()
+    tid = threading.get_ident()
+    started = time.monotonic()
+    try:
+        outer_transaction = bool(conn.in_transaction)
+    except sqlite3.Error:
+        outer_transaction = None
+    _logger.info(
+        "sqlite_write_scope start operation=%s db_alias=%s pid=%s tid=%s "
+        "correlation_id=%s outer_transaction=%s",
+        operation_token, database, pid, tid, correlation_token, outer_transaction,
+    )
+    try:
+        yield
+    except BaseException as exc:
+        try:
+            transaction_open = bool(conn.in_transaction)
+        except sqlite3.Error:
+            transaction_open = None
+        _logger.warning(
+            "sqlite_write_scope failed operation=%s db_alias=%s pid=%s tid=%s "
+            "correlation_id=%s elapsed_ms=%.1f error_type=%s sqlite_code=%s "
+            "outer_transaction=%s transaction_open=%s",
+            operation_token, database, pid, tid, correlation_token,
+            (time.monotonic() - started) * 1000, type(exc).__name__,
+            getattr(exc, "sqlite_errorcode", None), outer_transaction,
+            transaction_open,
+        )
+        raise
+    finally:
+        try:
+            transaction_open = bool(conn.in_transaction)
+        except sqlite3.Error:
+            transaction_open = None
+        _logger.info(
+            "sqlite_write_scope end operation=%s db_alias=%s pid=%s tid=%s "
+            "correlation_id=%s elapsed_ms=%.1f outer_transaction=%s transaction_open=%s",
+            operation_token, database, pid, tid, correlation_token,
+            (time.monotonic() - started) * 1000, outer_transaction, transaction_open,
+        )
 
 
 def _migrate_legacy_db(target: Path) -> None:
@@ -83,18 +166,14 @@ def db_path() -> Path:
 
 def readonly_db_path() -> Path:
     """Resolve the database path without migration, directory creation, or writes."""
-    explicit = os.environ.get("KRONOS_SQLITE_PATH")
-    if explicit:
-        return Path(explicit).expanduser()
-    data_dir = os.environ.get("KRONOS_DATA_DIR")
-    if data_dir:
-        return Path(data_dir).expanduser() / "lumo_data.sqlite"
     try:
         from webui.services.user_context import current_user_id
         active_id = current_user_id()
     except Exception:
         active_id = None
     if active_id is not None:
+        if active_id == "legacy" and os.environ.get("KRONOS_SQLITE_PATH"):
+            return Path(os.environ["KRONOS_SQLITE_PATH"]).expanduser()
         configured = os.environ.get("KRONOS_USER_DIR")
         if configured:
             root = Path(configured).expanduser()
@@ -107,6 +186,12 @@ def readonly_db_path() -> Path:
         if active_id != "legacy":
             root = root / "accounts" / str(active_id)
         return root / "data" / "lumo_data.sqlite"
+    explicit = os.environ.get("KRONOS_SQLITE_PATH")
+    if explicit:
+        return Path(explicit).expanduser()
+    data_dir = os.environ.get("KRONOS_DATA_DIR")
+    if data_dir:
+        return Path(data_dir).expanduser() / "lumo_data.sqlite"
     return _DEFAULT_REL_PATH
 
 
@@ -123,7 +208,7 @@ def readonly_conn():
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=30000")
         yield conn
     finally:
         conn.close()
@@ -139,36 +224,42 @@ def get_conn() -> sqlite3.Connection:
         return conn
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    # Set the timeout before journal-mode negotiation; Docker Desktop bind
-    # mounts on Windows may not support SQLite WAL sidecars reliably. In that
-    # case deployments can select DELETE mode without changing native installs.
-    conn.execute("PRAGMA busy_timeout=5000")
-    requested_mode = os.environ.get("KRONOS_SQLITE_JOURNAL_MODE", "WAL").strip().upper()
-    if requested_mode not in {"WAL", "DELETE"}:
-        requested_mode = "WAL"
     try:
-        conn.execute(f"PRAGMA journal_mode={requested_mode}")
-    except sqlite3.OperationalError:
-        if requested_mode != "WAL":
-            conn.close()
-            raise
-        # Safe compatibility fallback: SQLite's rollback journal works on
-        # filesystems where WAL/shared-memory sidecars cannot be opened.
-        conn.execute("PRAGMA journal_mode=DELETE")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA foreign_keys=ON")
+        conn.row_factory = sqlite3.Row
+        # Set the timeout before journal-mode negotiation; Docker Desktop bind
+        # mounts on Windows may not support SQLite WAL sidecars reliably. In that
+        # case deployments can select DELETE mode without changing native installs.
+        conn.execute("PRAGMA busy_timeout=30000")
+        requested_mode = os.environ.get("KRONOS_SQLITE_JOURNAL_MODE", "WAL").strip().upper()
+        if requested_mode not in {"WAL", "DELETE"}:
+            requested_mode = "WAL"
+        try:
+            conn.execute(f"PRAGMA journal_mode={requested_mode}")
+        except sqlite3.OperationalError:
+            if requested_mode != "WAL":
+                conn.close()
+                raise
+            # Safe compatibility fallback: SQLite's rollback journal works on
+            # filesystems where WAL/shared-memory sidecars cannot be opened.
+            conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+
+        # Lazy one-shot schema migration. Re-entrant safe.
+        global _schema_applied
+        if key not in _schema_applied:
+            with _schema_lock:
+                if key not in _schema_applied:
+                    from data_store.schema import migrate
+                    migrate(conn)
+                    _schema_applied.add(key)
+    except BaseException:
+        # Never publish a partially initialized connection. Closing rolls back
+        # any failed migration transaction before a worker can reuse it.
+        conn.close()
+        raise
     connections[key] = conn
     _local.connections = connections
-
-    # Lazy one-shot schema migration. Re-entrant safe.
-    global _schema_applied
-    if key not in _schema_applied:
-        with _schema_lock:
-            if key not in _schema_applied:
-                from data_store.schema import migrate
-                migrate(conn)
-                _schema_applied.add(key)
     return conn
 
 

@@ -7,6 +7,7 @@
 """
 
 import logging
+import math
 import os
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
@@ -62,13 +63,15 @@ class AdvancedAnalyzer:
             result['dimensions']['sector'] = {'error': str(e)}
         
         try:
-            if intraday_data is not None:
-                result['dimensions']['intraday'] = self.intraday_analyzer.analyze(
-                    stock_code, intraday_data
-                )
+            result['dimensions']['intraday'] = self.intraday_analyzer.analyze(
+                stock_code, intraday_data
+            )
         except Exception as e:
             logger.warning(f"分时分析失败: {e}")
-            result['dimensions']['intraday'] = {'error': str(e)}
+            result['dimensions']['intraday'] = {
+                'score': None, 'available': False, 'status': 'unavailable',
+                'reason': str(e), 'signals': [], 'details': {}
+            }
         
         try:
             result['dimensions']['sentiment_cycle'] = self.sentiment_cycle.analyze(
@@ -102,44 +105,97 @@ class AdvancedAnalyzer:
             logger.warning(f"时间窗口分析失败: {e}")
             result['dimensions']['time_window'] = {'error': str(e)}
         
-        result['overall_score'] = self._calculate_overall_score(result['dimensions'])
+        # Do not expose legacy neutral placeholders as observed factor scores.
+        dims = result['dimensions']
+        sector = dims.get('sector') or {}
+        sector_details = sector.get('details') if isinstance(sector.get('details'), dict) else {}
+        if not (sector_details.get('data_source') and sector_details.get('as_of') and any(
+            sector_details.get(key) is not None for key in ('sector_change_pct', 'sector_rank')
+        )):
+            sector.update({
+                'score': None, 'available': False, 'status': 'unavailable',
+                'reason': sector.get('reason') or '缺少有来源和日期凭证的个股板块指标',
+                'details': sector_details
+            })
+        sentiment = dims.get('sentiment_cycle') or {}
+        sentiment_details = sentiment.get('details') if isinstance(sentiment.get('details'), dict) else {}
+        if not (sentiment_details.get('data_source') and sentiment_details.get('as_of') and sentiment_details.get('evidence_count')):
+            sentiment.update({
+                'score': None, 'available': False, 'status': 'unavailable',
+                'reason': '缺少有来源和日期凭证的市场情绪指标',
+                'details': sentiment_details
+            })
+        flow = dims.get('capital_flow') or {}
+        flow_details = flow.get('details') if isinstance(flow.get('details'), dict) else {}
+        if flow.get('score') is not None and not flow.get('signals'):
+            flow.update({
+                'score': None, 'available': bool(flow_details.get('available')),
+                'status': 'no_directional_signal',
+                'reason': '资金值存在，但未达到有效方向评分阈值；不显示默认中性分'
+            })
+        continuity = flow_details.get('continuity')
+        if isinstance(continuity, dict) and not continuity.get('available'):
+            continuity.update({
+                'consecutive_inflow_days': None,
+                'consecutive_outflow_days': None,
+                'trend': None,
+                'status': 'unavailable'
+            })
+        patterns = dims.get('patterns') or {}
+        if patterns.get('score') is not None and not (patterns.get('patterns') or []):
+            patterns.update({
+                'score': None, 'available': bool(isinstance(patterns.get('details'), dict) and 'pattern_count' in patterns.get('details', {})),
+                'status': 'no_detected_pattern',
+                'reason': '已扫描有效行情但未识别到形态；不显示默认中性分'
+            })
+        window = dims.get('time_window') or {}
+        window_details = window.get('details') if isinstance(window.get('details'), dict) else {}
+        if not window_details.get('data_source') or not window_details.get('as_of'):
+            window.update({
+                'score': None, 'available': False, 'status': 'unavailable',
+                'reason': window.get('reason') or '没有带来源、发布时间及事件日期的事件日历；不按月份推测事件',
+                'details': window_details
+            })
+        result['overall_score'] = self._calculate_overall_score(dims)
         
         return result
     
     def _calculate_overall_score(self, dimensions: Dict) -> Dict:
-        """计算综合评分"""
-        scores = {}
         weights = {
-            'chip': 0.15,
-            'sector': 0.10,
-            'intraday': 0.10,
-            'sentiment_cycle': 0.10,
-            'capital_flow': 0.20,
-            'patterns': 0.20,
-            'time_window': 0.15
+            'chip': 0.15, 'sector': 0.10, 'intraday': 0.10,
+            'sentiment_cycle': 0.10, 'capital_flow': 0.20,
+            'patterns': 0.20, 'time_window': 0.15
         }
-        
-        total_score = 0
-        total_weight = 0
-        
-        for dim, weight in weights.items():
-            if dim in dimensions and 'score' in dimensions[dim]:
-                score = dimensions[dim]['score']
-                if not isinstance(score, (int, float)) or not np.isfinite(score):
-                    continue
-                scores[dim] = score
-                total_score += score * weight
-                total_weight += weight
-        
-        if total_weight > 0:
-            final_score = total_score / total_weight
-        else:
-            final_score = None
-        
+        scores = {}
+        total_score = 0.0
+        total_weight = 0.0
+        missing = []
+        for dimension, weight in weights.items():
+            item = dimensions.get(dimension) or {}
+            value = item.get('score')
+            try:
+                score = float(value) if value is not None and not isinstance(value, bool) else None
+            except (TypeError, ValueError, OverflowError):
+                score = None
+            if score is None or not np.isfinite(score) or item.get('available') is False or item.get('status') in {
+                'unavailable', 'error', 'no_directional_signal', 'no_detected_pattern'
+            }:
+                missing.append(dimension)
+                continue
+            scores[dimension] = score
+            total_score += score * weight
+            total_weight += weight
+        coverage = total_weight / sum(weights.values()) if weights else 0.0
+        partial_score = round(total_score / total_weight, 2) if total_weight else None
+        complete = coverage >= 1.0 - 1e-9
         return {
-            'final_score': round(final_score, 2) if final_score is not None else None,
+            'final_score': partial_score if complete else None,
+            'partial_score': partial_score,
+            'status': 'available' if complete else ('partial' if total_weight else 'unavailable'),
+            'coverage': round(coverage, 4),
             'dimension_scores': scores,
-            'weights_used': weights
+            'missing_dimensions': missing,
+            'weights_used': {name: weights[name] for name in scores}
         }
 
 
@@ -156,7 +212,8 @@ class ChipAnalyzer:
         - 锁仓形态识别
         """
         result = {
-            'score': 50.0,
+            'score': None,
+            'available': False,
             'signals': [],
             'details': {}
         }
@@ -169,7 +226,7 @@ class ChipAnalyzer:
             volume = historical_data['volume'].values
             high = historical_data['high'].values
             low = historical_data['low'].values
-            
+
             chip_distribution = self._calculate_chip_distribution(
                 close, volume, high, low
             )
@@ -177,45 +234,23 @@ class ChipAnalyzer:
             
             concentration = self._calculate_concentration(chip_distribution)
             result['details']['concentration_90'] = concentration
-            
-            control_degree = self._estimate_main_force_control(
-                close, volume, historical_data.get('turnover', None)
+            price_volume_estimate = self._summarize_price_volume_distribution(
+                chip_distribution, float(close[-1]), historical_data
             )
-            result['details']['main_force_control'] = control_degree
-            
-            lock_pattern = self._detect_lock_pattern(
-                close, volume, concentration, control_degree
-            )
-            result['details']['lock_pattern'] = lock_pattern
-            
-            score = 50.0
-            
-            if concentration < 10:
-                score += 25
-                result['signals'].append('🔥 筹码高度集中(<10%)')
-            elif concentration < 15:
-                score += 15
-                result['signals'].append('筹码集中度良好(<15%)')
-            elif concentration > 30:
-                score -= 15
-                result['signals'].append('⚠️ 筹码分散(>30%)')
-            
-            if control_degree > 70:
-                score += 20
-                result['signals'].append('🔥 高控盘(>70%)')
-            elif control_degree > 50:
-                score += 10
-                result['signals'].append('中等控盘(50-70%)')
-            elif control_degree < 30:
-                score -= 10
-                result['signals'].append('低控盘(<30%)')
-            
-            if lock_pattern['detected']:
-                score += 15
-                result['signals'].append(f"🔒 锁仓形态: {lock_pattern['type']}")
-            
-            result['score'] = max(0, min(100, score))
-            
+            result['details']['price_volume_distribution_estimate'] = price_volume_estimate
+
+            # OHLCV describes traded prices, not beneficial ownership.
+            result['details']['price_volume_stability'] = self._estimate_main_force_control(
+                close, volume, historical_data.get('turnover', None))
+            result['details']['main_force_control'] = None
+            result['details']['profit_ratio'] = None
+            result['details']['lock_pattern'] = {'detected': False, 'type': None, 'confidence': None}
+            result['details']['estimate_method'] = 'decay_weighted_traded_price_distribution'
+            result['details']['missing_fields'] = ['holder_control', 'profit_ratio']
+            result['score'] = None
+            result['available'] = False
+            result['signals'] = ['成交价分布估计仅供观察，无法据此确认主力控盘或锁仓']
+
         except Exception as e:
             logger.error(f"筹码分析错误: {e}")
             result['error'] = str(e)
@@ -248,17 +283,13 @@ class ChipAnalyzer:
             day_high = recent_high[day_idx]
             day_close = recent_close[day_idx]
             
-            for j in range(num_bins):
-                bin_low = price_bins[j]
-                bin_high = price_bins[j + 1]
-                bin_mid = (bin_low + bin_high) / 2
-                
-                if day_low <= bin_mid <= day_high:
-                    distance_from_close = abs(bin_mid - day_close)
-                    day_range = day_high - day_low if day_high > day_low else 1
-                    weight = 1 - (distance_from_close / day_range) * 0.5
-                    chip_dist[j] += day_weight * max(0.5, weight)
-        
+            mids = (price_bins[:-1] + price_bins[1:]) / 2
+            weights = np.where((mids >= day_low) & (mids <= day_high),
+                               np.maximum(0.5, 1 - abs(mids-day_close) / max(day_high-day_low, 1e-12) * 0.5), 0.0)
+            if weights.sum() == 0:
+                weights[np.argmin(abs(mids-day_close))] = 1.0
+            chip_dist += day_weight * weights / weights.sum()
+
         if chip_dist.sum() > 0:
             chip_dist = chip_dist / chip_dist.sum() * 100
         
@@ -268,13 +299,15 @@ class ChipAnalyzer:
             'price_range': [price_min, price_max]
         }
     
-    def _calculate_concentration(self, chip_dist: Dict) -> float:
+    def _calculate_concentration(self, chip_dist: Dict) -> Optional[float]:
         """计算90%筹码集中度"""
         distribution = np.array(chip_dist['distribution'])
         price_bins = np.array(chip_dist['price_bins'])
         
-        if distribution.sum() == 0:
-            return 50.0
+        if (distribution.size == 0 or price_bins.size < 2
+                or not np.isfinite(distribution).all() or not np.isfinite(price_bins).all()
+                or distribution.sum() <= 0):
+            return None
         
         cumsum = np.cumsum(distribution)
         
@@ -290,33 +323,84 @@ class ChipAnalyzer:
         price_95 = price_bins[idx_95]
         
         mid_price = (price_5 + price_95) / 2
-        if mid_price > 0:
-            concentration = (price_95 - price_5) / mid_price * 100
-        else:
-            concentration = 50.0
+        if not np.isfinite(mid_price) or mid_price <= 0:
+            return None
+        concentration = (price_95 - price_5) / mid_price * 100
         
         return round(concentration, 2)
     
+    def _summarize_price_volume_distribution(
+        self, chip_dist: Dict, reference_close: float, historical_data: pd.DataFrame
+    ) -> Dict:
+        """Summarize local decayed volume at price; this is not holder-cost data."""
+        bins = np.asarray(chip_dist.get('price_bins') or [], dtype=float)
+        weights = np.asarray(chip_dist.get('distribution') or [], dtype=float)
+        if len(bins) != len(weights) + 1 or not len(weights) or weights.sum() <= 0:
+            return {'available': False, 'reason': '成交价分布权重无效'}
+        mids = (bins[:-1] + bins[1:]) / 2.0
+        weights = weights / weights.sum()
+        cumulative = np.cumsum(weights)
+
+        def q(percentile):
+            idx = min(int(np.searchsorted(cumulative, percentile / 100.0, side='left')), len(mids) - 1)
+            return float(mids[idx])
+
+        try:
+            reference_close = float(reference_close)
+        except (TypeError, ValueError, OverflowError):
+            return {'available': False, 'reason': '最新收盘价无效'}
+        if not np.isfinite(reference_close) or reference_close <= 0:
+            return {'available': False, 'reason': '最新收盘价无效'}
+        as_of = None
+        for column in ('timestamps', 'ts', 'date'):
+            if column in historical_data.columns and len(historical_data):
+                parsed = pd.to_datetime(historical_data[column].iloc[-1], errors='coerce')
+                if not pd.isna(parsed):
+                    as_of = parsed.date().isoformat()
+                    break
+        return {
+            'available': True,
+            'data_source': 'local_qfq_ohlcv',
+            'method': '60_session_decay_weighted_volume_at_price',
+            'as_of': as_of,
+            'lookback_sessions': min(60, len(historical_data)),
+            'reference_close': reference_close,
+            'profit_ratio_estimate_pct': round(float(weights[mids <= reference_close].sum() * 100.0), 2),
+            'cost_90_low_estimate': round(q(5.0), 4),
+            'cost_90_high_estimate': round(q(95.0), 4),
+            'cost_70_low_estimate': round(q(15.0), 4),
+            'cost_70_high_estimate': round(q(85.0), 4),
+            'average_traded_price_estimate': round(float(np.average(mids, weights=weights)), 4),
+            'caveat': '基于历史成交量与价格区间的衰减加权估算，不等于当前流通股东持仓成本，不识别账户或主力身份。',
+        }
+
     def _estimate_main_force_control(self, close: np.ndarray, volume: np.ndarray,
-                                      turnover: Optional[np.ndarray] = None) -> float:
+                                      turnover: Optional[np.ndarray] = None) -> Optional[float]:
         """估算主力控盘程度"""
         if len(close) < 60:
-            return 50.0
+            return None
         
         recent_close = close[-60:]
         recent_volume = volume[-60:]
         
+        if (not np.isfinite(recent_close).all() or (recent_close <= 0).any()
+                or not np.isfinite(recent_volume).all() or (recent_volume < 0).any()):
+            return None
         returns = np.diff(recent_close) / recent_close[:-1]
         volatility = np.std(returns) * 100
-        
         avg_volume = np.mean(recent_volume)
-        volume_stability = 1 - (np.std(recent_volume) / avg_volume) if avg_volume > 0 else 0
+        if avg_volume <= 0:
+            return None
+        volume_stability = 1 - (np.std(recent_volume) / avg_volume)
         
         if turnover is not None and len(turnover) >= 60:
-            avg_turnover = np.mean(turnover[-60:])
+            recent_turnover = np.asarray(turnover[-60:], dtype=float)
+            if not np.isfinite(recent_turnover).all() or (recent_turnover < 0).any():
+                return None
+            avg_turnover = np.mean(recent_turnover)
             turnover_factor = max(0, 1 - avg_turnover / 10)
         else:
-            turnover_factor = 0.5
+            return None  # Missing turnover must not add 15 invented points.
         
         control_degree = (
             (1 - min(volatility / 5, 1)) * 40 +
@@ -368,35 +452,63 @@ class SectorLinkageAnalyzer:
         - 板块轮动位置
         """
         result = {
-            'score': 50.0,
+            'score': None,
+            'available': False,
+            'status': 'unavailable',
             'signals': [],
-            'details': {}
+            'details': {'data_source': None, 'as_of': None}
         }
         
-        if market_data is None:
+        if not isinstance(market_data, dict):
+            result['reason'] = '没有板块观测数据'
             return result
         
         try:
-            sector_info = market_data.get('sector_info', {})
-            result['details']['sector_name'] = sector_info.get('name', '未知')
-            result['details']['sector_change'] = sector_info.get('change_pct', 0)
-            result['details']['sector_rank'] = sector_info.get('rank', 0)
+            sector_info = market_data.get('sector_info')
+            sector_flow = market_data.get('sector_capital_flow')
+            data_source = market_data.get('data_source')
+            as_of = market_data.get('as_of')
+            sector_change = sector_info.get('change_pct') if isinstance(sector_info, dict) else None
+            sector_rank = sector_info.get('rank') if isinstance(sector_info, dict) else None
+            net_inflow = sector_flow.get('net_inflow') if isinstance(sector_flow, dict) else None
+            rotation_phase = market_data.get('rotation_phase')
+            required = (sector_change, sector_rank, net_inflow)
+            if not data_source or not as_of or rotation_phase in (None, '', 'unknown') or any(
+                value is None or isinstance(value, bool) for value in required
+            ):
+                result['reason'] = '板块涨跌、排名、资金、轮动阶段或来源时点凭证不全'
+                result['details'].update({
+                    'data_source': data_source, 'as_of': as_of,
+                    'sector_change_pct': sector_change, 'sector_rank': sector_rank,
+                    'sector_net_inflow': net_inflow, 'rotation_phase': rotation_phase,
+                })
+                return result
+            try:
+                sector_change, sector_rank, net_inflow = map(float, required)
+            except (TypeError, ValueError, OverflowError):
+                result['reason'] = '板块指标不是有效数值'
+                return result
+            if not all(np.isfinite(value) for value in (sector_change, sector_rank, net_inflow)):
+                result['reason'] = '板块指标含空值或非有限值'
+                return result
             
-            leader_info = market_data.get('sector_leader', {})
-            result['details']['leader_code'] = leader_info.get('code', '')
-            result['details']['leader_name'] = leader_info.get('name', '')
-            result['details']['leader_change'] = leader_info.get('change_pct', 0)
-            
-            sector_flow = market_data.get('sector_capital_flow', {})
-            result['details']['sector_net_inflow'] = sector_flow.get('net_inflow', 0)
-            result['details']['sector_main_inflow'] = sector_flow.get('main_inflow', 0)
-            
-            rotation_phase = market_data.get('rotation_phase', 'unknown')
-            result['details']['rotation_phase'] = rotation_phase
+            leader_info = market_data.get('sector_leader')
+            leader_info = leader_info if isinstance(leader_info, dict) else {}
+            result['details'].update({
+                'data_source': data_source, 'as_of': as_of,
+                'sector_name': sector_info.get('name'),
+                'sector_change_pct': sector_change,
+                'sector_rank': sector_rank,
+                'leader_code': leader_info.get('code'),
+                'leader_name': leader_info.get('name'),
+                'leader_change': leader_info.get('change_pct'),
+                'sector_net_inflow': net_inflow,
+                'sector_main_inflow': sector_flow.get('main_inflow'),
+                'rotation_phase': rotation_phase,
+            })
             
             score = 50.0
             
-            sector_change = sector_info.get('change_pct', 0)
             if sector_change > 3:
                 score += 20
                 result['signals'].append(f'🔥 板块强势(+{sector_change:.1f}%)')
@@ -409,7 +521,6 @@ class SectorLinkageAnalyzer:
             elif sector_change < -1:
                 score -= 10
             
-            sector_rank = sector_info.get('rank', 50)
             if sector_rank <= 10:
                 score += 15
                 result['signals'].append(f'板块排名前10(第{sector_rank}名)')
@@ -419,7 +530,6 @@ class SectorLinkageAnalyzer:
                 score -= 10
                 result['signals'].append(f'⚠️ 板块排名靠后(第{sector_rank}名)')
             
-            net_inflow = sector_flow.get('net_inflow', 0)
             if net_inflow > 5:
                 score += 15
                 result['signals'].append(f'🔥 板块资金净流入{net_inflow:.1f}亿')
@@ -442,10 +552,12 @@ class SectorLinkageAnalyzer:
                 result['signals'].append('⚠️ 板块轮动末期')
             
             result['score'] = max(0, min(100, score))
+            result['available'] = True
+            result['status'] = 'available'
             
         except Exception as e:
             logger.error(f"板块联动分析错误: {e}")
-            result['error'] = str(e)
+            result.update({'score': None, 'available': False, 'status': 'unavailable', 'reason': str(e)})
         
         return result
 
@@ -464,13 +576,39 @@ class IntradayAnalyzer:
         - 分时量价配合
         """
         result = {
-            'score': 50.0,
+            'score': None,
+            'available': False,
+            'status': 'unavailable',
             'signals': [],
             'details': {}
         }
         
-        if intraday_data is None or len(intraday_data) < 10:
+        required = {'time', 'price', 'volume'}
+        if not isinstance(intraday_data, pd.DataFrame) or not required.issubset(intraday_data.columns):
+            result['reason'] = '分时数据缺少时间、价格或成交量字段'
             return result
+        if len(intraday_data) < 50:
+            result['reason'] = '有效分时点不足50条，无法覆盖早盘、尾盘和异常量价检测'
+            return result
+        numeric = intraday_data[['price', 'volume']].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+        if not np.isfinite(numeric).all() or (numeric[:, 0] <= 0).any() or (numeric[:, 1] < 0).any():
+            result['reason'] = '分时价格或成交量存在空值、非有限值或无效范围'
+            return result
+        time_text = intraday_data['time'].astype(str).str[-8:]
+        valid_time = time_text.str.match(r'^\d{2}:\d{2}:\d{2}$')
+        if not valid_time.all():
+            result['reason'] = '分时数据时间字段格式无效'
+            return result
+        morning_count = int(((time_text >= '09:30:00') & (time_text <= '10:00:00')).sum())
+        afternoon_count = int(((time_text >= '14:30:00') & (time_text <= '15:00:00')).sum())
+        if morning_count < 5 or afternoon_count < 5:
+            result['reason'] = '分时数据未覆盖早盘和尾盘，不能判定对应信号'
+            return result
+        intraday_data = intraday_data.copy()
+        intraday_data['price'] = numeric[:, 0]
+        intraday_data['volume'] = numeric[:, 1]
+        intraday_data['time'] = time_text
+        intraday_data = intraday_data.sort_values('time')
         
         try:
             morning_analysis = self._analyze_morning_session(intraday_data)
@@ -484,16 +622,15 @@ class IntradayAnalyzer:
             
             volume_price = self._analyze_intraday_volume_price(intraday_data)
             result['details']['volume_price'] = volume_price
+            if not volume_price.get('available'):
+                result['reason'] = '分时量价相关性缺少有效变异，不能给出完整分时评分'
+                return result
             
             score = 50.0
             
             if morning_analysis.get('strong_open', False):
                 score += 15
                 result['signals'].append('🔥 早盘强势开盘')
-            if morning_analysis.get('big_order_buy', False):
-                score += 10
-                result['signals'].append('早盘大单买入')
-            
             if afternoon_analysis.get('late_surge', False):
                 score -= 10
                 result['signals'].append('⚠️ 尾盘拉升(警惕次日低开)')
@@ -510,10 +647,12 @@ class IntradayAnalyzer:
                 result['signals'].append('分时量价配合良好')
             
             result['score'] = max(0, min(100, score))
+            result['available'] = True
+            result['status'] = 'available'
             
         except Exception as e:
             logger.error(f"分时分析错误: {e}")
-            result['error'] = str(e)
+            result.update({'score': None, 'available': False, 'status': 'unavailable', 'reason': str(e)})
         
         return result
     
@@ -522,8 +661,6 @@ class IntradayAnalyzer:
         result = {
             'strong_open': False,
             'weak_open': False,
-            'big_order_buy': False,
-            'big_order_sell': False,
             'open_change_pct': 0
         }
         
@@ -625,10 +762,7 @@ class IntradayAnalyzer:
     
     def _analyze_intraday_volume_price(self, data: pd.DataFrame) -> Dict:
         """分析分时量价配合"""
-        result = {
-            'healthy': False,
-            'correlation': 0
-        }
+        result = {'healthy': None, 'correlation': None, 'available': False}
         
         if 'volume' not in data.columns or 'price' not in data.columns:
             return result
@@ -644,7 +778,11 @@ class IntradayAnalyzer:
         
         if len(price_changes) > 0 and np.std(price_changes) > 0 and np.std(volume_changes) > 0:
             correlation = np.corrcoef(price_changes, volume_changes[0:len(price_changes)])[0, 1]
+            if not np.isfinite(correlation):
+                return result
             result['correlation'] = round(correlation, 3)
+            result['available'] = True
+            result['healthy'] = False
             
             if correlation > 0.3:
                 result['healthy'] = True
@@ -667,13 +805,51 @@ class SentimentCycleAnalyzer:
         - 北向资金
         """
         result = {
-            'score': 50.0,
+            'score': None,
+            'available': False,
+            'status': 'unavailable',
             'signals': [],
-            'details': {}
+            'details': {'data_source': None, 'as_of': None, 'evidence_count': None}
         }
         
-        if market_data is None:
+        if not isinstance(market_data, dict):
+            result['reason'] = '没有市场情绪观测数据'
             return result
+
+        required_fields = (
+            'up_ratio', 'avg_change_pct', 'volume_ratio_vs_ma5', 'limit_up_count',
+            'limit_down_count', 'max_limit_streak', 'total_amount', 'ma5_amount',
+        )
+        data_source = market_data.get('data_source')
+        as_of = market_data.get('as_of')
+        evidence_count = market_data.get('evidence_count')
+        missing = [field for field in required_fields if market_data.get(field) is None]
+        if not data_source or not as_of or not evidence_count or missing:
+            result['reason'] = '市场情绪指标或来源时点/证据凭证不全'
+            result['details'].update({
+                'data_source': data_source, 'as_of': as_of,
+                'evidence_count': evidence_count, 'missing_fields': missing,
+            })
+            return result
+        try:
+            values = {field: float(market_data[field]) for field in required_fields}
+            evidence_count = int(evidence_count)
+        except (TypeError, ValueError, OverflowError):
+            result['reason'] = '市场情绪指标不是有效数值'
+            return result
+        if evidence_count <= 0 or not all(np.isfinite(value) for value in values.values()):
+            result['reason'] = '市场情绪指标或证据数量无效'
+            return result
+        if (not 0 <= values['up_ratio'] <= 1 or values['volume_ratio_vs_ma5'] < 0
+                or values['limit_up_count'] < 0 or values['limit_down_count'] < 0
+                or values['max_limit_streak'] < 0 or values['total_amount'] <= 0
+                or values['ma5_amount'] <= 0):
+            result['reason'] = '市场情绪指标超出有效范围'
+            return result
+        if any(not values[key].is_integer() for key in ('limit_up_count', 'limit_down_count', 'max_limit_streak')):
+            result['reason'] = '涨跌停家数或连板高度不是整数观测'
+            return result
+        market_data = {**market_data, **values}
         
         try:
             fear_greed = self._calculate_fear_greed_index(market_data)
@@ -722,13 +898,19 @@ class SentimentCycleAnalyzer:
                 score -= 15
                 result['signals'].append(f"⚠️ 跌停{limit_down_count}家,亏钱效应")
             
-            north_net = north_flow.get('net_buy', 0)
-            if north_net > 50:
-                score += 10
-                result['signals'].append(f"🔥 北向净买入{north_net:.0f}亿")
-            elif north_net < -50:
-                score -= 10
-                result['signals'].append(f"⚠️ 北向净卖出{abs(north_net):.0f}亿")
+            north_net = north_flow.get('net_buy') if isinstance(north_flow, dict) else None
+            if north_net is not None:
+                try:
+                    north_net = float(north_net)
+                except (TypeError, ValueError, OverflowError):
+                    north_net = None
+            if north_net is not None and np.isfinite(north_net):
+                if north_net > 50:
+                    score += 10
+                    result['signals'].append(f"🔥 北向净买入{north_net:.0f}亿")
+                elif north_net < -50:
+                    score -= 10
+                    result['signals'].append(f"⚠️ 北向净卖出{abs(north_net):.0f}亿")
             
             if cycle_phase == 'bottom':
                 score += 15
@@ -744,10 +926,16 @@ class SentimentCycleAnalyzer:
                 result['signals'].append('市场周期:下降期')
             
             result['score'] = max(0, min(100, score))
+            result['available'] = True
+            result['status'] = 'available'
+            result['details'].update({
+                'data_source': data_source, 'as_of': as_of,
+                'evidence_count': evidence_count,
+            })
             
         except Exception as e:
             logger.error(f"情绪周期分析错误: {e}")
-            result['error'] = str(e)
+            result.update({'score': None, 'available': False, 'status': 'unavailable', 'reason': str(e)})
         
         return result
     
@@ -892,76 +1080,181 @@ class CapitalFlowAnalyzer:
             return f"{code}.SH"
         return f"{code}.SZ"
 
-    def _fetch_tushare_moneyflow(self, stock_code: str, days: int = 20) -> Optional[pd.DataFrame]:
-        """从Tushare获取个股资金流向数据"""
+    @staticmethod
+    def _as_date(value):
+        if value is None:
+            return None
+        try:
+            parsed = pd.to_datetime(value, errors="coerce")
+            if pd.isna(parsed):
+                return None
+            return pd.Timestamp(parsed).date()
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    @classmethod
+    def _review_as_of_date(cls, data):
+        try:
+            values = data.get("timestamps") if hasattr(data, "get") else None
+            if values is None:
+                return None
+            parsed = pd.to_datetime(values, errors="coerce")
+            parsed = parsed.dropna() if isinstance(parsed, pd.Series) else pd.DatetimeIndex(parsed).dropna()
+            return cls._as_date(parsed.max()) if len(parsed) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    @classmethod
+    def _filter_flow_window(cls, df, as_of, *, max_age_days=15, limit=None):
+        if df is None or df.empty or "trade_date" not in df.columns:
+            return None
+        anchor = cls._as_date(as_of)
+        if anchor is None:
+            return None
+        dates = pd.to_datetime(df["trade_date"].astype(str), errors="coerce")
+        cutoff = anchor - timedelta(days=max(1, int(max_age_days)))
+        valid = dates.notna() & dates.dt.date.le(anchor) & dates.dt.date.ge(cutoff)
+        result = df.loc[valid].copy()
+        if result.empty:
+            return None
+        result["_flow_date_sort"] = dates.loc[valid]
+        result = result.sort_values("_flow_date_sort", ascending=False).drop(columns=["_flow_date_sort"])
+        if limit is not None:
+            result = result.head(max(1, int(limit)))
+        if "source" in result.columns and not result.empty:
+            latest_source = result.iloc[0].get("source")
+            if latest_source:
+                result = result.loc[result["source"].eq(latest_source)].copy()
+        return result.reset_index(drop=True) if not result.empty else None
+
+    def _fetch_tushare_moneyflow(
+        self, stock_code: str, days: int = 20, *, as_of=None, max_age_days: int = 15
+    ) -> Optional[pd.DataFrame]:
+        """Fetch only observations within the requested review date window."""
         import time as _time
 
-        cache_key = stock_code
+        anchor = self._as_date(as_of) or datetime.now().date()
+        cache_key = (stock_code, anchor.isoformat(), int(days), int(max_age_days))
         now = _time.time()
         if cache_key in self._moneyflow_cache:
             ts_cached, df_cached = self._moneyflow_cache[cache_key]
             if now - ts_cached < 3600:
                 return df_cached
 
+        try:
+            from data_store.source_rights_gate import require_source_rights
+
+            require_source_rights(
+                "tushare_pro", "sentiment", "current_review", frequency="1d"
+            )
+        except Exception as e:  # noqa: BLE001 — do not fetch a source without current-review approval
+            logger.debug(f"Tushare moneyflow blocked by source-rights gate: {e}")
+            return None
+
         pro = self._get_tushare_pro()
         if pro is None:
             return None
 
-        # 速率限制: 0.3s间隔
         elapsed = now - self.__class__._last_api_call
         if elapsed < 0.3:
             _time.sleep(0.3 - elapsed)
 
         ts_code = self._to_ts_code(stock_code)
-        end_date = datetime.now().strftime('%Y%m%d')
-        start_date = (datetime.now() - timedelta(days=days + 15)).strftime('%Y%m%d')  # 多取15天buffer应对节假日
-
+        end_date = anchor.strftime("%Y%m%d")
+        start_date = (anchor - timedelta(days=max(1, int(max_age_days)))).strftime("%Y%m%d")
         try:
             self.__class__._last_api_call = _time.time()
             df = pro.moneyflow(ts_code=ts_code, start_date=start_date, end_date=end_date)
-            if df is not None and not df.empty:
-                df = df.sort_values('trade_date', ascending=False).head(days).reset_index(drop=True)
-                self._moneyflow_cache[cache_key] = (_time.time(), df)
-                return df
+            df = self._filter_flow_window(df, anchor, max_age_days=max_age_days, limit=days)
+            self._moneyflow_cache[cache_key] = (_time.time(), df)
+            return df
         except Exception as e:
-            logger.debug(f"Tushare moneyflow获取失败({ts_code}): {e}")
-
+            logger.debug(f"Tushare moneyflow fetch failed ({ts_code}): {e}")
         self._moneyflow_cache[cache_key] = (_time.time(), None)
         return None
 
-    def _fetch_db_moneyflow(self, stock_code: str, days: int = 20) -> Optional[pd.DataFrame]:
-        """E5：读已入库 market_flow_daily（177k 行，密集逐股，东财各档净额/单位万元）。
 
-        命中返回按 trade_date 降序的 df（附 net_mf_amount 别名，复用连续性循环），否则 None。
-        """
+    def _fetch_db_moneyflow(
+        self, stock_code: str, days: int = 20, *, as_of=None, max_age_days: int = 15
+    ) -> Optional[pd.DataFrame]:
+        """Read one consistent provider's verified rows within the review window."""
         try:
             from data_store import market_snapshot_repo
-            df = market_snapshot_repo.get_flow_by_code(self._to_ts_code(stock_code), limit=days)
-        except Exception as e:  # noqa: BLE001 —— 库不可用时静默回退实时抓取
-            logger.debug(f"market_flow_daily 读取异常({stock_code}): {e}")
+            ts_code = self._to_ts_code(stock_code)
+            df = market_snapshot_repo.get_flow_by_code(ts_code, limit=max(1, int(days)))
+            if df is not None and not df.empty and "source" in df.columns:
+                source_ids = df["source"].fillna("").astype(str).str.casefold()
+                pingan = source_ids.eq("pingan_terminal")
+                if pingan.any():
+                    from data_store.pingan_capital_flow_source import require_current_review_access
+
+                    require_current_review_access()
+                    verified_dates = market_snapshot_repo.get_verified_pingan_flow_keys(ts_code)
+                    verified_dates = {str(value) for value in verified_dates}
+                    df = df.loc[~pingan | df["trade_date"].astype(str).isin(verified_dates)]
+                eastmoney = source_ids.eq("eastmoney")
+                if eastmoney.any():
+                    try:
+                        from data_store.source_rights_gate import require_source_rights
+
+                        require_source_rights(
+                            "eastmoney", "sentiment", "current_review", frequency="1d"
+                        )
+                    except Exception as e:  # noqa: BLE001 — cached rows still require an authorized use
+                        logger.debug(f"Eastmoney moneyflow blocked by source-rights gate: {e}")
+                        df = df.loc[~eastmoney]
+                known_sources = {"pingan_terminal", "eastmoney"}
+                df = df.loc[df["source"].fillna("").astype(str).str.casefold().isin(known_sources)]
+            df = self._filter_flow_window(
+                df, as_of or datetime.now().date(), max_age_days=max_age_days, limit=days
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"market_flow_daily read failed ({stock_code}): {e}")
             return None
         if df is None or df.empty:
             return None
         df = df.copy()
-        df['net_mf_amount'] = df['net_amount']  # 仅看符号，与 Tushare moneyflow 字段对齐
+        df["net_mf_amount"] = df["net_amount"]
         return df
 
-    def _fetch_eastmoney_capital_flow(self, stock_code: str) -> Optional[Dict]:
+
+    def _fetch_eastmoney_capital_flow(self, stock_code: str, *, as_of=None, max_age_days: int = 15) -> Optional[Dict]:
         """东方财富资金流向数据回退"""
         try:
+            from data_store.source_rights_gate import require_source_rights
+
+            require_source_rights(
+                "eastmoney", "sentiment", "current_review", frequency="1d"
+            )
             from analysis.investor_sentiment import InvestorSentimentAnalyzer
             analyzer = InvestorSentimentAnalyzer(stock_code)
-            cf = analyzer.get_capital_flow()
-            if not cf or (cf.get('trend') == '未知' and cf.get('main_inflow', 0) == 0):
+            cf = analyzer.get_capital_flow(review_day=as_of, max_age_days=max_age_days)
+            if not cf:
+                return None
+            try:
+                main_inflow = float(cf.get('main_inflow'))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(main_inflow):
+                return None
+            flow_date = self._as_date(cf.get('date') or cf.get('trade_date'))
+            anchor = self._as_date(as_of) or datetime.now().date()
+            if flow_date is None or flow_date > anchor or (anchor - flow_date).days > max_age_days:
                 return None
             return {
-                'super_large_net': cf.get('super_large_inflow', 0),
-                'large_net': cf.get('large_inflow', 0),
-                'medium_net': cf.get('medium_inflow', 0),
-                'small_net': cf.get('small_inflow', 0),
-                'main_net_inflow': cf.get('main_inflow', 0),
-                'retail_net_inflow': cf.get('retail_inflow', 0),
-                'data_source': 'eastmoney',
+                'super_large_net': cf.get('super_large_inflow'),
+                'large_net': cf.get('large_inflow'),
+                'medium_net': cf.get('medium_inflow'),
+                'small_net': cf.get('small_inflow'),
+                'main_net_inflow': main_inflow,
+                'retail_net_inflow': cf.get('retail_inflow'),
+                'data_as_of': flow_date.isoformat(),
+                'data_source': cf.get('source_id') or cf.get('data_source') or 'eastmoney',
+                'source_url': cf.get('source_url'),
+                'main_flow_basis': cf.get('flow_basis') or cf.get('order_size_basis'),
+                'order_size_basis': cf.get('order_size_basis'),
+                'investor_identity_observed': False,
+                'formal_usable_for_prediction': False,
             }
         except Exception as e:
             logger.debug(f"东方财富资金流向获取失败({stock_code}): {e}")
@@ -984,13 +1277,18 @@ class CapitalFlowAnalyzer:
             return result
 
         try:
-            order_analysis = self._analyze_order_sizes(stock_code, historical_data)
+            as_of = self._review_as_of_date(historical_data)
+            if as_of is None:
+                return result
+            order_analysis = self._analyze_order_sizes(stock_code, historical_data, as_of=as_of)
             result['details']['order_analysis'] = order_analysis
             if not order_analysis.get('available'):
                 result['signals'].append('资金流接口无可用权限或数据，本维度已跳过')
                 return result
 
-            continuity = self._analyze_main_force_continuity(stock_code, historical_data)
+            continuity = self._analyze_main_force_continuity(
+                stock_code, historical_data, as_of=as_of, source=order_analysis.get('data_source'),
+            )
             result['details']['continuity'] = continuity
 
             retail_ratio = self._estimate_retail_ratio(order_analysis)
@@ -1002,7 +1300,18 @@ class CapitalFlowAnalyzer:
             score = 50.0
 
             # 资金口径:各来源均已折算为元(见下)
-            main_net = order_analysis.get('main_net_inflow', 0)
+            main_net = order_analysis.get('main_net_inflow')
+            if not isinstance(main_net, (int, float)) or not math.isfinite(float(main_net)):
+                result['details']['available'] = False
+                result['signals'].append('资金流主指标缺失，本维度已跳过')
+                return result
+            main_net = float(main_net)
+            if order_analysis.get('main_flow_basis') == 'large_order_net_proxy':
+                flow_label = '大单分类资金流代理'
+            elif order_analysis.get('order_size_basis') == 'provider_order_size_net_proxy':
+                flow_label = '订单规模分类资金流代理'
+            else:
+                flow_label = '资金流代理'
 
             # 资金口径统一为「元」:market_flow_daily ×1e4 / tushare ×1e3 / 东财 / 合成估算
             # (合成 = 成交额×系数,本就是元级)均已折算为元,故阈值与文案对所有来源统一,
@@ -1014,30 +1323,30 @@ class CapitalFlowAnalyzer:
 
             if main_net > thresh_high:
                 score += 25
-                result['signals'].append(f'🔥 主力大幅净流入{_fmt(main_net)}')
+                result['signals'].append(f'🔥 {flow_label}大幅净流入{_fmt(main_net)}')
             elif main_net > thresh_low:
                 score += 15
-                result['signals'].append(f'主力净流入{_fmt(main_net)}')
+                result['signals'].append(f'{flow_label}净流入{_fmt(main_net)}')
             elif main_net < -thresh_high:
                 score -= 25
-                result['signals'].append(f'🚨 主力大幅净流出{_fmt(main_net)}')
+                result['signals'].append(f'🚨 {flow_label}大幅净流出{_fmt(main_net)}')
             elif main_net < -thresh_low:
                 score -= 15
-                result['signals'].append(f'⚠️ 主力净流出{_fmt(main_net)}')
+                result['signals'].append(f'⚠️ {flow_label}净流出{_fmt(main_net)}')
 
             if continuity.get('available') and continuity.get('consecutive_inflow_days', 0) >= 5:
                 score += 20
-                result['signals'].append(f"🔥 连续{continuity['consecutive_inflow_days']}日主力净流入")
+                result['signals'].append(f"🔥 连续{continuity['consecutive_inflow_days']}日{flow_label}净流入")
             elif continuity.get('available') and continuity.get('consecutive_outflow_days', 0) >= 5:
                 score -= 20
-                result['signals'].append(f"🚨 连续{continuity['consecutive_outflow_days']}日主力净流出")
+                result['signals'].append(f"🚨 连续{continuity['consecutive_outflow_days']}日{flow_label}净流出")
 
             if retail_ratio is not None and retail_ratio > 70:
                 score -= 15
-                result['signals'].append(f'⚠️ 散户占比过高({retail_ratio:.0f}%)')
+                result['signals'].append(f'⚠️ 小单分类成交额代理占比偏高({retail_ratio:.0f}%)')
             elif retail_ratio is not None and retail_ratio < 30:
                 score += 10
-                result['signals'].append(f'主力主导({100-retail_ratio:.0f}%)')
+                result['signals'].append(f'大/超大单分类成交额代理占比偏高({100-retail_ratio:.0f}%)')
 
             result['score'] = max(0, min(100, score))
 
@@ -1047,99 +1356,263 @@ class CapitalFlowAnalyzer:
 
         return result
 
-    def _analyze_order_sizes(self, stock_code: str, data: pd.DataFrame) -> Dict:
+    def _analyze_order_sizes(self, stock_code: str, data: pd.DataFrame, *, as_of=None) -> Dict:
         """分析不同大小订单 - 优先真实数据"""
         default = {
-            'super_large_net': 0,
-            'large_net': 0,
-            'medium_net': 0,
-            'small_net': 0,
-            'main_net_inflow': 0,
-            'retail_net_inflow': 0,
-            'data_source': 'unavailable',
+            'super_large_net': None,
+            'large_net': None,
+            'medium_net': None,
+            'small_net': None,
+            'main_net_inflow': None,
+            'retail_net_inflow': None,
+            'data_source': None,
             'available': False,
         }
 
-        # 0) 已入库 market_flow_daily（优先，spec §6.6：命中即用本地真实数据，省去实时抓取）
-        dfb = self._fetch_db_moneyflow(stock_code, days=1)
+        anchor = self._as_date(as_of) or self._review_as_of_date(data)
+        if anchor is None:
+            return default
+
+        pending_partial = None
+        pending_partial_day = None
+        # Use the latest verified local observation no later than the review anchor.
+        dfb = self._fetch_db_moneyflow(stock_code, days=20, as_of=anchor, max_age_days=15)
         if dfb is not None and not dfb.empty:
             latest = dfb.iloc[0]
+            pingan_proxy = latest.get('source') == 'pingan_terminal'
+            flow_date = self._as_date(latest.get('trade_date'))
+            if flow_date is None or flow_date > anchor or (anchor - flow_date).days > 15:
+                dfb = None
+            if dfb is not None:
+                def _f(v):
+                    try:
+                        value = float(v)
+                        return value if math.isfinite(value) else None
+                    except (TypeError, ValueError, OverflowError):
+                        return None
 
-            def _f(v):
-                try:
-                    return float(v) if v is not None and not pd.isna(v) else 0.0
-                except (TypeError, ValueError):
-                    return 0.0
-
-            result = dict(default)
-            # 东财 moneyflow_dc：buy_*_amount 已是各档「净额」（万元）→ ×1e4 转元
-            result['super_large_net'] = _f(latest.get('buy_elg_amount')) * 1e4
-            result['large_net'] = _f(latest.get('buy_lg_amount')) * 1e4
-            result['medium_net'] = _f(latest.get('buy_md_amount')) * 1e4
-            result['small_net'] = _f(latest.get('buy_sm_amount')) * 1e4
-            result['main_net_inflow'] = result['super_large_net'] + result['large_net']
-            result['retail_net_inflow'] = result['medium_net'] + result['small_net']
-            result['data_source'] = 'market_flow_daily'
-            result['available'] = True
-            return result
+                large = _f(latest.get('buy_lg_amount'))
+                super_large = _f(latest.get('buy_elg_amount'))
+                medium = _f(latest.get('buy_md_amount'))
+                small = _f(latest.get('buy_sm_amount'))
+                if large is not None and (pingan_proxy or super_large is not None) and latest.get('source'):
+                    result = dict(default)
+                    result['super_large_net'] = None if pingan_proxy else super_large * 1e4
+                    result['large_net'] = large * 1e4
+                    result['medium_net'] = medium * 1e4 if medium is not None else None
+                    result['small_net'] = small * 1e4 if small is not None else None
+                    result['main_net_inflow'] = result['large_net'] if pingan_proxy else result['super_large_net'] + result['large_net']
+                    if pingan_proxy:
+                        result['main_flow_basis'] = 'large_order_net_proxy'
+                    result['retail_net_inflow'] = (
+                        result['medium_net'] + result['small_net']
+                        if result['medium_net'] is not None and result['small_net'] is not None else None
+                    )
+                    result['data_source'] = latest.get('source')
+                    result['data_as_of'] = flow_date.isoformat()
+                    result['available'] = True
+                    result['source_url'] = latest.get('source_url')
+                    if pingan_proxy and result['super_large_net'] is None:
+                        # Keep this real but partial PingAn observation as a fallback.
+                        # Continue so a same/newer complete provider observation can
+                        # supply its own coherent bucket set; never merge sources.
+                        pending_partial = result
+                        pending_partial_day = flow_date
+                    else:
+                        return result
 
         # 1) Tushare moneyflow (优先)
-        df = self._fetch_tushare_moneyflow(stock_code, days=20)
+        df = self._fetch_tushare_moneyflow(stock_code, days=20, as_of=anchor, max_age_days=15)
         if df is not None and not df.empty:
             latest = df.iloc[0]  # 最新一天
-            # Tushare moneyflow 金额单位: 千元, 转为元
-            result = dict(default)
-            buy_elg = float(latest.get('buy_elg_amount', 0) or 0) * 1000
-            sell_elg = float(latest.get('sell_elg_amount', 0) or 0) * 1000
-            buy_lg = float(latest.get('buy_lg_amount', 0) or 0) * 1000
-            sell_lg = float(latest.get('sell_lg_amount', 0) or 0) * 1000
-            buy_md = float(latest.get('buy_md_amount', 0) or 0) * 1000
-            sell_md = float(latest.get('sell_md_amount', 0) or 0) * 1000
-            buy_sm = float(latest.get('buy_sm_amount', 0) or 0) * 1000
-            sell_sm = float(latest.get('sell_sm_amount', 0) or 0) * 1000
+            # Tushare 金额单位为千元。主力所需字段缺失时拒绝该条来源，不以0补齐。
+            def _money(key):
+                try:
+                    value = float(latest.get(key))
+                    return value if math.isfinite(value) else None
+                except (TypeError, ValueError, OverflowError):
+                    return None
 
-            result['super_large_net'] = buy_elg - sell_elg
-            result['large_net'] = buy_lg - sell_lg
-            result['medium_net'] = buy_md - sell_md
-            result['small_net'] = buy_sm - sell_sm
-            result['main_net_inflow'] = result['super_large_net'] + result['large_net']
-            result['retail_net_inflow'] = result['medium_net'] + result['small_net']
-            # 成交额(买+卖)用于计算散户占比(净额因总和恒为0无法区分)
-            result['main_turnover'] = buy_elg + sell_elg + buy_lg + sell_lg
-            result['retail_turnover'] = buy_md + sell_md + buy_sm + sell_sm
-            result['data_source'] = 'tushare'
-            result['available'] = True
-            return result
+            buy_elg, sell_elg = _money('buy_elg_amount'), _money('sell_elg_amount')
+            buy_lg, sell_lg = _money('buy_lg_amount'), _money('sell_lg_amount')
+            if all(value is not None for value in (buy_elg, sell_elg, buy_lg, sell_lg)):
+                result = dict(default)
+                result['super_large_net'] = (buy_elg - sell_elg) * 1000
+                result['large_net'] = (buy_lg - sell_lg) * 1000
+                result['main_net_inflow'] = result['super_large_net'] + result['large_net']
+                buy_md, sell_md = _money('buy_md_amount'), _money('sell_md_amount')
+                buy_sm, sell_sm = _money('buy_sm_amount'), _money('sell_sm_amount')
+                if all(value is not None for value in (buy_md, sell_md, buy_sm, sell_sm)):
+                    result['medium_net'] = (buy_md - sell_md) * 1000
+                    result['small_net'] = (buy_sm - sell_sm) * 1000
+                    result['retail_net_inflow'] = result['medium_net'] + result['small_net']
+                    result['main_turnover'] = (buy_elg + sell_elg + buy_lg + sell_lg) * 1000
+                    result['retail_turnover'] = (buy_md + sell_md + buy_sm + sell_sm) * 1000
+                result['data_source'] = 'tushare'
+                result['data_as_of'] = str(latest.get('trade_date') or '')
+                result['available'] = True
+                tushare_day = self._as_date(result['data_as_of'])
+                if pending_partial_day is None or (tushare_day is not None and tushare_day >= pending_partial_day):
+                    return result
 
         # 2) 东方财富回退
-        em = self._fetch_eastmoney_capital_flow(stock_code)
+        em = self._fetch_eastmoney_capital_flow(stock_code, as_of=anchor, max_age_days=15)
         if em:
-            em['available'] = True
-            return em
+            em_day = self._as_date(em.get('data_as_of') or em.get('trade_date'))
+            if pending_partial_day is None or (em_day is not None and em_day >= pending_partial_day):
+                em['available'] = True
+                return em
 
+        from data_store.market_data_service import acquire_dataset
+
+        batch = acquire_dataset(
+            "capital_flow", {"code": stock_code, "trade_date": anchor.isoformat()},
+            source_order=["eastmoney_efinance"],
+        )
+        if batch["records"]:
+            valid_rows = []
+            cutoff = anchor - timedelta(days=15)
+            for candidate in batch["records"]:
+                row_day = self._as_date(candidate.get("trade_date"))
+                if row_day is None or row_day > anchor or row_day < cutoff:
+                    continue
+                if pending_partial_day is not None and row_day < pending_partial_day:
+                    continue
+                try:
+                    amount = float(candidate.get("net_flow_amount_cny"))
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(amount):
+                    valid_rows.append((row_day, candidate, amount))
+            if valid_rows:
+                row_day, row, net_amount = max(valid_rows, key=lambda item: item[0])
+                def _cny(key):
+                    try:
+                        value = float(row.get(key))
+                    except (TypeError, ValueError, OverflowError):
+                        return None
+                    return value if math.isfinite(value) else None
+
+                super_large = _cny("buy_super_large_net_cny")
+                large = _cny("buy_large_net_cny")
+                medium = _cny("buy_medium_net_cny")
+                small = _cny("buy_small_net_cny")
+                has_all_buckets = all(value is not None for value in (super_large, large, medium, small))
+                return {
+                    **default, "available": True,
+                    "main_net_inflow": net_amount,
+                    "super_large_net": super_large,
+                    "large_net": large,
+                    "medium_net": medium,
+                    "small_net": small,
+                    "retail_net_inflow": medium + small if medium is not None and small is not None else None,
+                    "data_source": row.get("source_id"), "data_as_of": row_day.isoformat(),
+                    "main_flow_basis": row.get("flow_basis") or row.get("method"),
+                    "order_size_basis": "provider_order_size_net_proxy" if has_all_buckets else None,
+                    "source_url": row.get("source_url"),
+                    "investor_identity_observed": False,
+                    "formal_usable_for_prediction": False,
+                }
+
+        # The adapter/archive contract is append-only. If online acquisition is
+        # temporarily unavailable, a recent validated Eastmoney row may be used
+        # only when it is not older than the pending PingAn observation.
+        try:
+            from data_store.external_moneyflow_repo import get_eastmoney_order_size_observation
+
+            archived = get_eastmoney_order_size_observation(
+                stock_code, anchor.isoformat(), max_age_days=15
+            )
+        except Exception:
+            archived = None
+        if archived:
+            archived_day = self._as_date(archived.get("data_as_of"))
+            if (archived_day is not None and
+                    (pending_partial_day is None or archived_day >= pending_partial_day)):
+                return {
+                    **default,
+                    "available": True,
+                    "main_net_inflow": archived["main_net_cny"],
+                    "super_large_net": archived["super_large_net_cny"],
+                    "large_net": archived["large_net_cny"],
+                    "medium_net": archived["medium_net_cny"],
+                    "small_net": archived["small_net_cny"],
+                    "retail_net_inflow": archived["medium_net_cny"] + archived["small_net_cny"],
+                    "data_source": archived["source_id"],
+                    "data_as_of": archived_day.isoformat(),
+                    "main_flow_basis": archived["method"],
+                    "order_size_basis": "provider_order_size_net_proxy",
+                    "source_url": archived["source_url"],
+                    "investor_identity_observed": False,
+                    "formal_usable_for_prediction": False,
+                }
+        if pending_partial is not None:
+            return pending_partial
         return default
 
-    def _analyze_main_force_continuity(self, stock_code: str, data: pd.DataFrame) -> Dict:
-        """分析主力资金连续性 - 优先用Tushare真实数据"""
+    def _analyze_main_force_continuity(self, stock_code: str, data: pd.DataFrame, *, as_of=None, source=None) -> Dict:
+        """Measure a contiguous, single-provider run ending on the review anchor."""
         result = {
-            'consecutive_inflow_days': 0,
-            'consecutive_outflow_days': 0,
+            'consecutive_inflow_days': None,
+            'consecutive_outflow_days': None,
             'trend': 'unknown',
             'available': False,
         }
 
-        # E5: 优先读已入库 market_flow_daily，缺时回退 Tushare（均按 net_mf_amount 符号判断）
-        df = self._fetch_db_moneyflow(stock_code, days=20)
-        if df is None or len(df) < 3:
-            df = self._fetch_tushare_moneyflow(stock_code, days=20)
-        if df is not None and len(df) >= 3:
+        anchor = self._as_date(as_of) or self._review_as_of_date(data)
+        if anchor is None:
+            return result
+
+        if source == 'tushare':
+            df = self._fetch_tushare_moneyflow(stock_code, days=20, as_of=anchor, max_age_days=15)
+        elif source in (None, 'pingan_terminal', 'eastmoney'):
+            df = self._fetch_db_moneyflow(stock_code, days=20, as_of=anchor, max_age_days=15)
+        else:
+            return result
+        if df is None or df.empty or 'trade_date' not in df:
+            return result
+        if source != 'tushare':
+            if 'source' not in df:
+                return result
+            source = source or df.iloc[0]['source']
+            if not df['source'].eq(source).all():
+                return result
+        if source == 'pingan_terminal' and 'buy_lg_amount' in df:
+            amounts = pd.to_numeric(df['buy_lg_amount'], errors='coerce')
+        elif source in ('tushare', 'eastmoney'):
+            if source == 'tushare':
+                fields = ('buy_elg_amount', 'sell_elg_amount', 'buy_lg_amount', 'sell_lg_amount')
+                if any(field not in df for field in fields):
+                    return result
+                buy_elg, sell_elg, buy_lg, sell_lg = (pd.to_numeric(df[field], errors='coerce') for field in fields)
+                amounts = buy_elg - sell_elg + buy_lg - sell_lg
+            else:
+                if any(field not in df for field in ('buy_elg_amount', 'buy_lg_amount')):
+                    return result
+                amounts = pd.to_numeric(df['buy_elg_amount'], errors='coerce') + pd.to_numeric(df['buy_lg_amount'], errors='coerce')
+        else:
+            return result
+        from data_store.official_calendar import calendar_rows
+
+        dates = [self._as_date(value) for value in df['trade_date']]
+        if dates[0] != anchor:
+            return result
+        try:
+            sessions, _ = calendar_rows((anchor - timedelta(days=15)).isoformat(), anchor.isoformat())
+        except (OSError, TypeError, ValueError, KeyError):
+            return result
+        numeric_flows = []
+        for flow_day, session, amount in zip(dates, (day for day, opened in reversed(sessions) if opened), amounts):
+            if flow_day is None or flow_day > anchor or flow_day.strftime('%Y%m%d') != session or pd.isna(amount) or not np.isfinite(amount):
+                break
+            numeric_flows.append(amount)
+        if len(numeric_flows) >= 3:
             result['available'] = True
             result['trend'] = 'neutral'
             inflow_days = 0
             outflow_days = 0
             # df已按trade_date降序排列, iloc[0]是最新
-            for i in range(len(df)):
-                net_mf = float(df.iloc[i].get('net_mf_amount', 0) or 0)
+            for net_mf in numeric_flows:
                 if net_mf > 0:
                     if outflow_days == 0:
                         inflow_days += 1
@@ -1163,7 +1636,7 @@ class CapitalFlowAnalyzer:
         return result
 
     def _estimate_retail_ratio(self, order_analysis: Dict) -> float:
-        """计算散户资金占比 - 优先用成交额占比(真实数据), 回退用净额占比"""
+        """计算供应商小单分类成交额占比代理，不识别真实投资者身份。"""
         # 真实数据: 用成交额(买+卖)占比, 因为净额四类加总恒为0
         main_turnover = order_analysis.get('main_turnover', 0)
         retail_turnover = order_analysis.get('retail_turnover', 0)
@@ -1190,20 +1663,30 @@ class PatternDetector:
         - 楔形
         """
         result = {
-            'score': 50.0,
+            'score': None,
+            'available': False,
+            'data_status': 'unavailable',
+            'error': None,
             'signals': [],
             'patterns': [],
             'details': {}
         }
         
         if historical_data is None or len(historical_data) < 60:
+            result['error'] = '形态识别至少需要60根有效日线'
             return result
         
         try:
-            close = historical_data['close'].values
-            high = historical_data['high'].values
-            low = historical_data['low'].values
-            volume = historical_data['volume'].values
+            close = pd.to_numeric(historical_data['close'], errors='coerce').to_numpy(dtype=float)
+            high = pd.to_numeric(historical_data['high'], errors='coerce').to_numpy(dtype=float)
+            low = pd.to_numeric(historical_data['low'], errors='coerce').to_numpy(dtype=float)
+            volume = pd.to_numeric(historical_data['volume'], errors='coerce').to_numpy(dtype=float)
+            if not all(np.isfinite(values).all() for values in (close, high, low, volume)):
+                result['error'] = '形态识别输入含空值或非有限值'
+                return result
+            if (close <= 0).any() or (high <= 0).any() or (low <= 0).any() or (volume < 0).any():
+                result['error'] = '形态识别输入包含无效价格或成交量'
+                return result
             
             cup_handle = self._detect_cup_and_handle(close, volume)
             if cup_handle['detected']:
@@ -1230,9 +1713,30 @@ class PatternDetector:
                 result['patterns'].append(triangle)
                 result['signals'].append(f"三角形整理({triangle['type']})")
             
+            if not result['patterns']:
+                result['available'] = True
+                result['data_status'] = 'no_detected_pattern'
+                result['status'] = 'no_detected_pattern'
+                result['details']['pattern_count'] = 0
+                result['reason'] = '已扫描有效日线，未发现支持的形态；不生成中性默认分'
+                return result
+
             score = 50.0
             for pattern in result['patterns']:
-                confidence = pattern.get('confidence', 50)
+                confidence = pattern.get('confidence')
+                if confidence is None or isinstance(confidence, bool):
+                    result['score'] = None
+                    result['available'] = False
+                    result['data_status'] = 'unavailable'
+                    result['error'] = '检测到形态但缺少置信度，不能打分'
+                    return result
+                confidence = float(confidence)
+                if not np.isfinite(confidence):
+                    result['score'] = None
+                    result['available'] = False
+                    result['data_status'] = 'unavailable'
+                    result['error'] = '形态置信度不是有限值，不能打分'
+                    return result
                 pattern_type = pattern.get('type', '')
                 
                 if '杯柄' in pattern_type or '头肩底' in pattern_type:
@@ -1243,10 +1747,16 @@ class PatternDetector:
                     score += confidence * 0.15
             
             result['score'] = max(0, min(100, score))
+            result['available'] = True
+            result['data_status'] = 'available'
+            result.pop('error', None)
             result['details']['pattern_count'] = len(result['patterns'])
             
         except Exception as e:
             logger.error(f"形态识别错误: {e}")
+            result['score'] = None
+            result['available'] = False
+            result['data_status'] = 'unavailable'
             result['error'] = str(e)
         
         return result
@@ -1454,32 +1964,81 @@ class TimeWindowAnalyzer:
         - 重要会议/事件
         """
         result = {
-            'score': 50.0,
+            'score': None,
+            'available': False,
+            'status': 'unavailable',
             'signals': [],
             'details': {},
             'warnings': [],
             'opportunities': []
         }
+        required_coverage = (
+            'earnings_coverage_complete', 'unlock_coverage_complete',
+            'dividend_coverage_complete', 'event_calendar_complete',
+        )
+        events = fundamental_data.get('upcoming_events') if isinstance(fundamental_data, dict) else None
+        malformed_events = not isinstance(events, list) or any(
+            not isinstance(event, dict)
+            or not event.get('event_type')
+            or not event.get('event_date')
+            or not event.get('source_url')
+            for event in (events if isinstance(events, list) else [])
+        )
+        if (not isinstance(fundamental_data, dict)
+                or fundamental_data.get('data_status') != 'available'
+                or not fundamental_data.get('data_source')
+                or not fundamental_data.get('as_of')
+                or malformed_events
+                or not all(fundamental_data.get(field) is True for field in required_coverage)):
+            result['reason'] = '缺少来源、时点或完整事件覆盖凭证；不按月份推测事件'
+            result['details'] = {
+                'data_source': fundamental_data.get('data_source') if isinstance(fundamental_data, dict) else None,
+                'as_of': fundamental_data.get('as_of') if isinstance(fundamental_data, dict) else None,
+                'missing_coverage': [
+                    field for field in required_coverage
+                    if not isinstance(fundamental_data, dict) or fundamental_data.get(field) is not True
+                ] + (['upcoming_events'] if malformed_events else []),
+            }
+            return result
         
         try:
-            today = datetime.now()
+            today = datetime.fromisoformat(str(fundamental_data['as_of'])[:10])
             
             earnings_window = self._check_earnings_window(today, fundamental_data)
             result['details']['earnings'] = earnings_window
             
-            unlock_window = self._check_unlock_window(today, fundamental_data)
+            unlock_window = self._check_unlock_window(
+                today, fundamental_data, stock_code=stock_code,
+            )
             result['details']['unlock'] = unlock_window
             
             dividend_window = self._check_dividend_window(today, fundamental_data)
             result['details']['dividend'] = dividend_window
             
-            event_window = self._check_event_window(today)
+            event_window = self._check_event_window(today, fundamental_data)
             result['details']['events'] = event_window
+
+            if unlock_window.get('status') not in {'verified_empty', 'verified_upcoming'}:
+                result['reason'] = (
+                    '缺少目标日与冻结时点匹配的已核验解禁快照，不能将解禁风险判为安全'
+                )
+                return result
+            if (unlock_window.get('approaching') is True
+                    and unlock_window.get('unlock_ratio') is None):
+                result['reason'] = '解禁日期存在但缺少可核验解禁比例，不能计算风险分'
+                return result
+            if (dividend_window.get('approaching') is True
+                    and dividend_window.get('dividend_yield') is None):
+                result['reason'] = '除权日期存在但缺少股息率，不能计算分红分'
+                return result
             
             score = 50.0
             
             if earnings_window.get('approaching', False):
-                days = earnings_window.get('days_until', 30)
+                days = earnings_window.get('days_until')
+                if days is None:
+                    result['reason'] = '财报日期已确认但缺少日期差值，不能计算时间窗口分'
+                    return result
                 if days <= 7:
                     score -= 15
                     result['warnings'].append(f'⚠️ 财报发布在即({days}天后),不确定性高')
@@ -1496,8 +2055,14 @@ class TimeWindowAnalyzer:
                     result['warnings'].append('🚨 财报不及预期')
             
             if unlock_window.get('approaching', False):
-                days = unlock_window.get('days_until', 30)
-                unlock_ratio = unlock_window.get('unlock_ratio', 0)
+                days = unlock_window.get('days_until')
+                if days is None:
+                    result['reason'] = '解禁日期已确认但缺少日期差值，不能计算风险分'
+                    return result
+                unlock_ratio = float(unlock_window['unlock_ratio'])
+                if not np.isfinite(unlock_ratio):
+                    result['reason'] = '解禁比例不是有限数值，不能计算风险分'
+                    return result
                 
                 if days <= 30 and unlock_ratio > 10:
                     score -= 25
@@ -1507,7 +2072,7 @@ class TimeWindowAnalyzer:
                     result['warnings'].append(f'⚠️ 解禁({unlock_ratio:.1f}%)将于{days}天后')
             
             if dividend_window.get('approaching', False):
-                if dividend_window.get('high_dividend', False):
+                if dividend_window.get('high_dividend') is True:
                     score += 10
                     result['opportunities'].append('高股息分红在即')
             
@@ -1518,10 +2083,16 @@ class TimeWindowAnalyzer:
                     result['signals'].append(f'重要会议窗口: {event_type}')
             
             result['score'] = max(0, min(100, score))
+            result['available'] = True
+            result['status'] = 'available'
+            result['details'].update({
+                'data_source': fundamental_data['data_source'],
+                'as_of': fundamental_data['as_of'],
+            })
             
         except Exception as e:
             logger.error(f"时间窗口分析错误: {e}")
-            result['error'] = str(e)
+            result.update({'score': None, 'available': False, 'status': 'unavailable', 'reason': str(e)})
         
         return result
     
@@ -1535,59 +2106,109 @@ class TimeWindowAnalyzer:
             'report_type': None
         }
         
-        month = today.month
-        
-        if month in [1, 4, 7, 10]:
-            result['approaching'] = True
-            if month == 1:
-                result['report_type'] = '年报'
-            elif month == 4:
-                result['report_type'] = '一季报'
-            elif month == 7:
-                result['report_type'] = '中报'
-            else:
-                result['report_type'] = '三季报'
-            
-            result['days_until'] = 30 - today.day if today.day < 30 else 0
-        
         if fundamental_data:
+            next_report_date = fundamental_data.get('next_report_date')
+            if next_report_date:
+                try:
+                    next_dt = datetime.strptime(str(next_report_date)[:10], '%Y-%m-%d')
+                    days_until = (next_dt - today).days
+                    result['approaching'] = 0 <= days_until <= 30
+                    result['days_until'] = days_until if result['approaching'] else None
+                    result['report_type'] = fundamental_data.get('next_report_type')
+                except (TypeError, ValueError):
+                    result['approaching'] = None
             last_report_date = fundamental_data.get('last_report_date')
             if last_report_date:
                 try:
-                    report_date = datetime.strptime(last_report_date, '%Y-%m-%d')
-                    if (today - report_date).days <= 7:
+                    report_date = datetime.strptime(str(last_report_date)[:10], '%Y-%m-%d')
+                    days_since = (today - report_date).days
+                    if 0 <= days_since <= 7:
                         result['just_released'] = True
-                        result['beat_expectation'] = fundamental_data.get('beat_expectation', False)
-                        result['miss_expectation'] = fundamental_data.get('miss_expectation', False)
-                except:
-                    pass
+                        result['beat_expectation'] = fundamental_data.get('beat_expectation')
+                        result['miss_expectation'] = fundamental_data.get('miss_expectation')
+                except (TypeError, ValueError):
+                    result['just_released'] = None
         
         return result
     
     def _check_unlock_window(self, today: datetime,
-                              fundamental_data: Optional[Dict]) -> Dict:
-        """检查限售股解禁窗口"""
+                              fundamental_data: Optional[Dict],
+                              *, stock_code: str | None = None) -> Dict:
+        """Read a 60-calendar-day unlock window from the frozen local snapshot."""
         result = {
-            'approaching': False,
+            'approaching': None,
             'days_until': None,
-            'unlock_ratio': 0,
-            'unlock_amount': 0
+            'unlock_ratio': None,
+            'unlock_amount': None,
+            'status': 'unavailable',
+            'reason': 'unlock_snapshot_not_checked',
+            'window_scope': 'next_60_calendar_days',
         }
-        
-        if fundamental_data:
-            unlock_date = fundamental_data.get('next_unlock_date')
-            if unlock_date:
-                try:
-                    unlock_dt = datetime.strptime(unlock_date, '%Y-%m-%d')
-                    days_until = (unlock_dt - today).days
-                    
-                    if 0 < days_until <= 60:
-                        result['approaching'] = True
-                        result['days_until'] = days_until
-                        result['unlock_ratio'] = fundamental_data.get('unlock_ratio', 0)
-                        result['unlock_amount'] = fundamental_data.get('unlock_amount', 0)
-                except:
-                    pass
+
+        if not isinstance(fundamental_data, dict) or not stock_code:
+            result['reason'] = 'unlock_snapshot_identity_or_cutoff_missing'
+            return result
+        as_of = str(fundamental_data.get('as_of') or today.date().isoformat())[:10]
+        cutoff = (
+            fundamental_data.get('unlock_observation_cutoff_at')
+            or fundamental_data.get('observation_cutoff_at')
+        )
+        from data_store.unlock_schedule_repo import read_unlock_schedule_window
+        snapshot = read_unlock_schedule_window(
+            stock_code,
+            as_of_date=as_of,
+            observation_cutoff_at=cutoff,
+            window_days=60,
+        )
+        result.update({
+            'as_of_date': snapshot.get('as_of_date'),
+            'received_at': snapshot.get('received_at'),
+            'observation_cutoff_at': snapshot.get('observation_cutoff_at'),
+            'source_id': snapshot.get('source_id'),
+            'completeness_status': snapshot.get('completeness_status'),
+            'reason': snapshot.get('reason'),
+        })
+        if snapshot.get('status') != 'available':
+            return result
+
+        if snapshot.get('completeness_status') == 'verified_empty':
+            result.update({
+                'approaching': False, 'status': 'verified_empty', 'reason': None,
+                'upcoming_count': 0,
+            })
+            return result
+
+        events = snapshot.get('events') if isinstance(snapshot.get('events'), list) else []
+        if snapshot.get('completeness_status') != 'verified_upcoming' or not events:
+            return result
+        result.update({
+            'approaching': True,
+            'status': 'verified_upcoming',
+            'reason': None,
+            'upcoming_count': len(events),
+            'next_unlock_date': snapshot.get('next_unlock_date'),
+            'next_unlock_ratio': snapshot.get('next_unlock_ratio'),
+            'window_max_unlock_date': snapshot.get('window_max_unlock_date'),
+            'window_max_unlock_ratio': snapshot.get('window_max_unlock_ratio'),
+            'unlock_unit': snapshot.get('ratio_unit'),
+            'unlock_unit_evidence': snapshot.get('ratio_unit_evidence'),
+        })
+        nearest = events[0]
+        nearest_day = datetime.strptime(nearest['unlock_date'], '%Y-%m-%d')
+        result['days_until'] = (nearest_day.date() - today.date()).days
+        risk_events = []
+        for event in events:
+            event_day = datetime.strptime(event['unlock_date'], '%Y-%m-%d').date()
+            days = (event_day - today.date()).days
+            ratio = event.get('unlock_ratio_pct')
+            if 0 < days <= 30 and ratio is not None:
+                risk_events.append((float(ratio), days, event))
+        selected = max(risk_events, key=lambda item: (item[0], -item[1]))[2] if risk_events else nearest
+        selected_day = datetime.strptime(selected['unlock_date'], '%Y-%m-%d').date()
+        result['days_until'] = (selected_day - today.date()).days
+        result['unlock_ratio'] = selected.get('unlock_ratio_pct')
+        result['unlock_date'] = selected.get('unlock_date')
+        result['unlock_amount'] = selected.get('unlock_shares_raw')
         
         return result
     
@@ -1597,54 +2218,59 @@ class TimeWindowAnalyzer:
         result = {
             'approaching': False,
             'ex_dividend_date': None,
-            'dividend_yield': 0,
-            'high_dividend': False
+            'dividend_yield': None,
+            'high_dividend': None
         }
         
         if fundamental_data:
             ex_date = fundamental_data.get('ex_dividend_date')
             if ex_date:
                 try:
-                    ex_dt = datetime.strptime(ex_date, '%Y-%m-%d')
+                    ex_dt = datetime.strptime(str(ex_date)[:10], '%Y-%m-%d')
                     days_until = (ex_dt - today).days
                     
                     if 0 < days_until <= 30:
                         result['approaching'] = True
                         result['ex_dividend_date'] = ex_date
-                        result['dividend_yield'] = fundamental_data.get('dividend_yield', 0)
-                        
-                        if result['dividend_yield'] > 3:
-                            result['high_dividend'] = True
-                except:
-                    pass
+                        result['dividend_yield'] = fundamental_data.get('dividend_yield')
+                        if result['dividend_yield'] is not None:
+                            try:
+                                result['dividend_yield'] = float(result['dividend_yield'])
+                                result['high_dividend'] = result['dividend_yield'] > 3
+                            except (TypeError, ValueError, OverflowError):
+                                result['dividend_yield'] = None
+                except (TypeError, ValueError):
+                    result['approaching'] = None
         
         return result
     
-    def _check_event_window(self, today: datetime) -> Dict:
-        """检查重要事件窗口"""
+    def _check_event_window(self, today: datetime, fundamental_data: Dict) -> Dict:
+        """只按带日期的事件清单识别窗口，不根据月份推测会议或假期。"""
         result = {
             'major_event': False,
-            'event_type': None
+            'event_type': None,
+            'event_date': None,
+            'source_url': None,
         }
-        
-        month = today.month
-        day = today.day
-        
-        if month == 3 and day <= 15:
-            result['major_event'] = True
-            result['event_type'] = '两会'
-        
-        if month == 12 and day >= 10:
-            result['major_event'] = True
-            result['event_type'] = '中央经济工作会议'
-        
-        if month == 10 and 1 <= day <= 7:
-            result['major_event'] = True
-            result['event_type'] = '国庆假期'
-        
-        if month == 1 or month == 2:
-            if (month == 1 and day >= 20) or (month == 2 and day <= 10):
-                result['major_event'] = True
-                result['event_type'] = '春节假期'
+        events = fundamental_data.get('upcoming_events')
+        if not isinstance(events, list):
+            result['major_event'] = None
+            return result
+        for event in events:
+            if not isinstance(event, dict) or not event.get('event_type') or not event.get('event_date') or not event.get('source_url'):
+                continue
+            try:
+                event_date = datetime.strptime(str(event['event_date'])[:10], '%Y-%m-%d')
+            except (TypeError, ValueError):
+                continue
+            days_until = (event_date - today).days
+            if 0 <= days_until <= 30:
+                result.update({
+                    'major_event': True,
+                    'event_type': event['event_type'],
+                    'event_date': str(event['event_date'])[:10],
+                    'source_url': event['source_url'],
+                })
+                break
         
         return result

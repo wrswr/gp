@@ -32,6 +32,7 @@ def assess_short_heat(score_data: dict | None) -> dict:
     volume_health = _mapping(details.get("volume_health"))
     price_changes = _mapping(details.get("price_changes"))
 
+    change_1d = _number(price_changes.get("change_1d"))
     change_3d = _number(price_changes.get("change_3d"))
     change_5d = _number(momentum.get("change_5d"))
     chase = _number(momentum.get("chase_risk_score"))
@@ -125,6 +126,50 @@ def assess_short_heat(score_data: dict | None) -> dict:
             and sell_count >= buy_count + 2):
         fade_groups.append({"group": "models", "detail": f"量化模型卖出信号 {sell_count:.0f} 个，多于买入 {buy_count:.0f} 个"})
 
+    # Optional candidate structure evidence (daily-p1-structure-v1).
+    # Only surfaces empirically verified risk clues; never fabricates values when absent.
+    structure = _mapping(details.get("structure_factors"))
+    if structure:
+        if structure.get("tpo60_position") == "above_va":
+            dist_va = _number(structure.get("tpo60_dist_to_va_high_pct"))
+            suffix = f"（高出上沿 {dist_va:+.1f}%）" if dist_va is not None else ""
+            heat_evidence.append(f"处于60日价值中枢上方高位区{suffix}")
+        if structure.get("resistance_low_vol_stall") is True:
+            vol_r = _number(structure.get("volume_ratio_20"))
+            stall_detail = (
+                f"逼近20日前高且缩量滞涨（量比 {vol_r:.2f}）" if vol_r is not None
+                else "逼近20日前高且缩量滞涨"
+            )
+            # 同源去重：前高缩量滞涨归入 structure 组（与 volume 组或顶部结构同源时不重复计 2 票）
+            existing_struct = next((item for item in fade_groups if item.get("group") == "structure"), None)
+            if existing_struct:
+                existing_struct["detail"] = "；".join([existing_struct.get("detail", ""), stall_detail]).strip("；")
+            else:
+                fade_groups.append({"group": "structure", "evidence_id": "resistance_low_vol_stall", "detail": stall_detail})
+        top_state = str(structure.get("top_structure_state") or "")
+        if top_state in ("left_passivation", "structure_confirmed"):
+            label = "顶部结构确认警示" if top_state == "structure_confirmed" else "顶部九转钝化警示"
+            existing_struct = next((item for item in fade_groups if item.get("group") == "structure"), None)
+            if existing_struct:
+                existing_struct["detail"] = "；".join([existing_struct.get("detail", ""), label]).strip("；")
+            else:
+                fade_groups.append({"group": "structure", "evidence_id": f"top_{top_state}", "detail": label})
+
+    # Empirically validated chip-distribution fade clue (60-stock causal ablation:
+    # profit_ratio >= 85% + 5d peak upward shift >= +5% averaged -1.09% / -3.48% /
+    # -6.52% over 5d/10d/20d; linear profit_ratio is NOT used as a buy score).
+    chip_dist = _mapping(details.get("chip_distribution"))
+    chip_fade_triggered = bool(chip_dist.get("available") and chip_dist.get("distribution_fade_risk"))
+    if chip_fade_triggered:
+        p_pct = _number(chip_dist.get("profit_ratio_pct"))
+        s_pct = _number(chip_dist.get("peak_shift_5d_pct"))
+        chip_detail = (
+            f"高位筹码上移松动（盈利 {p_pct:.1f}%，近5日主峰上移 {s_pct:+.1f}%）"
+            if p_pct is not None and s_pct is not None
+            else "高位筹码上移松动（筹码派发退潮线索）"
+        )
+        fade_groups.append({"group": "chip_distribution", "detail": chip_detail})
+
     # Remove duplicate clues within a group so correlated features do not
     # inflate the apparent number of independent confirmations.
     grouped = {}
@@ -132,8 +177,22 @@ def assess_short_heat(score_data: dict | None) -> dict:
         grouped.setdefault(item["group"], item)
     fade_groups = list(grouped.values())
 
+    # Pure price-gain thresholds (1d >= 5% or 3d >= 9%) are disabled:
+    # strong trend stocks with intact capital/volume flow should not be
+    # hard-blocked by gain size alone; blocking relies on repeated_gap_fade
+    # and is_hot + multi-group fade (退潮高风险) above.
+    spike_reasons: list[str] = []
+    chase_high_triggered = False
+    chase_high_guard = {
+        "triggered": chase_high_triggered,
+        "change_1d": change_1d,
+        "change_3d": change_3d,
+        "change_5d": change_5d,
+        "reasons": spike_reasons,
+    }
+
     available = any(value is not None for value in (
-        change_3d, change_5d, chase, up_days, rsi, close_strength, upper_shadow,
+        change_1d, change_3d, change_5d, chase, up_days, rsi, close_strength, upper_shadow,
         volume_ratio, buy_count, sell_count,
     )) or bool(price_action.get("available"))
 
@@ -150,6 +209,10 @@ def assess_short_heat(score_data: dict | None) -> dict:
         price_action_risk_adjustment = max(price_action_risk_adjustment, 8)
     elif price_action_latest.get("wide_neutral"):
         price_action_risk_adjustment = max(price_action_risk_adjustment, 5)
+    if chase_high_triggered:
+        price_action_risk_adjustment = max(price_action_risk_adjustment, 10)
+    if chip_fade_triggered:
+        price_action_risk_adjustment = max(price_action_risk_adjustment, 8)
     if not available:
         level = "数据不足"
         block = False
@@ -165,6 +228,11 @@ def assess_short_heat(score_data: dict | None) -> dict:
         block = True
         block_reason = "短线热度退潮高风险：过热后出现多组转弱线索，暂缓进入推荐"
         summary = "短期过热且价格、量能或量化卖出信号中至少两组转弱；按规则暂缓推荐。"
+    elif chase_high_triggered:
+        level = "脉冲拉升防追高"
+        block = True
+        block_reason = f"反马后炮/反追高拦截：{'；'.join(spike_reasons)}，突发拉升已过潜伏位，禁止事后翻多追高"
+        summary = f"{block_reason}；等待回踩均线企稳后再评估。"
     elif is_hot and len(fade_groups) == 1:
         level = "退潮观察"
         block = False
@@ -195,6 +263,7 @@ def assess_short_heat(score_data: dict | None) -> dict:
         summary += " 盘面形态依据已单独列出；日线无法还原盘中波动先后顺序。"
 
     return {
+        "available": available,
         "level": level,
         "is_hot": is_hot,
         "fade_group_count": len(fade_groups),
@@ -203,6 +272,8 @@ def assess_short_heat(score_data: dict | None) -> dict:
         "price_action_evidence": price_action_evidence,
         "data_quality_warnings": data_quality_warnings,
         "price_action_risk_adjustment": price_action_risk_adjustment,
+        "chase_high_guard": chase_high_guard,
+        "chip_distribution": chip_dist if chip_dist.get("available") else None,
         "block_recommendation": block,
         "block_reason": block_reason,
         "summary": summary,

@@ -18,6 +18,10 @@
 from __future__ import annotations
 
 import calendar
+import json
+import logging
+import math
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -30,16 +34,23 @@ TIER_ORDER = ("S", "A", "B", "C")
 TIER_THRESHOLDS = ((85.0, "S"), (78.0, "A"), (70.0, "B"))
 RECENT_DAYS = 20
 RECENT_MONTH_DAYS = 31
+MIN_ANNUALIZATION_STOCK_SAMPLES = 30
+MIN_ANNUALIZATION_REPORT_DAYS = 20
+MIN_METRIC_DISPLAY_SAMPLES = 30
 B_RECENT_WINRATE_WARN = 0.45
 # 与 opportunity_report_generator「历史回测表现」同口径:预留最近 N 个交易日
 REPORT_RESERVE_TRADE_DAYS = 10
-
-
-def _tier(score: float) -> str:
-    for threshold, name in TIER_THRESHOLDS:
-        if score >= threshold:
-            return name
-    return "C"
+_LOGGER = logging.getLogger(__name__)
+_VERIFIED_RESEARCH_5D_DEFINITION = (
+    "research_observation_after_close_verified_qfq_anchor_close_to_fifth_following_exchange_close;"
+    "frozen_input_qfq_provenance_required;one_known_qfq_contract_for_anchor_and_target;"
+    "full_score_and_verified_scorer_manifest_required;cross_source_consensus_allowed;v4"
+)
+_LEGACY_VERIFIED_RESEARCH_5D_DEFINITION = (
+    "research_observation_after_close_verified_qfq_anchor_close_to_fifth_following_exchange_close;"
+    "frozen_input_qfq_provenance_required;one_known_qfq_contract_for_anchor_and_target;"
+    "full_score_and_verified_scorer_manifest_required;v3"
+)
 
 
 def _clean_cell(value) -> str:
@@ -59,6 +70,46 @@ def _clean_code(value) -> str:
     if 1 <= len(digits) <= 6:
         return digits.zfill(6)
     return text
+
+
+def _filter_current_research_universe(frame: pd.DataFrame):
+    """Exclude records outside the current SH/SZ main-board non-ST scope."""
+    from data_store.stock_universe import (
+        CURRENT_STOCK_UNIVERSE,
+        CURRENT_STOCK_UNIVERSE_LABEL,
+        current_stock_universe_rejection,
+    )
+
+    result = frame.copy()
+    codes = result["code"] if "code" in result.columns else pd.Series("", index=result.index)
+    names = result["name"] if "name" in result.columns else pd.Series("", index=result.index)
+    keep = []
+    rejected: dict[str, int] = {}
+    unknown_name_values = {"", "unknown", "未知", "名称待更新", "行情待更新", "--", "-"}
+    for code, name in zip(codes, names):
+        clean_name = _clean_cell(name)
+        reason = current_stock_universe_rejection(_clean_code(code), clean_name)
+        if not reason and clean_name.strip().lower() in unknown_name_values:
+            # A code prefix proves the board, not that the security was non-ST
+            # on the sample date. Keep unknown identity out of the non-ST
+            # validation denominator instead of silently treating it as clear.
+            reason = "security_identity_unknown"
+        keep.append(not reason)
+        if reason:
+            rejected[reason] = rejected.get(reason, 0) + 1
+
+    mask = pd.Series(keep, index=result.index, dtype=bool)
+    scoped = result.loc[mask].copy()
+    scoped.attrs.update(result.attrs)
+    scoped.attrs["research_universe"] = {
+        "id": CURRENT_STOCK_UNIVERSE,
+        "label": CURRENT_STOCK_UNIVERSE_LABEL,
+        "input_rows": int(len(result)),
+        "included_rows": int(mask.sum()),
+        "excluded_rows": int((~mask).sum()),
+        "excluded_by_reason": rejected,
+    }
+    return scoped, scoped.attrs["research_universe"]
 
 
 def _stats(frame: pd.DataFrame) -> dict:
@@ -175,110 +226,6 @@ class ScoringHealthService:
         }
 
     @staticmethod
-    def prepare_direction_history(history: pd.DataFrame | None, as_of=None) -> pd.DataFrame | None:
-        """Normalize outcomes that were fully observable at the query time.
-
-        A 5-day return is knowable only after five subsequent trading sessions
-        have closed. Exclude recent rows even if a CSV/database already contains
-        a value, so the current review cannot leak future outcomes.
-        """
-        if history is None or history.empty or not {"code", "score", "return_5d", "report_date"}.issubset(history.columns):
-            return None
-        frame = history.copy()
-        frame["code_norm"] = frame["code"].map(_clean_code)
-        frame["score"] = pd.to_numeric(frame["score"], errors="coerce")
-        frame["return_5d"] = pd.to_numeric(frame["return_5d"], errors="coerce")
-        frame = frame[frame["return_5d"].notna() & frame["score"].notna()]
-        dates = pd.to_datetime(frame["report_date"], errors="coerce").dt.normalize()
-        cutoff = pd.Timestamp(as_of).normalize() if as_of is not None else pd.Timestamp.now().normalize()
-
-        # Count only exchange sessions strictly before the query date, so an
-        # in-progress/current-day bar can never complete a historical outcome.
-        open_days = []
-        try:
-            from data_store import calendar_repo
-
-            open_days = sorted(
-                day for day in (
-                    pd.to_datetime(value, format="%Y%m%d", errors="coerce").normalize()
-                    for value in calendar_repo.open_days()
-                )
-                if pd.notna(day) and day < cutoff
-            )
-            if open_days and open_days[-1] < cutoff - pd.Timedelta(days=14):
-                open_days = []  # stale calendar; use conservative date fallback
-        except Exception:  # noqa: BLE001 — use conservative date fallback
-            open_days = []
-
-        if open_days:
-            matured = pd.Series(
-                [
-                    pd.notna(report_day)
-                    and sum(report_day < session for session in open_days) >= 5
-                    for report_day in dates
-                ],
-                index=frame.index,
-            )
-        else:
-            # Without a fresh exchange calendar, two weeks is a conservative
-            # buffer for five completed sessions including ordinary holidays.
-            matured = dates <= (cutoff - pd.Timedelta(days=14))
-        frame = frame[matured.fillna(False)]
-        frame.attrs["direction_history_prepared"] = True
-        return frame
-
-    @staticmethod
-    def directional_forecast(code: str, score: float | None, history: pd.DataFrame | None) -> dict:
-        """Empirical 5-trading-day direction frequencies; never infer down = 1 - up.
-
-        Prefer at least 20 completed outcomes for the same stock. Otherwise use
-        the same historical score tier with at least 30 completed outcomes.
-        This is a descriptive backtest reference, not a calibrated forecast.
-        """
-        empty = {
-            "available": False, "up_pct": None, "down_pct": None, "flat_pct": None,
-            "sample_count": 0, "basis": "", "direction_hit_pct": None,
-            "message": "历史样本不足，暂不显示五日方向样本频率。",
-        }
-        if history is None or history.empty:
-            return empty
-        frame = (history if history.attrs.get("direction_history_prepared")
-                 else ScoringHealthService.prepare_direction_history(history))
-        if frame is None or frame.empty:
-            return empty
-        if frame.empty:
-            return empty
-
-        code = _clean_code(code)
-        own = frame[frame["code_norm"] == code]
-        if len(own) >= 20:
-            sample, basis, required = own, "该股历史回测", 20
-        elif score is not None:
-            tier = _tier(float(score))
-            peers = frame[frame["score"].map(_tier) == tier]
-            if len(peers) < 30:
-                return {**empty, "sample_count": int(len(peers)), "basis": f"{tier}级历史样本"}
-            sample, basis, required = peers, f"{tier}级历史回测（非该股专属）", 30
-        else:
-            return empty
-
-        returns = sample["return_5d"]
-        count = int(len(returns))
-        up_count = int((returns > 0).sum())
-        down_count = int((returns < 0).sum())
-        flat_count = count - up_count - down_count
-        dominant = max(up_count, down_count)
-        return {
-            "available": count >= required,
-            "up_pct": round(up_count / count * 100, 1),
-            "down_pct": round(down_count / count * 100, 1),
-            "flat_pct": round(flat_count / count * 100, 1),
-            "sample_count": count,
-            "basis": basis,
-            "direction_hit_pct": round(dominant / count * 100, 1),
-            "message": "仅统计查询时点之前已走完5个交易日的历史研判结果；当前研判不使用未来行情，未来走势仅为预测。",
-        }
-
     def health(self, start_date: str | None = None, end_date: str | None = None,
                recent_month: bool = False) -> dict:
         try:
@@ -291,7 +238,15 @@ class ScoringHealthService:
         if df.empty or not required.issubset(df.columns):
             return {"available": False, "message": "回测数据缺少必需列(report_date/score/return_5d)"}
 
-        df = df.copy()
+        df, universe = _filter_current_research_universe(df)
+        if df.empty:
+            return {
+                "available": False,
+                "message": "当前沪深主板非 ST 股票池内没有可用回测记录。",
+                "file": src["file"],
+                "source": src["source"],
+                "universe": universe,
+            }
         df["score"] = pd.to_numeric(df["score"], errors="coerce")
         df["return_5d"] = pd.to_numeric(df["return_5d"], errors="coerce")
         if "quant_score" in df.columns:
@@ -340,6 +295,7 @@ class ScoringHealthService:
                     "end_date": filter_end.strftime("%Y-%m-%d") if filter_end is not None else "",
                     "window": "recent_month" if recent_month else "custom",
                 },
+                "universe": universe,
             }
         dates = sorted(str(d) for d in df["report_date"].dropna().unique())
         valid_dates = df["_report_dt"].dropna()
@@ -360,7 +316,7 @@ class ScoringHealthService:
                 "recent": _stats(recent[recent["tier"] == tier]),
             })
 
-        b_recent = next(t for t in tiers if t["tier"] == "B")["recent"]
+        b_recent = _stats(recent[recent["tier"] == "B"])
         b_recent_wr = b_recent.get("win_rate")
         degraded_count = int(df["degraded"].sum())
         recent_degraded = int(recent["degraded"].sum()) if len(recent) else 0
@@ -369,14 +325,19 @@ class ScoringHealthService:
             rows = []
             for date, group in frame.groupby(frame["report_date"].astype(str), sort=True):
                 stats = _stats(group)
-                avg_return = stats["avg_return"]
+                displayable = stats["evaluable"] >= MIN_METRIC_DISPLAY_SAMPLES
+                avg_return = stats["avg_return"] if displayable else None
                 rows.append({
                     "date": date,
                     "n": stats["n"],
                     "evaluable": stats["evaluable"],
-                    "win_rate": stats["win_rate"],
+                    "win_rate": stats["win_rate"] if displayable else None,
                     "avg_return": avg_return,
-                    "annualized_return": annualize_cycle_return(avg_return),
+                    "annualized_return": (
+                        annualize_cycle_return(avg_return)
+                        if displayable and stats["evaluable"] >= MIN_ANNUALIZATION_STOCK_SAMPLES
+                        else None
+                    ),
                     "avg_score": round(float(group["score"].mean()), 2) if len(group) else None,
                 })
             # 滚动年化:窗口取最近 RECENT_DAYS 个「报告日」(无样本的空天照样占位,
@@ -387,22 +348,38 @@ class ScoringHealthService:
                     row["rolling_annualized_return"] = None
                     continue
                 window = rows[max(0, index + 1 - RECENT_DAYS):index + 1]
+                evaluable_days = sum(
+                    item["avg_return"] is not None and item["evaluable"] > 0
+                    for item in window
+                )
+                evaluable_samples = sum(
+                    item["evaluable"] for item in window
+                    if item["avg_return"] is not None
+                )
+                if (evaluable_days < MIN_ANNUALIZATION_REPORT_DAYS
+                        or evaluable_samples < MIN_ANNUALIZATION_STOCK_SAMPLES):
+                    row["rolling_annualized_return"] = None
+                    continue
                 row["rolling_annualized_return"] = annualize_chained(
                     [item["avg_return"] for item in window],
                     [item["evaluable"] for item in window],
                 )
             return rows
 
-        top_rows = (
-            recent[recent["return_5d"].notna()]
-            .sort_values("return_5d", ascending=False)
-            .head(8)
-        )
-        lag_rows = (
-            recent[recent["return_5d"].notna()]
-            .sort_values("return_5d", ascending=True)
-            .head(8)
-        )
+        ranked_recent = recent[recent["return_5d"].notna()].copy()
+        ranked_recent["_code_sort"] = ranked_recent["code"].map(_clean_code)
+        unique_codes = int(ranked_recent["_code_sort"].replace("", pd.NA).dropna().nunique())
+        if unique_codes < 2:
+            # A single symbol cannot honestly be both a contributor and a drag.
+            top_rows = ranked_recent.iloc[0:0]
+            lag_rows = ranked_recent.iloc[0:0]
+        else:
+            side_size = min(8, max(1, unique_codes // 2))
+            best_by_code = ranked_recent.sort_values("return_5d", ascending=False).drop_duplicates("_code_sort")
+            top_rows = best_by_code.head(side_size)
+            top_codes = set(top_rows["_code_sort"])
+            worst_by_code = ranked_recent.sort_values("return_5d", ascending=True).drop_duplicates("_code_sort")
+            lag_rows = worst_by_code[~worst_by_code["_code_sort"].isin(top_codes)].head(side_size)
 
         def _sample_rows(frame: pd.DataFrame) -> list[dict]:
             out = []
@@ -424,6 +401,7 @@ class ScoringHealthService:
             "file": src["file"],
             "path": src["path"],
             "source": src["source"],
+            "universe": universe,
             "available_date_range": {
                 "start": all_dates[0] if all_dates else None,
                 "end": all_dates[-1] if all_dates else None,
@@ -445,6 +423,7 @@ class ScoringHealthService:
             "total_rows": int(len(df)),
             "baseline": {"full": _stats(df), "recent": _stats(recent)},
             "tiers": tiers,
+            "minimum_metric_samples": MIN_METRIC_DISPLAY_SAMPLES,
             "report_window": report_window,
             "degraded": {
                 "count": degraded_count,

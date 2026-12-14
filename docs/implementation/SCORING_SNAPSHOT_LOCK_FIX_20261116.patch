@@ -1,0 +1,222 @@
+diff --git a/analysis/async_opportunity_scorer.py b/analysis/async_opportunity_scorer.py
+index 4f19ab9..7e10635 100644
+--- a/analysis/async_opportunity_scorer.py
++++ b/analysis/async_opportunity_scorer.py
+@@ -13,6 +13,10 @@ import sys
+ import logging
+ import re
+ import threading
++import time
++import os
++import hashlib
++from contextvars import copy_context
+ from concurrent.futures import ThreadPoolExecutor
+ 
+ # 添加项目根目录到路径
+@@ -79,6 +83,8 @@ class AsyncOpportunityScorer:
+         
+         # 线程池用于运行同步操作
+         self.executor = ThreadPoolExecutor(max_workers=max_concurrent)
++        # Capacity follows the real synchronous worker, not its timed-out waiter.
++        self._worker_slots = threading.BoundedSemaphore(max_concurrent)
+         self._error_lock = threading.Lock()
+         self._scoring_error_details: Dict[str, Dict[str, str]] = {}
+         self.collected_data: Dict[str, Dict] = {}
+@@ -293,35 +299,28 @@ class AsyncOpportunityScorer:
+     ) -> Optional[Dict]:
+         """评分单支股票（带超时控制和信号量限制）"""
+         async with self.semaphore:
++            if not self._worker_slots.acquire(blocking=False):
++                self._record_scoring_error(stock_code, "scoring", "WorkerCapacityExceeded",
++                                           "先前评分线程仍在运行，本次未启动评分")
++                return None
+             try:
+                 loop = asyncio.get_event_loop()
+-
+-                if self.use_v4_1:
+-                    # 使用v4.1版本（支持市场环境分析）
+-                    score_result = await asyncio.wait_for(
+-                        loop.run_in_executor(
+-                            self.executor,
+-                            self._score_v4_1_sync,
+-                            stock_code,
+-                            market_data,
+-                        ),
+-                        timeout=self.timeout_per_stock,
+-                    )
+-                else:
+-                    # 使用基础版本
+-                    score_result = await asyncio.wait_for(
+-                        loop.run_in_executor(
+-                            self.executor,
+-                            self._score_base_sync,
+-                            stock_code,
+-                        ),
+-                        timeout=self.timeout_per_stock,
+-                    )
+-
+-                return score_result
++                context = copy_context()
++                try:
++                    worker = self.executor.submit(context.run, self._run_score_worker,
++                                                  stock_code, market_data)
++                except BaseException:
++                    self._worker_slots.release()
++                    raise
++                worker.add_done_callback(lambda _: self._worker_slots.release())
++                # Shield preserves the actual worker future after waiter timeout.
++                return await asyncio.wait_for(
++                    asyncio.shield(asyncio.wrap_future(worker, loop=loop)),
++                    timeout=self.timeout_per_stock,
++                )
+ 
+             except asyncio.TimeoutError:
+-                message = f"评分超过 {self.timeout_per_stock}s 超时"
++                message = f"评分超过 {self.timeout_per_stock}s 超时；同步线程可能仍在运行，迟到结果不采用"
+                 self._record_scoring_error(
+                     stock_code, "scoring", "TimeoutError", message
+                 )
+@@ -337,6 +336,36 @@ class AsyncOpportunityScorer:
+                 )
+                 return None
+ 
++    def _run_score_worker(self, stock_code: str, market_data: Optional[Dict]) -> Optional[Dict]:
++        """Own thread-local DB resources until the real worker exits.
++
++        Python cannot kill a running thread. Timeout discards its result but does
++        not assert that its I/O stopped. Always roll back unfinished transactions
++        by closing worker-owned connections before returning pool capacity.
++        """
++        from data_store import connection
++        started = time.monotonic()
++        logger.info("score_worker start code=%s pid=%s tid=%s", stock_code,
++                    os.getpid(), threading.get_ident())
++        try:
++            if self.use_v4_1:
++                return self._score_v4_1_sync(stock_code, market_data)
++            return self._score_base_sync(stock_code)
++        finally:
++            # Only inspect resources owned by this thread, never another worker.
++            for path, conn in getattr(connection._local, "connections", {}).items():
++                try:
++                    if conn.in_transaction:
++                        logger.warning("score_worker unfinished_transaction db=%s pid=%s tid=%s code=%s action=close_rollback",
++                                       hashlib.sha256(path.encode()).hexdigest()[:12],
++                                       os.getpid(), threading.get_ident(), stock_code)
++                except Exception:
++                    logger.warning("score_worker connection_state_unavailable code=%s", stock_code)
++            connection.close_conn()
++            logger.info("score_worker end code=%s pid=%s tid=%s elapsed_ms=%.1f",
++                        stock_code, os.getpid(), threading.get_ident(),
++                        (time.monotonic() - started) * 1000)
++
+     def _collected_inputs(self, stock_code: str) -> Dict:
+         """Reuse this batch's acquisition result, including explicit missing inputs."""
+         entry = self.collected_data.get(stock_code)
+diff --git a/data_store/multi_day_decision_repo.py b/data_store/multi_day_decision_repo.py
+index 6c7ecbb..c83f950 100644
+--- a/data_store/multi_day_decision_repo.py
++++ b/data_store/multi_day_decision_repo.py
+@@ -6,10 +6,49 @@ import json
+ import math
+ import sqlite3
+ import uuid
++import logging
++import os
++import threading
++import time
++from contextlib import contextmanager
+ from datetime import datetime, timezone
+ from typing import Any
+ 
+ 
++logger = logging.getLogger(__name__)
++
++
++@contextmanager
++def _snapshot_write(conn):
++    # A savepoint also works inside a caller-owned transaction; never commit it.
++    name = "snapshot_" + uuid.uuid4().hex
++    outer = conn.in_transaction
++    started = time.monotonic()
++    main_path = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "")
++    db_alias = hashlib.sha256(os.path.abspath(main_path).encode()).hexdigest()[:12]
++    logger.info("snapshot_write start db=%s pid=%s tid=%s outer_transaction=%s",
++                db_alias, os.getpid(), threading.get_ident(), outer)
++    opened = False
++    try:
++        conn.execute(f"SAVEPOINT {name}")
++        opened = True
++        yield
++        conn.execute(f"RELEASE SAVEPOINT {name}")
++    except BaseException as exc:
++        if opened:
++            conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
++            conn.execute(f"RELEASE SAVEPOINT {name}")
++        logger.warning("snapshot_write failed db=%s pid=%s tid=%s elapsed_ms=%.1f error=%s sqlite_code=%s outer_transaction=%s",
++                       db_alias, os.getpid(), threading.get_ident(),
++                       (time.monotonic()-started)*1000, type(exc).__name__,
++                       getattr(exc, "sqlite_errorcode", None), outer)
++        raise
++    finally:
++        logger.info("snapshot_write end db=%s pid=%s tid=%s elapsed_ms=%.1f transaction_open=%s",
++                    db_alias, os.getpid(), threading.get_ident(),
++                    (time.monotonic()-started)*1000, conn.in_transaction)
++
++
+ def _json_safe(value: Any) -> Any:
+     """Convert common dataframe/numpy values to deterministic JSON values."""
+     if value is None or isinstance(value, (str, bool, int)):
+@@ -74,29 +113,33 @@ def save_decision_snapshot(conn: sqlite3.Connection, *, trade_date: str,
+         seen_codes.add(code)
+         clean_members.append((rank, code, item))
+     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+-    conn.execute(
+-        """INSERT INTO multi_day_decision_snapshot
+-           (snapshot_id, trade_date, decision_cutoff_at, created_at, pool_type,
+-            source_run_id, universe_version, framework_version, ruleset_version,
+-            config_hash, source_metadata_json, member_count, lineage_status)
+-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+-        (snapshot_id, trade_date, decision_cutoff_at, now, pool_type, source_run_id,
+-         universe_version, framework_version, ruleset_version, config_hash,
+-         canonical_json(source_metadata), len(clean_members), lineage_status),
+-    )
+-    conn.executemany(
+-        """INSERT INTO multi_day_decision_member
+-           (snapshot_id, code, item_rank, original_filter_passed,
+-            candidate_sources_json, input_snapshot_json, assessment_json,
+-            qualification_json, label_status)
+-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
+-        [(snapshot_id, code, rank, int(bool(item.get("original_filter_passed"))),
++    # Serialize before acquiring any write lock.
++    metadata_json = canonical_json(source_metadata)
++    member_rows = [(snapshot_id, code, rank, int(bool(item.get("original_filter_passed"))),
+           canonical_json(item.get("candidate_sources") or []),
+           canonical_json(item.get("input_snapshot") or {}),
+           canonical_json(item.get("assessment") or {}),
+           canonical_json(item.get("qualification") or {}))
+-         for rank, code, item in clean_members],
+-    )
++         for rank, code, item in clean_members]
++    with _snapshot_write(conn):
++        conn.execute(
++            """INSERT INTO multi_day_decision_snapshot
++               (snapshot_id, trade_date, decision_cutoff_at, created_at, pool_type,
++                source_run_id, universe_version, framework_version, ruleset_version,
++                config_hash, source_metadata_json, member_count, lineage_status)
++               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
++            (snapshot_id, trade_date, decision_cutoff_at, now, pool_type, source_run_id,
++             universe_version, framework_version, ruleset_version, config_hash,
++             metadata_json, len(clean_members), lineage_status),
++        )
++        conn.executemany(
++            """INSERT INTO multi_day_decision_member
++               (snapshot_id, code, item_rank, original_filter_passed,
++                candidate_sources_json, input_snapshot_json, assessment_json,
++                qualification_json, label_status)
++               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')""",
++            member_rows,
++        )
+     return snapshot_id
+ 
+ 

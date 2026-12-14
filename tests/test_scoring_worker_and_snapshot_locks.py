@@ -150,6 +150,27 @@ def test_timeout_keeps_capacity_until_real_worker_exit_and_closes_connection(db,
     assert scorer._worker_slots.acquire(blocking=False)
     assert scorer.get_scoring_error_details(["600460"])[0]["error_type"] == "TimeoutError"
 
+    # The timed-out result must stay discarded, and a fresh scoring batch can
+    # use its own bounded worker after the original synchronous worker exits.
+    next_scorer = AsyncOpportunityScorer.__new__(AsyncOpportunityScorer)
+    next_scorer.max_concurrent = 1
+    next_scorer.timeout_per_stock = 1
+    next_scorer.use_v4_1 = False
+    next_scorer.scoring_run_id = "next-batch"
+    next_scorer.semaphore = asyncio.Semaphore(1)
+    next_scorer._worker_slots = threading.BoundedSemaphore(1)
+    next_scorer.executor = ThreadPoolExecutor(max_workers=1)
+    next_scorer._error_lock = threading.Lock()
+    next_scorer._scoring_error_details = {}
+    next_scorer._worker_counter = 0
+    next_scorer._worker_counter_lock = threading.Lock()
+    next_scorer._score_base_sync = lambda _code: {"total_score": 80}
+    try:
+        assert asyncio.run(next_scorer._score_stock_with_timeout("000001")) == {"total_score": 80}
+        assert next_scorer.get_scoring_error_details(["000001"]) == []
+    finally:
+        next_scorer.shutdown()
+
 
 def test_reader_blocked_commit_does_not_leave_snapshot_writer_transaction(db):
     conn, path = db

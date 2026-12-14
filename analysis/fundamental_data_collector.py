@@ -6,9 +6,11 @@
 """
 
 import os
+import hashlib
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 import json
@@ -51,9 +53,16 @@ from utils.retry_utils import (
     validate_data_quality,
     handle_missing_fields
 )
+from data_store.network_environment import clear_invalid_sslkeylogfile
 
 import logging
 logger = logging.getLogger(__name__)
+
+
+def _safe_exception_text(exc):
+    text = str(exc)
+    encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
+    return text.encode(encoding, errors="backslashreplace").decode(encoding, errors="replace")
 
 _INDUSTRY_COMPARISON_CACHE = {}
 _INDUSTRY_COMPARISON_CACHE_TTL = 3600
@@ -80,6 +89,18 @@ class FundamentalDataCollector:
             'User-Agent': 'curl/8.6.0',
             'Connection': 'close'
         }
+        self.last_financial_indicator_attempts = []
+
+    def _request_get(self, url, *, params=None, headers=None, timeout=10):
+        """Make a direct provider request; do not route domestic quote hosts through a stale system proxy."""
+        clear_invalid_sslkeylogfile()
+        with requests.Session() as session:
+            session.trust_env = False
+            response = session.get(
+                url, params=params, headers=headers or self.headers, timeout=timeout,
+            )
+            response.raise_for_status()
+            return response
 
     def _get_data_via_curl(self, url, params):
         """使用curl命令行工具获取数据（作为requests的fallback）"""
@@ -108,13 +129,13 @@ class FundamentalDataCollector:
                     if attempt < max_retries - 1:
                         time.sleep(1)
                         continue
-                    print(f"   ⚠️  Curl请求失败: {result.stderr}")
+                    logger.warning("curl request failed: %s", _safe_exception_text(Exception(result.stderr)))
                     return None
             except Exception as e:
                 if attempt < max_retries - 1:
                     time.sleep(1)
                     continue
-                print(f"   ⚠️  Curl执行出错: {e}")
+                logger.warning("curl/provider request failed for %s: %s", self.stock_code, _safe_exception_text(e))
                 return None
         return None
 
@@ -148,182 +169,278 @@ class FundamentalDataCollector:
         return f"{code}.SZ"
 
     def _get_indicators_from_daily_basic(self):
-        """E4：优先复用已入库 daily_basic（spec 2026-05-31 §6.5）作为 PE/PB/PS/市值来源。
+        """Reject legacy snapshots until row-level source lineage is available.
 
-        命中返回与 _format_indicators 同构的 dict（额外带 pe/pb 契约键 + data_source）；
-        未命中或异常返回 None，交回原有实时抓取链。
+        The current ``daily_basic`` schema stores values and a trade date only;
+        it cannot establish provider, contract, rights decision, receipt time,
+        units, or payload hash. A fresh date is not enough evidence for a
+        current review, so values from that table must remain unused here.
         """
+        return None
+
+    def _attach_local_baostock_valuation(self, indicators, *, trade_date=None):
+        """Fill only missing same-session fields from the local BaoStock adapter.
+
+        This read path never fetches. A dated provider value is joined only to
+        the same market session; cross-date valuation values are not mixed.
+        Per-field provenance is retained because the primary quote may come
+        from Tencent/Eastmoney while PS(TTM) comes from BaoStock.
+        """
+        if not isinstance(indicators, dict):
+            return indicators
+        target_day = str(
+            trade_date or indicators.get("data_as_of") or indicators.get("pe_data_as_of") or ""
+        ).strip()[:10]
+        if len(target_day) != 10:
+            return indicators
         try:
-            from data_store import daily_basic_repo
-            df = daily_basic_repo.get_for_code(self._to_ts_code(), limit=1)
-        except Exception as e:  # noqa: BLE001 —— 库不可用时静默回退实时抓取
-            logger.debug(f"daily_basic 读取异常，回退实时抓取: {e}")
-            return None
-        if df is None or df.empty:
-            return None
-        row = df.iloc[0]
+            from data_store.daily_valuation_repo import read_daily_valuation_for_date
 
-        def _pick(*cols):
-            """按优先级取第一个非空列，缺失统一用 '-'（_format_indicators 的缺失哨兵）。"""
-            for c in cols:
-                v = row.get(c)
-                if v is None:
-                    continue
-                try:
-                    if pd.isna(v):
-                        continue
-                except (TypeError, ValueError):
-                    pass
-                return v
-            return '-'
+            row = read_daily_valuation_for_date(
+                self.stock_code, target_day, source="baostock"
+            )
+        except Exception as exc:  # noqa: BLE001 — unavailable local table keeps fields missing
+            logger.debug("local BaoStock daily valuation read failed for %s: %s", self.stock_code, exc)
+            return indicators
+        if not row:
+            return indicators
 
-        def _mv_to_yuan(v):
-            """daily_basic 市值单位为万元 → ×1e4 转元，对齐腾讯/clist 的「元」契约。"""
+        out = dict(indicators)
+        provenance = out.get("field_provenance")
+        provenance = dict(provenance) if isinstance(provenance, dict) else {}
+        row_meta = {
+            "source": row.get("source"),
+            "source_url": row.get("source_url"),
+            "source_payload_sha256": row.get("raw_payload_sha256"),
+            "contract_version": row.get("contract_version"),
+            "data_as_of": row.get("as_of"),
+            "received_at": row.get("received_at"),
+        }
+
+        def is_missing(value):
+            if value is None:
+                return True
             try:
-                if v is None or pd.isna(v):
-                    return '-'
-                return float(v) * 1e4
-            except (TypeError, ValueError):
-                return '-'
-
-        pe = _pick('pe_ttm', 'pe')          # PE 优先 TTM，与腾讯/东财 stock 接口口径一致
-        pb = _pick('pb')
-        ps = _pick('ps_ttm', 'ps')
-        indicators = self._format_indicators(
-            pe, pb, _mv_to_yuan(row.get('total_mv')), _mv_to_yuan(row.get('circ_mv')),
-            turnover_rate=_pick('turnover_rate'),
-            turnover_rate_f=_pick('turnover_rate_f'),
-            data_source='daily_basic',
-            pe_basis='ttm' if _pick('pe_ttm') != '-' else 'unknown',
-            data_as_of=str(_pick('trade_date')) if _pick('trade_date') != '-' else None,
-        )
-        # TuShare daily_basic share fields are denominated in 10,000 shares.
-        # Keep the unit conversion explicit and expose each share definition
-        # separately; missing free-float data must not be inferred from float.
-        for field, column in (
-            ('total_shares', 'total_share'),
-            ('circulating_shares', 'float_share'),
-            ('free_float_shares', 'free_share'),
-        ):
-            value = self._optional_float(row.get(column))
-            indicators[field] = value * 10000 if value is not None else None
-        indicators['share_count_unit'] = 'shares'
-        indicators['share_data_source'] = 'daily_basic'
-        indicators['share_data_as_of'] = indicators.get('data_as_of')
-        if ps != '-':
-            try:
-                indicators['ps_ratio'] = round(float(ps), 2)
+                if pd.isna(value):
+                    return True
             except (TypeError, ValueError):
                 pass
-        # 契约键：suite 读 fi.get("pe")/("pb")，补别名（数值 / "亏损(x)" / "N/A"）
-        indicators['pe'] = indicators['pe_ratio']
-        indicators['pb'] = indicators['pb_ratio']
-        return indicators
+            return str(value).strip().lower() in {"", "-", "--", "n/a", "none", "null", "nan"}
 
-    @exponential_backoff_with_jitter(max_retries=3, base_delay=1.0)
-    def get_financial_indicators(self):
-        """
-        获取主要财务指标 (PE, PB, 市值等) - 带重试机制
-        
-        Returns:
-            dict: 财务指标数据
-        """
+        def attach(fields, value, provenance_key):
+            missing_fields = [field for field in fields if is_missing(out.get(field))]
+            if value is None or not missing_fields:
+                return False
+            for field in missing_fields:
+                out[field] = value
+            provenance[provenance_key] = dict(row_meta)
+            return True
+
+        # PS aliases must describe one observation. If a primary provider has
+        # already supplied either alias, mirror that value without relabeling it
+        # as BaoStock; only fill both from BaoStock when both are absent.
+        ps_current = next(
+            (out.get(field) for field in ("ps_ratio", "ps_ttm")
+             if not is_missing(out.get(field))),
+            None,
+        )
+        if ps_current is None and row.get("ps_ttm") is not None:
+            out["ps_ratio"] = out["ps_ttm"] = row["ps_ttm"]
+            provenance["ps_ttm"] = dict(row_meta)
+            out["ps_data_source"] = "baostock"
+            out["ps_data_as_of"] = row.get("as_of")
+            out["ps_data_received_at"] = row.get("received_at")
+        elif ps_current is not None:
+            if is_missing(out.get("ps_ratio")):
+                out["ps_ratio"] = ps_current
+            if is_missing(out.get("ps_ttm")):
+                out["ps_ttm"] = ps_current
+
+        turnover_attached = attach(
+            ("turnover_rate",), row.get("turnover_rate"), "turnover_rate"
+        )
+        if is_missing(out.get("pb_ratio")):
+            pb = row.get("pb_mrq")
+            if pb is not None:
+                out["pb_ratio"] = out["pb"] = pb
+                provenance["pb_mrq"] = dict(row_meta)
+        if is_missing(out.get("pe_value")):
+            pe = row.get("pe_ttm")
+            if pe is not None:
+                out["pe_value"] = out["pe_ttm"] = pe
+                out["pe_ratio"] = out["pe"] = f"亏损({pe:g})" if pe < 0 else round(pe, 2)
+                out["pe_basis"] = "ttm"
+                out["pe_data_source"] = "baostock"
+                out["pe_data_as_of"] = row.get("as_of")
+                provenance["pe_ttm"] = dict(row_meta)
+        if provenance:
+            out["field_provenance"] = provenance
+        if turnover_attached:
+            out["turnover_rate_data_source"] = "baostock"
+            out["turnover_rate_data_as_of"] = row.get("as_of")
+        return out
+
+    def _get_local_baostock_daily_valuation(self):
+        """Use a local BaoStock row only for the latest completed official session."""
         try:
-            # 0. 最优先：复用已入库 daily_basic（E4，5482 码已入库，命中即省去实时抓取）
-            db_data = self._get_indicators_from_daily_basic()
-            if db_data:
-                print(f"✅ 通过已入库 daily_basic 获取指标成功")
-                return db_data
+            from data_store.daily_valuation_repo import read_daily_valuation_for_date
+            from data_store.official_calendar import latest_completed_session
 
-            # 1. 先使用腾讯接口（稳定、低失败率）
-            tencent_data = self._get_financial_indicators_tencent()
-            if tencent_data:
-                print(f"✅ 通过腾讯财经接口获取指标成功")
-                return tencent_data
-
-            # 2. 再尝试 stock/get 接口
-            url = "https://push2.eastmoney.com/api/qt/stock/get"
-            secid = f"{self._get_market_id()}.{self.stock_code}"
-            
-            params = {
-                'secid': secid,
-                'ut': 'bd1d9ddb04089700cf9c27f6f7426281', # 使用通用token
-                'fields': 'f8,f9,f20,f21,f23,f162,f167,f116,f117,f124', # f8=换手率, f162=PE-TTM, f116/f117=总/流通市值
-                'invt': '2',
-                'fltt': '2'
+            target_day = str(latest_completed_session() or "").strip()[:10]
+            row = read_daily_valuation_for_date(
+                self.stock_code, target_day, source="baostock"
+            ) if len(target_day) == 10 else None
+        except Exception as exc:  # noqa: BLE001 — no local snapshot leaves the source unavailable
+            logger.debug("local BaoStock daily valuation lookup failed for %s: %s", self.stock_code, exc)
+            return None
+        if not row:
+            return None
+        indicators = self._format_indicators(
+            row.get("pe_ttm") if row.get("pe_ttm") is not None else "-",
+            row.get("pb_mrq") if row.get("pb_mrq") is not None else "-",
+            "-", "-",
+            turnover_rate=row.get("turnover_rate"),
+            data_source="baostock",
+            data_as_of=row.get("as_of"),
+            pe_basis="ttm" if row.get("pe_ttm") is not None else "unknown",
+        )
+        indicators["ps_ratio"] = row.get("ps_ttm")
+        indicators["ps_ttm"] = row.get("ps_ttm")
+        indicators["ps_data_source"] = "baostock" if row.get("ps_ttm") is not None else None
+        indicators["ps_data_as_of"] = row.get("as_of") if row.get("ps_ttm") is not None else None
+        indicators["ps_data_received_at"] = row.get("received_at") if row.get("ps_ttm") is not None else None
+        indicators["turnover_rate_data_source"] = "baostock" if row.get("turnover_rate") is not None else None
+        indicators["turnover_rate_data_as_of"] = row.get("as_of") if row.get("turnover_rate") is not None else None
+        indicators["field_provenance"] = {
+            key: {
+                "source": row.get("source"),
+                "source_url": row.get("source_url"),
+                "source_payload_sha256": row.get("raw_payload_sha256"),
+                "contract_version": row.get("contract_version"),
+                "data_as_of": row.get("as_of"),
+                "received_at": row.get("received_at"),
             }
-            
-            headers = self.headers.copy()
-            headers['Referer'] = 'https://quote.eastmoney.com/'
-            
-            try:
-                response = requests.get(url, params=params, headers=headers, timeout=5)
-                data = response.json()
-                
-                if data and data.get('data'):
-                    stock_data = data['data']
-                    # 优先使用 stock/get 的字段 (f162=PE-TTM, f167=PB, f116=总市值, f117=流通市值)
-                    pe_ttm = stock_data.get('f162')
-                    pe = pe_ttm if pe_ttm is not None else stock_data.get('f9')
-                    pb = stock_data.get('f167') or stock_data.get('f23')
-                    total_mv = stock_data.get('f116') or stock_data.get('f20')
-                    circ_mv = stock_data.get('f117') or stock_data.get('f21')
-                    
-                    return self._format_indicators(
-                        pe, pb, total_mv, circ_mv,
-                        turnover_rate=stock_data.get('f8'),
-                        data_source='eastmoney',
-                        pe_basis='ttm' if pe_ttm is not None else 'unknown',
-                        data_as_of=stock_data.get('f124'),
-                    )
-            except Exception as e:
-                print(f"⚠️ stock/get接口请求失败: {e}")
+            for key, present in (
+                ("pe_ttm", row.get("pe_ttm") is not None),
+                ("pb_mrq", row.get("pb_mrq") is not None),
+                ("ps_ttm", row.get("ps_ttm") is not None),
+                ("turnover_rate", row.get("turnover_rate") is not None),
+            ) if present
+        }
+        return indicators if self._has_valid_indicator_values(indicators) else None
 
-            # 3. 尝试备用方案: ulist.np/clist (统一列表)
-            return self._get_financial_indicators_fallback()
+    def get_financial_indicators(self):
+        """Read valuation fields from actual providers; missing source data stays unavailable."""
+        attempts = []
+        self.last_financial_indicator_attempts = attempts
 
-        except Exception as e:
-            print(f"⚠️ 获取财务指标失败: {str(e)}")
-            return self._get_default_indicators()
+        def record(source, status, error=None):
+            item = {'source': source, 'status': status}
+            if error is not None:
+                item['error_type'] = type(error).__name__
+                item['reason'] = _safe_exception_text(error)
+            attempts.append(item)
+
+        try:
+            db_data = self._get_indicators_from_daily_basic()
+            if self._has_valid_indicator_values(db_data):
+                record('daily_basic', 'available')
+                return self._attach_local_baostock_valuation(db_data)
+            record('daily_basic', 'blocked_missing_lineage')
+        except Exception as exc:  # noqa: BLE001
+            record('daily_basic', 'error', exc)
+            logger.warning("daily_basic read failed for %s: %s", self.stock_code, _safe_exception_text(exc))
+
+        try:
+            tencent_data = self._get_financial_indicators_tencent()
+            if self._has_valid_indicator_values(tencent_data):
+                record('tencent', 'available')
+                return self._attach_local_baostock_valuation(tencent_data)
+            record('tencent', 'empty')
+        except Exception as exc:  # noqa: BLE001
+            record('tencent', 'error', exc)
+            logger.warning("Tencent indicator request failed for %s: %s", self.stock_code, _safe_exception_text(exc))
+
+        url = "https://push2.eastmoney.com/api/qt/stock/get"
+        secid = f"{self._get_market_id()}.{self.stock_code}"
+        params = {
+            'secid': secid,
+            'ut': 'bd1d9ddb04089700cf9c27f6f7426281',
+            'fields': 'f8,f9,f20,f21,f23,f162,f167,f116,f117,f124',
+            'invt': '2',
+            'fltt': '2'
+        }
+        headers = self.headers.copy()
+        headers['Referer'] = 'https://quote.eastmoney.com/'
+        try:
+            response = self._request_get(url, params=params, headers=headers, timeout=5)
+            response.raise_for_status()
+            payload = response.json()
+            stock_data = payload.get('data') if isinstance(payload, dict) else None
+            if isinstance(stock_data, dict):
+                pe_ttm = stock_data.get('f162')
+                candidate = self._format_indicators(
+                    pe_ttm if pe_ttm is not None else stock_data.get('f9'),
+                    stock_data.get('f167') if stock_data.get('f167') is not None else stock_data.get('f23'),
+                    stock_data.get('f116') if stock_data.get('f116') is not None else stock_data.get('f20'),
+                    stock_data.get('f117') if stock_data.get('f117') is not None else stock_data.get('f21'),
+                    turnover_rate=stock_data.get('f8'),
+                    data_source='eastmoney',
+                    pe_basis='ttm' if pe_ttm is not None else 'unknown',
+                    data_as_of=stock_data.get('f124'),
+                )
+                if self._has_valid_indicator_values(candidate):
+                    record('eastmoney_stock_get', 'available')
+                    return self._attach_local_baostock_valuation(candidate)
+            record('eastmoney_stock_get', 'empty')
+        except Exception as exc:  # noqa: BLE001
+            record('eastmoney_stock_get', 'error', exc)
+            logger.warning("Eastmoney stock/get failed for %s: %s", self.stock_code, _safe_exception_text(exc))
+
+        try:
+            fallback = self._get_financial_indicators_fallback()
+            if self._has_valid_indicator_values(fallback):
+                record('eastmoney_list_fallback', 'available')
+                return self._attach_local_baostock_valuation(fallback)
+            record('eastmoney_list_fallback', 'empty')
+        except Exception as exc:  # noqa: BLE001
+            record('eastmoney_list_fallback', 'error', exc)
+            logger.warning("Financial indicator fallback failed for %s: %s", self.stock_code, _safe_exception_text(exc))
+        local_baostock = self._get_local_baostock_daily_valuation()
+        if self._has_valid_indicator_values(local_baostock):
+            record('baostock_local_daily_valuation', 'available')
+            return local_baostock
+        record('baostock_local_daily_valuation', 'missing_or_stale')
+        return None
 
     def _get_financial_indicators_fallback(self):
-        """备用方案：使用腾讯接口、ulist或clist获取"""
+        """Try Eastmoney's single-code list and then its active-stock list."""
+        url = "https://push2.eastmoney.com/api/qt/ulist.np/get"
+        params = {
+            'fltt': '2',
+            'secids': f"{self._get_market_id()}.{self.stock_code}",
+            'fields': 'f12,f14,f8,f9,f23,f20,f21,f162',
+            'ut': 'bd1d9ddb04089700cf9c27f6f7426281'
+        }
         try:
-            # 尝试方案A: ulist.np (指定股票代码)
-            url = "https://push2.eastmoney.com/api/qt/ulist.np/get"
-            params = {
-                'fltt': '2',
-                'secids': f"{self._get_market_id()}.{self.stock_code}",
-                'fields': 'f12,f14,f8,f9,f23,f20,f21,f162', # f8=换手率, f162=PE-TTM
-                'ut': 'bd1d9ddb04089700cf9c27f6f7426281'
-            }
-            
-            try:
-                response = requests.get(url, params=params, headers=self.headers, timeout=5)
-                data = response.json()
-                if data and data.get('data') and data['data'].get('diff'):
-                    stock_data = data['data']['diff'][0]
-                    pe_ttm = stock_data.get('f162')
-                    return self._format_indicators(
-                        pe_ttm if pe_ttm is not None else stock_data.get('f9'),
-                        stock_data.get('f23'), 
-                        stock_data.get('f20'), 
-                        stock_data.get('f21'),
-                        turnover_rate=stock_data.get('f8'),
-                        data_source='eastmoney',
-                        pe_basis='ttm' if pe_ttm is not None else 'unknown',
-                    )
-            except:
-                pass
-
-            # 尝试方案B: clist (全市场热门/活跃股查找 - 最后的兜底)
-            # 获取成交额前200的股票（覆盖大部分热门股）
-            return self._get_from_top_active_stocks()
-
-        except Exception as e:
-            print(f"⚠️ 备用方案失败: {str(e)}")
-        
-        return self._get_default_indicators()
+            response = self._request_get(url, params=params, headers=self.headers, timeout=5)
+            response.raise_for_status()
+            payload = response.json()
+            diff = (((payload or {}).get('data') or {}).get('diff') or []) if isinstance(payload, dict) else []
+            stock_data = next((item for item in diff if str(item.get('f12')) == self.stock_code), None)
+            if stock_data:
+                pe_ttm = stock_data.get('f162')
+                candidate = self._format_indicators(
+                    pe_ttm if pe_ttm is not None else stock_data.get('f9'),
+                    stock_data.get('f23'), stock_data.get('f20'), stock_data.get('f21'),
+                    turnover_rate=stock_data.get('f8'), data_source='eastmoney',
+                    pe_basis='ttm' if pe_ttm is not None else 'unknown',
+                )
+                if self._has_valid_indicator_values(candidate):
+                    return candidate
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Eastmoney ulist failed for %s: %s", self.stock_code, _safe_exception_text(exc))
+        return self._get_from_top_active_stocks()
 
     def _get_financial_indicators_tencent(self):
         """从腾讯财经获取实时指标"""
@@ -339,7 +456,7 @@ class FundamentalDataCollector:
                 return None
             
             url = f"http://qt.gtimg.cn/q={prefix}{self.stock_code}"
-            resp = requests.get(url, timeout=5)
+            resp = self._request_get(url, timeout=5)
             if resp.status_code == 200:
                 content = resp.text
                 if f"v_{prefix}{self.stock_code}=" in content:
@@ -356,13 +473,13 @@ class FundamentalDataCollector:
                         total_mv = float(data[44]) * 100000000 if data[44] else None
                         circ_mv = float(data[45]) * 100000000 if data[45] else None
                         
-                        return {
-                            'pe_ratio': float(pe) if pe else 'N/A',
+                        candidate = {
+                            'pe_ratio': float(pe) if pe else None,
                             'pe': float(pe) if pe else None,
                             'pe_ttm': float(pe) if pe else None,
                             'pe_value': float(pe) if pe else None,
                             'pe_basis': 'ttm' if pe else 'unknown',
-                            'pb_ratio': float(pb) if pb else 'N/A',
+                            'pb_ratio': float(pb) if pb else None,
                             'pb': float(pb) if pb else None,
                             'total_market_cap': total_mv,
                             'circulation_market_cap': circ_mv,
@@ -372,6 +489,11 @@ class FundamentalDataCollector:
                             'data_as_of': self._normalize_data_as_of(data[30] if len(data) > 30 else None),
                             'pe_data_source': 'tencent',
                             'pe_data_as_of': self._normalize_data_as_of(data[30] if len(data) > 30 else None),
+                            'pe_source_url': url,
+                            'pe_source_payload_sha256': hashlib.sha256(
+                                content.encode('utf-8', errors='replace')
+                            ).hexdigest(),
+                            'pe_contract_version': 'tencent_gtimg_qt_fields_v1',
                             'pe_basis': 'ttm' if pe else 'unknown',
                             'pe_value': float(pe) if pe else None,
                             'pe_forward': None,
@@ -381,16 +503,17 @@ class FundamentalDataCollector:
                             'circulating_shares': None,
                             'free_float_shares': None,
                             'share_count_unit': 'shares',
-                            # Others default to N/A
-                            'ps_ratio': 'N/A',
-                            'roe': 'N/A',
-                            'gross_margin': 'N/A',
-                            'net_margin': 'N/A',
-                            'debt_ratio': 'N/A',
-                            'current_ratio': 'N/A'
+                            # Fields not supplied by this endpoint remain unavailable.
+                            'ps_ratio': None,
+                            'roe': None,
+                            'gross_margin': None,
+                            'net_margin': None,
+                            'debt_ratio': None,
+                            'current_ratio': None
                         }
+                        return candidate if self._has_valid_indicator_values(candidate) else None
         except Exception as e:
-            print(f"   ⚠️ 腾讯接口获取失败: {str(e)}")
+            logger.warning("Tencent indicator request failed for %s: %s", self.stock_code, _safe_exception_text(e))
         return None
 
     def _get_from_top_active_stocks(self):
@@ -410,13 +533,13 @@ class FundamentalDataCollector:
                     'fields': 'f12,f8,f9,f23,f20,f21,f162'
             }
             
-            response = requests.get(url, params=params, headers=self.headers, timeout=8)
+            response = self._request_get(url, params=params, headers=self.headers, timeout=8)
             data = response.json()
             
             if data and data.get('data') and data['data'].get('diff'):
                 for stock in data['data']['diff']:
                     if str(stock.get('f12')) == self.stock_code:
-                        print(f"✅ 在活跃股列表中找到 {self.stock_code}")
+                        logger.info("Active-stock list matched %s", self.stock_code)
                         return self._format_indicators(
                             stock.get('f162') if stock.get('f162') is not None else stock.get('f9'),
                             stock.get('f23'), 
@@ -427,9 +550,9 @@ class FundamentalDataCollector:
                             pe_basis='ttm' if stock.get('f162') is not None else 'unknown',
                         )
         except Exception as e:
-            print(f"⚠️ 活跃股列表查找失败: {e}")
+            logger.warning("Active-stock fallback failed for %s: %s", self.stock_code, _safe_exception_text(e))
             
-        return self._get_default_indicators()
+        return None
 
     @staticmethod
     def _optional_float(value):
@@ -444,24 +567,66 @@ class FundamentalDataCollector:
         if value in (None, '', '-'):
             return None
         text = str(value).strip()
-        if text.isdigit() and len(text) == 8:
-            return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+        market_tz = ZoneInfo('Asia/Shanghai')
         try:
-            stamp = float(text)
-            if stamp > 10_000_000_000:
-                stamp /= 1000
-            if stamp > 1_000_000_000:
-                return datetime.fromtimestamp(stamp).strftime('%Y-%m-%d %H:%M:%S')
+            if text.isdigit():
+                if len(text) == 14:
+                    parsed = datetime.strptime(text, '%Y%m%d%H%M%S')
+                elif len(text) == 8:
+                    parsed = datetime.strptime(text, '%Y%m%d')
+                elif len(text) in (10, 13):
+                    stamp = float(text)
+                    if len(text) == 13:
+                        stamp /= 1000.0
+                    parsed = datetime.fromtimestamp(stamp, tz=market_tz)
+                else:
+                    return None
+                date_only = len(text) == 8
+            else:
+                parsed = datetime.fromisoformat(text.replace('Z', '+00:00'))
+                date_only = len(text) == 10
+            local = parsed.replace(tzinfo=market_tz) if parsed.tzinfo is None else parsed.astimezone(market_tz)
+            if local > datetime.now(market_tz):
+                return None
+            return local.date().isoformat() if date_only else local.strftime('%Y-%m-%d %H:%M:%S')
         except (TypeError, ValueError, OSError, OverflowError):
-            pass
-        return text
+            return None
+
+    @staticmethod
+    def _has_numeric_evidence(payload, fields):
+        if not isinstance(payload, dict):
+            return False
+        for field in fields:
+            value = payload.get(field)
+            if isinstance(value, bool) or value is None:
+                continue
+            try:
+                if np.isfinite(float(value)):
+                    return True
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return False
+
+    def _has_valid_indicator_values(self, payload):
+        return self._has_numeric_evidence(payload, (
+            'pe_value', 'pe_ttm', 'pb_ratio', 'ps_ratio',
+            'total_market_cap', 'circulation_market_cap', 'turnover_rate',
+            'turnover_rate_f', 'roe', 'gross_margin', 'net_margin',
+            'debt_ratio', 'current_ratio',
+        ))
+
+    def _has_valid_report_values(self, payload):
+        return self._has_numeric_evidence(payload, (
+            'revenue', 'net_profit', 'revenue_yoy', 'net_profit_yoy',
+            'roe', 'gross_margin', 'net_margin', 'debt_ratio', 'cash_flow',
+        ))
 
     def _format_indicators(self, pe, pb, total_mv, circ_mv, *, turnover_rate=None,
                            turnover_rate_f=None, data_source=None, data_as_of=None,
                            pe_basis='unknown'):
         """格式化指标数据"""
         # 处理PE
-        pe_ratio = 'N/A'
+        pe_ratio = None
         pe_val = None
         if pe != '-':
             try:
@@ -474,7 +639,7 @@ class FundamentalDataCollector:
                 pass
 
         # 处理PB
-        pb_ratio = 'N/A'
+        pb_ratio = None
         if pb != '-':
             try:
                 pb_ratio = round(float(pb), 2)
@@ -483,14 +648,14 @@ class FundamentalDataCollector:
 
         # 处理市值 (API通常返回的是元，需要确认)
         # clist返回的通常是元
-        total_market_cap = 'N/A'
+        total_market_cap = None
         if total_mv != '-':
             try:
                 total_market_cap = float(total_mv)
             except:
                 pass
                 
-        circulation_market_cap = 'N/A'
+        circulation_market_cap = None
         if circ_mv != '-':
             try:
                 circulation_market_cap = float(circ_mv)
@@ -510,7 +675,7 @@ class FundamentalDataCollector:
             'pe_forward': None,
             'pb_ratio': pb_ratio,
             'pb': pb_ratio,
-            'ps_ratio': 'N/A',
+            'ps_ratio': None,
             'total_market_cap': total_market_cap,
             'circulation_market_cap': circulation_market_cap,
             'turnover_rate': self._optional_float(turnover_rate),
@@ -525,11 +690,11 @@ class FundamentalDataCollector:
             'circulating_shares': None,
             'free_float_shares': None,
             'share_count_unit': 'shares',
-            'roe': 'N/A',
-            'gross_margin': 'N/A',
-            'net_margin': 'N/A',
-            'debt_ratio': 'N/A',
-            'current_ratio': 'N/A',
+            'roe': None,
+            'gross_margin': None,
+            'net_margin': None,
+            'debt_ratio': None,
+            'current_ratio': None,
         }
 
     def get_financial_reports(self):
@@ -552,23 +717,23 @@ class FundamentalDataCollector:
                 'sortTypes': '-1'
             }
 
-            response = requests.get(url, params=params, headers=self.headers, timeout=10)
+            response = self._request_get(url, params=params, headers=self.headers, timeout=10)
             data = response.json()
 
-            # 初始化默认值
+            # 未被上游实际返回的字段保持 None。
             reports = {
-                'report_date': 'N/A',
-                'revenue': 'N/A',
-                'net_profit': 'N/A',
-                'revenue_yoy': 'N/A',
-                'net_profit_yoy': 'N/A',
-                'roe': 'N/A',
-                'gross_margin': 'N/A',
-                'net_margin': 'N/A',
-                'debt_ratio': 'N/A',
-                'accounts_receivable': 'N/A',  # 应收账款
-                'cash_flow': 'N/A',  # 现金流
-                'cash_flow_report_date': 'N/A',
+                'report_date': None,
+                'revenue': None,
+                'net_profit': None,
+                'revenue_yoy': None,
+                'net_profit_yoy': None,
+                'roe': None,
+                'gross_margin': None,
+                'net_margin': None,
+                'debt_ratio': None,
+                'accounts_receivable': None,  # 应收账款
+                'cash_flow': None,  # 现金流
+                'cash_flow_report_date': None,
             }
 
             if data.get('success') and data.get('result'):
@@ -603,8 +768,8 @@ class FundamentalDataCollector:
                     if not self.minimal_api_mode:
                         cash_flow = self._get_cash_flow_data()
                         if isinstance(cash_flow, dict):
-                            reports['cash_flow'] = cash_flow.get('value', 'N/A')
-                            reports['cash_flow_report_date'] = cash_flow.get('report_date', 'N/A')
+                            reports['cash_flow'] = cash_flow.get('value')
+                            reports['cash_flow_report_date'] = cash_flow.get('report_date')
 
                     # 同比增长率（接口提供）
                     revenue_yoy = latest.get('YSTZ')  # 营收同比增长
@@ -615,56 +780,9 @@ class FundamentalDataCollector:
                     if net_profit_yoy is not None:
                         reports['net_profit_yoy'] = round(float(net_profit_yoy), 2)
 
-                    # 备选视角：基于TTM（近4季）计算同比
-                    try:
-                        # 提取最近8期的单季营收与净利润（单位：元）
-                        quarterly_rev = []
-                        quarterly_np = []
-                        for rec in records_sorted:
-                            rev = rec.get('TOTAL_OPERATE_INCOME')
-                            np = rec.get('PARENT_NETPROFIT')
-                            if rev is not None and np is not None:
-                                quarterly_rev.append(float(rev))
-                                quarterly_np.append(float(np))
-                            # 足够数据即可
-                            if len(quarterly_rev) >= 8 and len(quarterly_np) >= 8:
-                                break
-
-                        if len(quarterly_rev) >= 8 and len(quarterly_np) >= 8:
-                            # 近4季TTM与上一年4季TTM
-                            current_rev_ttm = sum(quarterly_rev[:4])
-                            prev_rev_ttm = sum(quarterly_rev[4:8])
-                            current_np_ttm = sum(quarterly_np[:4])
-                            prev_np_ttm = sum(quarterly_np[4:8])
-
-                            # 转换为亿元
-                            reports['revenue_ttm'] = round(current_rev_ttm / 100000000, 2)
-                            reports['net_profit_ttm'] = round(current_np_ttm / 100000000, 2)
-
-                            # 计算TTM同比（百分比）
-                            if prev_rev_ttm != 0:
-                                reports['revenue_yoy_calc'] = round((current_rev_ttm - prev_rev_ttm) / abs(prev_rev_ttm) * 100, 2)
-                            else:
-                                reports['revenue_yoy_calc'] = 'N/A'
-
-                            if prev_np_ttm != 0:
-                                reports['net_profit_yoy_calc'] = round((current_np_ttm - prev_np_ttm) / abs(prev_np_ttm) * 100, 2)
-                            else:
-                                reports['net_profit_yoy_calc'] = 'N/A'
-
-                            reports['yoy_calc_note'] = 'TTM计算(近4季对比上年4季)'
-                        else:
-                            reports['revenue_ttm'] = 'N/A'
-                            reports['net_profit_ttm'] = 'N/A'
-                            reports['revenue_yoy_calc'] = 'N/A'
-                            reports['net_profit_yoy_calc'] = 'N/A'
-                            reports['yoy_calc_note'] = '数据不足，TTM同比不可用'
-                    except Exception:
-                        reports['revenue_ttm'] = 'N/A'
-                        reports['net_profit_ttm'] = 'N/A'
-                        reports['revenue_yoy_calc'] = 'N/A'
-                        reports['net_profit_yoy_calc'] = 'N/A'
-                        reports['yoy_calc_note'] = '计算异常'
+                    # Provider performance reports are YTD totals, not single quarters.
+                    from analysis.financial_periods import calculate_ytd_ttm
+                    reports.update(calculate_ytd_ttm(records_sorted))
 
                     # ROE (加权平均)
                     roe = latest.get('WEIGHTAVG_ROE')
@@ -675,16 +793,137 @@ class FundamentalDataCollector:
                     gross_margin = latest.get('XSMLL')  # 销售毛利率
                     if gross_margin is not None:
                         reports['gross_margin'] = round(float(gross_margin), 2)
+                        # 以去年同一报告期作同比对照，避免把 Q2→Q3 的累计报表
+                        # 变动误当成单季趋势。没有同报告期真实值就继续标缺失。
+                        latest_period = str(latest.get('REPORTDATE') or '')[:10]
+                        try:
+                            latest_dt = datetime.strptime(latest_period, '%Y-%m-%d')
+                        except ValueError:
+                            latest_dt = None
+                        if latest_dt is not None:
+                            previous_same_period = next((row for row in records_sorted[1:]
+                                if str(row.get('REPORTDATE') or '')[:10][5:] == latest_period[5:]
+                                and str(row.get('REPORTDATE') or '')[:4] == str(latest_dt.year - 1)
+                                and row.get('XSMLL') is not None), None)
+                            if previous_same_period is not None:
+                                reports['gross_margin_prev'] = round(float(previous_same_period['XSMLL']), 2)
+                                reports['gross_margin_prev_report_date'] = str(
+                                    previous_same_period.get('REPORTDATE') or '')[:10]
+                                reports['gross_margin_prev_published_at'] = str(
+                                    previous_same_period.get('NOTICE_DATE')
+                                    or previous_same_period.get('NOTICE_DATE_NEW')
+                                    or '')[:10]
 
-                    print(f"   ✅ API成功获取财报数据 (报告期: {reports['report_date']})")
+                    # 资产负债率与同报告期经营现金流只读已核验的 key_indicators 快照。
+                    if reports.get('debt_ratio') is None or reports.get('cash_flow') is None:
+                        try:
+                            from data_store.connection import readonly_conn
+                            with readonly_conn() as conn:
+                                if conn is not None:
+                                    rep_day = str(reports.get('report_date') or '')[:10]
+                                    row = conn.execute(
+                                        """
+                                        SELECT report_date, source, created_at, items_json
+                                        FROM financial_statement
+                                        WHERE code=? AND statement_type='key_indicators'
+                                          AND source='eastmoney_f10_zyzb' AND report_date=?
+                                        ORDER BY created_at DESC, id DESC LIMIT 1
+                                        """,
+                                        (self.stock_code, rep_day),
+                                    ).fetchone() if rep_day else None
+                                    if row and row[1]:
+                                        import json as _json
+                                        local_rep_day = self._normalize_data_as_of(row[0])
+                                        published_at = None
+                                        received_at = None
+                                        created_at = self._normalize_data_as_of(row[2])
+                                        items = _json.loads(row[3])
+                                        if isinstance(items, dict):
+                                            published_at = self._normalize_data_as_of(items.get('published_at'))
+                                            received_at = self._normalize_data_as_of(items.get('received_at'))
+                                            cash_flow_received_at = self._normalize_data_as_of(
+                                                items.get('cash_flow_received_at')
+                                            )
+                                            cash_flow_report_day = self._normalize_data_as_of(
+                                                items.get('cash_flow_report_date') or local_rep_day
+                                            )
+                                        else:
+                                            cash_flow_report_day = None
+                                            cash_flow_received_at = None
+                                        source_url = str(items.get('source_url') or '') if isinstance(items, dict) else ''
+                                        today = datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+                                        local_snapshot_valid = bool(
+                                            isinstance(items, dict)
+                                            and local_rep_day and local_rep_day[:10] == rep_day
+                                            and source_url.startswith(
+                                                f'https://data.eastmoney.com/bbsj/{self.stock_code}.html'
+                                            )
+                                            and published_at and published_at[:10] >= rep_day
+                                            and published_at[:10] <= today
+                                            and received_at and received_at[:10] <= today
+                                            and created_at and created_at[:10] <= today
+                                        )
+                                        if local_snapshot_valid:
+                                            reports['local_key_indicators_provenance'] = {
+                                                'source': row[1],
+                                                'source_url': source_url,
+                                                'report_date': rep_day,
+                                                'published_at': published_at,
+                                                'received_at': received_at,
+                                                'created_at': created_at,
+                                            }
+                                        debt_ratio = self._optional_float(items.get('debt_ratio')) if local_snapshot_valid else None
+                                        if (reports.get('debt_ratio') is None and debt_ratio is not None
+                                                and 0 <= debt_ratio <= 100):
+                                            reports['debt_ratio'] = round(debt_ratio, 2)
+                                        if (
+                                            local_snapshot_valid
+                                            and reports.get('cash_flow') is None
+                                            and self._optional_float(items.get('cash_flow')) is not None
+                                            and str(items.get('cash_flow_source') or '').strip()
+                                            and cash_flow_received_at
+                                            and cash_flow_received_at[:10] <= today
+                                            and cash_flow_report_day
+                                            and cash_flow_report_day[:10] == rep_day
+                                        ):
+                                            reports['cash_flow'] = round(
+                                                self._optional_float(items['cash_flow']), 2
+                                            )
+                                            reports['cash_flow_report_date'] = rep_day
+                                            reports['cash_flow_source'] = str(items.get('cash_flow_source')).strip()
+                                            reports['cash_flow_source_url'] = source_url
+                                            reports['cash_flow_published_at'] = published_at
+                                            reports['cash_flow_received_at'] = cash_flow_received_at
+                        except Exception as exc:
+                            logger.debug(
+                                "Local key-indicator fallback skipped for %s: %s",
+                                self.stock_code, _safe_exception_text(exc),
+                            )
+                    if reports.get('debt_ratio') is None and not self.minimal_api_mode:
+                        try:
+                            zyzb_resp = self._request_get(
+                                'https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew',
+                                params={'type': '0', 'code': self._get_market_code()},
+                                headers=self.headers,
+                                timeout=6,
+                            )
+                            zyzb_rows = (zyzb_resp.json() or {}).get('data') or []
+                            if isinstance(zyzb_rows, list) and zyzb_rows:
+                                zcfzl = zyzb_rows[0].get('ZCFZL')
+                                if zcfzl is not None:
+                                    reports['debt_ratio'] = round(float(zcfzl), 2)
+                        except Exception as exc:
+                            logger.debug("Eastmoney ZYZB debt_ratio fetch skipped for %s: %s", self.stock_code, type(exc).__name__)
+
+                    logger.info("Eastmoney report returned data for %s at %s", self.stock_code, reports.get('report_date'))
                     return reports
 
-            print(f"   ⚠️  API未返回财报数据")
-            return reports
+            logger.warning("Eastmoney report returned no records for %s", self.stock_code)
+            return None
 
         except Exception as e:
-            print(f"⚠️ 获取财报数据失败: {str(e)}")
-            return self._get_default_reports()
+            logger.warning("Financial report request failed for %s: %s", self.stock_code, _safe_exception_text(e))
+            return None
 
     def _get_reports_from_api(self):
         """使用API获取财报数据作为备用方案"""
@@ -695,28 +934,28 @@ class FundamentalDataCollector:
                 'code': self._get_market_code()
             }
 
-            response = requests.get(url, params=params, headers=self.headers, timeout=10)
+            response = self._request_get(url, params=params, headers=self.headers, timeout=10)
             data = response.json()
 
             if data and isinstance(data, dict):
                 # 提取最新一期数据
                 reports = {
-                    'report_date': data.get('date', 'N/A'),
-                    'revenue': self._parse_financial_value(str(data.get('yysr', 'N/A'))),
-                    'net_profit': self._parse_financial_value(str(data.get('jlr', 'N/A'))),
-                    'revenue_yoy': self._parse_percentage(str(data.get('yysrtbzz', 'N/A'))),
-                    'net_profit_yoy': self._parse_percentage(str(data.get('jlrtbzz', 'N/A'))),
-                    'roe': self._parse_percentage(str(data.get('roe', 'N/A'))),
-                    'gross_margin': self._parse_percentage(str(data.get('xsmll', 'N/A'))),
-                    'net_margin': self._parse_percentage(str(data.get('xsjll', 'N/A'))),
-                    'debt_ratio': self._parse_percentage(str(data.get('zcfzl', 'N/A'))),
+                    'report_date': data.get('date'),
+                    'revenue': self._parse_financial_value(str(data.get('yysr') or '')),
+                    'net_profit': self._parse_financial_value(str(data.get('jlr') or '')),
+                    'revenue_yoy': self._parse_percentage(str(data.get('yysrtbzz') or '')),
+                    'net_profit_yoy': self._parse_percentage(str(data.get('jlrtbzz') or '')),
+                    'roe': self._parse_percentage(str(data.get('roe') or '')),
+                    'gross_margin': self._parse_percentage(str(data.get('xsmll') or '')),
+                    'net_margin': self._parse_percentage(str(data.get('xsjll') or '')),
+                    'debt_ratio': self._parse_percentage(str(data.get('zcfzl') or '')),
                 }
                 return reports
 
         except Exception as e:
-            print(f"⚠️ API获取财报数据失败: {str(e)}")
+            logger.warning("Fallback financial report request failed for %s: %s", self.stock_code, _safe_exception_text(e))
 
-        return self._get_default_reports()
+        return None
 
     def _get_cash_flow_data(self):
         """获取现金流数据"""
@@ -732,7 +971,7 @@ class FundamentalDataCollector:
                 'sortTypes': '-1'
             }
 
-            response = requests.get(url, params=params, headers=self.headers, timeout=10)
+            response = self._request_get(url, params=params, headers=self.headers, timeout=10)
             data = response.json()
 
             if data.get('success') and data.get('result'):
@@ -741,16 +980,16 @@ class FundamentalDataCollector:
                     record = records[0]
                     cash_flow = record.get('NETCASH_OPERATE')
                     if cash_flow is not None:
-                        report_date = record.get('REPORT_DATE') or 'N/A'
+                        report_date = record.get('REPORT_DATE')
                         return {
                             'value': round(float(cash_flow) / 100000000, 2),
-                            'report_date': str(report_date)[:10],
+                            'report_date': str(report_date)[:10] if report_date else None,
                         }
 
         except Exception as e:
-            pass
+            logger.warning("Operating cash flow request failed for %s: %s", self.stock_code, _safe_exception_text(e))
 
-        return 'N/A'
+        return None
 
     def _parse_financial_value(self, value_str):
         """解析财务数值(转换为亿元)"""
@@ -767,9 +1006,9 @@ class FundamentalDataCollector:
                 # 假设原始单位是元,转换为亿元
                 return round(float(value_str) / 100000000, 2)
             else:
-                return 'N/A'
-        except:
-            return 'N/A'
+                return None
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return None
 
     def _parse_percentage(self, value_str):
         """解析百分比值"""
@@ -778,9 +1017,9 @@ class FundamentalDataCollector:
             if value_str and value_str != 'N/A':
                 return round(float(value_str), 2)
             else:
-                return 'N/A'
-        except:
-            return 'N/A'
+                return None
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            return None
 
     def get_shareholder_info(self):
         """
@@ -796,28 +1035,35 @@ class FundamentalDataCollector:
                 'code': self.stock_code
             }
 
-            response = requests.get(url, params=params, headers=self.headers, timeout=10)
+            response = self._request_get(url, params=params, headers=self.headers, timeout=10)
             data = response.json()
 
             if data.get('gdrs') and len(data['gdrs']) > 0:
                 latest_shareholder = data['gdrs'][0]
 
                 info = {
-                    'end_date': latest_shareholder.get('END_DATE', 'N/A'),
-                    'shareholder_count': latest_shareholder.get('HOLDER_NUM', 'N/A'),  # 股东数
-                    'shareholder_change': latest_shareholder.get('HOLDER_NUM_CHANGE', 'N/A'),  # 股东数变化
-                    'avg_shares_per_holder': latest_shareholder.get('AVG_HOLD_NUM', 'N/A'),  # 户均持股
-                    'institutional_ratio': 'N/A',  # 机构持股比例(需从其他接口获取)
+                    'end_date': latest_shareholder.get('END_DATE'),
+                    'shareholder_count': latest_shareholder.get('HOLDER_NUM'),  # 股东数
+                    'shareholder_change': latest_shareholder.get('HOLDER_NUM_CHANGE'),  # 股东数变化
+                    'avg_shares_per_holder': latest_shareholder.get('AVG_HOLD_NUM'),  # 户均持股
                 }
 
-                # 转换股东数单位
+                # 转换股东数单位；如果接口只返回日期/空字段，不伪装成已取得股东数据。
                 if isinstance(info['shareholder_count'], (int, float)):
                     info['shareholder_count'] = int(info['shareholder_count'])
-
-                return info
+                observed_numeric_value = False
+                for key in ('shareholder_count', 'shareholder_change', 'avg_shares_per_holder'):
+                    value = info.get(key)
+                    try:
+                        observed_numeric_value = value is not None and np.isfinite(float(value))
+                    except (TypeError, ValueError, OverflowError):
+                        observed_numeric_value = False
+                    if observed_numeric_value:
+                        break
+                return info if observed_numeric_value else None
 
         except Exception as e:
-            print(f"⚠️ 获取股东信息失败: {str(e)}")
+            logger.warning("Shareholder request failed for %s: %s", self.stock_code, _safe_exception_text(e))
 
         return self._get_default_shareholder_info()
 
@@ -842,7 +1088,7 @@ class FundamentalDataCollector:
                 'fields': 'f100'  # f100: 所属行业
             }
 
-            response = requests.get(url, params=params, headers=self.headers, timeout=10)
+            response = self._request_get(url, params=params, headers=self.headers, timeout=10)
             data = None
             if response.status_code == 200 and response.text and response.text.strip():
                 try:
@@ -856,16 +1102,15 @@ class FundamentalDataCollector:
                 stock_data = data['data']['diff'][0]
 
                 comparison = {
-                    'industry': stock_data.get('f100', 'N/A'),  # 所属行业
-                    'industry_rank': 'N/A',  # 行业排名
-                    'industry_pe': 'N/A',  # 行业平均PE
-                    'industry_pb': 'N/A',  # 行业平均PB
-                    'vs_industry_pe': 'N/A',  # vs行业PE
+                    'industry': stock_data.get('f100') or stock_data.get('f102'),  # provider field
+                    'industry_rank': None,  # not provided by this endpoint
+                    'industry_pe': None,  # not provided by this endpoint
+                    'industry_pb': None,  # not provided by this endpoint
+                    'vs_industry_pe': None,  # not provided by this endpoint
                 }
                 
-                # 兼容逻辑
-                if comparison['industry'] == 'N/A':
-                     comparison['industry'] = stock_data.get('f102', 'N/A')
+                if not isinstance(comparison.get('industry'), str) or not comparison['industry'].strip():
+                    return None
 
                 _INDUSTRY_COMPARISON_CACHE[self.stock_code] = {
                     'timestamp': time.time(),
@@ -874,7 +1119,7 @@ class FundamentalDataCollector:
                 return comparison
 
         except Exception as e:
-            print(f"⚠️ 获取行业对比数据失败: {str(e)}")
+            logger.warning("Industry comparison request failed for %s: %s", self.stock_code, _safe_exception_text(e))
 
         return self._get_default_industry_comparison()
 
@@ -889,10 +1134,20 @@ class FundamentalDataCollector:
             from data_store import tushare_client
         except Exception:  # noqa: BLE001
             return data
-        pro = tushare_client.get_pro()
-        if pro is None:
+        try:
+            from data_store.source_rights_gate import check_source_rights
+            rights = check_source_rights(
+                'tushare_pro', 'fundamental', 'current_review',
+                frequency='snapshot', development_use='fetch_and_cache',
+            )
+        except Exception as exc:  # noqa: BLE001 — gate errors fail closed
+            logger.info("Tushare fundamental fallback blocked for %s: rights check failed (%s)",
+                        self.stock_code, type(exc).__name__)
             return data
-
+        if not rights.allowed:
+            logger.info("Tushare fundamental fallback blocked for %s: %s",
+                        self.stock_code, rights.reason_code)
+            return data
         def _f(v):
             try:
                 if v is None:
@@ -903,27 +1158,68 @@ class FundamentalDataCollector:
                 return None
 
         def _missing(v):
-            return v in (None, 'N/A', '-', '', 'nan', 'None')
+            if v is None:
+                return True
+            if isinstance(v, str):
+                return v.strip().lower() in {'n/a', '-', '', 'nan', 'none'}
+            try:
+                missing = pd.isna(v)
+                return bool(missing) if isinstance(missing, (bool, np.bool_)) else False
+            except (TypeError, ValueError):
+                return False
 
-        fi = data.setdefault('financial_indicators', {})
-        fr = data.setdefault('financial_reports', {})
+        fi_value = data.get('financial_indicators')
+        fr_value = data.get('financial_reports')
+        fi = dict(fi_value) if isinstance(fi_value, dict) else {}
+        fr = dict(fr_value) if isinstance(fr_value, dict) else {}
         code = tushare_client.to_ts_code(self.stock_code)
 
-        # PE/PB/PS/市值 ← daily_basic（市值万元→元，与 _get_indicators_from_daily_basic 同口径）
-        if _missing(fi.get('pe')) or _missing(fi.get('pb')) or _missing(fi.get('total_market_cap')):
+        # Fetch daily_basic through the shared adapter and pin it to the
+        # provider snapshot date already used by this review. Never ask for
+        # "latest" here: historical analysis must not see a future row.
+        daily_basic_fields = (
+            'pe', 'pb', 'ps_ratio', 'total_market_cap', 'circulation_market_cap',
+            'turnover_rate', 'turnover_rate_f', 'total_shares',
+            'circulating_shares', 'free_float_shares',
+        )
+        if any(_missing(fi.get(field)) for field in daily_basic_fields):
+            target_day = self._normalize_data_as_of(
+                fi.get('data_as_of') or fi.get('pe_data_as_of')
+                or fi.get('turnover_rate_data_as_of')
+            )
             try:
-                db = pro.daily_basic(ts_code=code, limit=1,
-                                     fields="trade_date,pe,pe_ttm,pb,ps_ttm,total_share,float_share,free_share,total_mv,circ_mv")
+                from data_store.data_acquisition_adapter import acquire_dataset
+
+                bundle = acquire_dataset(
+                    "daily_basic",
+                    {"ts_code": code, "trade_date": target_day},
+                    strategy="first_usable",
+                )
             except Exception as exc:  # noqa: BLE001
-                db = None
-                logger.info("tushare daily_basic augment failed %s: %s", code, exc)
-            if db is not None and not db.empty:
-                r = db.iloc[0]
+                bundle = {"status": "error", "records": [], "error": type(exc).__name__}
+                logger.info("tushare daily_basic adapter failed %s: %s", code, exc)
+            acquisition = data.setdefault("financial_indicator_acquisition", {
+                "status": "unavailable", "attempts": [],
+            })
+            if isinstance(acquisition, dict):
+                acquisition.setdefault("attempts", []).append({
+                    "source": "tushare_daily_basic",
+                    "status": bundle.get("status", "unknown"),
+                    "requested_as_of": target_day,
+                    "reason": bundle.get("error") or next((
+                        provider.get("metadata", {}).get("reason")
+                        for provider in bundle.get("providers", [])
+                        if provider.get("metadata", {}).get("reason")
+                    ), None),
+                })
+            rows = bundle.get("records") or []
+            if rows:
+                r = rows[0]
+                db_as_of = self._normalize_data_as_of(r.get('trade_date'))
                 pe_ttm = _f(r.get('pe_ttm'))
                 pe = pe_ttm if pe_ttm is not None else _f(r.get('pe'))
                 pb = _f(r.get('pb'))
                 ps = _f(r.get('ps_ttm'))
-                db_as_of = self._normalize_data_as_of(r.get('trade_date'))
                 if pe is not None and _missing(fi.get('pe')):
                     fi['pe'] = fi['pe_ratio'] = round(pe, 2)
                     fi['pe_value'] = pe
@@ -936,31 +1232,61 @@ class FundamentalDataCollector:
                     fi['pb'] = fi['pb_ratio'] = round(pb, 2)
                 if ps is not None and _missing(fi.get('ps_ratio')):
                     fi['ps_ratio'] = round(ps, 2)
-                tmv = _f(r.get('total_mv'))
-                cmv = _f(r.get('circ_mv'))
+                tmv = _f(r.get('total_market_cap_cny'))
+                cmv = _f(r.get('circulating_market_cap_cny'))
                 if tmv is not None and _missing(fi.get('total_market_cap')):
-                    fi['total_market_cap'] = round(tmv * 1e4, 2)
+                    fi['total_market_cap'] = round(tmv, 2)
                 if cmv is not None and _missing(fi.get('circulation_market_cap')):
-                    fi['circulation_market_cap'] = round(cmv * 1e4, 2)
+                    fi['circulation_market_cap'] = round(cmv, 2)
                 for field, column in (
-                    ('total_shares', 'total_share'),
-                    ('circulating_shares', 'float_share'),
-                    ('free_float_shares', 'free_share'),
+                    ('turnover_rate', 'turnover_rate_pct'),
+                    ('turnover_rate_f', 'turnover_rate_free_pct'),
+                ):
+                    value = _f(r.get(column))
+                    if value is not None and _missing(fi.get(field)):
+                        fi[field] = value
+                        fi[f'{field}_data_source'] = 'tushare_daily_basic'
+                        fi[f'{field}_data_as_of'] = db_as_of
+                for field, column in (
+                    ('total_shares', 'total_shares'),
+                    ('circulating_shares', 'circulating_shares'),
+                    ('free_float_shares', 'free_float_shares'),
                 ):
                     share_value = _f(r.get(column))
                     if share_value is not None and _missing(fi.get(field)):
-                        fi[field] = share_value * 10000
+                        fi[field] = share_value
+                        fi[f'{field}_data_source'] = 'tushare_daily_basic'
+                        fi[f'{field}_data_as_of'] = db_as_of
                 if any(fi.get(field) is not None for field in
                        ('total_shares', 'circulating_shares', 'free_float_shares')):
                     fi['share_count_unit'] = 'shares'
-                    fi['share_data_source'] = 'tushare_daily_basic'
-                    fi['share_data_as_of'] = db_as_of
+                    share_sources = {
+                        fi.get(f'{field}_data_source') or fi.get('share_data_source')
+                        for field in ('total_shares', 'circulating_shares', 'free_float_shares')
+                        if fi.get(field) is not None
+                    }
+                    share_dates = {
+                        fi.get(f'{field}_data_as_of') or fi.get('share_data_as_of')
+                        for field in ('total_shares', 'circulating_shares', 'free_float_shares')
+                        if fi.get(field) is not None
+                    }
+                    if len(share_sources) == 1 and None not in share_sources:
+                        fi['share_data_source'] = next(iter(share_sources))
+                    elif len(share_sources) > 1:
+                        fi['share_data_source'] = 'mixed'
+                    if len(share_dates) == 1 and None not in share_dates:
+                        fi['share_data_as_of'] = next(iter(share_dates))
+                    elif len(share_dates) > 1 or None in share_dates:
+                        fi['share_data_as_of'] = None
                 if db_as_of and _missing(fi.get('data_as_of')):
                     fi['data_as_of'] = db_as_of
                 fi.setdefault('data_source', 'tushare')
+                if isinstance(acquisition, dict):
+                    acquisition['status'] = 'available'
 
         # ROE / 净利同比 / 毛利率 / 负债率 ← fina_indicator（roe、各 margin、yoy 均为百分数）
-        if _missing(fi.get('roe')) or _missing(fr.get('roe')) or _missing(fr.get('net_profit_yoy')):
+        pro = tushare_client.get_pro()
+        if pro is not None and (_missing(fi.get('roe')) or _missing(fr.get('roe')) or _missing(fr.get('net_profit_yoy'))):
             try:
                 fin = pro.fina_indicator(ts_code=code, limit=1,
                                          fields="roe,netprofit_yoy,grossprofit_margin,netprofit_margin,debt_to_assets")
@@ -987,6 +1313,10 @@ class FundamentalDataCollector:
                 da = _f(r.get('debt_to_assets'))
                 if da is not None and _missing(fr.get('debt_ratio')):
                     fr['debt_ratio'] = round(da, 2)
+        data['financial_indicators'] = fi if self._has_valid_indicator_values(fi) else None
+        # Keep an actually returned report period/source even when some metrics are absent.
+        report_has_metadata = isinstance(fr, dict) and bool(fr.get('report_date') or fr.get('data_source'))
+        data['financial_reports'] = fr if self._has_valid_report_values(fr) or report_has_metadata else None
         return data
 
     def get_comprehensive_data(self):
@@ -1001,7 +1331,7 @@ class FundamentalDataCollector:
         if cached and time.time() - cached['timestamp'] < _COMPREHENSIVE_DATA_CACHE_TTL:
             return cached['data']
 
-        logger.info(f"📊 正在采集 {self.stock_code} 的基本面数据...")
+        logger.info(f" 正在采集 {self.stock_code} 的基本面数据...")
 
         try:
             # 采集各维度数据（带重试机制）
@@ -1021,12 +1351,22 @@ class FundamentalDataCollector:
                     data_type="财务指标"
                 )
                 if not is_valid:
-                    logger.warning(f"财务指标验证失败: {error_msg}，使用默认值")
-                    indicators = self._get_default_indicators()
+                    logger.warning("Financial indicators unavailable for %s: %s", self.stock_code, error_msg)
+                    indicators = None
+                if not self._has_valid_indicator_values(indicators):
+                    indicators = None
                 data['financial_indicators'] = indicators
+                data['financial_indicator_acquisition'] = {
+                    'status': 'available' if indicators is not None else 'unavailable',
+                    'attempts': list(self.last_financial_indicator_attempts),
+                }
             except Exception as e:
-                logger.warning(f"财务指标采集失败: {e}，使用默认值")
-                data['financial_indicators'] = self._get_default_indicators()
+                logger.warning("Financial indicators unavailable for %s: %s", self.stock_code, _safe_exception_text(e))
+                data['financial_indicators'] = None
+                data['financial_indicator_acquisition'] = {
+                    'status': 'error', 'attempts': list(self.last_financial_indicator_attempts),
+                    'error_type': type(e).__name__, 'reason': _safe_exception_text(e),
+                }
 
             # 财务报告
             try:
@@ -1034,25 +1374,25 @@ class FundamentalDataCollector:
                 data['financial_reports'] = reports
             except Exception as e:
                 logger.warning(f"财务报告采集失败: {e}")
-                data['financial_reports'] = {}
+                data['financial_reports'] = None
 
             if self.minimal_api_mode:
-                data['shareholder_info'] = self._get_default_shareholder_info()
-                data['industry_comparison'] = self._get_default_industry_comparison()
+                data['shareholder_info'] = None
+                data['industry_comparison'] = None
             else:
                 try:
                     shareholder = self.get_shareholder_info()
                     data['shareholder_info'] = shareholder
                 except Exception as e:
                     logger.warning(f"股东信息采集失败: {e}")
-                    data['shareholder_info'] = {}
+                    data['shareholder_info'] = None
 
                 try:
                     industry = self.get_industry_comparison()
                     data['industry_comparison'] = industry
                 except Exception as e:
                     logger.warning(f"行业对比采集失败: {e}")
-                    data['industry_comparison'] = {}
+                    data['industry_comparison'] = None
 
             # Tushare 兜底填补：本机 eastmoney/腾讯 常失败，确保 价值派 拿到 ROE/净利同比。
             try:
@@ -1060,75 +1400,38 @@ class FundamentalDataCollector:
             except Exception as e:  # noqa: BLE001
                 logger.info(f"Tushare 基本面兜底跳过: {e}")
 
-            logger.info(f"✅ 基本面数据采集完成")
-            _COMPREHENSIVE_DATA_CACHE[cache_key] = {
-                'timestamp': time.time(),
-                'data': data
-            }
+            logger.info("Fundamental collection completed for %s", self.stock_code)
+            cacheable = (
+                self._has_valid_indicator_values(data.get('financial_indicators'))
+                or self._has_valid_report_values(data.get('financial_reports'))
+                or bool(data.get('shareholder_info'))
+                or bool(data.get('industry_comparison'))
+            )
+            if cacheable:
+                _COMPREHENSIVE_DATA_CACHE[cache_key] = {
+                    'timestamp': time.time(),
+                    'data': data
+                }
+            else:
+                _COMPREHENSIVE_DATA_CACHE.pop(cache_key, None)
             return data
 
         except Exception as e:
-            logger.error(f"基本面数据采集异常: {e}")
+            logger.exception("Fundamental collection failed for %s: %s", self.stock_code, _safe_exception_text(e))
             raise
 
     def _get_default_indicators(self):
-        """返回默认财务指标"""
-        return {
-            'pe_ratio': 'N/A',
-            'pe': None,
-            'pe_ttm': None,
-            'pb_ratio': 'N/A',
-            'pb': None,
-            'ps_ratio': 'N/A',
-            'total_market_cap': 'N/A',
-            'circulation_market_cap': 'N/A',
-            'turnover_rate': None,
-            'turnover_rate_f': None,
-            'data_source': None,
-            'data_as_of': None,
-            'roe': 'N/A',
-            'gross_margin': 'N/A',
-            'net_margin': 'N/A',
-            'debt_ratio': 'N/A',
-            'cash_flow': 'N/A',
-            'cash_flow_report_date': 'N/A',
-            'current_ratio': 'N/A',
-        }
-
+        """Compatibility sentinel: no provider data means unavailable, not defaults."""
+        return None
     def _get_default_reports(self):
-        """返回默认财报数据"""
-        return {
-            'report_date': 'N/A',
-            'revenue': 'N/A',
-            'net_profit': 'N/A',
-            'revenue_yoy': 'N/A',
-            'net_profit_yoy': 'N/A',
-            'roe': 'N/A',
-            'gross_margin': 'N/A',
-            'net_margin': 'N/A',
-            'debt_ratio': 'N/A',
-        }
-
+        """Compatibility sentinel: no provider report means unavailable."""
+        return None
     def _get_default_shareholder_info(self):
-        """返回默认股东信息"""
-        return {
-            'end_date': 'N/A',
-            'shareholder_count': 'N/A',
-            'shareholder_change': 'N/A',
-            'avg_shares_per_holder': 'N/A',
-            'institutional_ratio': 'N/A',
-        }
-
+        """Compatibility sentinel: no provider shareholder data means unavailable."""
+        return None
     def _get_default_industry_comparison(self):
-        """返回默认行业对比数据"""
-        return {
-            'industry': 'N/A',
-            'industry_rank': 'N/A',
-            'industry_pe': 'N/A',
-            'industry_pb': 'N/A',
-            'vs_industry_pe': 'N/A',
-        }
-
+        """Compatibility sentinel: no provider industry data means unavailable."""
+        return None
 
 if __name__ == "__main__":
     # 测试代码

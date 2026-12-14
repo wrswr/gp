@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import json
+import math
 from typing import Any, Dict, List, Optional
 
 WINDOWS = (20, 40, 60)
@@ -25,9 +27,41 @@ def _num(v: Any) -> Optional[float]:
     try:
         if v in (None, "", "-"):
             return None
-        return float(v)
+        value = float(v)
+        return value if math.isfinite(value) else None
     except (TypeError, ValueError):
         return None
+
+
+def flow_source_lineage(rows: List[Dict[str, Any]]) -> tuple[str, str | None, List[str]]:
+    """Validate that a moneyflow window has one fully identified provider contract."""
+    signatures = []
+    sources = set()
+    for row in rows or []:
+        payload = {}
+        raw = row.get("raw_json")
+        for part in str(raw or "").splitlines():
+            try:
+                parsed = json.loads(part)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(parsed, dict):
+                payload.update(parsed)
+        payload.update({key: value for key, value in row.items()
+                        if value not in (None, "") and key != "raw_json"})
+        source = str(payload.get("source") or "").strip().lower()
+        unit = str(payload.get("amount_unit") or payload.get("_amount_unit") or "").strip()
+        basis_fields = ("detail_level", "source_contract_version", "terminal_main_flow_basis", "method")
+        basis = tuple(str(payload.get(key) or "").strip() for key in basis_fields)
+        if not source or not unit or not any(basis):
+            return "unknown", "资金流来源或统计口径元数据缺失", sorted(sources)
+        sources.add(source)
+        signatures.append((source, unit, *basis))
+    if not signatures:
+        return "unknown", "资金流历史为空，无法核验来源", []
+    if len(set(signatures)) != 1:
+        return "incomparable", "窗口内资金流来源、单位或统计口径不一致", sorted(sources)
+    return "comparable", None, sorted(sources)
 
 
 def _clip01(x: float) -> float:
@@ -35,25 +69,32 @@ def _clip01(x: float) -> float:
 
 
 def _normalize(rows: List[Dict[str, Any]], window: int) -> List[Dict[str, Any]]:
-    """原始行 → 升序、单位归一(万元)、剔除无净额行,截取窗口末端。"""
+    """原始行 → 升序、单位归一(万元);所需字段缺失时拒绝整个窗口。"""
     srt = sorted((r for r in rows or [] if r.get("trade_date")),
                  key=lambda r: str(r["trade_date"]))
+    srt = srt[-window:]
+    dates = [str(row["trade_date"]) for row in srt]
+    if len(set(dates)) != len(dates):
+        return []
     days: List[Dict[str, Any]] = []
     for r in srt:
         net = _num(r.get("net_amount"))
-        if net is None:
-            continue
-        mult = 1e-4 if str(r.get("amount_unit") or "万元") == "元" else 1.0
+        rate = _num(r.get("net_amount_rate"))
+        elg = _num(r.get("buy_elg_amount"))
+        lg = _num(r.get("buy_lg_amount"))
+        unit = str(r.get("amount_unit") or r.get("_amount_unit") or "").strip()
+        if None in (net, rate, elg, lg) or unit not in {"元", "万元", "万"}:
+            return []
+        mult = 1e-4 if unit == "元" else 1.0
         days.append({
             "date": str(r["trade_date"]),
             "net": net * mult,
-            "rate": _num(r.get("net_amount_rate")),
-            "elg_lg": ((_num(r.get("buy_elg_amount")) or 0.0)
-                       + (_num(r.get("buy_lg_amount")) or 0.0)) * mult,
+            "rate": rate,
+            "elg_lg": (elg + lg) * mult,
             "close": _num(r.get("close")),
             "pct": _num(r.get("pct_change")),
         })
-    return days[-window:]
+    return days
 
 
 def detect(rows: Optional[List[Dict[str, Any]]], window: int = 40) -> Optional[Dict[str, Any]]:
@@ -67,6 +108,8 @@ def detect(rows: Optional[List[Dict[str, Any]]], window: int = 40) -> Optional[D
     coverage = len(days)
     if coverage < max(12, window // 2):
         return None
+    if any(d["rate"] is None or d["elg_lg"] is None for d in days):
+        return None
 
     inflow = [d["net"] > 0 for d in days]
     accum_days = sum(inflow)
@@ -78,16 +121,24 @@ def detect(rows: Optional[List[Dict[str, Any]]], window: int = 40) -> Optional[D
     idx = [i for i, flag in enumerate(inflow) if flag]
     span_days = (idx[-1] - idx[0] + 1) if idx else 0
     total_net_wan = round(sum(d["net"] for d in days), 2)
-    rates = [d["rate"] for d in days if d["rate"] is not None]
-    avg_rate = round(sum(rates) / coverage, 3) if rates else 0.0
+    rates = [d["rate"] for d in days]
+    avg_rate = round(sum(rates) / coverage, 3)
     elg_lg_net = sum(d["elg_lg"] for d in days)
     elg_share = round(elg_lg_net / total_net_wan, 3) if total_net_wan > 0 else None
 
-    closes = [d["close"] for d in days if d["close"]]
-    if len(closes) >= 2 and closes[0] > 0:
+    closes = [d["close"] for d in days]
+    pct_values = [d["pct"] for d in days]
+    has_closes = all(value is not None and value > 0 for value in closes)
+    has_pct = all(value is not None for value in pct_values)
+    if has_closes and len(closes) >= 2:
         window_pct_chg = (closes[-1] / closes[0] - 1) * 100
-    else:  # close 缺失时用逐日涨跌幅合计近似
-        window_pct_chg = sum(d["pct"] or 0.0 for d in days)
+    elif has_pct:
+        factor = 1.0
+        for value in pct_values:
+            factor *= 1.0 + value / 100.0
+        window_pct_chg = (factor - 1.0) * 100.0
+    else:
+        return None
     window_pct_chg = round(window_pct_chg, 2)
 
     fails: List[str] = []
@@ -110,7 +161,15 @@ def detect(rows: Optional[List[Dict[str, Any]]], window: int = 40) -> Optional[D
         score += 10
     score = int(round(max(0.0, min(100.0, score))))
 
-    kick = sum(d["pct"] or 0.0 for d in days[-3:])
+    if all(value is not None for value in pct_values[-3:]):
+        kick_factor = 1.0
+        for value in pct_values[-3:]:
+            kick_factor *= 1.0 + value / 100.0
+        kick = (kick_factor - 1.0) * 100.0
+    elif has_closes and len(closes) >= 4:
+        kick = (closes[-1] / closes[-4] - 1.0) * 100.0
+    else:
+        return None
     status = ("疑似启动" if kick >= KICK_3D_PCT else "吸筹中") if qualified else ""
 
     if qualified:

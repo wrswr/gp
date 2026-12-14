@@ -1,0 +1,343 @@
+================================================================================
+            抖音 #aiskill 近一年优质 AI Skill 与开源项目分类整理记事本
+================================================================================
+整理时间：2026-12-11
+数据来源：抖音网页版（https://www.douyin.com）搜索 #aiskill 及细分方向
+时间范围：近一年（2025年12月 - 2026年12月，实际收录均发布于 2026 年）
+体积说明：
+  1. AI Skill 本质多为轻量级提示词/规则文档（SKILL.md）或小型脚本，本身磁盘占用极小
+     （通常仅几 KB 到几百 KB），依赖宿主编程 Agent（Claude Code / Codex / Cursor 等）。
+  2. 原视频明确提及参数量、体积或硬件/环境要求的已如实标注；原视频未提及具体安装
+     包大小的，均如实标注“原视频未提及具体体积”，绝不臆造。
+================================================================================
+
+
+【一、游戏设计与游戏开发（Game Dev & MOD）】
+--------------------------------------------------------------------------------
+>>> 1.1 综合游戏工作室与跨引擎全流程框架
+
+1. Game-Studios
+   - 使用场景：单人或小团队从 0 到 1 完整开发一款游戏（策划、程序、美术全流程）。
+   - 核心作用：将编程助手改造为完整游戏工作室，覆盖从立项、玩法实现到最终打包发布的全流程（GitHub 约 2.7 万 Star）。
+   - 大小/配置：原视频未提及具体体积（轻量级 Skill 规则集，需配合编程 Agent 使用）。
+
+2. OpenGame（nexu-io/opengame & github.com/leigest519/OpenGame）
+   - 使用场景：快速生成 3D/2D 可玩游戏、格斗打击感原型、试玩广告或微信/抖音/TikTok 小游戏。
+   - 核心作用：Apache-2.0 开源，支持把 Claude Code、DeepSeek、Codex、Cursor 等 22 款编程 Agent 变成游戏工作室；内置 25 套全源码可玩模板（3D 快艇竞速、赛博跑酷、3D 射击、像素平台跳跃等），含代码/3D 美术/音乐音效/自动试玩查 Bug，支持单图建 Unity 可漫游 3D 场景及 9:16 试玩广告导出。
+   - 大小/配置：需 Node.js 22.18+ 环境及本地 Agent/大模型 API 额度；原视频未提及安装包体积。
+
+3. gamedev-agent-skills
+   - 使用场景：尚未敲定具体游戏引擎时，作为跨引擎游戏开发的总入口。
+   - 核心作用：聚合 74 个跨引擎通用游戏开发技能包，兼容 Godot、Unity、Unreal 三大引擎（GitHub 约 1751 Star）。
+   - 大小/配置：含 74 个技能文件；原视频未提及具体磁盘占用。
+
+4. awesome-gamedev-agent-skills
+   - 使用场景：开发俯视角肉鸽地牢、横版动作等细分品类游戏，需要多技能分工协作。
+   - 核心作用：打包开源 70+ 个游戏开发 Skill，涵盖角色移动、关卡设计、A* 寻路（game-ai）、着色器（shader-programming）、破盾顿帧与打击感调优（game-feel）等。
+   - 大小/配置：含 70+ 开源 Skill；原视频未提及具体文件体积。
+
+>>> 1.2 分引擎专用 Skill（Unreal / Unity / Godot）
+
+5. unreal-skill & unreal-engine-skills
+   - 使用场景：使用虚幻引擎（Unreal Engine）开发关卡、蓝图、材质特效或 C++ 联机玩法。
+   - 核心作用：unreal-skill（约 1344 Star）可直接在虚幻编辑器内修改关卡、蓝图、材质与特效；unreal-engine-skills（约 401 Star）侧重虚幻 C++ 玩法、网络同步、技能系统与渲染管线。
+   - 大小/配置：原视频未提及具体体积（需本地安装 Unreal Engine）。
+
+6. unity-skills
+   - 使用场景：使用 Unity 引擎进行 2D/3D 游戏开发与联机工程搭建。
+   - 核心作用：覆盖 Unity 工程创建、2D 玩法、物理系统、UI 界面与联机开发全流程（GitHub 约 1113 Star）。
+   - 大小/配置：原视频未提及具体体积（需本地安装 Unity 引擎）。
+
+7. GodotPrompter
+   - 使用场景：独立开发者使用轻量级开源引擎 Godot 制作游戏。
+   - 核心作用：Godot 专用 Skill 合集，包含脚本编写、物理系统、UI 构建、项目导出等 50+ 项技能（GitHub 约 853 Star）。
+   - 大小/配置：含 50+ 项技能；原视频未提及具体体积（需配合 Godot 引擎）。
+
+>>> 1.3 游戏美术资产、UI、剧情与 MOD 工具
+
+8. scenario-game-assets
+   - 使用场景：独立游戏缺乏美术人员，需要批量生成风格统一、可直接进引擎的资产。
+   - 核心作用：按游戏工程规格批量生成角色立绘、道具图标、场景概念图等可用资产（GitHub 约 1069 Star）。
+   - 大小/配置：原视频未提及具体体积。
+
+9. game-ui-design-workflow
+   - 使用场景：设计游戏内背包、主界面、血条、技能栏等专业游戏 UI。
+   - 核心作用：覆盖游戏 UI 从原型草图、美术风格定调到切图拆组件的全流程（GitHub 约 325 Star）。
+   - 大小/配置：原视频未提及具体体积。
+
+10. novel-to-game
+    - 使用场景：将文字小说、故事大纲快速改编为可玩互动游戏。
+    - 核心作用：自动拆解小说世界观、剧情分支、关卡结构与演出脚本，转化为游戏工程（GitHub 约 900 Star）。
+    - 大小/配置：原视频未提及具体体积。
+
+11. Universal Modder
+    - 使用场景：给不带反作弊、不加强壳的单机游戏自动制作 MOD（如跨游戏迁移角色与招式）。
+    - 核心作用：利用 AI 自动分析游戏结构并生成可用 MOD，大幅降低游戏 Mod 制作门槛。
+    - 大小/配置：原视频未提及安装包体积及开源地址（仅适用于无反作弊/无强壳单机游戏）。
+
+
+================================================================================
+【二、UI / 前端界面与视觉设计（Design & UI & 动效）】
+--------------------------------------------------------------------------------
+>>> 2.1 前端审美与 UI 设计规范 Skill
+
+1. taste-skill
+   - 使用场景：解决 AI 生成网页“AI 味太重”、配色土气、排版千篇一律的问题（兼容 Codex / Claude Code）。
+   - 核心作用：GitHub 11万-12.3万 Star 的超热门审美系统；内置 92 种带样张的风格库，按行业自动匹配字体、配色与布局，支持制作滚动动画、3D 特效，并能在浏览器中自检视觉效果后自动修正。
+   - 大小/配置：含 92 种风格样张配置；原视频未提及具体体积。
+
+2. Apple Design Skill（apple-design-skill）
+   - 使用场景：开发 iOS/macOS 风格应用或需要极简苹果级审美的高品质 Web/App 界面。
+   - 核心作用：GitHub 4k+ Star，将苹果官方 123 页 Human Interface Guidelines（HIG 设计规范）封装为开源 Skill，让 AI 自动审查并优化字体、间距、色彩、层级与交互细节。
+   - 大小/配置：基于 123 页官方规范封装；原视频未提及具体文件体积。
+
+3. frontenddesign
+   - 使用场景：将长文本重构为卡片式交互网页、产品落地页或后台管理面板。
+   - 核心作用：累计安装量约 22.2 万次，专门消除 AI 网页常见的粗糙渐变卡片与呆板布局，提升页面排版质感。
+   - 大小/配置：原视频未提及具体体积。
+
+4. Google Modern Web Guidance 1.0
+   - 使用场景：遵循现代 Web 工程最佳实践开发高性能、高可用前端页面。
+   - 核心作用：Google 开源的网页开发技能规范，指导 AI 输出符合现代 Web 标准的界面与代码结构。
+   - 大小/配置：原视频未提及具体体积。
+
+5. 其他垂直视觉设计 Skill（6套 Agent 设计 Skill / Huashu Design / Scenes Gathered Zine v1.3）
+   - 使用场景：海报设计、品牌规范搭建、特色剪纸拼贴风页面制作。
+   - 核心作用：6 套 Agent 设计 Skill 覆盖海报生成、界面质感、品牌规范与 UI 组件；Huashu Design（知名开发者花叔开源）专注应用界面视觉；Scenes Gathered Zine v1.3 主打剪纸拼贴艺术风格。
+   - 大小/配置：原视频未提及具体体积。
+
+>>> 2.2 前端设计工作流与交互动效 Skill
+
+6. UI + GSAP + Ponytail + Playwright 四步前端工作流
+   - 使用场景：新手用 Codex 等工具从设计稿到上线，端到端产出高审美、带流畅交互动画的前端页面。
+   - 核心作用：四步串联——① UI Skill 定排版配色审美；② GSAP Skill 编排滚动触发与时间轴动画；③ Ponytail Skill 压缩冗余代码（约 200 行精简至 30 行）；④ Playwright MCP 自动打开浏览器截图验收并修 Bug。
+   - 大小/配置：原视频未提及具体体积（需配合 Playwright 环境）。
+
+7. Motion Skill（264 个动效百科全书）& OpenMotion & huashu-art-motion
+   - 使用场景：为网页、App 或演示项目添加细腻的微交互与高级动效。
+   - 核心作用：Motion Skill（GitHub 2500+ Star）收录 264 种动效方案及 20+ UI 交互动效；OpenMotion（1.6 万 Star）可配合 DeepSeek Harness 输出高级动效；huashu-art-motion 为花叔开源的艺术动效 Skill。
+   - 大小/配置：原视频未提及具体体积（Motion Skill 实测在 Gemini Pro / Codex Pro 5x 下基本 5% 额度内即可完成单次页面生成）。
+
+
+================================================================================
+【三、3D 建模、CAD 与空间渲染（3D Modeling & CAD）】
+--------------------------------------------------------------------------------
+>>> 3.1 图纸/图片转 3D 与网页端建模
+
+1. 开源 CAD 转 3D 白模 Skill（基于 Three.js）
+   - 使用场景：室内设计师、建筑设计师将平面布置矢量图快速转为可交互的 3D 白模。
+   - 核心作用：无需在本机安装正版或本地 CAD 软件，直接读取矢量平面图纸，通过 Three.js 自动生成 3D 空间白模。
+   - 大小/配置：纯网页/Three.js 方案，免装本地 CAD；原视频未提及具体体积。
+
+2. img2threejs（图转 3D Skill）
+   - 使用场景：电商产品网页 3D 展示、机械配件 3D 结构与爆炸图演示。
+   - 核心作用：仅凭一张参考图，用纯 JS（Three.js）代码直接生成 3D 模型与可拆解爆炸图（提示词越详细还原度越高）。
+   - 大小/配置：纯 JS 代码生成，原视频未提及具体体积。
+
+3. 免费室内 3D 模拟分析 Skill & 3D 模型开源 Skill
+   - 使用场景：家装布局可视化设计、房间电器能耗/绿色指标模拟、基础 CAD 3D 建模。
+   - 核心作用：前者自动生成可交互的装修设计器网页并进行绿色指标模拟；后者（@小嘉实验室分享）聚焦 CAD 与 3D 建模工作流。
+   - 大小/配置：原视频未提及具体体积。
+
+>>> 3.2 Blender / 3D 打印拆件与微缩沙盘
+
+4. blender-skills
+   - 使用场景：游戏或影视项目需要自动化完成 Blender 3D 建模并对接游戏引擎。
+   - 核心作用：支持在 Blender 中进行 3D 建模、骨骼绑定、材质贴图并一键导出至各主流游戏引擎（GitHub 约 303 Star）。
+   - 大小/配置：原视频未提及具体体积（需本地安装 Blender）。
+
+5. Blender 离线图片 1 秒剪出 3D 模型
+   - 使用场景：本地离线环境下，根据任意单张图片快速切出基础 3D 几何模型，补足 AI 几何建模短板。
+   - 核心作用：在 Blender 中离线实现单图快速转 3D 模型，适合概念设计与快速资产起型。
+   - 大小/配置：支持本地离线运行；原视频未提及插件/模型具体体积。
+
+6. 3D 模型拆件 Skill（拓竹 MakerLab 3MF）
+   - 使用场景：3D 打印玩家需要对多色模型进行精细分件打印。
+   - 核心作用：基于拓竹 MakerLab 已涂色的 3MF 文件，配合 Codex 六步完成 3D 模型自动化拆件。
+   - 大小/配置：原视频未提及具体体积。
+
+7. Papercraft3D（papercraft）& Pocket City / Pocket Nature
+   - 使用场景：用纯代码生成风格化的 3D 创意场景（微距折纸世界、清明上河图/城市积木 3D 微缩沙盘）。
+   - 核心作用：Papercraft 主打 3D 微距折纸风世界搭建；Pocket City / Pocket Nature 主打积木风 3D 微缩沙盘生成，把 Skill 名称发给 Agent 即可自动下载安装。
+   - 大小/配置：原视频未提及体积（作者实测单次代码绘图成本约占 Pro 额度的 5% 以内）。
+
+
+================================================================================
+【四、电脑控制、桌面自动化与 MCP 工具（Computer Control & MCP）】
+--------------------------------------------------------------------------------
+>>> 4.1 MCP 底层管理与核心必装 MCP
+
+1. OpenAI mcpfs（github.com/openai/mcpfs）
+   - 使用场景：同时挂载了大量 MCP 服务器，导致上下文被几百个 JSON Schema 撑爆、Token 消耗过高的开发者。
+   - 核心作用：OpenAI 官方开源（Apache-2.0，GitHub 2100+ Star，Rust 编写占 87.6%）；将所有 MCP 服务器挂载为本地只读文件夹，Resources 与 SKILL.md 可直接用 cat/grep 读取，每个 MCP 工具化为可执行 Bash 脚本（支持 --help 和 jq 管道）；内置 /tmp/mcp/search 秒搜工具，支持多 MCP 合并与 QEMU virtio-fs 虚拟机沙盒。
+   - 大小/配置：目前仅原生支持 Linux（依赖 FUSE 3 或 virtio-fs，Mac/Windows 需进虚拟机运行）；官方标注为实验 Demo，原视频未提及二进制体积。
+
+2. 2026 年必装 6 大核心 MCP（Playwright / Firecrawl / Context7 / n8n / TrendRadar / Draw.io）
+   - 使用场景：让 AI 突破纯对话限制，真正连接浏览器、网页数据、最新文档、自动化工作流与绘图软件。
+   - 核心作用：
+     · Playwright：操控真实浏览器，执行点击、填表、前端自动测试与截图；
+     · Firecrawl：深度抓取网页并转为干净的结构化 Markdown/JSON 数据；
+     · Context7：实时检索最新开源库与框架官方文档，防止 AI 写过时代码；
+     · n8n：串联外部应用与复杂自动化工作流；
+     · TrendRadar：全网热点追踪与舆情监测；
+     · Draw.io：自动生成并编辑专业架构图与流程图。
+   - 大小/配置：均为标准 MCP 服务（本地 Node/Python 或云端接口），原视频未提及具体体积。
+
+>>> 4.2 电脑接管、浏览器自动化与桌面效率工具
+
+3. 光岛 / Luma Island Builder（github.com/fxyadela/luma-island-builder）
+   - 使用场景：每天需要反复打开固定入口、复制资料、发送模板回复、看额度、跑本地脚本的办公族/开发者。
+   - 核心作用：开源 Codex Skill，通过对话引导用户快速生成一个专属的“桌面工作岛”，停靠在桌面边缘，把日常高频重复操作收拢为一触即发的快捷按钮。
+   - 大小/配置：默认按 Electron / macOS 优先路线生成；原视频未提及具体包体大小。
+
+4. Agent-Reach
+   - 使用场景：需要让 AI 抓取小红书、B站、X 等需要登录态或有反爬机制的动态网页，同时不打扰自己正常使用电脑。
+   - 核心作用：在后台静默启动独立浏览器并复制本地登录 Cookie（不读取明文密码），帮 Agent 稳定获取动态页面内容，不抢占用户前台键鼠。
+   - 大小/配置：原视频未提及具体体积。
+
+5. 电脑操控 Skill
+   - 使用场景：本地跨软件执行网页信息提取、系统表单数据录入等桌面 GUI 自动化操作。
+   - 核心作用：赋予 AI 直接操作本地图形界面的能力（建议对文件删改等高风险操作保留人工二次确认）。
+   - 大小/配置：原视频未提及具体体积。
+
+6. DeepSeek Harness（DSH）电脑接管方案 & EAgent（github.com/YaoGaoChaoLe/EAgent）
+   - 使用场景：希望“0 API 费用 / 0 Token 账单”驱动本地文件读写、改代码或接管电脑操作。
+   - 核心作用：DSH 结合记忆机制实现电脑接管，另有开源插件可将 DeepSeek 网页版直接接入 Harness 读写本地文件与修改代码；EAgent（7301 赞）则通过 Edge 浏览器 CDP 协议自动化操控 DeepSeek 网页，实现零 API 成本的本地 Agent。
+   - 大小/配置：轻量级浏览器插件/脚本方案，依赖本地浏览器（如 Edge）；原视频未提及具体体积。
+
+
+================================================================================
+【五、开源免费模型网站、聚合 API 与 Skill 资源平台（Free Models & Hubs）】
+--------------------------------------------------------------------------------
+>>> 5.1 免费大模型 API 聚合与免注册桥接
+
+1. FreeLLMAPI（github.com/tashfeenahmed/freellmapi）【注意：官网有收费项，本身不送额度】
+   - 避坑说明：抖音原视频标题“每月白嫖 74 亿 token”存在夸大误导！该项目官网（freellmapi.co）有付费订阅计划（如约 $19/年），且工具本身**不直接赠送任何算力或 Token**。
+   - 真实用法：免费部分仅限 GitHub MIT 开源代码本地自托管部署，本质是一个“免费 API Key 聚合路由器”——仍需你自己去各大平台（如 Google AI Studio、Groq、Cerebras、NVIDIA NIM、Mistral、OpenRouter、GitHub Models、Cloudflare 等）分别注册并申请官方免费 Key，填进去后它帮你合并成一个 OpenAI 兼容接口（http://localhost:3001/v1），并在某家限流（429）时自动故障转移。
+   - 大小/配置：本地 Node.js 自托管服务，使用本地 SQLite + AES-256-GCM 加密存 Key，不占大模型本地存储空间。
+
+2. OW Bridge（ow-bridge）
+   - 使用场景：WorkBuddy 等工具自带免费额度不够用，且希望免注册、无需科学上网直连更多免费模型。
+   - 核心作用：开源桥接工具，视频实测可一键接入 8 个免费大模型，支持自动检测、自动导入配置、退出后自动清理痕迹。
+   - 大小/配置：轻量桥接工具，原视频未提及具体体积。
+
+>>> 5.2 全球开源模型库与热门开源大模型/本地推理
+
+3. Hugging Face（https://huggingface.co）& 国内镜像 HF-Mirror（https://hf-mirror.com）
+   - 使用场景：查找、下载、在线体验全球开源大模型、微调权重、数据集与 AI 应用 Space。
+   - 核心作用：全球最大的 AI 开源模型社区与托管平台，截至 2026 年底已收录 300 万+ 开源模型，涵盖文本、图像、音频、3D 等全模态；国内访问慢可用 HF-Mirror 加速。
+   - 大小/配置：在线网站，不占本地空间（下载模型视参数量从几百 MB 到数百 GB 不等）。
+
+4. 2026 热门开源权重模型与端侧推理（Amazon Ergo / Kimi K3.1 Pro / GLM / Edge0-145B / FreeToken）
+   - 使用场景：企业私有化部署超大规模开源模型，或在个人电脑端侧离线运行开源模型。
+   - 核心作用：
+     · Amazon Ergo：亚马逊开源权重模型，支持 SGLang/vLLM 私有部署，常规 400+ Token/s、Turbo 模式 2200 Token/s，支持 100 万上下文；
+     · Kimi K3.1 Pro / GLM：国产顶尖开源大模型代表；
+     · Edge0-145B & FreeToken：面向个人电脑的开源大模型与本地推理引擎。
+   - 大小/配置：
+     · Amazon Ergo：总参数 1.1 万亿（1.1T MoE），激活参数 550 亿（55B）；
+     · Edge0-145B：约 1450 亿参数（145B）；其余模型具体磁盘体积原视频未提及。
+
+>>> 5.3 真正免费或赠送额度的模型网站 / API 平台（可直接白嫖）
+
+5. 国内免翻墙直连（永久免费模型 + 注册送额度）
+   - 魔搭社区 ModelScope（https://modelscope.cn）：国内最大开源模型社区（中国版 Hugging Face）；免费下载开源模型 + 创空间免费在线体验 + 提供每日免费 API-Inference 推理额度。
+   - 硅基流动 SiliconFlow（https://cloud.siliconflow.cn）：注册送免费体验额度，且多款中小尺寸开源模型（Qwen、GLM、DeepSeek 蒸馏版等）长期永久免费调用。
+   - 智谱 AI BigModel（https://open.bigmodel.cn）：GLM-4-Flash 系列轻量模型长期完全免费（OpenAI 兼容接口），新注册另送旗舰模型体验包。
+   - 阿里云百炼 DashScope（https://bailian.console.aliyun.com）：新用户开通各主流模型通常赠送 100 万免费 Token 试用额度。
+   - 字节火山方舟（https://console.volcengine.com/ark）：各模型通常赠送 50 万免费 Token 试用额度。
+   - LiblibAI 哩布哩布（https://www.liblib.art）：国内最大 AI 绘画开源模型与 LoRA 社区，免费下载模型并赠送每日在线生图算力。
+
+6. 海外免费 API / 免费算力平台（免绑卡即可用）
+   - Google AI Studio（https://aistudio.google.com）：Gemini Flash/Pro 提供慷慨的每日免费 API 额度与网页免费使用，只需 Google 账号免绑卡。
+   - Groq（https://console.groq.com）& Cerebras（https://cloud.cerebras.ai）：超高速开源模型推理平台，支持 Llama、Qwen、DeepSeek 等，注册即给每日免费 API 额度（按速率限流，不收费）。
+   - NVIDIA NIM（https://build.nvidia.com）：英伟达官方开源模型广场，注册即送 1000-5000 次免费 API 调用额度，含大模型、视觉与 3D 模型。
+   - OpenRouter 免费专区（https://openrouter.ai/models?max_price=0）：聚合大量标有 `:free` 的免费开源大模型，免绑卡每日有免费请求次数。
+   - GitHub Models（https://github.com/marketplace/models）：有 GitHub 账号即可免费测试和调用多种开源/闭源模型 API。
+   - Cloudflare Workers AI（https://developers.cloudflare.com/workers-ai/）：每天赠送 10,000 Neurons 免费额度，可跑文本/画图/语音开源模型。
+   - Ollama Library（https://ollama.com/library）：本地免费开源模型库，标明具体体积（如 4.7GB/14GB），配 Ollama 客户端一条命令离线永久免费跑。
+   - Kaggle Models（https://www.kaggle.com/models）：开源模型库 + 每周赠送免费云端 GPU 算力。
+   - Civitai C 站（https://civitai.com）：全球最大开源 AI 绘画/视频模型免费下载站。
+
+>>> 5.4 免费 AI Skill 资源聚合与搜索网站
+
+5. CoCoLoop
+   - 使用场景：国内用户免翻墙、高速检索并下载各行业现成 AI Agent Skill。
+   - 核心作用：免费收录 161,150+（16 万+）AI Skill，覆盖 50+ 平台及编程/办公/PPT/自媒体场景，遵循 CLS 安全标准，支持国内高速下载。
+   - 大小/配置：在线网页站，单次仅下载极轻量的 SKILL.md 文本文件。
+
+6. LobeHub
+   - 使用场景：寻找高质量、经过大 V 筛选的精选 Skill 合集（兼容 Claude Code / Cursor / Codex）。
+   - 核心作用：多元化精选 Skill 商店，已收录 33.2 万+ Skill，分类清晰、适合直接抄作业。
+   - 大小/配置：在线网页平台，不占本地空间。
+
+7. SkillHub
+   - 使用场景：中文办公与日常效率场景，希望看中文说明并确认 Skill 权限安全。
+   - 核心作用：中文 Skill 社区，提供全中文介绍、热门榜单以及安全审核/权限标注。
+   - 大小/配置：在线网页平台，不占本地空间。
+
+8. Skills.sh / Skills.dev
+   - 使用场景：开发者按安装量、活跃度与适配 IDE/模型精准挑选高口碑 Skill。
+   - 核心作用：开发者向 Skill 榜单入口（收录 9 万+ Skill），透明展示安装次数、更新时间与活跃度，支持按模型和 IDE 过滤。
+   - 大小/配置：在线网页平台，不占本地空间。
+
+9. SkillsMP（agentskills.mp）& Smithery & ColaSkill & 中文 Skill 翻译站
+   - 使用场景：全网深度搜冷门 Skill、查开源源码或直接看中文翻译版 Skill。
+   - 核心作用：SkillsMP 提供百万级开源 Skill 深度搜索；Smithery / ColaSkill 侧重 AI 工具与开源 Skill 检索；中文翻译站整理了 1649 个中文 Skill 方便国内新手直接上手。
+   - 大小/配置：均为在线网页资源站，不占本地空间。
+
+
+================================================================================
+【六、延伸推荐：高频通用效率、视频剪辑与知识蒸馏 Skill】
+--------------------------------------------------------------------------------
+>>> 6.1 Skill 元工具与工程省 Token 规范
+
+1. find-skills & skill-creator
+   - 使用场景：不知道该装什么 Skill，或者想把自己的重复工作流打包成专属 Skill。
+   - 核心作用：find-skills（约 18.5 万次安装）是 AI 的“技能搜索引擎”，说一句需求自动全网找并装 Skill；skill-creator（约 11.78 万次安装）可将重复执行 3 次以上的工作流一键固化为标准 Skill。
+   - 大小/配置：轻量级基础 Skill，原视频未提及具体体积。
+
+2. Ponytail Skill（马尾辫 Skill）
+   - 使用场景：AI 写代码喜欢过度封装、冗余造轮子导致 Token 账单飙升时。
+   - 核心作用：通过极简工程规范约束 AI 输出最精炼的代码，大幅减少冗余行数与 Token 消耗（实际节省比例因项目场景而异）。
+   - 大小/配置：原视频未提及具体体积。
+
+3. superpowers / writing-great-skills & 女娲 Skill / 达尔文 Skill
+   - 使用场景：提升复杂编程工程稳定性、优化自写 Skill 质量，或复用高星通用能力矩阵。
+   - 核心作用：superpowers / writing-great-skills 专注工程规范与 Skill 质量自检；女娲 Skill（GitHub 3.5 万 Star，花叔开源）与达尔文 Skill 为高口碑通用/进化型 Skill。
+   - 大小/配置：原视频未提及具体体积。
+
+>>> 6.2 多 Agent 协同与 AI 视频剪辑工作流
+
+4. Orca
+   - 使用场景：单人快速搭建“AI 产品营销团队”，一句话同时出需求文档、宣传图、视频与官网。
+   - 核心作用：免费开源多 Agent 协同工具，可将 Claude、Codex、Gemini 与即梦编排为自动化团队，输入一张产品图 + 一句话即可自动分工输出全套物料。
+   - 大小/配置：原视频未提及具体体积（需对接对应模型额度）。
+
+5. OpenMontage
+   - 使用场景：自媒体批量自动化剪辑视频（找免费素材 -> 剪辑 -> 配音字幕 -> 渲染成片）。
+   - 核心作用：GitHub 7.8 万+ Star 的重磅开源视频剪辑 Skill 生态，内置 12 条剪辑流水线、100+ 工具与 700+ 知识文件，自动完成全流程成片。
+   - 大小/配置：含 12 条流水线 / 100+ 工具 / 700+ 知识文件；原视频未提及磁盘占用。
+
+6. Remotion 动效与视频开源生态（Remocn / HyperFrames / video-shotcraft / remotion-best-practices / AlexMotion / Drama-Skills）
+   - 使用场景：用代码制作信息图动画视频、剪辑工作流或将小说拆解为短剧分镜与视频提示词。
+   - 核心作用：Remocn（支持 `codex plugin add remocn@remocn`）与 HyperFrames 等专注 Remotion 代码动画；AlexMotion 开源 AI 视频剪辑全套工作流；Drama-Skills 内置 12 个工种规范，将小说自动转为分镜、资产与生视频提示词。
+   - 大小/配置：原视频未提及具体体积（Remotion 系需本地 Node.js 环境）。
+
+>>> 6.3 办公、文档、科研与知识蒸馏
+
+7. GenOffice & PPT-Master & guizang-ppt-skill & pdftoolkit
+   - 使用场景：日常读写 Office 三件套、制作真正可编辑的高质感 PPT、批量处理 PDF。
+   - 核心作用：GenOffice（1.2 万 Star）本地直接读写并高亮修改 Word/Excel/PPT；PPT-Master 与 guizang-ppt-skill 输出原生可编辑 .pptx 或 HTML 幻灯片并支持演讲备注转配音；pdftoolkit（5.66 万次安装）一站式完成 PDF 合并、拆分、OCR、表格提取、填表与水印。
+   - 大小/配置：原视频未提及具体体积。
+
+8. 开源仓颉.Skill
+   - 使用场景：看干货视频、长访谈、专业书籍后，想把里面的方法论沉淀为 AI 可直接执行的技能。
+   - 核心作用：知识与视频蒸馏 Skill，可将任意视频、书籍、博客或访谈资料提炼为可复用的标准 Skill（如自媒体起号方法论、行业决策规则）。
+   - 大小/配置：原视频未提及具体体积。
+
+9. Archify & image-prompt-reverse & synapse & 鸭博士科研 Skill & 全球电商 Skill 合集
+   - 使用场景：画交互流程图、看图反推生图提示词、快速学习新领域、学术论文写作与跨境电商运营。
+   - 核心作用：Archify 将业务流程/旅行规划转为可交互 HTML 流程图；image-prompt-reverse 配套 3500+ 提示词与 530+ 案例支持看图反推参数；synapse 模拟多位专家多角度讲解加速学习；鸭博士科研 Skill 含 12 个子技能覆盖 Idea 到论文写作；全球电商 Skill 合集持续开源数百个跨境电商 AI 员工 Skill。
+   - 大小/配置：原视频未提及具体体积。
+================================================================================

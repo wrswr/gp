@@ -40,6 +40,7 @@ EXPECTED_FUNCTIONS = {
     "_load_latest_opportunities",
     "_load_batch_summary",
     "_stock_context_payload",
+    "_load_local_pit_bars_for_short_term",
     "_module_health",
     "_get_job_snapshot",
     "_run_pattern_refresh_job",
@@ -67,6 +68,274 @@ def test_webui_core_exposes_required_surface(clean_webui_env):
     module = importlib.import_module("webui.core")
     for name in sorted(EXPECTED_CONSTANTS | EXPECTED_SINGLETONS | EXPECTED_FUNCTIONS):
         assert hasattr(module, name), f"webui.core missing attribute: {name}"
+
+
+def test_market_cloud_requested_eod_date_never_falls_back_to_live_dashboard(clean_webui_env, monkeypatch):
+    core = importlib.import_module("webui.core")
+    requested = "20261211"
+    calls = []
+
+    class Market:
+        def fetch_market_cloud_stocks(self, **kwargs):
+            calls.append(kwargs)
+            return [{"code": "600460", "trade_date": "20261211", "source": "tushare_market_cloud"}]
+
+    monkeypatch.setattr(core, "MARKET_INTELLIGENCE_SERVICE", Market())
+    monkeypatch.setattr(core, "_build_market_dashboard", lambda **kwargs: pytest.fail("EOD lookup fell back to live dashboard"))
+
+    payload = core._market_cloud_payload(limit=6000, force_refresh=True, trade_date=requested)
+
+    assert payload["trade_date"] == requested
+    assert payload["source"] == "tushare_market_cloud"
+    assert payload["stocks"][0]["trade_date"] == requested
+    assert calls == [{"limit": 6000, "force_refresh": True, "trade_date": requested}]
+
+
+@pytest.mark.parametrize("response,expected_error", [
+    ([], "provider_returned_no_rows"),
+    ([{"code": "600460", "trade_date": "20261210", "source": "tushare_market_cloud"}], "provider_trade_date_mismatch"),
+])
+def test_market_cloud_eod_empty_or_wrong_date_is_fail_closed(
+        clean_webui_env, monkeypatch, response, expected_error):
+    core = importlib.import_module("webui.core")
+
+    class Market:
+        def fetch_market_cloud_stocks(self, **kwargs):
+            return response
+
+    monkeypatch.setattr(core, "MARKET_INTELLIGENCE_SERVICE", Market())
+    monkeypatch.setattr(core, "_build_market_dashboard", lambda **kwargs: pytest.fail("EOD lookup fell back to live dashboard"))
+
+    payload = core._market_cloud_payload(limit=6000, trade_date="20261211")
+
+    assert payload["stocks"] == []
+    assert payload["error"] == expected_error
+    assert payload["requested_trade_date"] == "20261211"
+
+
+def test_market_cloud_invalid_requested_date_does_not_become_live_request(clean_webui_env, monkeypatch):
+    core = importlib.import_module("webui.core")
+    monkeypatch.setattr(core, "MARKET_INTELLIGENCE_SERVICE", pytest.fail)
+    monkeypatch.setattr(core, "_build_market_dashboard", lambda **kwargs: pytest.fail("invalid date fell back to live dashboard"))
+
+    payload = core._market_cloud_payload(trade_date="not-a-date")
+
+    assert payload["stocks"] == []
+    assert payload["error"] == "invalid_trade_date"
+
+
+@pytest.mark.parametrize("response,expected_error", [
+    ([{"code": "600460", "source": "tushare_market_cloud"}],
+     "eod_rows_invalid_or_missing_date"),
+    ([{"code": "600460", "trade_date": "20261211"},
+      {"code": "600460", "trade_date": "20261211", "close": 22.0}],
+     "eod_duplicate_code_conflict"),
+    ([{"code": "600460", "trade_date": "20261211", "main_net_inflow": 10.0},
+      {"code": "600460", "trade_date": "20261211", "main_net_inflow": 20.0}],
+     "eod_duplicate_code_conflict"),
+])
+def test_market_cloud_eod_rejects_missing_date_or_conflicting_duplicate_code(
+        clean_webui_env, monkeypatch, response, expected_error):
+    core = importlib.import_module("webui.core")
+
+    class Market:
+        def fetch_market_cloud_stocks(self, **kwargs):
+            return response
+
+    monkeypatch.setattr(core, "MARKET_INTELLIGENCE_SERVICE", Market())
+    payload = core._market_cloud_payload(trade_date="20261211")
+    assert payload["stocks"] == []
+    assert payload["error"] == expected_error
+
+
+def test_market_cloud_eod_deduplicates_identical_rows_without_inflating_coverage(
+        clean_webui_env, monkeypatch):
+    core = importlib.import_module("webui.core")
+    row = {"code": "600460", "trade_date": "20261211", "close": 22.0}
+
+    class Market:
+        def fetch_market_cloud_stocks(self, **kwargs):
+            return [dict(row), dict(row)]
+
+    monkeypatch.setattr(core, "MARKET_INTELLIGENCE_SERVICE", Market())
+    payload = core._market_cloud_payload(trade_date="20261211")
+    assert payload["error"] is None
+    assert len(payload["stocks"]) == 1
+    assert payload["row_validation"]["duplicate_rows"] == 1
+    assert payload["row_validation"]["unique_rows"] == 1
+
+
+def test_provider_minimum_row_count_does_not_claim_target_universe_coverage(clean_webui_env):
+    core = importlib.import_module("webui.core")
+    rows = [
+        {"code": "600460", "name": "士兰微", "trade_date": "20261211"},
+        {"code": "000001", "name": "平安银行", "trade_date": "20261211"},
+    ]
+
+    result = core._verify_market_snapshot_target_universe(rows, None, "2026-12-11")
+
+    assert result["status"] == "not_connected"
+    assert result["reason_code"] == "dated_target_roster_provider_not_connected"
+
+
+@pytest.mark.parametrize("status,reason_code", [
+    ("not_collected", "dated_target_roster_not_collected"),
+    ("source_incomplete", "dated_target_roster_source_incomplete"),
+    ("source_error", "dated_target_roster_source_error"),
+])
+def test_target_roster_availability_states_remain_distinct(clean_webui_env, status, reason_code):
+    core = importlib.import_module("webui.core")
+    result = core._verify_market_snapshot_target_universe(
+        [], {"status": status}, "2026-12-11",
+    )
+    assert result["status"] == status
+    assert result["reason_code"] == reason_code
+
+
+def test_target_universe_coverage_compares_dated_verified_roster_exactly(clean_webui_env):
+    core = importlib.import_module("webui.core")
+    rows = [
+        {"code": "600460", "name": "士兰微", "trade_date": "20261211"},
+        {"code": "000001", "name": "平安银行", "trade_date": "20261211"},
+    ]
+    manifest = {
+        "complete": True,
+        "target_universe": "shenzhen_shanghai_mainboard_non_st",
+        "trade_date": "20261211",
+        "source": "verified-fixture",
+        "source_version": "fixture-v1",
+        "evidence_id": "fixture-evidence-20261211",
+        "expected_roster": [
+            {"ts_code": "600460.SH", "status": "verified_non_st", "identity_as_of": "20261211"},
+            {"ts_code": "000001.SZ", "is_st": False, "identity_as_of": "20261211"},
+        ],
+    }
+
+    complete = core._verify_market_snapshot_target_universe(rows, manifest, "2026-12-11")
+    incomplete = core._verify_market_snapshot_target_universe(rows[:1], manifest, "2026-12-11")
+
+    assert complete["status"] == "complete"
+    assert complete["expected_n"] == complete["observed_n"] == 2
+    assert incomplete["status"] == "incomplete"
+    assert incomplete["missing_n"] == 1
+    assert incomplete["missing_codes_sample"] == ["000001"]
+
+
+def test_target_universe_coverage_rejects_wrong_date_and_duplicate_roster(clean_webui_env):
+    core = importlib.import_module("webui.core")
+    manifest = {
+        "complete": True,
+        "target_universe": "shenzhen_shanghai_mainboard_non_st",
+        "trade_date": "20261210",
+        "source": "verified-fixture",
+        "source_version": "fixture-v1",
+        "evidence_sha256": "fixture-sha256",
+        "expected_roster": [
+            {"code": "600460", "status": "verified_non_st", "identity_as_of": "20261211"},
+        ],
+    }
+    assert core._verify_market_snapshot_target_universe([], manifest, "2026-12-11")["status"] == "source_incomplete"
+
+    manifest["trade_date"] = "20261211"
+    manifest["expected_roster"].append(dict(manifest["expected_roster"][0]))
+    result = core._verify_market_snapshot_target_universe([], manifest, "2026-12-11")
+    assert result["status"] == "source_incomplete"
+    assert result["reason_code"] == "dated_target_roster_row_unverified_or_duplicated"
+
+
+def test_target_universe_coverage_rejects_mixed_snapshot_dates(clean_webui_env):
+    core = importlib.import_module("webui.core")
+    manifest = {
+        "complete": True, "target_universe": "shenzhen_shanghai_mainboard_non_st",
+        "trade_date": "20261211", "source": "fixture", "source_version": "v1",
+        "evidence_id": "dated-roster-fixture",
+        "expected_roster": [
+            {"code": "600460", "status": "verified_non_st", "identity_as_of": "20261211"},
+        ],
+    }
+    result = core._verify_market_snapshot_target_universe(
+        [{"code": "600460", "name": "士兰微", "trade_date": "20261210"}],
+        manifest,
+        "2026-12-11",
+    )
+    assert result["status"] == "incomplete"
+    assert result["reason_code"] == "snapshot_row_date_mismatch"
+
+
+def test_market_cloud_payload_calls_real_target_roster_service(clean_webui_env, monkeypatch):
+    """A dated payload reaches the real adapter-backed roster probe, not just a fixture manifest."""
+    import requests
+    from webui.services.market_intelligence import MarketIntelligenceService
+
+    core = importlib.import_module("webui.core")
+    service = MarketIntelligenceService()
+    service.fetch_market_cloud_stocks = lambda **_kwargs: [
+        {"code": "600460", "name": "士兰微", "trade_date": "20261211", "source": "fixture-eod"},
+    ]
+    monkeypatch.setattr(
+        requests, "get",
+        lambda *args, **kwargs: pytest.fail("historical roster probe must not use current identity endpoints"),
+    )
+    monkeypatch.setattr(
+        requests, "post",
+        lambda *args, **kwargs: pytest.fail("historical roster probe must not call a provider"),
+    )
+    monkeypatch.setattr(core, "MARKET_INTELLIGENCE_SERVICE", service)
+
+    result = core._market_cloud_payload(trade_date="20261211")
+
+    assert result["universe_coverage"]["status"] == "source_incomplete"
+    assert result["universe_coverage"]["reason_code"] == "dated_target_roster_identity_not_supported"
+    assert result["row_validation"]["unique_rows"] == 1
+
+
+def test_stock_push_keeps_unverified_market_sample_out_of_recommendation_scan(
+        clean_webui_env, monkeypatch):
+    core = importlib.import_module("webui.core")
+    import data_store.official_calendar as official_calendar
+    from webui.services import stock_screener_service
+
+    monkeypatch.setattr(core.JOB_SERVICE, "list_recent", lambda _limit: [])
+    monkeypatch.setattr(core.WATCHLIST_SERVICE, "list_items", lambda: [
+        {"code": "600460", "name": "士兰微"},
+    ])
+    monkeypatch.setattr(official_calendar, "latest_completed_session", lambda _now=None: "2026-12-11")
+    market_rows = [
+        {"code": f"{index:06d}", "name": f"Stock {index}", "trade_date": "20261211"}
+        for index in range(2999)
+    ] + [{"code": "600000", "name": "浦发银行", "trade_date": "20261211"}]
+    monkeypatch.setattr(core, "_market_cloud_payload", lambda **_kwargs: {
+        "stocks": market_rows, "trade_date": "20261211", "source": "fixture-eod",
+        "error": None, "row_validation": {"unique_rows": 3000},
+        "universe_coverage": None,
+    })
+    monkeypatch.setattr(stock_screener_service, "screen", lambda *_args, **_kwargs: {
+        "base_count": 3000,
+        "stocks": [{"code": "600000", "name": "浦发银行", "main_net_wan": 100}],
+    })
+    monkeypatch.setattr(core.ANALYSIS_JOB_PARSER, "batch_params", lambda payload: (dict(payload), None))
+    captured = {}
+
+    def fake_start(job_type, params, _runner):
+        captured["job_type"] = job_type
+        captured["params"] = params
+        return {"id": "fixture-job"}
+
+    monkeypatch.setattr(core.JOB_SERVICE, "start", fake_start)
+    monkeypatch.setattr(core.JOB_SERVICE, "get", lambda _job_id: {"id": "fixture-job"})
+
+    result = core.start_stock_push_scan(manual=True)
+
+    assert result["success"] is True
+    assert captured["job_type"] == "stock_push_scan"
+    params = captured["params"]
+    assert params["market_scan"]["status"] == "coverage_unverified"
+    assert params["market_scan"]["source_minimum_status"] == "met"
+    assert params["market_scan"]["research_candidate_count"] == 1
+    assert params["market_scan"]["candidate_count"] == 0
+    assert params["scan_scope"] == "submitted_batch"
+    assert params["market_expansion_codes"] == []
+    assert params["stock_codes"] == ["600460"]
 
 
 def test_desktop_html_has_panel_tab():
@@ -172,3 +441,112 @@ def test_desktop_html_has_market_cloud_sidebar_menu():
     assert ".mc-header-action" in css
     assert ".mc-sector-panel" in css
     assert ".mc-sector-panel.pinned" in css
+
+
+def test_latest_stock_quote_preserves_missing_fields_and_source_time(clean_webui_env, monkeypatch):
+    """缺失行情字段和源端时点必须保持未知，不能伪装成零或全局更新时间。"""
+    core = importlib.import_module("webui.core")
+    monkeypatch.setitem(core.market_state, "real_data_cache", {
+        "sh600460": {
+            "name": "士兰微", "price": "23.10", "change": None,
+            "volume": None, "source": "tencent",
+            "updated_at": "2026-12-06 09:00:00",
+        },
+    })
+    monkeypatch.setitem(core.market_state, "stocks", [])
+    monkeypatch.setitem(core.market_state, "last_update", 1796510917.0)
+
+    quote = core._latest_stock_quote("600460")
+
+    assert quote["available"] is True
+    assert quote["price"] == 23.10
+    assert quote["change_pct"] is None
+    assert quote["volume"] is None
+    assert quote["quote_time"] is None
+    assert quote["updated_at"] is None
+    assert quote["fetched_at"] is None
+    assert quote["source"] == "tencent"
+
+
+def test_latest_stock_quote_rejects_nonpositive_or_nonfinite_price(clean_webui_env, monkeypatch):
+    core = importlib.import_module("webui.core")
+    monkeypatch.setitem(core.market_state, "real_data_cache", {
+        "sh600460": {
+            "name": "士兰微", "price": "nan", "change": 0,
+            "volume": 0, "source": "tencent",
+        },
+    })
+    monkeypatch.setitem(core.market_state, "stocks", [])
+
+    quote = core._latest_stock_quote("600460")
+
+    assert quote["available"] is False
+    assert quote["price"] is None
+
+
+def test_short_term_loader_reads_verified_local_qfq_without_fetch(clean_webui_env, monkeypatch):
+    import pandas as pd
+
+    core = importlib.import_module("webui.core")
+    observed = {}
+
+    def fake_get_daily(code, start, end, **kwargs):
+        observed.update({"code": code, "start": start, "end": end, **kwargs})
+        return pd.DataFrame({
+            "timestamps": pd.to_datetime(["2026-12-04", "2026-12-07", "2026-12-08"]),
+            "open": [10.0, 10.1, 10.2], "high": [10.2, 10.3, 10.4],
+            "low": [9.9, 10.0, 10.1], "close": [10.1, 10.2, 10.3],
+            "volume": [1000, 1100, 1200], "amount": [10000, 11000, 12000],
+        }), {
+            "source": "tencent", "coverage_status": "complete",
+            "missing_session_count": 0, "unresolved_ranges": [],
+            "adjustment_contract": {
+                "source": "tencent", "provider": "tencent_ifzq_qfqday_range",
+                "adjustment_mode": "qfq", "basis_reference_status": "known",
+                "basis_reference": "front_adjusted_as_of_2026-12-08",
+                "_basis_trust": "verified_qfq_contract",
+                "parameters": {
+                    "adjustment_anchor_date": "2026-12-08",
+                    "included_completed_session": "2026-12-08",
+                    "verification": "tencent-qfq-range-same-day-raw-anchor-v1",
+                },
+            },
+        }
+
+    monkeypatch.setattr("data_store.market_data_service.get_daily", fake_get_daily)
+    bars, source, status = core._load_local_pit_bars_for_short_term("600460", "2026-12-08")
+
+    assert source == "tencent"
+    assert status["status"] == "available"
+    assert status["verified_contract"] is True
+    assert status["data_as_of"] == "2026-12-08"
+    assert len(bars) == 3
+    assert bars[-1]["close"] == 10.3
+    assert observed["allow_fetch"] is False
+    assert observed["purpose"] == "current_review"
+    assert observed["required_adjustment_mode"] == "qfq"
+
+
+def test_short_term_loader_keeps_incomplete_qfq_history_unavailable(clean_webui_env, monkeypatch):
+    import pandas as pd
+
+    core = importlib.import_module("webui.core")
+    monkeypatch.setattr("data_store.market_data_service.get_daily", lambda *a, **k: (
+        pd.DataFrame({
+            "timestamps": pd.to_datetime(["2026-12-04", "2026-12-07"]),
+            "open": [10.0, 10.1], "high": [10.2, 10.3],
+            "low": [9.9, 10.0], "close": [10.1, 10.2],
+            "volume": [1000, 1100],
+        }),
+        {"source": "tencent", "coverage_status": "partial", "missing_session_count": 1,
+         "adjustment_contract": {"source": "tencent", "adjustment_mode": "qfq",
+          "basis_reference_status": "known", "basis_reference": "front_adjusted_as_of_2026-12-07",
+          "_basis_trust": "verified_qfq_contract", "parameters": {
+              "adjustment_anchor_date": "2026-12-07", "included_completed_session": "2026-12-07"}}},
+    ))
+
+    bars, source, status = core._load_local_pit_bars_for_short_term("600460", "2026-12-08")
+
+    assert bars == []
+    assert source == "tencent"
+    assert status["reason_code"] == "qfq_history_incomplete_or_stale"

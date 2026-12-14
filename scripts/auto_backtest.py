@@ -61,6 +61,12 @@ BACKTEST_DIR = _resolve_backtest_dir()
 BACKTEST_REPORT_DIR = os.path.join(BACKTEST_DIR, 'reports')
 SCORING_RUNTIME_CONFIG = _resolve_scoring_config()
 
+# A proposal based on fewer observations per bucket is too sensitive to one
+# ticker or one market day. These are screening floors for diagnostics only;
+# they do not make an in-sample proposal suitable for production.
+MIN_OPTIMIZER_PAIR_SAMPLES = 30
+MIN_OPTIMIZER_BUCKET_SAMPLES = 30
+
 
 def _btr_repo():
     """回测推荐记录仓库(SQLite backtest_recommendation 表)。
@@ -241,9 +247,8 @@ def update_returns(days_back: int = 30, recompute_all: bool = False,
                    throttle: float = 0.15) -> Dict:
     """更新历史推荐的实际收益（次日开盘买入、第 N 日收盘卖出）。
 
-    价源走 sqlite-native 取数层（``data_store.ohlcv_fetch``：东方财富免费源为主、
-    Tushare 为补充），**不再依赖 baostock**。每只票拉取一段一致的前复权日线，
-    用 :func:`compute_forward_returns` 计算 1/3/5/10 日收益。
+    Use a locally verified front-adjusted price series and consecutive
+    exchange sessions. Leave incomplete horizons unset.
 
     Args:
         days_back: 仅处理 report_date 在最近这么多天内的记录（0/None=不限）。
@@ -264,8 +269,21 @@ def update_returns(days_back: int = 30, recompute_all: bool = False,
         if col not in df.columns:
             df[col] = np.nan
 
-    report_dt = pd.to_datetime(df['report_date'], errors='coerce')
-    settled = report_dt <= (datetime.now() - timedelta(days=1))
+    from data_store.daily_market_data_service import get_daily
+    from data_store.official_calendar import calendar_rows
+    from data_store.stock_universe import current_stock_universe_rejection
+    from webui.services.scoring_health_service import _filter_current_research_universe
+
+    report_dt = pd.to_datetime(df['report_date'], errors='coerce').dt.normalize()
+    cutoff = pd.Timestamp.now(tz='Asia/Shanghai').normalize().tz_localize(None) - pd.Timedelta(days=1)
+    settled = report_dt < cutoff
+    scoped_df, scope_meta = _filter_current_research_universe(df)
+    scope_index = set(scoped_df.index)
+    settled = settled & df.index.to_series().isin(scope_index)
+    excluded_scope = scope_meta.get('excluded_by_reason') or {}
+    if excluded_scope:
+        logger.info('Strict SH/SZ mainboard non-ST identity filter excluded %s rows: %s',
+                    int(scope_meta.get('excluded_rows') or 0), excluded_scope)
     if recompute_all:
         mask = settled
     else:
@@ -285,50 +303,88 @@ def update_returns(days_back: int = 30, recompute_all: bool = False,
     logger.info(f"需要计算收益的记录: {len(target_idx)} 条"
                 f"（口径: 次日开盘买入；recompute_all={recompute_all}）")
 
-    from data_store import ohlcv_fetch
-
-    # 按 code 分组：每只票只拉一次覆盖其所有报告日的宽窗口日线
     by_code: Dict[str, list] = {}
     for idx in target_idx:
-        by_code.setdefault(_normalize_stock_code(df.at[idx, 'code']), []).append(idx)
+        code = _normalize_stock_code(df.at[idx, 'code'])
+        if not current_stock_universe_rejection(code, df.at[idx, 'name']):
+            by_code.setdefault(code, []).append(idx)
 
-    updated = 0
+    changed = []
     no_data_codes = 0
     for code, idxs in by_code.items():
-        rds = report_dt.loc[idxs].dropna()
-        if rds.empty:
-            continue
-        beg = (rds.min() - timedelta(days=5)).strftime('%Y%m%d')
-        end = (rds.max() + timedelta(days=30)).strftime('%Y%m%d')  # ~30 日历日 ≈ ≥10 交易日
+        report_days = report_dt.loc[idxs]
+        begin = (report_days.min() + pd.Timedelta(days=1)).date().isoformat()
+        # A stock may be suspended for weeks after a recommendation. Give it
+        # enough calendar room to reach ten actual stock trading sessions.
+        end = min(report_days.max() + pd.Timedelta(days=180), cutoff).date().isoformat()
         try:
-            series = ohlcv_fetch.ensure_daily(code, beg, end, throttle=throttle)
-        except Exception as e:
-            logger.warning(f"取数失败 {code}: {e}")
+            schedule, _ = calendar_rows(begin, end)
+            if not schedule:
+                continue
+            series, metadata = get_daily(
+                code, begin, end, purpose='historical_research',
+                allow_fetch=False, required_adjustment_mode='qfq', allow_partial=True,
+            )
+        except Exception as exc:
+            no_data_codes += 1
+            logger.warning('Historical price unavailable for %s: %s', code, exc)
             continue
-        if series is None or series.empty:
+        contract = metadata.get('adjustment_contract') or {}
+        if (series.empty or contract.get('adjustment_mode') != 'qfq'
+                or contract.get('basis_reference_status') != 'known'
+                or not metadata.get('calendar_coverage_known')):
             no_data_codes += 1
             continue
-        for idx in idxs:
-            rd = report_dt.loc[idx]
-            if pd.isna(rd):
-                continue
-            res = compute_forward_returns(series, rd.strftime('%Y-%m-%d'))
-            if not res:
-                continue
-            df.at[idx, 'buy_price'] = round(res['buy_price'], 4)
-            wrote = False
-            for n in (1, 3, 5, 10):
-                key = f'return_{n}d'
-                if key in res:
-                    df.at[idx, key] = round(res[key], 4)
-                    wrote = True
-            if wrote:
-                updated += 1
 
-    repo.save_df(df)
-    logger.info(f"已更新 {updated}/{len(target_idx)} 条记录的收益"
-                f"（{len(by_code)} 只票，其中 {no_data_codes} 只无数据；源: Eastmoney/Tushare）")
-    return {'updated': updated, 'rows': len(df), 'targets': len(target_idx), 'reason': 'ok'}
+        sessions = [pd.Timestamp(day) for day, is_open in schedule if is_open]
+        suspended_sessions = {
+            pd.Timestamp(day).normalize()
+            for day in metadata.get('suspended_sessions', [])
+            if pd.notna(pd.to_datetime(day, errors='coerce'))
+        }
+        bars = _collapse_to_daily(series).set_index('date')
+        for idx in idxs:
+            rd = report_dt.at[idx]
+            # Count a stock's actual trading sessions. A provider-confirmed
+            # suspension has no executable price and must not be mistaken for
+            # an unexplained hole or consume a holding-day sample.
+            forward = [day for day in sessions
+                       if day > rd and day.normalize() not in suspended_sessions][:10]
+            # Stop at the first absent trading day, even if later bars exist.
+            consecutive = []
+            for day in forward:
+                if day not in bars.index:
+                    break
+                consecutive.append(day)
+            if not consecutive:
+                continue
+            window = bars.loc[consecutive].reset_index().rename(columns={'date': 'timestamps'})
+            outcome = compute_forward_returns(window, rd)
+            if not any(field.startswith('return_') for field in outcome):
+                continue
+            if not recompute_all:
+                prior_fields = [field for field in ('return_1d', 'return_3d', 'return_5d', 'return_10d')
+                                if pd.notna(df.at[idx, field])]
+                if prior_fields and (pd.isna(df.at[idx, 'buy_price'])
+                        or abs(float(df.at[idx, 'buy_price']) - outcome['buy_price']) > 0.00005
+                        or any(field not in outcome or abs(float(df.at[idx, field]) - outcome[field]) > 0.00005
+                               for field in prior_fields)):
+                    logger.warning('Historical return basis conflict for %s on %s', code, rd.date())
+                    continue
+            elif any(pd.notna(df.at[idx, field]) and field not in outcome
+                     for field in ('return_1d', 'return_3d', 'return_5d', 'return_10d')):
+                # Preserve the existing record until every populated horizon can
+                # be recomputed on the same basis.
+                continue
+            for field, value in outcome.items():
+                df.at[idx, field] = round(value, 4)
+            changed.append(idx)
+
+    if changed:
+        repo.save_df(df.loc[changed])
+    logger.info('Updated %s historical recommendations; %s stocks lack verified prices',
+                len(changed), no_data_codes)
+    return {'updated': len(changed), 'rows': len(df), 'targets': len(target_idx), 'reason': 'ok'}
 
 
 
@@ -353,6 +409,13 @@ def generate_backtest_report(days_back: int = None) -> str:
         cutoff = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
         df = df[df['report_date'] >= cutoff]
 
+    # Historical seed rows may predate the current board policy. Keep the
+    # report aligned with the supported Shanghai/Shenzhen mainboard universe.
+    from webui.services.scoring_health_service import _filter_current_research_universe
+    df, scope_meta = _filter_current_research_universe(df)
+    excluded_scope_count = int(scope_meta.get('excluded_rows') or 0)
+    excluded_scope_reasons = scope_meta.get('excluded_by_reason') or {}
+
     if len(df) == 0:
         logger.warning("没有符合条件的回测数据")
         return ""
@@ -369,6 +432,9 @@ def generate_backtest_report(days_back: int = None) -> str:
     lines.append(f"")
     lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"**数据范围**: {df['report_date'].min()} ~ {df['report_date'].max()}")
+    excluded_detail = "、".join(f"{key} {value} 条" for key, value in sorted(excluded_scope_reasons.items()))
+    lines.append(f"**当前范围外或身份未证实记录（沪深主板非ST口径）**: {excluded_scope_count} 条，未纳入统计"
+                 + (f"（{excluded_detail}）" if excluded_detail else ""))
     lines.append(f"**总推荐数**: {len(df)} 条")
     lines.append(f"**已有收益数据**: {len(df_with_returns)} 条")
     lines.append(f"**核心统计样本**: {len(df_core)} 条（评分 >= {score_threshold}）")
@@ -532,22 +598,18 @@ def generate_backtest_report(days_back: int = None) -> str:
 def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
                             recent_days: int = 45, min_recent: int = 12,
                             max_staleness_days: int = 30, max_drift: float = 0.06) -> Dict:
-    """根据回填收益自动微调运行时评分配置（增强版）。
+    """根据回填收益生成研究候选配置；不自动修改运行时评分配置。
 
-    相比旧版的三点强化：
-      1. **陈旧/不足数据熔断**：窗口内总样本不足、或近 ``recent_days`` 天的有效
-         收益样本太少 / 最新收益距今超过 ``max_staleness_days``，直接拒绝优化并
-         记 reason —— 避免在残缺旧数据上空跑出“近似 0 相关性”而误调。
-      2. **覆盖率 + 多因子相关性日志**：打印窗口样本、近端样本、最新样本距今、
-         各因子与 5 日收益的相关性，写入配置元数据，便于审计。
-      3. **相关性缩放的有界调整**：按 |corr| 缩放权重步长（上限 ``max_drift``），
-         比旧版固定 ±0.02 更有力，但仍有界并重新归一。
+    返回的 in-sample 变化仅用于研究审阅。样本相关性和分桶均值差不能证明
+    样本外有效，因此本函数不得写入评分器读取的运行时配置。
     """
     ensure_dirs()
     result = {
         'applied': False,
+        'proposal_only': True,
         'samples': 0,
         'changes': [],
+        'proposal': None,
         'config_path': SCORING_RUNTIME_CONFIG,
     }
 
@@ -586,7 +648,7 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
                 'buy_signals', 'sector_score', 'tech_score', 'change_5d']:
         if col in df.columns:
             pair = df[[col, 'return_5d']].apply(pd.to_numeric, errors='coerce').dropna()
-            if len(pair) >= 12 and pair[col].std() > 0:
+            if len(pair) >= MIN_OPTIMIZER_PAIR_SAMPLES and pair[col].std() > 0:
                 corrs[col] = float(pair[col].corr(pair['return_5d']))
     result['factor_corr_5d'] = {k: round(v, 4) for k, v in corrs.items()}
     logger.info("优化器覆盖率: 窗口样本=%d 近%d天=%d 最新距今=%dd | 因子相关性=%s",
@@ -612,7 +674,6 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
     # csv 因子 -> 它所对应的评分维度
     factor_dims = {
         'quant_score': 'quantitative',
-        'chase_risk': 'position_timing',
         'tech_score': 'technical',
         'sector_score': 'sector',
     }
@@ -636,7 +697,9 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
         qs = pd.to_numeric(df['quant_score'], errors='coerce')
         hi = df.loc[qs >= 95, 'return_5d'].dropna()
         mid = df.loc[(qs >= 50) & (qs < 90), 'return_5d'].dropna()
-        if len(hi) >= 8 and len(mid) >= 8 and float(mid.mean() - hi.mean()) > 0.8:
+        if (len(hi) >= MIN_OPTIMIZER_BUCKET_SAMPLES
+                and len(mid) >= MIN_OPTIMIZER_BUCKET_SAMPLES
+                and float(mid.mean() - hi.mean()) > 0.8):
             optimized_weights['quantitative'] = max(0.0, optimized_weights.get('quantitative', 0) - 0.03)
             optimized_weights['position_timing'] = optimized_weights.get('position_timing', 0) + 0.03
             signals.append('quant_saturation')
@@ -646,7 +709,8 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
         hs = pd.to_numeric(df['score'], errors='coerce')
         high_score = df.loc[hs >= 85, 'return_5d'].dropna()
         mid_score = df.loc[(hs >= 70) & (hs < 85), 'return_5d'].dropna()
-        if len(high_score) >= 6 and len(mid_score) >= 10:
+        if (len(high_score) >= MIN_OPTIMIZER_BUCKET_SAMPLES
+                and len(mid_score) >= MIN_OPTIMIZER_BUCKET_SAMPLES):
             if float(mid_score.mean() - high_score.mean()) > 0.8:
                 optimized_thresholds['S'] = min(95, optimized_thresholds.get('S', 85) + 2)
                 optimized_thresholds['A+'] = min(92, optimized_thresholds.get('A+', 82) + 1)
@@ -657,14 +721,18 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
         cr = pd.to_numeric(df['chase_risk'], errors='coerce')
         low = df.loc[cr <= 35, 'return_5d'].dropna()
         high = df.loc[cr >= 70, 'return_5d'].dropna()
-        if len(low) >= 8 and len(high) >= 8 and float(low.mean() - high.mean()) > 1.2:
+        if (len(low) >= MIN_OPTIMIZER_BUCKET_SAMPLES
+                and len(high) >= MIN_OPTIMIZER_BUCKET_SAMPLES
+                and float(low.mean() - high.mean()) > 1.2):
             optimized_exclusion['max_change_20d'] = max(20, optimized_exclusion.get('max_change_20d', 40) - 2)
             signals.append('chase_risk_effective')
     if 'rsi' in df.columns:
         rsi = pd.to_numeric(df['rsi'], errors='coerce')
         overbought = df.loc[rsi >= 78, 'return_5d'].dropna()
         neutral = df.loc[(rsi >= 45) & (rsi <= 65), 'return_5d'].dropna()
-        if len(overbought) >= 8 and len(neutral) >= 8 and float(neutral.mean() - overbought.mean()) > 0.8:
+        if (len(overbought) >= MIN_OPTIMIZER_BUCKET_SAMPLES
+                and len(neutral) >= MIN_OPTIMIZER_BUCKET_SAMPLES
+                and float(neutral.mean() - overbought.mean()) > 0.8):
             optimized_exclusion['max_consecutive_up'] = max(4, optimized_exclusion.get('max_consecutive_up', 6) - 1)
             signals.append('rsi_overbought_penalty')
 
@@ -704,7 +772,7 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
         result['reason'] = 'no_effective_change'
         return result
 
-    runtime_config = {
+    proposal = {
         'generated_at': datetime.now().isoformat(),
         'window_days': days_back,
         'sample_count': len(df),
@@ -716,15 +784,13 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
         'rating_thresholds': optimized_thresholds,
         'dimension_weights': optimized_weights,
         'exclusion_rules': optimized_exclusion,
+        'status': 'research_proposal_only',
+        'required_before_release': 'independent_walk_forward_out_of_sample_validation',
     }
-
-    os.makedirs(os.path.dirname(SCORING_RUNTIME_CONFIG), exist_ok=True)
-    with open(SCORING_RUNTIME_CONFIG, 'w', encoding='utf-8') as f:
-        json.dump(runtime_config, f, ensure_ascii=False, indent=2)
-
-    result['applied'] = True
+    result['proposal'] = proposal
     result['signals'] = signals
-    logger.info(f"自动优化完成，已更新配置: {SCORING_RUNTIME_CONFIG}")
+    result['reason'] = 'proposal_only_requires_independent_out_of_sample_validation'
+    logger.info("研究候选配置已生成；未写入运行时评分配置，须先完成独立样本外验证")
     return result
 
 
@@ -857,7 +923,12 @@ def main():
             days_back=args.optimize_days,
             min_samples=args.min_samples
         )
-        if optimize_result.get('applied'):
+        if optimize_result.get('proposal'):
+            logger.info(
+                "仅生成研究候选配置，未写入运行时配置；变更项: %s，验证门槛: 独立 Walk-Forward 样本外验证",
+                len(optimize_result.get('changes', [])),
+            )
+        elif optimize_result.get('applied'):
             logger.info(f"自动优化生效，变更项: {len(optimize_result.get('changes', []))}")
         else:
             logger.info(f"自动优化未生效: {optimize_result.get('reason', 'unknown')}")

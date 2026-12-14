@@ -112,6 +112,11 @@ class BackgroundJobService:
     def list_recent(self, limit: int = 20) -> list[dict[str, Any]]:
         return self.sanitize(self.store.list_recent(limit=limit, scope_id=self._scope_id()))
 
+    def list_recent_summaries(self, limit: int = 20) -> list[dict[str, Any]]:
+        return self.sanitize(self.store.list_recent_summaries(
+            limit=limit, scope_id=self._scope_id(),
+        ))
+
     def snapshot(self, job_id: str | None = None, limit: int = 20) -> Any:
         if job_id:
             return self.get(job_id)

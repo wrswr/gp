@@ -59,14 +59,14 @@ def snapshot_retrieval_binding_error(store: KnowledgeGraphStore, snapshot: Any) 
     ]
     if not retrieval:
         return None if not retrieval_refs else "forecast_retrieval_snapshot_missing"
-    if retrieval.get("status") == "unavailable":
+    if retrieval.get("status") == "unavailable" and not retrieval_refs:
         reason = retrieval.get("reason")
         reasons = snapshot.get("reason_codes")
         if (set(retrieval) == {"status", "reason"}
                 and snapshot.get("output_status") == "unavailable"
                 and snapshot.get("direction") == "unknown"
                 and snapshot.get("calibration_status") == "unknown"
-                and isinstance(reason, str) and reason
+                and reason == "retrieval_not_attempted"
                 and isinstance(reasons, list) and reason in reasons):
             return None
         return "forecast_retrieval_unavailable_placeholder_invalid"
@@ -96,9 +96,10 @@ def snapshot_retrieval_binding_error(store: KnowledgeGraphStore, snapshot: Any) 
     if (supplied.get("instrument_id") != snapshot.get("instrument_id")
             or supplied.get("retrieval_id") != record_id
             or supplied.get("revision") != revision
-            or retrieval_anchor != snapshot_anchor
             or supplied != retrieval):
         return "forecast_retrieval_reference_mismatch"
+    if retrieval_anchor > snapshot_anchor:
+        return "forecast_retrieval_anchor_after_snapshot"
     try:
         stored = store.get_record("retrieval_run", record_id, revision)
     except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError, StorageBoundaryError):

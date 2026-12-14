@@ -202,3 +202,30 @@ class TestForwardReturns:
         ])
         result = forward_returns_for_dates(bars, ["2026-07-01"], horizon=5)
         assert "2026-07-01" not in result
+
+
+def test_local_index_regime_counts_only_continuous_conflict_free_observations(monkeypatch):
+    from data_store.official_calendar import calendar_rows
+    from webui.services.market_seasonality_service import read_local_index_regime
+
+    cutoff = "2026-12-01"
+    dates, _ = calendar_rows("2026-10-01", cutoff)
+    days = [f"{day[:4]}-{day[4:6]}-{day[6:]}" for day, opened in dates if opened][-21:]
+    conflicts = set()
+
+    def read(symbol, **_kwargs):
+        return [
+            {"day": day, "close": 100.0, "source": "source-a", "payload_hash": f"{symbol}/{day}",
+             "source_conflict": symbol in conflicts and day == cutoff}
+            for day in days
+        ]
+
+    monkeypatch.setattr("analysis.market_regime.load_index_bars_from_observations", read)
+    available = read_local_index_regime(cutoff)
+    assert available["level"] == "neutral"
+    assert len(available["evidence_ids"]) == 63
+
+    conflicts.update({"sh000001", "sh000300"})
+    incomplete = read_local_index_regime(cutoff)
+    assert incomplete["status"] == "insufficient_current_indices"
+    assert incomplete["level"] == "unknown"

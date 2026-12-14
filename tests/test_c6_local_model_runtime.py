@@ -185,3 +185,10 @@ def test_c6_formal_kronos_runner_returns_exactly_three_daily_closes():
 
     assert bars == [{"close": 12.5}, {"close": 12.2}, {"close": 12.8}]
     assert descriptor["prediction_parameters"]["sample_count"] == 10
+    assert descriptor["input_feature_audit"]["used"] == ["open", "high", "low", "close", "volume"]
+    assert descriptor["input_feature_audit"]["available_in_input"] == [
+        "open", "high", "low", "close", "volume",
+    ]
+    assert descriptor["input_feature_audit"]["not_in_model_input"] == [
+        "index", "sector", "news", "money_flow",
+    ]

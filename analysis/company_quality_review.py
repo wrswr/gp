@@ -113,8 +113,8 @@ def build_company_quality_review(
     return {
         "version": "company-quality-review-v1",
         "score_effect": 0,
-        "report_date": report_date,
-        "data_source": metrics.get("data_source"),
+        "report_date": report_date or metrics.get("financial_report_date"),
+        "data_source": metrics.get("financial_report_source") or metrics.get("data_source"),
         "checks": [
             {"key": "growth", "label": "营收与利润增长", **growth},
             {"key": "profitability", "label": "盈利能力", **profitability},

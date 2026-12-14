@@ -143,6 +143,8 @@ def read_local_daily_input(
     if not request_range:
         return _blocked("exact_persisted_range_missing")
     request_id = str(request_range["request_id"])
+    if request_range.get("adjustment_basis") != "qfq":
+        return _blocked("analysis_qfq_required", request_id=request_id)
     if request_range.get("coverage_status") != "provider_returned":
         return _blocked("persisted_range_not_provider_returned", request_id=request_id)
     try:

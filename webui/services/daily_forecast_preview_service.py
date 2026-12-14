@@ -1,9 +1,11 @@
-"""Read-only, explicitly unconfirmed P3 baseline preview from visible K-lines."""
+"""Read-only, explicitly unconfirmed P3/model research preview from visible K-lines."""
 from __future__ import annotations
 
 from datetime import date, datetime, time, timezone
 import hashlib
 import json
+import logging
+import math
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -18,6 +20,7 @@ from research.c6_p3_adapter import (
 SCHEMA_VERSION = "lumo-daily-forecast-preview-v1"
 MAX_RECORDS = 500
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+logger = logging.getLogger(__name__)
 
 
 def _canonical_hash(value: Any) -> str:
@@ -62,13 +65,16 @@ def build_preview(
     code: str,
     kline_payload: Mapping[str, Any],
     *,
-    model: str = "B1",
+    model: str = "B0",
     now: datetime | None = None,
+    kronos_runner: Any = None,
+    kronos_model_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Calculate a display-only B0/B1 baseline from rows already shown in UI.
+    """Calculate a display-only B0/B1 or local Kronos research preview.
 
     The browser-submitted rows are untrusted, so this function never persists
-    them and never reports the result as confirmed. Today's bar is eligible
+    them and never reports the result as confirmed. A selected Kronos model
+    must run locally and never silently degrades to B0. Today's bar is eligible
     only from a fresh daily provider response received after market close.
     """
     normalized_code = str(code or "").strip()
@@ -86,7 +92,8 @@ def build_preview(
     as_of = now or datetime.now(timezone.utc)
     if as_of.tzinfo is None:
         raise ValueError("preview_now_timezone_required")
-    today = as_of.astimezone(SHANGHAI).date()
+    as_of_sh = as_of.astimezone(SHANGHAI)
+    today = as_of_sh.date()
     close_at = datetime.combine(today, time(15), tzinfo=SHANGHAI)
     received_at = kline_payload.get("data_received_at")
     provider_last_bar = kline_payload.get("provider_last_bar")
@@ -115,7 +122,7 @@ def build_preview(
             if _record_day(provider_last_bar) != day:
                 raise ValueError("provider_last_bar_date_mismatch")
             completed.append(dict(provider_last_bar))
-        elif day >= today:
+        elif day > today or (day == today and (as_of_sh.hour, as_of_sh.minute) < (15, 0)):
             excluded_current_or_future += 1
         else:
             completed.append(dict(row))
@@ -179,18 +186,90 @@ def build_preview(
         "input_contract": input_contract,
         "records": completed,
     }
-    model_id = str(model or "B1").strip().upper()
+    # Use the conservative zero-drift point baseline by default. B1 remains an
+    # explicit comparison model and must not be silently selected on omission.
+    model_id = str(model or "B0").strip().upper()
+    wants_kronos = model_id in {"KRONOS", "KRONOS-MINI"}
+    if wants_kronos and not callable(kronos_runner):
+        raise ValueError("local_kronos_research_runner_not_configured")
+    if wants_kronos and not isinstance(kronos_model_ref, Mapping):
+        raise ValueError("local_kronos_research_model_identity_unavailable")
     request_id = "preview-" + _canonical_hash({"code": normalized_code,
                                                 "input_hash": preview_input_hash,
                                                 "model": model_id})[:32]
+    engine_model_id = {
+        "B0": "zero-return-b0-v1",
+        "B1": "legacy-drift-b1-v1",
+        "B2": "asym-shrink-b2-v1",
+        "KRONOS": "zero-return-b0-v1",
+        "KRONOS-MINI": "zero-return-b0-v1",
+        "ZERO-RETURN-B0-V1": "zero-return-b0-v1",
+        "LEGACY-DRIFT-B1-V1": "legacy-drift-b1-v1",
+        "ASYM-SHRINK-B2-V1": "asym-shrink-b2-v1",
+    }.get(model_id, model_id)
     forecast = DailyForecastService().predict(
         input_snapshot,
-        {"B0": "zero-return-b0-v1", "B1": "legacy-drift-b1-v1"}.get(model_id, model_id),
+        engine_model_id,
         generated_at=as_of.isoformat(),
         request_id=request_id,
         calendar_ref=None,
         allow_unverified_adjustment=adjustment == "unknown",
     )
+    if wants_kronos:
+        if forecast.get("data_status") != "available":
+            raise ValueError("local_kronos_research_input_unavailable")
+        try:
+            from datetime import timedelta
+            from data_store.official_calendar import calendar_rows
+
+            anchor_price = float((forecast.get("anchor") or {}).get("price") or 0.0)
+            if anchor_price <= 0:
+                raise ValueError("local_kronos_research_anchor_price_invalid")
+            anchor_d = date.fromisoformat(last_day)
+            cal_rows, _ = calendar_rows(
+                (anchor_d + timedelta(days=1)).isoformat(),
+                (anchor_d + timedelta(days=45)).isoformat(),
+            )
+            target_dates = [
+                f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+                for day, is_open in (cal_rows or []) if int(is_open) == 1
+            ][:3]
+            if len(target_dates) != 3:
+                raise ValueError("local_kronos_research_target_calendar_unavailable")
+            try:
+                import torch
+                seed = int(hashlib.sha256(f"{normalized_code}:{last_day}:{len(completed)}".encode("utf-8")).hexdigest()[:8], 16)
+                torch.manual_seed(seed)
+            except Exception:
+                pass
+            predicted_bars, resolved_ref = kronos_runner(completed[-240:], target_dates)
+            if not isinstance(predicted_bars, list) or len(predicted_bars) < 3:
+                raise ValueError("local_kronos_research_output_incomplete")
+            closes = [float(bar.get("close")) for bar in predicted_bars[:3]
+                      if isinstance(bar, Mapping)]
+            if len(closes) != 3 or not all(math.isfinite(c) and c > 0 for c in closes):
+                raise ValueError("local_kronos_research_output_invalid")
+            for row, close_val, target_date in zip(forecast["horizon_results"][:3], closes, target_dates):
+                row["target_date"] = target_date
+                row["point_price"] = round(close_val, 4)
+                row["point_return"] = round(close_val / anchor_price - 1.0, 6)
+                row["availability"] = "available"
+            ref_payload = dict(resolved_ref or kronos_model_ref or {})
+            ref_payload["model_id"] = ref_payload.get("model_id") or "NeoQuasar/Kronos-mini"
+            ref_payload["base_reference_model_id"] = engine_model_id
+            ref_payload["research_only"] = True
+            ref_payload["effect_status"] = "not_confirmed"
+            ref_payload["prediction_method"] = "kronos_daily_preview_unconfirmed"
+            forecast["model_ref"] = ref_payload
+            forecast["research_only"] = True
+            forecast["persisted"] = False
+            if isinstance(ref_payload.get("path_distribution"), dict):
+                forecast["path_distribution"] = dict(ref_payload["path_distribution"])
+        except ValueError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — a selected model never silently becomes B0
+            logger.warning("Kronos research preview failed for %s: %s", normalized_code, exc)
+            raise ValueError("local_kronos_research_inference_unavailable") from exc
     evidence_reasons = [
         "browser_supplied_rows_are_not_authenticated",
         "price_adjustment_basis_caller_supplied_unverified",
@@ -205,6 +284,31 @@ def build_preview(
         evidence_reasons.append("input_data_stale")
     crosswalk = assess_p3_f2_crosswalk(forecast, {}, evidence={})
     target_crosswalk = assess_target_contract_compatibility(forecast)
+    candidate_diagnostics = {
+        "status": "unavailable",
+        "reason": "candidate_requires_b1_drift_baseline",
+        "data_provenance_status": "caller_supplied_unverified",
+        "effect_status": "not_confirmed",
+        "formal_chain_touched": False,
+        "baseline_model_id": engine_model_id,
+        "input_sha256": preview_input_hash,
+        "target_version": forecast["target_contract"]["version"],
+        "C1_candidates": [],
+    }
+    if engine_model_id == "legacy-drift-b1-v1":
+        try:
+            from research.knowledge_graph.forecast import build_c1_candidates
+
+            candidates = build_c1_candidates(forecast)
+            available = any(item["status"] == "available" for item in candidates)
+            candidate_diagnostics.update(
+                status="candidate_only" if available else "unavailable",
+                reason=None if available else "preview_c1_horizons_unavailable",
+                C1_candidates=candidates,
+            )
+        except Exception:
+            logger.exception("Preview candidate diagnostics failed for request %s", request_id)
+            candidate_diagnostics["reason"] = "preview_candidate_diagnostics_failed"
     return {
         "schema_version": SCHEMA_VERSION,
         "status": "not_confirmed",
@@ -231,4 +335,5 @@ def build_preview(
         "compatibility_status": crosswalk["evidence_status"],
         "compatibility_diagnostic": crosswalk,
         "forecast": forecast,
+        "candidate_diagnostics": candidate_diagnostics,
     }

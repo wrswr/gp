@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import logging
+import json
+import re
 from statistics import median
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -152,6 +154,144 @@ def load_series(sector: str, sector_type: str, *, end_date: Optional[str] = None
         (sector, sector_type, end, int(limit)),
     ).fetchall()
     return [dict(zip(_COLUMNS, row)) for row in reversed(rows)]
+
+
+def verified_sector_sentiment_for_stock(stock_code: str, *, as_of: str) -> Optional[Dict[str, Any]]:
+    """Load a fresh, lineage-verified PingAn/QFQ industry observation.
+
+    A score is returned only when the metric has its matching lineage row,
+    uses the same-day QFQ anchor and PingAn industry snapshot, has at least
+    five usable members, and is at most one completed exchange session stale.
+    """
+    code = bare_code(stock_code)
+    cutoff = str(as_of or "").strip()[:10]
+    if not code or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cutoff):
+        return None
+    conn = get_conn()
+    try:
+        candidates = conn.execute(
+            """SELECT DISTINCT trade_date FROM sector_daily_metrics_lineage
+                WHERE trade_date<=? AND sector_type='行业'
+                  AND validation_status='verified' AND source_id='pingan_terminal'
+                  AND adjustment_basis='qfq' AND adjustment_anchor_date=trade_date
+                ORDER BY trade_date DESC LIMIT 30""",
+            (cutoff,),
+        ).fetchall()
+        if not candidates:
+            return None
+
+        from data_store import calendar_repo
+
+        open_days = []
+        for raw_day in calendar_repo.open_days():
+            digits = re.sub(r"\D", "", str(raw_day or ""))[:8]
+            if len(digits) == 8:
+                open_days.append(f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}")
+        if not open_days:
+            return None
+
+        for candidate in candidates:
+            metric_day = str(candidate[0])
+            session_lag = sum(1 for day in open_days if metric_day < day <= cutoff)
+            if session_lag > 1:
+                continue
+            row = conn.execute(
+                """SELECT m.*,l.validation_status,l.source_id,l.source_data_date,
+                          l.flow_source_file_sha256,l.mapping_snapshot_date,
+                          l.mapping_source_file_sha256,l.adjustment_basis,
+                          l.adjustment_anchor_date,l.qfq_source_counts_json,
+                          l.qfq_input_manifest_sha256,l.formula_version,
+                          l.included_member_count,l.evidence_json
+                     FROM sector_daily_metrics m
+                     JOIN sector_daily_metrics_lineage l
+                       ON l.trade_date=m.trade_date AND l.sector=m.sector
+                      AND l.sector_type=m.sector_type
+                    WHERE m.trade_date=? AND m.sector_type='行业'
+                      AND m.provisional=0 AND l.validation_status='verified'
+                      AND l.source_id='pingan_terminal'
+                      AND l.adjustment_basis='qfq'
+                      AND l.adjustment_anchor_date=m.trade_date
+                      AND l.mapping_snapshot_date=m.trade_date
+                    ORDER BY m.member_count DESC,m.sector LIMIT 200""",
+                (metric_day,),
+            ).fetchall()
+            for metric in row:
+                if int(metric["member_count"] or 0) < 5:
+                    continue
+                hashes = (
+                    str(metric["flow_source_file_sha256"] or ""),
+                    str(metric["mapping_source_file_sha256"] or ""),
+                    str(metric["qfq_input_manifest_sha256"] or ""),
+                )
+                if not all(re.fullmatch(r"[0-9a-f]{64}", value) for value in hashes):
+                    continue
+                mapping = conn.execute(
+                    """SELECT industry FROM pingan_industry_mapping_snapshot
+                        WHERE snapshot_date=? AND source_file_sha256=?
+                          AND code=? AND source='pingan_terminal' LIMIT 1""",
+                    (metric_day, metric["mapping_source_file_sha256"], code),
+                ).fetchone()
+                if not mapping or str(mapping[0] or "").strip() != str(metric["sector"]):
+                    continue
+                try:
+                    qfq_sources = json.loads(metric["qfq_source_counts_json"] or "{}")
+                    evidence = json.loads(metric["evidence_json"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                if (not isinstance(qfq_sources, dict)
+                        or sum(int(value or 0) for value in qfq_sources.values())
+                           != int(metric["member_count"])
+                        or evidence.get("formula_version") != metric["formula_version"]):
+                    continue
+
+                change_pct = float(metric["pct_chg_mean"] or 0.0)
+                score = max(0.0, min(100.0, 50.0 + (change_pct / 5.0) * 50.0))
+                if score >= 65:
+                    overall, emotion = "强势领涨", "bullish"
+                elif score >= 52:
+                    overall, emotion = "偏强", "slightly_bullish"
+                elif score >= 48:
+                    overall, emotion = "震荡", "neutral"
+                elif score >= 35:
+                    overall, emotion = "偏弱", "slightly_bearish"
+                else:
+                    overall, emotion = "弱势下跌", "bearish"
+                return {
+                    "available": True,
+                    "data_scope": "sector",
+                    "sector_name": str(metric["sector"]),
+                    "industry": str(metric["sector"]),
+                    "sentiment_score": round(score, 2),
+                    "overall": overall,
+                    "emotion": emotion,
+                    "change_pct": change_pct,
+                    "turnover_rate": None,
+                    "net_amount": metric["net_amount"],
+                    "net_amount_unit": "万元",
+                    "net_amount_rate_median": metric["net_rate_median"],
+                    "breadth": metric["breadth"],
+                    "excess_vs_market": metric["excess_vs_market"],
+                    "member_count": int(metric["member_count"]),
+                    "trade_date": metric_day,
+                    "data_as_of": metric_day,
+                    "freshness_sessions": session_lag,
+                    "data_source": "pingan_terminal_qfq_sector_aggregate",
+                    "adjustment_mode": "qfq",
+                    "adjustment_anchor_date": metric["adjustment_anchor_date"],
+                    "score_formula": "legacy_sector_change_pct_linear_5pp_v1",
+                    "lineage_status": "verified",
+                    "flow_source_file_sha256": metric["flow_source_file_sha256"],
+                    "mapping_source_file_sha256": metric["mapping_source_file_sha256"],
+                    "qfq_input_manifest_sha256": metric["qfq_input_manifest_sha256"],
+                    "qfq_source_counts": qfq_sources,
+                    "flow_semantics": (
+                        "平安终端按成交单规模估算的资金代理；不识别真实机构或主力身份。"
+                    ),
+                    "evidence": evidence,
+                }
+    except Exception as exc:  # noqa: BLE001 - unavailable local lineage must fail closed
+        logger.debug("verified local sector metric unavailable for %s: %s", code, exc)
+    return None
 
 
 def load_all_series(*, end_date: Optional[str] = None, limit: int = 60,

@@ -18,6 +18,8 @@ sys.path.insert(0, project_root)
 
 from analysis.opportunity_scorer import OpportunityScorer
 from analysis.market_env_analyzer import MarketEnvAnalyzer
+from data_store.data_coverage_repo import AdjustmentBasisConflictError
+from data_store.ohlcv_fetch import DailyRangeUnavailableError
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -128,6 +130,8 @@ class OpportunityScorerV41:
             
             return result
             
+        except (AdjustmentBasisConflictError, DailyRangeUnavailableError):
+            raise
         except Exception as e:
             logger.error(f"计算打分失败: {e}")
             result['error'] = str(e)

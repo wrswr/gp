@@ -315,8 +315,8 @@ class TestExtractFactors:
 # ---------------------------------------------------------------- 一站式出参
 class TestMarkerPayload:
     def test_payload_shape(self):
-        p = marker_payload({"tech_score": 70, "sector_score": 45,
-                            "sell_signals": 0})
+        p = marker_payload({"tech_score": 70, "sector_score": 45, "rsi": 62,
+                            "chase_risk": 20, "sell_signals": 0, "change_5d": 2})
         assert p["version"] == MARKERS_VERSION
         assert isinstance(p["markers"], list)
         assert p["markers"][0]["key"]
@@ -330,10 +330,12 @@ class TestMarkerPayload:
                             "change_5d": 18, "rsi": 80})
         json.dumps(p, ensure_ascii=False)  # 不抛异常即可
 
-    def test_payload_empty_factors_is_neutral(self):
+    def test_payload_empty_factors_stays_unavailable(self):
         p = marker_payload({})
         assert p["markers"] == []
-        assert p["constitution"]["grade"] == "中性体质"
+        assert p["inputs_complete"] is False
+        assert p["constitution"]["grade"] is None
+        assert "不能判定为无风险或中性" in p["description"]
 
 
 # ---------------------------------------------------------------- 深度描述
@@ -366,7 +368,8 @@ class TestNarrate:
 
     def test_upside_section_for_positive_side(self):
         from analysis.outcome_markers import narrate
-        text = narrate({"tech_score": 66, "sector_score": 42, "rsi": 61, "sell_signals": 0},
+        text = narrate({"tech_score": 66, "sector_score": 42, "rsi": 61,
+                        "chase_risk": 20, "sell_signals": 0, "change_5d": 2},
                        {"position_pct": 0.38})
         assert "【正向特征】" in text
         assert "【风险特征】" not in text
@@ -389,11 +392,12 @@ class TestNarrate:
         assert "【风险特征】" in text
         assert "【结论】" in text
 
-    def test_no_hits_no_context_is_neutral(self):
+    def test_no_hits_with_missing_inputs_is_not_neutral(self):
         from analysis.outcome_markers import narrate
         text = narrate({}, {})
         assert "【特征判定】" in text
-        assert "中性体质" in text
+        assert "数据不完整" in text
+        assert "中性体质" not in text
 
     def test_payload_exposes_narrative(self):
         p = marker_payload(self.FACTORS, self.CONTEXT)
@@ -460,14 +464,19 @@ class TestExtractFromDegradedRun:
 class TestTrendSentenceLabels:
     """评分链路给的是裸值('多头排列'/'金叉'/'一般'), 摆进句子必须补维度名。"""
 
-    def test_bare_status_values_get_dimension_labels(self):
+    def test_bare_status_values_get_dimension_labels_without_action_like_entry_timing(self):
         from analysis.outcome_markers import narrate
         text = narrate({}, {"ma_status": "多头排列", "macd_status": "零轴上死叉",
                             "vol_price_status": "放量上涨", "entry_timing": "观望"})
         assert "均线多头排列" in text
         assert "MACD 零轴上死叉" in text
         assert "量价放量上涨" in text
-        assert "入场时机：观望" in text
+        assert "入场时机" not in text
+
+    def test_narrative_does_not_turn_technical_entry_rule_into_buy_advice(self):
+        from analysis.outcome_markers import narrate
+        text = narrate({}, {"entry_timing": "可买入"})
+        assert "可买入" not in text
 
     def test_no_double_prefix_when_value_already_labelled(self):
         from analysis.outcome_markers import narrate

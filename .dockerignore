@@ -31,6 +31,8 @@ packaging/backend
 src-tauri/target
 
 .env
+/config/llm_config.json
+docs/implementation/ISOLATION_RETENTION_MANIFEST_*.json
 .env.*
 !.env.example
 finetune/license_system/keys/

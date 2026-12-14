@@ -7,19 +7,33 @@ perform network, model-provider, calendar-table, or UI work itself.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import re
 from typing import Any, Callable
 
 from analysis.daily_forecast_service import DailyForecastService
 from analysis.factors.daily import compute_daily_factors
 from analysis.quant_contracts import build_kline_input_contract
-from data_store.daily_forecast_repo import DailyForecastRepository
+from data_store.daily_forecast_repo import DailyForecastRepository, sha256_json
 from webui.services.analysis_jobs import normalize_stock_codes
+from webui.services.daily_forecast_application_service import _baseline_model_ref
 
 
 _FORECAST_ID_RE = re.compile(r"^dfv1-[0-9a-f]{64}$")
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,120}$")
 _MODEL_IDS = {"zero-return-b0-v1", "legacy-drift-b1-v1"}
+logger = logging.getLogger(__name__)
+
+
+def _candidate_unavailable(
+    reason: str, *, batch_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    result = {"status": "unavailable", "reason": reason, "formal_chain_touched": False}
+    if batch_context is not None:
+        result["batch_context"] = batch_context
+    return result
+
+
 _SAFE_FETCH_ERROR_CODES = frozenset({
     "kline_fetch_failed",
     "kline_fetcher_return_contract_invalid",
@@ -47,6 +61,9 @@ class ReviewOrchestrationService:
         clock: Callable[[], datetime] | None = None,
         calendar_supplier: Callable[..., dict[str, Any] | None] | None = None,
         factor_calculator: Callable[..., dict[str, Any]] | None = None,
+        candidate_model_snapshot_id: str | None = None,
+        candidate_model_loader: Callable[[str, str], tuple[dict[str, Any] | None, str | None]] | None = None,
+        candidate_archiver: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         if not callable(kline_fetcher):
             raise TypeError("kline_fetcher_required")
@@ -56,6 +73,13 @@ class ReviewOrchestrationService:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.calendar_supplier = calendar_supplier
         self.factor_calculator = factor_calculator or compute_daily_factors
+        self.candidate_model_snapshot_id = (
+            candidate_model_snapshot_id.strip()
+            if isinstance(candidate_model_snapshot_id, str) and candidate_model_snapshot_id.strip()
+            else None
+        )
+        self.candidate_model_loader = candidate_model_loader
+        self.candidate_archiver = candidate_archiver
 
     def _now(self) -> datetime:
         value = self.clock()
@@ -76,7 +100,7 @@ class ReviewOrchestrationService:
         mode = request.get("mode")
         if not isinstance(mode, str) or mode not in {"current", "historical"}:
             raise ReviewRequestError("invalid_mode")
-        model_id = request.get("model_id") or "legacy-drift-b1-v1"
+        model_id = request.get("model_id") or "zero-return-b0-v1"
         if not isinstance(model_id, str) or model_id.strip() not in _MODEL_IDS:
             raise ReviewRequestError("unsupported_model_id")
         model_id = model_id.strip()
@@ -99,7 +123,98 @@ class ReviewOrchestrationService:
                 raise ReviewRequestError("unsupported_exchange")
             exchange = exchange.strip().upper()
         else:
-            exchange = None
+            # SH/SZ main-board codes have a deterministic exchange prefix.
+            # Batch review requests often omit exchange because the roster has
+            # already passed the SH/SZ main-board and non-ST universe gate.
+            # Resolve that identity here so the forecast chain does not turn a
+            # verified daily range into identity_unconfirmed.
+            code = codes[0]
+            if code.startswith("6"):
+                exchange = "SSE"
+            elif code.startswith("0"):
+                exchange = "SZSE"
+            else:
+                exchange = None
+        batch_context = request.get("batch_context")
+        if batch_context is not None:
+            required_context_fields = {
+                "cohort_id", "slot_id", "attempt_id", "target_version",
+                "candidate_model_snapshot_id",
+            }
+            freeze_field = "market_input_freeze"
+            freeze_context = (
+                batch_context.get(freeze_field)
+                if isinstance(batch_context, dict) else None
+            )
+            has_freeze_context = freeze_field in batch_context if isinstance(batch_context, dict) else False
+            if (not isinstance(batch_context, dict)
+                    or set(batch_context) not in (required_context_fields,
+                                                  required_context_fields | {freeze_field})):
+                raise ReviewRequestError("invalid_batch_context")
+            cohort_id = batch_context.get("cohort_id")
+            slot_id = batch_context.get("slot_id")
+            attempt_id = batch_context.get("attempt_id")
+            target_version = batch_context.get("target_version")
+            candidate_model_snapshot_id = batch_context.get("candidate_model_snapshot_id")
+            if (not isinstance(cohort_id, str) or not cohort_id.strip() or len(cohort_id) > 200
+                    or not isinstance(slot_id, str) or not re.fullmatch(r"[0-9a-f]{64}", slot_id)
+                    or not isinstance(attempt_id, str) or not re.fullmatch(r"[0-9a-f]{32}", attempt_id)
+                    or not isinstance(target_version, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", target_version)
+                    or (candidate_model_snapshot_id is not None
+                        and (not isinstance(candidate_model_snapshot_id, str)
+                             or not re.fullmatch(r"[0-9a-f]{64}", candidate_model_snapshot_id)))):
+                raise ReviewRequestError("invalid_batch_context_identity")
+            expected_slot_id = sha256_json({
+                "cohort_id": cohort_id, "code": codes[0],
+                "target_version": target_version,
+                "candidate_model_snapshot_id": candidate_model_snapshot_id,
+            })
+            normalized_freeze = None
+            if has_freeze_context:
+                if not isinstance(freeze_context, dict) or set(freeze_context) != {
+                    "observation_cutoff_at", "trade_date", "market_input_ref",
+                }:
+                    raise ReviewRequestError("invalid_batch_market_input_freeze")
+                market_ref = freeze_context.get("market_input_ref")
+                try:
+                    from webui.services.daily_review_batch_service import DailyReviewBatchService
+                    valid_market_ref = DailyReviewBatchService._valid_market_input_ref(
+                        codes[0], market_ref,
+                    )
+                    cutoff = datetime.fromisoformat(
+                        str(freeze_context.get("observation_cutoff_at") or "").replace("Z", "+00:00")
+                    )
+                except (ValueError, TypeError):
+                    valid_market_ref = False
+                    cutoff = None
+                if (not valid_market_ref or cutoff is None or cutoff.tzinfo is None
+                        or cutoff.utcoffset() is None
+                        or cutoff.isoformat() != market_ref.get("observation_cutoff_at")
+                        or freeze_context.get("trade_date") != market_ref.get("trade_date")):
+                    raise ReviewRequestError("invalid_batch_market_input_freeze")
+                expected_slot_id = sha256_json({
+                    "cohort_id": cohort_id, "code": codes[0],
+                    "target_version": target_version,
+                    "candidate_model_snapshot_id": candidate_model_snapshot_id,
+                    "market_input_sha256": market_ref["input_sha256"],
+                })
+                normalized_freeze = {
+                    "observation_cutoff_at": cutoff.isoformat(),
+                    "trade_date": market_ref["trade_date"],
+                    "market_input_ref": market_ref,
+                }
+            expected_request_id = "batch-" + sha256_json({
+                "unit_id": slot_id, "attempt_id": attempt_id,
+            })
+            if slot_id != expected_slot_id or request_id.strip() != expected_request_id:
+                raise ReviewRequestError("batch_context_binding_mismatch")
+            batch_context = {
+                "cohort_id": cohort_id.strip(), "slot_id": slot_id,
+                "attempt_id": attempt_id, "target_version": target_version,
+                "candidate_model_snapshot_id": candidate_model_snapshot_id,
+            }
+            if normalized_freeze is not None:
+                batch_context[freeze_field] = normalized_freeze
         return {
             "code": codes[0],
             "request_id": request_id.strip(),
@@ -107,6 +222,7 @@ class ReviewOrchestrationService:
             "model_id": model_id,
             "anchor_date": anchor_date if mode == "historical" else None,
             "exchange": exchange,
+            "batch_context": batch_context,
         }
 
     @staticmethod
@@ -169,22 +285,28 @@ class ReviewOrchestrationService:
         keys = (
             "schema_version", "code", "frequency", "purpose", "request_at",
             "received_at", "last_bar_at", "data_as_of", "source", "source_label",
-            "price_adjustment", "price_adjustment_evidence", "input_hash", "record_count",
+            "price_adjustment", "price_adjustment_evidence", "price_adjustment_evidence_ref",
+            "source_observation_refs", "source_lineage_sha256",
+            "input_hash", "record_count",
             "valid_record_count", "invalid_record_count", "data_status", "analysis_allowed",
             "analysis_scope", "completeness", "reason_codes", "provisional",
             "quote_overlay_applied",
         )
         return {key: contract.get(key) for key in keys}
 
-    def _fetch(self, code: str, mode: str) -> tuple[dict[str, Any] | None, Any]:
+    def _fetch(self, code: str, mode: str, batch_context: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, Any]:
+        kwargs = {
+            "period": "daily",
+            "limit": 500,
+            "force_refresh": (mode == "current"),
+            "purpose": "current_review" if mode == "current" else "display_history",
+        }
+        freeze = batch_context.get("market_input_freeze") if isinstance(batch_context, dict) else None
+        if isinstance(freeze, dict):
+            kwargs["observation_cutoff_at"] = freeze.get("observation_cutoff_at")
+            kwargs["expected_trade_date"] = freeze.get("trade_date")
         try:
-            result = self.kline_fetcher(
-                code,
-                period="daily",
-                limit=500,
-                force_refresh=(mode == "current"),
-                purpose="current_review" if mode == "current" else "display_history",
-            )
+            result = self.kline_fetcher(code, **kwargs)
         except Exception as exc:  # provider errors become explicit data status
             return None, exc
         if not isinstance(result, tuple) or len(result) != 2:
@@ -225,15 +347,22 @@ class ReviewOrchestrationService:
 
     def run_review(self, request: Any) -> dict[str, Any]:
         parsed = self._parse_request(request)
+        batch_context = parsed.get("batch_context")
+        if (batch_context is not None
+                and batch_context.get("candidate_model_snapshot_id") != self.candidate_model_snapshot_id):
+            raise ReviewRequestError("batch_candidate_model_binding_mismatch")
         generated_dt = self._now()
         generated_at = generated_dt.isoformat()
         code = parsed["code"]
         mode = parsed["mode"]
-        exchange_identity_status = (
-            "caller_asserted_unverified" if parsed["exchange"] else "unknown"
+        model_ref = _baseline_model_ref(
+            "B0" if parsed["model_id"] == "zero-return-b0-v1" else "B1"
         )
-        identity_validation = "unverified" if parsed["exchange"] else "unknown"
-        payload, fetch_error = self._fetch(code, mode)
+        exchange_identity_status = (
+            "code_prefix_verified" if parsed["exchange"] else "unknown"
+        )
+        identity_validation = "verified" if parsed["exchange"] else "unknown"
+        payload, fetch_error = self._fetch(code, mode, batch_context)
         fetcher_invoked = True
         if payload is None:
             reason = self._reason_text(fetch_error) or "kline_payload_unavailable"
@@ -246,6 +375,10 @@ class ReviewOrchestrationService:
                 "data_status": "unavailable", "reason_codes": [reason],
                 "input_ref": None, "review": {"quant_evidence": None},
                 "daily_forecast": None,
+                "candidate_diagnostics": _candidate_unavailable(
+                    reason, batch_context=batch_context,
+                ),
+                "batch_context": batch_context,
                 "fetcher_invoked": fetcher_invoked,
                 "provider_request_state": "unknown",
                 "gate_state": "fetch_failed",
@@ -256,11 +389,79 @@ class ReviewOrchestrationService:
             }
 
         records = payload.get("records") if isinstance(payload.get("records"), list) else None
+        scheduled_source_ref = {
+            "source_id": payload.get("source_id"),
+            "snapshot_ids": list(payload.get("source_snapshot_ids") or []),
+            "snapshot_by_date": dict(payload.get("source_snapshot_by_date") or {}),
+            "snapshot_created_at_by_date": dict(payload.get("source_snapshot_created_at_by_date") or {}),
+            "snapshot_input_sha256_by_date": dict(
+                payload.get("source_snapshot_input_sha256_by_date") or {}
+            ),
+        } if mode == "current" and payload.get("source") == "eod_snapshot" else None
         contract = payload.get("input_contract")
         if not isinstance(contract, dict):
             contract = build_kline_input_contract(payload, request_at=generated_dt)
         else:
             contract = dict(contract)
+        market_freeze = (
+            batch_context.get("market_input_freeze")
+            if isinstance(batch_context, dict) else None
+        )
+        if isinstance(market_freeze, dict):
+            expected_market_ref = market_freeze.get("market_input_ref")
+            actual_market_ref = payload.get("market_input_ref")
+            try:
+                from webui.services.daily_review_batch_service import DailyReviewBatchService
+                actual_ref_valid = DailyReviewBatchService._valid_market_input_ref(
+                    code, actual_market_ref,
+                )
+            except Exception:
+                actual_ref_valid = False
+            actual_market_hash = None
+            actual_trade_date = self._record_date(records[-1]) if records else None
+            try:
+                import pandas as pd
+                from data_store.data_coverage_repo import payload_sha256
+                frozen_frame = pd.DataFrame(records or [])
+                if "date" in frozen_frame.columns and "timestamps" not in frozen_frame.columns:
+                    frozen_frame = frozen_frame.rename(columns={"date": "timestamps"})
+                actual_market_hash = payload_sha256(frozen_frame)
+            except (TypeError, ValueError, KeyError):
+                actual_market_hash = None
+            ref_matches = (
+                actual_ref_valid
+                and sha256_json(actual_market_ref) == sha256_json(expected_market_ref)
+                and actual_market_hash == expected_market_ref.get("input_sha256")
+                and market_freeze.get("trade_date") == expected_market_ref.get("trade_date")
+                and contract.get("source") == expected_market_ref.get("source")
+                and contract.get("price_adjustment") == expected_market_ref.get("adjustment_mode")
+                and contract.get("price_adjustment_evidence") == expected_market_ref.get("basis_reference")
+                and contract.get("data_as_of") == expected_market_ref.get("trade_date")
+                and actual_trade_date == expected_market_ref.get("trade_date")
+            )
+            if not ref_matches:
+                reason = "batch_market_input_ref_mismatch"
+                return {
+                    "success": False,
+                    "request_id": parsed["request_id"], "code": code, "mode": mode,
+                    "exchange_identity_status": exchange_identity_status,
+                    "identity_validation": identity_validation,
+                    "generated_at": generated_at, "validation_status": "unavailable",
+                    "data_status": "unavailable", "reason_codes": [reason],
+                    "input_ref": self._contract_summary(contract),
+                    "market_input_ref": actual_market_ref if isinstance(actual_market_ref, dict) else None,
+                    "review": {"quant_evidence": None}, "daily_forecast": None,
+                    "candidate_diagnostics": _candidate_unavailable(
+                        reason, batch_context=batch_context,
+                    ),
+                    "batch_context": batch_context,
+                    "fetcher_invoked": fetcher_invoked,
+                    "provider_request_state": "not_attempted",
+                    "gate_state": "batch_input_identity_mismatch",
+                    "gap_status": payload.get("gap_status"),
+                    "origin_mode": "prospective", "reconstructed": False,
+                    "persistence": {"status": "not_attempted"},
+                }
         provider_request_state = self._provider_request_state(payload, contract)
         raw_reasons = contract.get("reason_codes")
         reasons = set(item for item in raw_reasons if isinstance(item, str)) if isinstance(raw_reasons, list) else set()
@@ -289,6 +490,11 @@ class ReviewOrchestrationService:
                     "data_status": "unavailable", "reason_codes": sorted(reasons),
                     "input_ref": self._contract_summary(contract),
                     "review": {"quant_evidence": None}, "daily_forecast": None,
+                    "candidate_diagnostics": _candidate_unavailable(
+                        "historical_record_date_invalid_or_ambiguous",
+                        batch_context=batch_context,
+                    ),
+                    "batch_context": batch_context,
                     "origin_mode": "retrospective_reconstruction", "reconstructed": True,
                     "fetcher_invoked": fetcher_invoked,
                     "provider_request_state": provider_request_state,
@@ -309,6 +515,11 @@ class ReviewOrchestrationService:
                     "data_status": "unavailable", "reason_codes": sorted(reasons),
                     "input_ref": self._contract_summary(contract),
                     "review": {"quant_evidence": None}, "daily_forecast": None,
+                    "candidate_diagnostics": _candidate_unavailable(
+                        "historical_anchor_not_present_in_records",
+                        batch_context=batch_context,
+                    ),
+                    "batch_context": batch_context,
                     "origin_mode": "retrospective_reconstruction", "reconstructed": True,
                     "fetcher_invoked": fetcher_invoked,
                     "provider_request_state": provider_request_state,
@@ -418,7 +629,7 @@ class ReviewOrchestrationService:
                 "reason_codes": ["identity_unconfirmed"],
                 "anchor": {"date": anchor_date, "price": None},
                 "input_ref": self._contract_summary(contract),
-                "model_ref": {"model_id": parsed["model_id"]},
+                "model_ref": model_ref,
                 "target_contract": {
                     "target_resolution": "unconfirmed",
                     "target_dates": [None, None, None],
@@ -442,6 +653,12 @@ class ReviewOrchestrationService:
                     else contract.get("data_as_of") or anchor_date
                 ),
                 "input_contract": contract,
+                "batch_context": batch_context,
+                "market_input_freeze": market_freeze,
+                "market_input_ref": (
+                    market_freeze.get("market_input_ref")
+                    if isinstance(market_freeze, dict) else None
+                ),
             }
             calendar_ref = self._calendar(
                 code, input_snapshot["exchange"], anchor_date, generated_dt
@@ -453,7 +670,7 @@ class ReviewOrchestrationService:
                 try:
                     snapshot = self.daily_forecast_service.predict(
                         input_snapshot,
-                        parsed["model_id"],
+                        model_ref,
                         generated_at=generated_at,
                         request_id=parsed["request_id"],
                         calendar_ref=calendar_ref,
@@ -498,6 +715,148 @@ class ReviewOrchestrationService:
         else:
             gate_state = "admitted"
 
+        if mode == "historical":
+            candidate_diagnostics = _candidate_unavailable("historical_candidate_requires_point_in_time_snapshot")
+        elif gate_state != "admitted":
+            candidate_diagnostics = _candidate_unavailable(gate_state)
+        else:
+            candidate_diagnostics = _candidate_unavailable("completed_daily_bars_unconfirmed")
+        candidate_cutoff_issue = None
+        if mode == "current" and gate_state == "admitted" and payload.get("source") == "eod_snapshot":
+            created_by_date = payload.get("source_snapshot_created_at_by_date")
+            for bar in records or []:
+                day = str(bar.get("date") or "")[:10]
+                raw_stamp = created_by_date.get(day) if isinstance(created_by_date, dict) else None
+                try:
+                    stamp = datetime.fromisoformat(raw_stamp.replace("Z", "+00:00"))
+                    if stamp.utcoffset() is None:
+                        raise ValueError("snapshot timestamp requires timezone")
+                except (ValueError, AttributeError):
+                    candidate_cutoff_issue = "scheduled_snapshot_availability_unconfirmed"
+                    break
+                if stamp > generated_dt:
+                    candidate_cutoff_issue = "scheduled_snapshot_after_review_cutoff"
+                    break
+        if candidate_cutoff_issue:
+            candidate_diagnostics = _candidate_unavailable(candidate_cutoff_issue)
+        elif mode == "current" and gate_state == "admitted" and contract.get("provisional") is False:
+            # Compare against the same server-validated bars at observation time.
+            # A date-only history cutoff cannot establish a historical observation instant.
+            try:
+                from research.knowledge_graph.forecast import build_daily_research_candidates
+                candidate_anchor_at = (
+                    market_freeze.get("observation_cutoff_at")
+                    if isinstance(market_freeze, dict) else generated_at
+                )
+
+                candidate_model = None
+                candidate_model_issue = None
+                if self.candidate_model_snapshot_id is not None:
+                    if self.candidate_model_loader is None:
+                        candidate_model_issue = "candidate_model_loader_not_configured"
+                    else:
+                        try:
+                            candidate_model, candidate_model_issue = self.candidate_model_loader(
+                                self.candidate_model_snapshot_id, candidate_anchor_at,
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Candidate model resolution failed for request %s",
+                                parsed["request_id"],
+                            )
+                            candidate_model_issue = "candidate_model_snapshot_load_failed"
+                        if candidate_model_issue is None and (
+                            not isinstance(candidate_model, dict)
+                            or candidate_model.get("weight_snapshot_id") != self.candidate_model_snapshot_id
+                        ):
+                            candidate_model = None
+                            candidate_model_issue = "candidate_model_snapshot_identity_mismatch"
+
+                candidate_diagnostics = build_daily_research_candidates(
+                    {**input_snapshot, "scheduled_source_ref": scheduled_source_ref,
+                     "candidate": {"provisional": False}},
+                    request_id=parsed["request_id"], generated_at=generated_at,
+                    anchor_at=candidate_anchor_at, calendar_ref=calendar_ref,
+                    candidate_model=candidate_model,
+                )
+                if candidate_model_issue is not None and isinstance(candidate_diagnostics, dict):
+                    candidate_diagnostics = dict(candidate_diagnostics)
+                    candidate_diagnostics["factor_model_score"] = {
+                        "status": "unavailable", "reason": candidate_model_issue,
+                        "requested_model_snapshot_id": self.candidate_model_snapshot_id,
+                        "probability": None, "direction": "unknown",
+                        "calibration_status": "unknown",
+                    }
+                    reason_codes = candidate_diagnostics.get("overall_reason_codes")
+                    reason_codes = reason_codes if isinstance(reason_codes, list) else []
+                    candidate_diagnostics["overall_reason_codes"] = sorted(set(
+                        [item for item in reason_codes if isinstance(item, str)]
+                        + [candidate_model_issue]
+                    ))
+            except Exception:
+                logger.exception("Daily candidate diagnostics failed for request %s", parsed["request_id"])
+                candidate_diagnostics = _candidate_unavailable("candidate_diagnostics_failed")
+
+        knowledge_graph_archive = {"status": "not_attempted", "reason": "candidate_input_not_admitted"}
+        if (self.candidate_archiver is not None and mode == "current" and gate_state == "admitted"
+                and candidate_cutoff_issue is None and contract.get("provisional") is False):
+            if self.candidate_model_snapshot_id is None:
+                # Retrieval/archive work cannot produce an evaluated candidate
+                # without a bound candidate model. Keep the missing-model state
+                # explicit and avoid a synchronous semantic search that cannot
+                # affect the score or the five-session frequency.
+                knowledge_graph_archive = {
+                    "status": "not_configured",
+                    "reason": "candidate_model_snapshot_not_supplied",
+                }
+            else:
+                try:
+                    knowledge_graph_archive = self.candidate_archiver(
+                        input_snapshot={**input_snapshot, "scheduled_source_ref": scheduled_source_ref,
+                                        "candidate": {"provisional": False}},
+                        request_id=parsed["request_id"], generated_at=generated_at,
+                        calendar_ref=calendar_ref,
+                        candidate_model_snapshot_id=self.candidate_model_snapshot_id,
+                        batch_context=batch_context,
+                    )
+                    if not isinstance(knowledge_graph_archive, dict):
+                        raise ValueError("candidate_archive_response_invalid")
+                except Exception:
+                    logger.exception("Knowledge candidate archive failed for %s", parsed["request_id"])
+                    knowledge_graph_archive = {"status": "failed", "reason": "candidate_archive_failed"}
+        elif self.candidate_archiver is None:
+            knowledge_graph_archive = {"status": "not_configured"}
+        candidate_diagnostics = dict(candidate_diagnostics or {})
+        candidate_diagnostics["knowledge_graph_archive"] = knowledge_graph_archive
+
+        if batch_context is not None:
+            candidate_diagnostics = dict(candidate_diagnostics or {})
+            candidate_diagnostics["batch_context"] = batch_context
+
+        candidate_persistence = {"status": "not_saved", "reason": "forecast_not_saved"}
+        if snapshot is not None and persistence.get("status") == "saved":
+            event = {
+                "event_type": "candidate_diagnostics",
+                "request_id": parsed["request_id"],
+                "generated_at": generated_at,
+                "diagnostics": candidate_diagnostics,
+                "batch_context": batch_context,
+                "forecast_id": snapshot["forecast_id"],
+                "review_input_ref": self._contract_summary(contract),
+                "scheduled_source_ref": scheduled_source_ref,
+                "target_contract": snapshot.get("target_contract"),
+            }
+            event["event_id"] = "candidate-" + sha256_json(event)
+            try:
+                receipt = self.repository.append_status(snapshot["forecast_id"], event)
+                candidate_persistence = {
+                    **receipt, "forecast_id": snapshot["forecast_id"],
+                    "write_status": receipt.get("status"), "status": "saved",
+                }
+            except Exception:
+                logger.exception("Candidate diagnostics persistence failed for request %s", parsed["request_id"])
+                candidate_persistence = {"status": "failed", "reason": "candidate_diagnostics_persistence_failed"}
+
         return {
             "success": (
                 data_status == "available"
@@ -518,6 +877,9 @@ class ReviewOrchestrationService:
             "input_ref": self._contract_summary(contract),
             "review": {"quant_evidence": quant_evidence},
             "daily_forecast": snapshot,
+            "candidate_diagnostics": candidate_diagnostics,
+            "batch_context": batch_context,
+            "candidate_persistence": candidate_persistence,
             "origin_mode": origin_mode,
             "reconstructed": origin_mode == "retrospective_reconstruction",
             "persistence": persistence,

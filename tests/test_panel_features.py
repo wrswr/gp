@@ -130,3 +130,36 @@ def test_extract_features_reads_real_provider_keys():
     assert f["lhb_net_inst_buy"] == 5e7
     assert f["holder_number_trend"] == "down"
     assert f["fund_hold_trend"] is None
+
+
+def test_verified_empty_lhb_becomes_zero_only_for_complete_full_window():
+    empty = {
+        "data_status": "verified_empty", "has_records": False, "query_complete": True,
+        "query_start": "2026-09-05", "query_end": "2026-12-04",
+        "provider_status": [{"source_id": "eastmoney_lhb", "status": "empty",
+                              "metadata": {"query_complete": True}}],
+    }
+    sections = {"main_force_deep": {"dragon_tiger": empty}}
+    f = extract_features({}, sections)
+    assert f["quant_seat_appearances"] == 0.0
+    assert f["lhb_net_inst_buy"] == 0.0
+    assert f["dragon_tiger_query_complete"] is True
+
+    short = {**empty, "query_start": "2026-11-20", "query_end": "2026-12-04"}
+    f_short = extract_features({}, {"main_force_deep": {"dragon_tiger": short}})
+    assert f_short["quant_seat_appearances"] is None
+    assert f_short["lhb_net_inst_buy"] is None
+
+
+def test_local_index_regime_requires_current_sourced_snapshot():
+    inputs = {"market_regime": "unknown", "local_index_regime": {
+        "status": "available", "level": "caution", "as_of": "2026-12-04",
+        "expected_as_of": "2026-12-04",
+        "latest_by_index": {"上证指数": "2026-12-04", "深证成指": "2026-12-04"},
+        "evidence_ids": ["sha256:verified-index-observation"],
+    }}
+    assert extract_features(inputs, {})["market_regime"] == "caution"
+
+    stale = {**inputs, "local_index_regime": {
+        **inputs["local_index_regime"], "latest_by_index": {"上证指数": "2026-12-03"}}}
+    assert extract_features(stale, {})["market_regime"] is None

@@ -136,16 +136,113 @@ def _month_profile(per_symbol: dict[str, dict[tuple[int, int], float]]) -> dict[
     return {"months": profile, "historical_windows": ranges}
 
 
+def _historical_index_regime(bars_by_symbol, cutoff, *, require_observations=False):
+    from analysis.market_regime import classify_index_level, merge_regime_levels, trailing_changes
+    from data_store.official_calendar import calendar_rows
+
+    schedule, _ = calendar_rows((cutoff - dt.timedelta(days=60)).isoformat(), cutoff.isoformat())
+    expected = [dt.date.fromisoformat(day) for day, opened in schedule if opened]
+    expected_day = expected[-1] if expected else None
+    latest_by_index = {}
+    levels = {}
+    evidence_ids = set()
+    sources = set()
+    for symbol, rows in bars_by_symbol.items():
+        closes = {}
+        observations = {}
+        for bar in rows:
+            try:
+                day = dt.date.fromisoformat(str(bar.get("day") or "")[:10])
+                close = float(bar.get("close"))
+            except (TypeError, ValueError):
+                continue
+            if day <= cutoff and close > 0:
+                if require_observations and (bar.get("source_conflict") or not bar.get("source")
+                                             or not bar.get("payload_hash")):
+                    continue
+                closes[day] = close
+                observations[day] = bar
+        if not closes:
+            continue
+        label = _SYMBOLS.get(symbol, symbol)
+        latest = max(closes)
+        latest_by_index[label] = latest.isoformat()
+        required_sessions = expected[-21:]
+        if len(required_sessions) != 21 or not all(day in closes for day in required_sessions):
+            continue
+        ordered = [closes[day] for day in required_sessions]
+        level = classify_index_level(trailing_changes(ordered, horizons=(5, 20)))
+        if level != "unknown":
+            levels[label] = level
+            if require_observations:
+                for day in required_sessions:
+                    evidence_ids.add(observations[day]["payload_hash"])
+                    sources.add(observations[day]["source"])
+    actual = max(latest_by_index.values(), default=None)
+    ready = len(levels) >= 2
+    return {
+        "level": merge_regime_levels(levels.values()) if ready else "unknown",
+        "levels": levels,
+        "as_of": expected_day.isoformat() if ready else actual,
+        "expected_as_of": expected_day.isoformat() if expected_day else None,
+        "latest_by_index": latest_by_index,
+        "status": "available" if ready else "insufficient_current_indices",
+        **({"evidence_ids": sorted(evidence_ids), "sources": sorted(sources)} if require_observations else {}),
+    }
+
+
+def read_local_index_regime(as_of: str) -> dict[str, Any]:
+    from analysis.market_regime import load_index_bars_from_observations
+
+    cutoff = dt.date.fromisoformat(as_of)
+    bars = {
+        symbol: load_index_bars_from_observations(symbol, limit=42, as_of=as_of)
+        for symbol in _SYMBOLS
+    }
+    return _historical_index_regime(bars, cutoff, require_observations=True)
+
+
 def market_calendar_context(as_of: str | None = None) -> dict[str, Any]:
     """Return historical same-month market statistics, using only data <= as_of."""
     try:
         cutoff = dt.date.fromisoformat(str(as_of)[:10]) if as_of else dt.date.today()
     except ValueError:
-        cutoff = dt.date.today()
+        raise ValueError("Invalid historical review cutoff") from None
 
     historical_regime = None
+    regime_bars_by_symbol = None
     try:
-        bars_by_symbol = _load_history()
+        if as_of:
+            from analysis.market_regime import (
+                load_index_bars_from_db,
+                load_index_bars_from_observations,
+            )
+
+            # Keep the long history used for monthly seasonality separate from
+            # the source-labelled recent bars used to classify the requested
+            # review date. The legacy market_daily table can lag the immutable
+            # index observations and must not hide a newer completed session.
+            bars_by_symbol = {
+                symbol: load_index_bars_from_db(
+                    symbol, limit=_LOOKBACK_BARS, as_of=cutoff.isoformat()
+                )
+                for symbol in _SYMBOLS
+            }
+            regime_bars_by_symbol = {}
+            for symbol in _SYMBOLS:
+                try:
+                    recent = load_index_bars_from_observations(
+                        symbol, limit=160, as_of=cutoff.isoformat(),
+                    )
+                except Exception:  # noqa: BLE001 — legacy fallback remains explicit
+                    recent = []
+                if not recent:
+                    recent = load_index_bars_from_db(
+                        symbol, limit=160, as_of=cutoff.isoformat()
+                    )
+                regime_bars_by_symbol[symbol] = recent
+        else:
+            bars_by_symbol = _load_history()
     except Exception as exc:  # noqa: BLE001 - missing calendar data must be explicit
         return {
             "available": False, "month": cutoff.month, "as_of": cutoff.isoformat(),
@@ -162,29 +259,9 @@ def market_calendar_context(as_of: str | None = None) -> dict[str, Any]:
     annual_profile = _month_profile(per_symbol)
     historical_windows = annual_profile["historical_windows"]
     if as_of:
-        from analysis.market_regime import classify_index_level, merge_regime_levels, trailing_changes
-
-        levels = {}
-        reasons = []
-        for symbol, rows in bars_by_symbol.items():
-            closes = []
-            for bar in rows:
-                try:
-                    bar_day = dt.date.fromisoformat(str(bar.get("day") or "")[:10])
-                    close = float(bar.get("close"))
-                except (TypeError, ValueError):
-                    continue
-                if bar_day <= cutoff:
-                    closes.append(close)
-            metrics = trailing_changes(closes, horizons=(5, 20))
-            level = classify_index_level(metrics)
-            display_name = _SYMBOLS.get(symbol, symbol)
-            levels[display_name] = level
-            if level in ("risk_off", "caution"):
-                reasons.append(f"{display_name} 近5日{metrics.get('chg_5d')}%/近20日{metrics.get('chg_20d')}%")
-        if levels:
-            historical_regime = {"level": merge_regime_levels(levels.values()), "levels": levels,
-                                 "reasons": reasons, "as_of": cutoff.isoformat()}
+        historical_regime = _historical_index_regime(
+            regime_bars_by_symbol or bars_by_symbol, cutoff
+        )
     yearly_returns: dict[int, list[float]] = {}
     for symbol_returns in per_symbol.values():
         for (year, month), value in symbol_returns.items():

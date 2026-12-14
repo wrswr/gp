@@ -2,14 +2,14 @@
 
 零新抓取原则:全部维度复用项目既有数据面——
 - 行情基座: 大盘云图全市场快照(路由注入 ``market_rows_fn`` → webui.core._market_cloud_payload,
-  覆盖度择优 东财/Tushare/新浪,~5500只);为空时回退本地 moneyflow_dc 最新日全市场行。
+  覆盖度择优 东财/Tushare/新浪);为空时回退本地 moneyflow_dc 最新日全市场行。
 - 资金: 本地 ``moneyflow_dc``(主力净流入/净流入率/连续净流入天数,哨兵 top_n=0 全市场)。
 - 盘口异动/量化活跃: 本地 ``quant_radar_stock_daily`` 最新交易日(活跃度/方向/异动笔数)。
 - 吸筹: :func:`quant_radar_service.accumulation_payload`(kv 快照+TTL,窗口 20/40/60)。
 - 龙虎榜: 本地 ``dragon_tiger_list``(近N日上榜聚合) + ``dragon_tiger_inst`` 量化席位。
 - 机会分: 本地 ``opportunity_run/item`` 最新一次挖掘评分。
 - 技术形态: 路由注入 ``kline_fetcher``(STOCK_KLINE_SERVICE,60s TTL);候选 ≤ TECH_CAP
-  才评估(全市场逐股拉日K不可行),超出按当前排序截前 TECH_CAP 只并在 notes 说明。
+  才评估(对全候选池逐股拉日K不可行),超出按当前排序截前 TECH_CAP 只并在 notes 说明。
 
 条件全部可选,激活的维度之间 AND;缺数据的股票在激活维度上按「不命中」处理,
 维度级缺数据(整表空)记入 notes。所有条件评估为纯函数,数据源可注入离线单测。
@@ -178,6 +178,10 @@ def build_flow_map(rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for code, items in by_code.items():
         items.sort(key=lambda r: str(r.get("trade_date")))
+        from analysis.accumulation_detector import flow_source_lineage
+        lineage_status, _, _ = flow_source_lineage(items)
+        if lineage_status != "comparable":
+            continue
         last = items[-1]
         streak = streak_out = 0
         for r in reversed(items):
@@ -222,12 +226,15 @@ def build_accum_map(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for s in (payload or {}).get("stocks") or []:
         code = _code6(s.get("code"))
-        if not code:
+        score = _num(s.get("score"))
+        qualified = s.get("qualified")
+        if not code or score is None or not isinstance(qualified, bool):
             continue
+        accum_days = _num(s.get("accum_days"))
         out[code] = {
-            "score": _num(s.get("score"), 1),
-            "qualified": bool(s.get("qualified", True)),
-            "accum_days": int(s.get("accum_days") or 0),
+            "score": score,
+            "qualified": qualified,
+            "accum_days": int(accum_days) if accum_days is not None else None,
             "total_net_wan": _num(s.get("total_net_wan")),
         }
     return out
@@ -326,8 +333,10 @@ def _quant_signals(bars: List[Dict[str, Any]]) -> Optional[Dict[str, int]]:
             "volume": float(b.get("volume") or 0.0),
         } for b in rows])
         out = count_quant_signals(df) or {}
-        return {"buy": int(out.get("buy_signal_count") or 0),
-                "sell": int(out.get("sell_signal_count") or 0)}
+        if out.get("coverage_complete") is not True:
+            return None
+        return {"buy": int(out["buy_signal_count"]),
+                "sell": int(out["sell_signal_count"])}
     except Exception:
         return None
 
@@ -389,6 +398,8 @@ def screen(conditions: Optional[Dict[str, Any]] = None,
     notes: List[str] = []
     applied: List[str] = []
     dates: Dict[str, str] = {}
+    from data_store.stock_universe import current_stock_universe_rejection
+    excluded_scope_codes: set[str] = set()
 
     # ---------- 基座:全市场行情 ----------
     market_rows = (market_rows_fn or (lambda: []))() or []
@@ -401,23 +412,41 @@ def screen(conditions: Optional[Dict[str, Any]] = None,
         code = _code6(r.get("code") or r.get("ts_code"))
         if not code:
             continue
+        name = str(r.get("name") or r.get("stock_name") or "")
+        if current_stock_universe_rejection(code, name):
+            excluded_scope_codes.add(code)
+            base.pop(code, None)
+            continue
+        if code in excluded_scope_codes:
+            continue
         base[code] = {
             "code": code,
-            "name": str(r.get("name") or ""),
+            "name": name,
             "price": _num(r.get("price") or r.get("close")),
             "change_pct": _num(r.get("change_pct") or r.get("pct_change")),
             "turnover": _num(r.get("turnover_rate") or r.get("turnover")),
             "industry": str(r.get("industry") or ""),
         }
     if not base and flow_map:  # 云图不可用:退化用资金流最新日做基座
-        notes.append("行情快照不可用,基座退化为资金流覆盖股票(约5000只)")
+        notes.append("行情快照不可用,基座退化为资金流覆盖股票")
         for code, f in flow_map.items():
+            normalized_code = _code6(code)
+            if normalized_code in excluded_scope_codes:
+                continue
+            if current_stock_universe_rejection(code, f.get("name") or f.get("stock_name") or ""):
+                excluded_scope_codes.add(normalized_code or str(code))
+                continue
             base[code] = {"code": code, "name": f.get("name") or "",
                           "price": f.get("close"), "change_pct": f.get("change_pct"),
                           "turnover": None, "industry": ""}
+    if excluded_scope_codes:
+        notes.append(
+            f"已按沪深主板非 ST 研判范围排除 {len(excluded_scope_codes)} 只范围外股票"
+        )
     if not base:
         payload = {"ok": False, "error": "无可用行情/资金流数据,无法选股",
-                   "stocks": [], "meta": {"notes": notes}}
+                   "stocks": [], "meta": {"notes": notes,
+                                            "excluded_from_universe": len(excluded_scope_codes)}}
         if include_full_matches_for_snapshot:
             payload["_c6_snapshot_members"] = []
         return payload
@@ -768,6 +797,7 @@ def screen(conditions: Optional[Dict[str, Any]] = None,
         "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
         "applied": applied,
         "base_count": len(base),
+        "excluded_from_universe": len(excluded_scope_codes),
         "total_matched": total,
         "returned": len(stocks),
         "stocks": stocks,
@@ -800,9 +830,14 @@ def watchlist_alerts(items: List[Dict[str, Any]],
     radar_map = build_radar_map((radar_rows_fn or _default_radar_rows)())
     accum_map = build_accum_map((accum_fn or _default_accum)(40))
     seats_map = (quant_seats_fn or _default_quant_seats)(10)
+    from data_store.stock_universe import current_stock_universe_rejection
+    submitted_count = len(items or [])
     norm = [{"code": _code6(it.get("code")), "name": str(it.get("name") or "")}
             for it in items or []]
-    norm = [it for it in norm if it["code"]]
+    norm = [it for it in norm if it["code"] and not current_stock_universe_rejection(
+        it["code"], it["name"] or (flow_map.get(it["code"]) or {}).get("name") or ""
+    )]
+    excluded_count = max(0, submitted_count - len(norm))
 
     def _one(it: Dict[str, str]) -> Dict[str, Any]:
         code = it["code"]
@@ -830,6 +865,7 @@ def watchlist_alerts(items: List[Dict[str, Any]],
         "items": rows,
         "alert_count": sum(len(r["alerts"]) for r in rows),
         "checked": len(rows),
+        "excluded_from_universe": excluded_count,
         "dates": {"flow": flow_date, "radar": radar_date},
         "notes": ([] if flow_map else ["本地资金流数据为空,主力出逃/进场提醒不可用"])
                  + ([] if radar_map else ["量化雷达按日数据为空,量化介入/收割预警提醒不可用"]),

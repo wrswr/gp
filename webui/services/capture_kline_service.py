@@ -14,7 +14,7 @@ from analysis.limit_up_patterns import bars_from_records, detect_kline_patterns
 from analysis.operation_models import analyze_operations
 from data_store.efinance_fallback import fetch_efinance_ohlcv
 from data_store import kline_cache_repo
-from data_store.eod_history_reader import read_daily_snapshot_history
+from data_store.market_data_service import read_scheduled_daily_history
 from data_store.kline_range_contract import (
     RangeProviderCapability, TrustedBarTimeline, merge_records_by_timestamp,
     missing_key_runs, normalize_bar_key, source_is_allowed, target_key_runs,
@@ -26,6 +26,26 @@ from webui.services.http_client import request_json
 
 
 _TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _expected_latest_eod_session(now: datetime.datetime) -> str | None:
+    """Return the latest session whose scheduled close snapshot can exist.
+
+    Before the collector's 16:30 close-after run, today's open-calendar row is
+    not yet a completed EOD input; use the prior calendar day and let the
+    official calendar find its most recent open session.
+    """
+    from data_store.official_calendar import calendar_rows
+
+    today = now.astimezone(_TZ).date()
+    minute_of_day = now.astimezone(_TZ).hour * 60 + now.astimezone(_TZ).minute
+    end_day = today if minute_of_day >= (16 * 60 + 30) else today - datetime.timedelta(days=1)
+    start_day = end_day - datetime.timedelta(days=21)
+    sessions, _ = calendar_rows(start_day.isoformat(), end_day.isoformat())
+    return next((
+        datetime.datetime.strptime(day, "%Y%m%d").date().isoformat()
+        for day, is_open in reversed(sessions) if is_open
+    ), None)
 
 
 def _received_at(epoch: float | None = None) -> str:
@@ -848,7 +868,13 @@ class StockKlineService:
         coverage_record_persisted = False
         try:
             coverage["coverage_record_persisted"] = True
-            kline_cache_repo.set_range_coverage(stock_code, self.period_to_sina_scale(period), coverage, source=cache_source)
+            kline_cache_repo.set_range_coverage(
+                stock_code,
+                self.period_to_sina_scale(period),
+                coverage,
+                source=cache_source,
+                expected_payload=payload,
+            )
             coverage_record_persisted = True
         except Exception as exc:  # a missing audit record prevents current-review admission
             print(f"K-line coverage metadata write failed for {stock_code}/{period}: {exc}")
@@ -1366,6 +1392,9 @@ class StockKlineService:
         force_refresh: bool = False,
         purpose: str = "display_history",
         prefer_adjusted: bool = False,
+        local_only: bool = False,
+        observation_cutoff_at: str | None = None,
+        expected_trade_date: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """Return the legacy K-line payload plus a versioned input contract.
 
@@ -1381,13 +1410,58 @@ class StockKlineService:
             force_refresh=force_refresh,
             purpose=purpose,
             prefer_adjusted=prefer_adjusted,
+            local_only=local_only,
+            observation_cutoff_at=observation_cutoff_at,
+            expected_trade_date=expected_trade_date,
         )
         if payload is None:
             return None, error
         from analysis.quant_contracts import build_kline_input_contract
 
         enriched = dict(payload)
-        contract_payload = dict(payload)
+        if self._kline_frequency(str(period or 'daily')) == '1d':
+            records = enriched.get("records")
+            if isinstance(records, list):
+                try:
+                    if observation_cutoff_at is not None:
+                        # Preserve the exact QFQ bars scored by the batch. A
+                        # supplemental raw-turnover observation was not part of
+                        # that frozen input, even if it predates the cutoff.
+                        enriched["supplemental_fields"] = {
+                            "field": "amount", "status": "not_applied",
+                            "reason": "batch_frozen_input_identity_preserved",
+                            "cutoff_at": observation_cutoff_at,
+                        }
+                    else:
+                        from data_store.market_data_service import supplement_kline_amount
+                        normalized_codes = normalize_stock_codes([stock_code])
+                        records, supplemental_fields = supplement_kline_amount(
+                            records,
+                            normalized_codes[0] if normalized_codes else "",
+                            purpose=validate_purpose(purpose),
+                            cutoff_at=request_at.isoformat(),
+                        )
+                        enriched["records"] = records
+                        enriched["supplemental_fields"] = supplemental_fields
+                except Exception as exc:  # supplementation must not break chart/review availability
+                    enriched["supplemental_fields"] = {
+                        "field": "amount", "status": "unavailable",
+                        "reason": f"supplement_lookup_failed:{type(exc).__name__}",
+                    }
+        contract_payload = dict(enriched)
+        if observation_cutoff_at is not None and isinstance(enriched.get("market_input_ref"), dict):
+            try:
+                from data_store.data_coverage_repo import payload_sha256
+                frame = pd.DataFrame(enriched.get("records") or [])
+                if "date" in frame.columns and "timestamps" not in frame.columns:
+                    frame = frame.rename(columns={"date": "timestamps"})
+                frozen_ref = dict(enriched["market_input_ref"])
+                frozen_ref["input_sha256"] = payload_sha256(frame)
+                enriched["market_input_ref"] = frozen_ref
+            except (TypeError, ValueError, KeyError):
+                frozen_ref = dict(enriched["market_input_ref"])
+                frozen_ref["input_sha256"] = None
+                enriched["market_input_ref"] = frozen_ref
         if not contract_payload.get("code"):
             parsed_codes = normalize_stock_codes([stock_code])
             if parsed_codes:
@@ -1396,8 +1470,16 @@ class StockKlineService:
             contract_payload["period"] = str(period or "daily")
         if not contract_payload.get("purpose"):
             contract_payload["purpose"] = validate_purpose(purpose)
+        contract_request_at = request_at
+        if observation_cutoff_at is not None:
+            try:
+                contract_request_at = datetime.datetime.fromisoformat(
+                    observation_cutoff_at.replace("Z", "+00:00")
+                )
+            except ValueError:
+                contract_request_at = request_at
         enriched["input_contract"] = build_kline_input_contract(
-            contract_payload, request_at=request_at
+            contract_payload, request_at=contract_request_at
         )
         if self._kline_frequency(str(period or 'daily')) == '1d':
             # The K-line chart and three-day scenario share the same persisted
@@ -1405,12 +1487,288 @@ class StockKlineService:
             # a current scenario when the security is confirmed suspended and
             # the displayed bars end before the suspension date.
             try:
-                from data_store.daily_market_data_service import get_latest_security_status
+                from data_store.market_data_service import get_latest_security_status
                 enriched['security_status'] = get_latest_security_status(stock_code)
             except Exception as exc:  # status enrichment must not break chart reads
                 enriched['security_status'] = None
                 enriched['security_status_error'] = type(exc).__name__
         return enriched, error
+
+    def _local_qfq_current_review_payload(
+        self, code: str, period: str, limit: int, *, observation_cutoff_at: str | None = None,
+        expected_trade_date: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Read immutable, verified QFQ history for current review without fetching.
+
+        Current-review input stays unavailable for scoring unless the latest
+        completed exchange session is present and the requested range is
+        complete. Older verified bars are still returned with explicit gap and
+        freshness metadata so the UI can explain what is in the local database.
+        """
+        if self._kline_frequency(period) != "1d":
+            return None
+
+        from data_store.daily_market_data_service import get_daily
+        from data_store.official_calendar import calendar_rows
+        from data_store.ohlcv_fetch import DailyRangeUnavailableError
+        from data_store.source_rights_gate import SourceRightsBlocked
+
+        now = datetime.datetime.now(_TZ)
+        expected_session = (
+            str(expected_trade_date).replace("-", "")
+            if expected_trade_date is not None
+            else _expected_latest_eod_session(now)
+        )
+        if not expected_session:
+            return None
+        try:
+            expected_session_iso = datetime.datetime.strptime(
+                expected_session.replace("-", ""), "%Y%m%d"
+            ).date().isoformat()
+        except ValueError:
+            return None
+        if expected_trade_date is not None and expected_trade_date != expected_session_iso:
+            return None
+        expected_session = expected_session_iso.replace("-", "")
+        window_start = (
+            datetime.date.fromisoformat(expected_session) - datetime.timedelta(days=730)
+        ).isoformat()
+        calendar, schedule = calendar_rows(window_start, expected_session)
+        if not calendar:
+            return None
+        open_sessions = [day for day, is_open in calendar if is_open == 1]
+        requested_sessions = open_sessions[-max(1, int(limit)):]
+        if not requested_sessions:
+            return None
+        requested_start = datetime.datetime.strptime(
+            requested_sessions[0], "%Y%m%d"
+        ).date().isoformat()
+
+        try:
+            frame, metadata = get_daily(
+                code,
+                requested_start,
+                expected_session,
+                purpose="current_review",
+                allow_fetch=False,
+                required_adjustment_mode="qfq",
+                allow_partial=True,
+                observation_cutoff_at=observation_cutoff_at,
+            )
+        except SourceRightsBlocked as exc:
+            return {
+                "code": code, "name": "", "period": period,
+                "purpose": "current_review", "source": "none",
+                "records": [], "available": False, "data_stale": True,
+                "provisional": False, "read_only": True,
+                "permission_state": "unknown_or_denied",
+                "gap_status": "blocked_source_rights",
+                "message": f"本地行情读取被来源权限门禁阻止（{exc.reason_code}）。",
+            }
+        except DailyRangeUnavailableError:
+            return None
+
+        if frame is None or frame.empty or not isinstance(metadata, dict):
+            return None
+        raw_contract = metadata.get("adjustment_contract")
+        if not isinstance(raw_contract, dict):
+            return None
+        source_id = str(raw_contract.get("source") or metadata.get("source") or "").strip()
+        basis_reference = str(raw_contract.get("basis_reference") or "").strip()
+        qfq_verified = bool(
+            raw_contract.get("adjustment_mode") == "qfq"
+            and raw_contract.get("basis_reference_status") == "known"
+            and basis_reference.startswith("front_adjusted_as_of_")
+            and source_id
+        )
+        if not qfq_verified:
+            return None
+
+        records = self.frame_to_kline_records(frame, limit)
+        if not records:
+            return None
+        observed_sessions = {
+            str(row.get("date") or "")[:10].replace("-", "")
+            for row in records if isinstance(row, dict)
+        }
+        # get_daily only exposes suspensions accepted by the source-rights
+        # gate and the point-in-time status contract. A verified suspended
+        # session has no expected OHLCV bar; unresolved or conflicting status
+        # remains in the expected set and therefore still fails closed.
+        verified_suspended_sessions = {
+            str(day or "").replace("-", "")[:8]
+            for day in metadata.get("suspended_sessions", [])
+            if str(day or "").replace("-", "")[:8].isdigit()
+        }
+        coverage_suspensions = sorted(
+            day for day in verified_suspended_sessions
+            if day in requested_sessions
+        )
+        coverage_start = min(observed_sessions) if observed_sessions else None
+        # A security may have listed after the two-year window began. Treat
+        # its first observed session as the left edge of available history.
+        # Only verified suspended sessions are removed from expected bars;
+        # every other missing exchange session remains visible and fail-closed.
+        coverage_sessions = [
+            day for day in requested_sessions
+            if coverage_start is not None
+            and day >= coverage_start
+            and day not in verified_suspended_sessions
+        ]
+        missing_sessions = [day for day in coverage_sessions if day not in observed_sessions]
+        latest_date = str(records[-1].get("date") or "")[:10]
+        latest_expected_stock_session = next(
+            (day for day in reversed(requested_sessions) if day not in verified_suspended_sessions),
+            None,
+        )
+        latest_expected_stock_session_iso = (
+            datetime.datetime.strptime(latest_expected_stock_session, "%Y%m%d").date().isoformat()
+            if latest_expected_stock_session else None
+        )
+        latest_refreshed = (
+            latest_date == latest_expected_stock_session_iso
+            and metadata.get("data_stale") is False
+            and latest_expected_stock_session in observed_sessions
+        )
+        coverage_complete = (
+            bool(coverage_sessions)
+            and not missing_sessions
+            and len(observed_sessions & set(coverage_sessions)) == len(coverage_sessions)
+        )
+        observation_refs = raw_contract.get("_observation_batches")
+        observation_refs = observation_refs if isinstance(observation_refs, list) else []
+        source_observation_refs = [
+            {
+                "code": code,
+                "source": source_id,
+                "batch_id": str(ref.get("batch_id") or ""),
+                "payload_sha256": str(ref.get("payload_sha256") or ""),
+                "received_at": ref.get("received_at"),
+            }
+            for ref in observation_refs if isinstance(ref, dict)
+        ]
+        market_input_sha256 = None
+        try:
+            from data_store.data_coverage_repo import payload_sha256
+            market_input_sha256 = payload_sha256(frame.tail(max(1, int(limit))))
+        except (TypeError, ValueError, KeyError):
+            pass
+        market_input_ref = {
+            "code": code,
+            "source": source_id,
+            "trade_date": expected_session_iso,
+            "adjustment_mode": "qfq",
+            "basis_reference_status": str(raw_contract.get("basis_reference_status") or "unknown"),
+            "basis_reference": basis_reference,
+            "data_as_of": latest_date or None,
+            "input_sha256": market_input_sha256,
+            "observation_cutoff_at": observation_cutoff_at,
+            "observation_batch_refs": source_observation_refs,
+        }
+        persisted = metadata.get("cache_status") in {"hit", "partial_hit"}
+        expected_count = len(coverage_sessions)
+        observed_count = len(observed_sessions & set(coverage_sessions))
+        if coverage_complete:
+            gap_status = None
+            provider_state = "ready"
+        elif expected_session.replace("-", "") in missing_sessions:
+            gap_status = "latest_expected_qfq_bar_missing"
+            provider_state = "latest_bar_missing"
+        else:
+            gap_status = "qfq_history_incomplete"
+            provider_state = "partial_local_history"
+        public_contract = {
+            key: value for key, value in raw_contract.items()
+            if not str(key).startswith("_")
+        }
+        range_coverage = {
+            "timeline_trusted": True,
+            "expected_bar_count": expected_count,
+            "observed_bar_count": observed_count,
+            "coverage_status": "complete" if coverage_complete else "incomplete",
+            "complete": coverage_complete,
+            "missing_ranges": missing_sessions,
+            "gap_status": gap_status,
+            "timeline_source": "official_exchange_calendar",
+            "timeline_version": schedule.get("version") if isinstance(schedule, dict) else None,
+            "timeline_as_of": expected_session,
+            "expected_latest_stock_session": latest_expected_stock_session_iso,
+            "verified_suspended_session_count": len(coverage_suspensions),
+            "verified_suspended_sessions": [
+                datetime.datetime.strptime(day, "%Y%m%d").date().isoformat()
+                for day in coverage_suspensions
+            ],
+            "requested_start": requested_start,
+            "coverage_start": (
+                datetime.datetime.strptime(coverage_start, "%Y%m%d").date().isoformat()
+                if coverage_start else None
+            ),
+            "history_window_truncated": bool(
+                coverage_start and coverage_start > requested_sessions[0]
+            ),
+            "provider_source": source_id,
+            "provider_contract_version": raw_contract.get("provider_contract_version"),
+            "provider_state": provider_state,
+            "persisted": persisted,
+            "latest_refreshed": latest_refreshed,
+            "requested_ranges": [{"start": requested_start, "end": expected_session}],
+            "resolved_ranges": [],
+            "batch_ids": [ref["batch_id"] for ref in source_observation_refs if ref["batch_id"]],
+        }
+        received_at_values = [
+            ref["received_at"] for ref in source_observation_refs if ref["received_at"]
+        ]
+        received_at = max(received_at_values) if received_at_values else None
+        data_field_coverage = {
+            field: sum(1 for row in records if row.get(field) is not None)
+            for field in ("volume", "amount", "pct_chg")
+        }
+        message = (
+            "已使用本地可追溯的前复权观测。"
+            if coverage_complete and latest_refreshed and persisted and len(records) >= 30
+            else (
+                f"本地已有前复权行情（截至 {latest_date or '未知'}），"
+                f"最近应有交易日为 {expected_session}；缺口或覆盖状态未满足当前研判准入，未按当前数据评分。"
+            )
+        )
+        return {
+            "code": code,
+            "name": "",
+            "period": period,
+            "purpose": "current_review",
+            "source": source_id,
+            "source_id": source_id,
+            "source_observation_refs": source_observation_refs,
+            "source_observation_batch_ids": range_coverage["batch_ids"],
+            "market_input_ref": market_input_ref,
+            "cache_status": metadata.get("cache_status") or "local_observation",
+            "cache_source": "immutable_observation",
+            "received_at": received_at,
+            "data_received_at": received_at,
+            "data_as_of": latest_date or None,
+            "data_stale": not latest_refreshed,
+            "price_adjustment": "qfq",
+            "adjustment_contract": public_contract,
+            "price_adjustment_evidence": basis_reference,
+            "bar_timestamp_convention": "end",
+            "data_field_coverage": data_field_coverage,
+            "range_coverage": range_coverage,
+            "range_fill_persisted": persisted,
+            "range_latest_refreshed": latest_refreshed,
+            "missing_ranges": missing_sessions,
+            "gap_status": gap_status,
+            "available": True,
+            "records": records,
+            "patterns": self._pattern_payload(records, code, ""),
+            "operation": analyze_operations(records, period=period),
+            "quote": None,
+            "quoted": False,
+            "quote_updated_at": None,
+            "quote_overlay_applied": False,
+            "provisional": False,
+            "read_only": True,
+            "message": message,
+        }
 
     def _get_payload_impl(
         self,
@@ -1421,6 +1779,9 @@ class StockKlineService:
         force_refresh: bool = False,
         purpose: str = "display_history",
         prefer_adjusted: bool = False,
+        local_only: bool = False,
+        observation_cutoff_at: str | None = None,
+        expected_trade_date: str | None = None,
     ) -> tuple[dict[str, Any] | None, str | None]:
         purpose = validate_purpose(purpose)
         force_refresh = bool(force_refresh or purpose == "current_review")
@@ -1436,6 +1797,54 @@ class StockKlineService:
             and self._kline_frequency(normalized_period) == "1d"
         )
 
+        if observation_cutoff_at is not None:
+            # Batch-frozen reads bypass the mutable scheduled snapshot selector
+            # and every provider path. The append-only observation resolver
+            # filters source batches by the shared receipt cutoff.
+            if (purpose != "current_review" or not local_only
+                    or not isinstance(expected_trade_date, str)):
+                return None, "batch_frozen_input_requires_local_current_review"
+            local_qfq = self._local_qfq_current_review_payload(
+                code, normalized_period, normalized_limit,
+                observation_cutoff_at=observation_cutoff_at,
+                expected_trade_date=expected_trade_date,
+            )
+            if local_qfq is not None:
+                return local_qfq, None
+            return {
+                "code": code, "period": normalized_period, "purpose": purpose,
+                "source": "none", "records": [], "available": False,
+                "provisional": False, "read_only": True,
+                "gap_status": "batch_frozen_input_missing",
+                "message": "评分冻结时点前没有匹配的本地前复权输入；未在线回退。",
+            }, None
+
+        if prefer_adjusted:
+            from data_store.official_calendar import prospective_target_session
+
+            now = datetime.datetime.now(_TZ)
+            target_session = prospective_target_session(now)
+            local_qfq = self._local_qfq_current_review_payload(
+                code, normalized_period, normalized_limit
+            )
+            if local_qfq and local_qfq.get("price_adjustment") == "qfq" and local_qfq.get("records"):
+                return {
+                    **local_qfq,
+                    "purpose": purpose,
+                    "forecast_target_session": target_session,
+                    "next_session_after_data": prospective_target_session(now, after_date=local_qfq["data_as_of"]),
+                }, None
+            return {
+                **(local_qfq or {}),
+                "code": code, "name": "", "period": normalized_period,
+                "purpose": purpose, "source": "none", "available": False,
+                "data_stale": True, "price_adjustment": "unknown",
+                "price_adjustment_required": "qfq", "records": [],
+                "forecast_target_session": target_session,
+                "gap_status": (local_qfq or {}).get("gap_status") or "verified_qfq_missing",
+                "message": (local_qfq or {}).get("message") or "本地没有可核验的前复权日线。",
+            }, None
+
         # The scheduled close-after collector is the primary daily input for
         # review/replay.  It is checked before any provider/cache path so a
         # completed local snapshot cannot be silently replaced by a later
@@ -1444,13 +1853,36 @@ class StockKlineService:
         # today's session and otherwise returns an explicit unavailable state.
         if (self._kline_frequency(normalized_period) == "1d"
                 and purpose in {"current_review", "historical_research"}):
-            eod = read_daily_snapshot_history(code, limit=normalized_limit)
+            eod = read_scheduled_daily_history(code, limit=normalized_limit)
             if eod is not None:
                 records = list(eod.get("records") or [])
                 latest = str(eod.get("data_as_of") or "")
-                today = datetime.datetime.now(_TZ).date().isoformat()
-                snapshot_ready = eod.get("formal_usable_for_prediction") is True
-                current_ready = snapshot_ready and latest == today and len(records) >= 30
+                from data_store.official_calendar import calendar_rows
+
+                now = datetime.datetime.now(_TZ)
+                try:
+                    expected_session = _expected_latest_eod_session(now)
+                except (OSError, ValueError, KeyError, TypeError):
+                    expected_session = None
+                latest_refreshed = expected_session is not None and latest == expected_session
+                snapshot_adjustment_contract = eod.get("adjustment_contract")
+                snapshot_basis_reference = (
+                    snapshot_adjustment_contract.get("basis_reference")
+                    if isinstance(snapshot_adjustment_contract, dict) else None
+                )
+                snapshot_qfq_verified = bool(
+                    eod.get("adjustment_mode_verified") is True
+                    and isinstance(snapshot_adjustment_contract, dict)
+                    and snapshot_adjustment_contract.get("adjustment_mode") == "qfq"
+                    and snapshot_adjustment_contract.get("basis_reference_status") == "known"
+                    and isinstance(snapshot_basis_reference, str)
+                    and snapshot_basis_reference.startswith("front_adjusted_as_of_")
+                )
+                snapshot_ready = (
+                    eod.get("formal_usable_for_prediction") is True
+                    and snapshot_qfq_verified
+                )
+                current_ready = snapshot_ready and latest_refreshed and len(records) >= 30
                 coverage_status = "complete" if snapshot_ready else "unknown"
                 range_coverage = {
                     "timeline_trusted": snapshot_ready,
@@ -1466,7 +1898,7 @@ class StockKlineService:
                     "provider_source": "eod_snapshot",
                     "provider_state": "ready" if snapshot_ready else "unverified",
                     "persisted": True,
-                    "latest_refreshed": latest == today,
+                    "latest_refreshed": latest_refreshed,
                     "requested_ranges": [],
                     "resolved_ranges": [],
                     "batch_ids": list(eod.get("snapshot_ids") or []),
@@ -1479,6 +1911,11 @@ class StockKlineService:
                     "source": "eod_snapshot",
                     "source_id": eod.get("source_id"),
                     "source_snapshot_ids": list(eod.get("snapshot_ids") or []),
+                    "source_snapshot_by_date": dict(eod.get("snapshot_by_date") or {}),
+                    "source_snapshot_created_at_by_date": dict(eod.get("snapshot_created_at_by_date") or {}),
+                    "source_snapshot_input_sha256_by_date": dict(
+                        eod.get("snapshot_input_sha256_by_date") or {}
+                    ),
                     "source_manifest_statuses": list(eod.get("manifest_statuses") or []),
                     "provenance_status": eod.get("provenance_status"),
                     "source_reconciliation_statuses": list(
@@ -1490,16 +1927,33 @@ class StockKlineService:
                     },
                     "cache_status": "daily_snapshot",
                     "cache_source": "eod_snapshot",
-                    "received_at": None,
-                    "data_received_at": None,
+                    "received_at": records[-1].get("received_at") if records else None,
+                    "data_received_at": records[-1].get("received_at") if records else None,
                     "data_as_of": latest or None,
-                    "data_stale": latest != today,
-                    "price_adjustment": "manifest_declared",
-                    "price_adjustment_evidence": "eod_manifest.adjustment_version",
+                    "data_stale": not latest_refreshed,
+                    "price_adjustment": (
+                        eod.get("adjustment_mode")
+                        if eod.get("adjustment_mode_verified") is True else "unknown"
+                    ),
+                    "adjustment_contract": (
+                        dict(eod.get("adjustment_contract"))
+                        if eod.get("adjustment_mode_verified") is True
+                        and isinstance(eod.get("adjustment_contract"), dict) else None
+                    ),
+                    "adjustment_evidence_ref": (
+                        dict(eod.get("adjustment_evidence_ref"))
+                        if eod.get("adjustment_mode_verified") is True
+                        and isinstance(eod.get("adjustment_evidence_ref"), dict) else None
+                    ),
+                    "price_adjustment_evidence": (
+                        eod.get("adjustment_contract", {}).get("basis_reference")
+                        if eod.get("adjustment_mode_verified") is True
+                        and isinstance(eod.get("adjustment_contract"), dict) else None
+                    ),
                     "bar_timestamp_convention": "end",
                     "range_coverage": range_coverage,
                     "range_fill_persisted": True,
-                    "range_latest_refreshed": latest == today,
+                    "range_latest_refreshed": latest_refreshed,
                     "available": True,
                     "records": records,
                     "patterns": self._pattern_payload(records, code, ""),
@@ -1513,16 +1967,35 @@ class StockKlineService:
                     "message": "已优先使用定时收盘快照；该快照只读且按 manifest 追溯。",
                 }
                 if purpose == "current_review" and not current_ready:
+                    local_qfq = self._local_qfq_current_review_payload(
+                        code, normalized_period, normalized_limit
+                    )
+                    if local_qfq is not None:
+                        return local_qfq, None
                     base.update({
                         "available": False,
                         "data_stale": True,
                         "records": [],
                         "message": (
-                            "每日收盘快照尚未达到当前研判准入条件（需要 ready、当日快照和至少30根日K）；"
+                            "每日收盘快照尚未达到当前研判准入条件（需要 ready、最近交易日快照和至少30根日K）；"
                             "未回退到在线行情。"
                         ),
                     })
                 return base, None
+
+        if local_only:
+            local_qfq = self._local_qfq_current_review_payload(
+                code, normalized_period, normalized_limit
+            )
+            if local_qfq is not None:
+                return local_qfq, None
+            return {
+                "code": code, "period": normalized_period, "purpose": purpose,
+                "source": "eod_snapshot", "records": [], "available": False,
+                "provisional": False, "read_only": True,
+                "message": "本地收盘快照缺失；请等待定时采集补齐。",
+                "gap_status": "scheduled_snapshot_missing",
+            }, None
 
         timeline = self._trusted_bar_timeline(code, normalized_period, normalized_limit)
         cap = self._range_provider_capability
@@ -1592,7 +2065,7 @@ class StockKlineService:
                 dataset=f"ohlcv:{self._kline_frequency(normalized_period)}",
             ):
                 return blocked_current_review(
-                    "W0 未授权该分钟 K 来源用途；已在读取缓存或请求行情前停止。",
+                    "该分钟 K 数据未达到当前研判输入条件；未读取本地缓存或请求行情源。",
                     "blocked_source_rights",
                 )
 
@@ -1739,37 +2212,6 @@ class StockKlineService:
                 'price_adjustment_evidence': 'efinance.stock.get_quote_history(fqt=1)',
             }, None
 
-        if prefer_adjusted and sina_records and not sina_cache_meta.get('data_stale'):
-            # The authorized adjusted-price fallback was unavailable. Keep the
-            # fresh source bars visible to the caller, but never label them raw
-            # or adjusted without provider evidence.
-            quote_block = self._overlay_realtime(sina_records, code) if quote_allowed else None
-            name = (quote_block or {}).get('name') or ''
-            return {
-                'code': code,
-                'name': name,
-                'period': normalized_period,
-                'purpose': purpose,
-                'source': 'sina',
-                **sina_cache_meta,
-                'bar_timestamp_convention': 'unknown',
-                'price_adjustment': 'unknown',
-                'price_adjustment_evidence': None,
-                'available': True,
-                'records': sina_records,
-                'patterns': self._pattern_payload(sina_records, code, name),
-                'operation': analyze_operations(sina_records, period=normalized_period),
-                'quote': quote_block,
-                'quoted': bool(quote_block),
-                'quote_updated_at': quote_block['updated_at'] if quote_block else None,
-                'message': (
-                    '前复权备用源未通过 W0 用途准入；本次未读取或请求该来源。复权口径保持未知。'
-                    if efinance_cache_meta.get('cache_status') == 'permission_blocked'
-                    else '前复权备用源暂不可用；返回现有来源日线，复权口径保持未知。'
-                ),
-                **range_metadata(sina_records, sina_cache_meta),
-            }, None
-
         if efinance_records:
             if purpose == "current_review":
                 return {
@@ -1896,8 +2338,7 @@ class StockKlineService:
             return {
                 'code': code, 'name': '', 'period': normalized_period, 'purpose': purpose,
                 'source': 'none', 'available': False, 'data_stale': True, 'records': [],
-                'permission_state': 'unknown_or_denied',
-                'message': '数据用途授权尚未通过注入的 source_policy；本次未读取缓存或请求行情源。',
+                'message': '当前没有可展示的日线记录；请检查本地缓存、来源配置和请求日期范围。',
                 **range_metadata([], {"cache_status": "permission_blocked", "received_at": None}),
             }, None
 

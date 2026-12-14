@@ -131,6 +131,11 @@ def _candidate_model_score(
         return {"status": "unavailable", "reason": "candidate_model_has_no_factor_weights"}
     if set(factor_ids) != set(transformed_feature_ids):
         return {"status": "not_confirmed", "reason": "candidate_model_preprocessor_feature_mismatch"}
+    if "__intercept__" not in weights:
+        return {
+            "status": "unavailable", "reason": "candidate_model_intercept_missing",
+            "probability": None, "direction": "unknown", "calibration_status": "unknown",
+        }
     missing = [factor_id for factor_id in feature_ids
                if availability.get(factor_id) is not True or values.get(factor_id) is None]
     if missing:
@@ -144,7 +149,7 @@ def _candidate_model_score(
             factor_id: float(weights[factor_id]) * transformed_values[factor_id]
             for factor_id in factor_ids
         }
-        intercept = float(weights.get("__intercept__", 0.0))
+        intercept = float(weights["__intercept__"])
         raw_score = math.fsum([intercept, *contributions.values()])
     except ValueError as exc:
         return {"status": "unavailable", "reason": f"candidate_model_preprocessing_invalid:{exc}"}
@@ -262,6 +267,17 @@ def build_daily_research_candidates(
         return {"status": "unavailable", "reason": "input_snapshot_invalid", "formal_chain_touched": False}
     code = input_snapshot.get("code")
     contract = input_snapshot.get("input_contract") if isinstance(input_snapshot.get("input_contract"), dict) else {}
+    input_ref = {
+        key: contract.get(key)
+        for key in (
+            "schema_version", "input_hash", "source", "price_adjustment",
+            "price_adjustment_evidence", "price_adjustment_evidence_ref",
+            "last_bar_at", "data_as_of",
+        )
+    }
+    market_input_ref = input_snapshot.get("market_input_ref")
+    if isinstance(market_input_ref, dict):
+        input_ref["market_input_ref"] = dict(market_input_ref)
     anchor_at = anchor_at or input_snapshot.get("analysis_as_of") or input_snapshot.get("anchor_date")
     try:
         anchor_clock = _parse_time(anchor_at, "forecast_anchor")
@@ -314,6 +330,10 @@ def build_daily_research_candidates(
         "pipeline_version": PIPELINE_VERSION,
         "instrument_code": code if isinstance(code, str) else None,
         "anchor_at": anchor_at,
+        # Persist the exact P1 source-evidence link alongside the candidate
+        # outputs; the immutable snapshot's candidate hash binds this object.
+        "input_ref": input_ref,
+        "market_input_ref": dict(market_input_ref) if isinstance(market_input_ref, dict) else None,
         "implementation_manifest": implementation,
         "factor_evidence": p0,
         "baselines": baselines,
@@ -327,7 +347,7 @@ def build_daily_research_candidates(
         "limitations": [
             "B0/B1 are comparison baselines, not independent candidate performance evidence",
             "C1 lambdas are listed predeclared candidates; this output does not select a winner",
-            "factor model output is an uncalibrated raw score, never a probability or direction",
+            "factor-model raw score and direction are uncalibrated research-only outputs; probability remains null and neither is an official forecast",
             "intervals remain unknown unless a separately reviewed calibration artifact is supplied",
         ],
     }

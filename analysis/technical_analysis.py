@@ -224,6 +224,9 @@ class QuantitativeModels:
             df: 包含OHLCV数据的DataFrame
         """
         self.df = df.copy()
+        # Pandas copies frame attributes into derived series. Keep the full
+        # observation provenance on the caller's frame, outside indicator math.
+        self.df.attrs.pop('market_data', None)
         self.ta = TechnicalAnalysis()
         self.signals = {}
         self.models_performance = {}
@@ -347,7 +350,7 @@ class QuantitativeModels:
 
         self.signals['balance_dual_moving'] = signals
         self.models_performance['balance_dual_moving'] = {
-            '胜率': '65%',
+            '胜率': '未验证',
             '适用人群': '短线交易者',
             '中文名称': '均量双动模型',
             '核心策略': 'EMA均线交叉+成交量指标'
@@ -374,7 +377,7 @@ class QuantitativeModels:
 
         self.signals['multi_breakthrough'] = signals
         self.models_performance['multi_breakthrough'] = {
-            '胜率': '70%',
+            '胜率': '未验证',
             '适用人群': '趋势跟踪型交易者',
             '中文名称': '多排突破模型',
             '核心策略': '均线多头排列+箱体突破'
@@ -400,7 +403,7 @@ class QuantitativeModels:
 
         self.signals['support_resistance'] = signals
         self.models_performance['support_resistance'] = {
-            '胜率': '68%',
+            '胜率': '未验证',
             '适用人群': '中长线投资者',
             '中文名称': '主力支撑模型',
             '核心策略': '支撑线+主力资金进场信号'
@@ -427,7 +430,7 @@ class QuantitativeModels:
 
         self.signals['trend_pullback'] = signals
         self.models_performance['trend_pullback'] = {
-            '胜率': '72%',
+            '胜率': '未验证',
             '适用人群': '激进型短线交易者',
             '中文名称': '强势拉升模型',
             '核心策略': '均线多头+放量阳线+短期涨幅'
@@ -452,7 +455,7 @@ class QuantitativeModels:
 
         self.signals['ma_resonance'] = signals
         self.models_performance['ma_resonance'] = {
-            '胜率': '67%',
+            '胜率': '未验证',
             '适用人群': '技术分析型交易者',
             '中文名称': '均线共振模型',
             '核心策略': '短期均线与长期均线交叉'
@@ -477,7 +480,7 @@ class QuantitativeModels:
 
         self.signals['super_reversal'] = signals
         self.models_performance['super_reversal'] = {
-            '胜率': '69%',
+            '胜率': '未验证',
             '适用人群': '风险偏好较低的投资者',
             '中文名称': '超跌反弹模型',
             '核心策略': 'RSI指标筛选超跌反弹机会'
@@ -503,7 +506,7 @@ class QuantitativeModels:
 
         self.signals['capital_trend'] = signals
         self.models_performance['capital_trend'] = {
-            '胜率': '71%',
+            '胜率': '未验证',
             '适用人群': '中长线趋势交易者',
             '中文名称': '资金趋势模型',
             '核心策略': '均线强弱指标+主力/散户资金线'
@@ -529,7 +532,7 @@ class QuantitativeModels:
 
         self.signals['volume_breakthrough'] = signals
         self.models_performance['volume_breakthrough'] = {
-            '胜率': '66%',
+            '胜率': '未验证',
             '适用人群': 'ETF或指数交易者',
             '中文名称': '放量突破策略',
             '核心策略': '突破20日高点+成交量翻倍'
@@ -556,7 +559,7 @@ class QuantitativeModels:
 
         self.signals['three_sisters'] = signals
         self.models_performance['three_sisters'] = {
-            '胜率': '73%',
+            '胜率': '未验证',
             '适用人群': '激进型投资者',
             '中文名称': '三妖齐聚模型',
             '核心策略': '多因子共振(资金+超势+形态)'
@@ -587,7 +590,7 @@ class QuantitativeModels:
 
         self.signals['macd_axis_golden_cross'] = signals
         self.models_performance['macd_axis_golden_cross'] = {
-            '胜率': '75%',
+            '胜率': '未验证',
             '适用人群': '趋势跟踪型交易者',
             '中文名称': 'MACD零轴上方首次金叉',
             '核心策略': 'MACD慢线上穿后首次快线上穿'
@@ -655,7 +658,7 @@ class QuantitativeModels:
 
         self.signals['six_dimension_resonance'] = signals
         self.models_performance['six_dimension_resonance'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '专业量化交易者',
             '中文名称': '六维共振擒牛术',
             '核心策略': 'MACD、KDJ、RSI、LWR、BBI、MTM六大因子共振'
@@ -727,7 +730,7 @@ class QuantitativeModels:
 
         self.signals['statistical_quantitative'] = signals
         self.models_performance['statistical_quantitative'] = {
-            '胜率': '65%-75%',
+            '胜率': '未验证',
             '适用人群': '统计学量化交易者',
             '中文名称': '基于统计学的股票量化方案',
             '核心策略': 'K线形态数字化描述和统计分析'
@@ -789,7 +792,7 @@ class QuantitativeModels:
 
         self.signals['super_profit_limit_up'] = signals
         self.models_performance['super_profit_limit_up'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '涨停板专业交易者',
             '中文名称': '超盈涨停量化模型',
             '核心策略': '筹码分布+量价变化+趋势结构综合验证'
@@ -870,7 +873,7 @@ class QuantitativeModels:
 
         self.signals['turtle_trading_system'] = signals
         self.models_performance['turtle_trading_system'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '中长线趋势跟踪者',
             '中文名称': '海龟交易系统',
             '核心策略': '20日突破入场+10日跌破出场+ATR止损'
@@ -921,7 +924,7 @@ class QuantitativeModels:
 
         self.signals['atr_momentum'] = signals
         self.models_performance['atr_momentum'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '各类市场环境交易者',
             '中文名称': 'ATR动量模型',
             '核心策略': 'ATR标准化波动率+动量指标+价格通道突破'
@@ -973,7 +976,7 @@ class QuantitativeModels:
 
         self.signals['cta_trend_strategy'] = signals
         self.models_performance['cta_trend_strategy'] = {
-            '胜率': '70%-75%',
+            '胜率': '未验证',
             '适用人群': '期货、股票、外汇交易者',
             '中文名称': 'CTA量化趋势策略',
             '核心策略': '双均线交叉+布林带突破+趋势强度验证'
@@ -1047,7 +1050,7 @@ class QuantitativeModels:
 
         self.signals['machine_learning_rf'] = signals
         self.models_performance['machine_learning_rf'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '专业量化团队',
             '中文名称': '机器学习随机森林模型',
             '核心策略': '多因子技术指标特征+随机森林分类'
@@ -1097,8 +1100,6 @@ class QuantitativeModels:
         signals = []
         close = self.df['close']
 
-        # 基本面因子（简化版）
-        pe_proxy = close / self.df['vol_ma20']  # 用价格/成交量均值作为估值代理
 
         # 技术面因子
         momentum_factor = self.df['price_momentum']
@@ -1134,13 +1135,6 @@ class QuantitativeModels:
             elif sentiment_factor.iloc[i] < -0.2:
                 alpha_score -= 0.3
 
-            # 估值因子 (权重0.1)
-            pe_mean = pe_proxy.rolling(window=60).mean().iloc[i]
-            if pe_proxy.iloc[i] < pe_mean * 0.8:  # 估值偏低
-                alpha_score += 0.1
-            elif pe_proxy.iloc[i] > pe_mean * 1.2:  # 估值偏高
-                alpha_score -= 0.1
-
             # 生成信号
             if alpha_score > 0.5:
                 signals.append(1)  # 买入
@@ -1151,10 +1145,10 @@ class QuantitativeModels:
 
         self.signals['multi_factor_alpha'] = signals
         self.models_performance['multi_factor_alpha'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '中性策略投资者',
-            '中文名称': '多因子Alpha策略',
-            '核心策略': '基本面+技术面+情绪面多因子加权'
+            '中文名称': '量价组合研究规则',
+            '核心策略': '动量、波动率与成交量变化；未使用估值或独立情绪数据'
         }
         return signals
 
@@ -1197,7 +1191,7 @@ class QuantitativeModels:
 
         self.signals['pairs_trading_arbitrage'] = signals
         self.models_performance['pairs_trading_arbitrage'] = {
-            '胜率': '65%-75%',
+            '胜率': '未验证',
             '适用人群': '均值回归交易者',
             '中文名称': '均线偏离回归策略',
             '核心策略': 'MA60偏离度Z-score+趋势确认'
@@ -1265,9 +1259,9 @@ class QuantitativeModels:
 
         self.signals['hft_microstructure'] = signals
         self.models_performance['hft_microstructure'] = {
-            '胜率': '65%-75%',
+            '胜率': '未验证',
             '适用人群': '量价分析交易者',
-            '中文名称': '高频微观结构模型',
+            '中文名称': '日线量价形态规则',
             '核心策略': '订单流不平衡+微秒级信号+成交量微观结构'
         }
         return signals
@@ -1314,7 +1308,7 @@ class QuantitativeModels:
 
         self.signals['ichimoku_cloud'] = signals
         self.models_performance['ichimoku_cloud'] = {
-            '胜率': '84%',
+            '胜率': '未验证',
             '适用人群': '趋势交易者/波段交易者',
             '中文名称': '一目均衡表云图策略',
             '核心策略': '云图突破+多重时间框架+支撑阻力'
@@ -1361,7 +1355,7 @@ class QuantitativeModels:
 
         self.signals['bollinger_squeeze'] = signals
         self.models_performance['bollinger_squeeze'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '波动率交易者/突破交易者',
             '中文名称': '布林带收窄突破策略',
             '核心策略': 'Squeeze检测+波动率突破+趋势确认'
@@ -1402,7 +1396,7 @@ class QuantitativeModels:
 
         self.signals['rsi_divergence'] = signals
         self.models_performance['rsi_divergence'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '反转交易者/摆动交易者',
             '中文名称': 'RSI背离策略',
             '核心策略': '顶底背离+超买超卖+趋势反转'
@@ -1442,7 +1436,7 @@ class QuantitativeModels:
 
         self.signals['stochastic_momentum'] = signals
         self.models_performance['stochastic_momentum'] = {
-            '胜率': '83%',
+            '胜率': '未验证',
             '适用人群': '短线交易者/日内交易者',
             '中文名称': '随机动量指标策略',
             '核心策略': 'SMI金叉死叉+超买超卖+动量确认'
@@ -1498,7 +1492,7 @@ class QuantitativeModels:
 
         self.signals['volume_price_trend'] = signals
         self.models_performance['volume_price_trend'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '量价分析者/趋势交易者',
             '中文名称': '量价趋势策略',
             '核心策略': 'VPT+OBV双确认+成交量趋势'
@@ -1563,7 +1557,7 @@ class QuantitativeModels:
 
         self.signals['parabolic_sar'] = signals
         self.models_performance['parabolic_sar'] = {
-            '胜率': '82%',
+            '胜率': '未验证',
             '适用人群': '趋势跟踪者/波段交易者',
             '中文名称': '抛物线SAR跟踪止损策略',
             '核心策略': 'SAR反转+动态止损+趋势跟踪'
@@ -1604,7 +1598,7 @@ class QuantitativeModels:
 
         self.signals['chaikin_money_flow'] = signals
         self.models_performance['chaikin_money_flow'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '资金流向分析者/中线交易者',
             '中文名称': '蔡金资金流量策略',
             '核心策略': 'CMF+Chaikin Oscillator+资金流向'
@@ -1645,7 +1639,7 @@ class QuantitativeModels:
 
         self.signals['elder_ray'] = signals
         self.models_performance['elder_ray'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '多空力量分析者/波段交易者',
             '中文名称': '艾尔德射线策略',
             '核心策略': '牛熊力量对比+趋势确认+买卖压力'
@@ -1689,7 +1683,7 @@ class QuantitativeModels:
 
         self.signals['vwap_deviation'] = signals
         self.models_performance['vwap_deviation'] = {
-            '胜率': '65%-75%',
+            '胜率': '未验证',
             '适用人群': '波段交易者',
             '中文名称': 'VWAP偏离度策略',
             '核心策略': 'VWAP均值回归+标准差带+偏离度'
@@ -1756,7 +1750,7 @@ class QuantitativeModels:
 
         self.signals['fractal_adaptive_ma'] = signals
         self.models_performance['fractal_adaptive_ma'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '算法交易者/量化交易者',
             '中文名称': '分形自适应均线策略',
             '核心策略': 'FRAMA自适应+分形维度+趋势跟踪'
@@ -2001,7 +1995,7 @@ class QuantitativeModels:
 
         self.signals['balance_dual_moving'] = signals.tolist()
         self.models_performance['balance_dual_moving'] = {
-            '胜率': '65%',
+            '胜率': '未验证',
             '适用人群': '短线交易者',
             '中文名称': '均量双动模型',
             '核心策略': 'EMA均线交叉+成交量指标'
@@ -2018,7 +2012,7 @@ class QuantitativeModels:
 
         self.signals['multi_breakthrough'] = signals.tolist()
         self.models_performance['multi_breakthrough'] = {
-            '胜率': '70%',
+            '胜率': '未验证',
             '适用人群': '趋势跟踪型交易者',
             '中文名称': '多排突破模型',
             '核心策略': '均线多头排列+箱体突破'
@@ -2035,7 +2029,7 @@ class QuantitativeModels:
 
         self.signals['six_dimension_resonance'] = signals.tolist()
         self.models_performance['six_dimension_resonance'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '专业量化交易者',
             '中文名称': '六维共振擒牛术',
             '核心策略': 'MACD、KDJ、RSI、LWR、BBI、MTM六大因子共振'
@@ -2060,7 +2054,7 @@ class QuantitativeModels:
 
         self.signals['super_reversal'] = signals.tolist()
         self.models_performance['super_reversal'] = {
-            '胜率': '69%',
+            '胜率': '未验证',
             '适用人群': '风险偏好较低的投资者',
             '中文名称': '超跌反弹模型',
             '核心策略': 'RSI指标筛选超跌反弹机会'
@@ -2091,7 +2085,7 @@ class QuantitativeModels:
 
         self.signals['volume_breakthrough'] = signals.tolist()
         self.models_performance['volume_breakthrough'] = {
-            '胜率': '66%',
+            '胜率': '未验证',
             '适用人群': 'ETF或指数交易者',
             '中文名称': '放量突破策略',
             '核心策略': '突破20日高点+成交量翻倍'
@@ -2131,7 +2125,7 @@ class QuantitativeModels:
 
         self.signals['turtle_trading_system'] = signals.tolist()
         self.models_performance['turtle_trading_system'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '中长线趋势跟踪者',
             '中文名称': '海龟交易系统',
             '核心策略': '20日突破入场+10日跌破出场+ATR止损'
@@ -2165,7 +2159,7 @@ class QuantitativeModels:
 
         self.signals['machine_learning_rf'] = signals.tolist()
         self.models_performance['machine_learning_rf'] = {
-            '胜率': '70%-80%',
+            '胜率': '未验证',
             '适用人群': '专业量化团队',
             '中文名称': '机器学习随机森林模型',
             '核心策略': '多因子技术指标特征+随机森林分类'

@@ -13,13 +13,14 @@ import math
 import os
 import time
 from typing import Any, Iterable
+from data_store.stock_universe import current_stock_universe_rejection, is_st_security_name
 
 logger = logging.getLogger(__name__)
 
 # Default EOD collection is restricted to free/public adapters and the local
 # official-terminal export. efinance is Eastmoney's alternate transport and is
 # invoked internally by the Eastmoney adapter, not as a separate data source.
-FREE_EOD_SOURCES = frozenset({"eastmoney", "sina", "pingan_terminal"})
+SUPPORTED_EOD_SOURCES = frozenset({"eastmoney", "sina", "pingan_terminal", "tushare_batch"})
 REQUIRED_BAR_FIELDS = ("open", "high", "low", "close", "volume")
 OPTIONAL_BAR_FIELDS = ("amount", "pct_chg", "pre_close", "change")
 
@@ -68,11 +69,19 @@ def fetch_eod_daily_batch(
     from data_store.daily_data_reconciliation import reconcile_daily_candidates
     from data_store.daily_market_data_service import fetch_source_daily as _fetch_daily_with_provenance
 
-    codes = [str(row.get("ts_code") or "").strip().upper() for row in expected_roster]
+    submitted_roster = list(expected_roster or [])
+    eligible_roster = [row for row in submitted_roster if isinstance(row, dict)
+                       and not current_stock_universe_rejection(
+                           row.get("ts_code") or row.get("code") or row.get("symbol"),
+                           row.get("name") or row.get("stock_name"),
+                       )]
+    excluded_roster_count = len(submitted_roster) - len(eligible_roster)
+    codes = [str(row.get("ts_code") or row.get("code") or row.get("symbol") or "").strip().upper()
+             for row in eligible_roster]
     codes = [code for code in codes if code]
     sources = tuple(dict.fromkeys(
         str(source).strip().lower() for source in source_order
-        if str(source).strip().lower() in FREE_EOD_SOURCES
+        if str(source).strip().lower() in SUPPORTED_EOD_SOURCES
     ))
     if pingan_import is None and "pingan_terminal" in sources:
         try:
@@ -86,6 +95,8 @@ def fetch_eod_daily_batch(
         "trade_date": day,
         "ts_codes": codes,
         "expected_n": len(codes),
+        "stock_universe": "shenzhen_shanghai_mainboard_non_st",
+        "excluded_out_of_scope_count": excluded_roster_count,
         "ts_codes_sha256": hashlib.sha256(
             json.dumps(codes, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),
@@ -110,6 +121,84 @@ def fetch_eod_daily_batch(
         }
         for source in sources
     }
+    tushare_daily_by_code = {}
+    tushare_batch_meta = {"status": "not_selected"}
+    if codes and "tushare_batch" in sources:
+        try:
+            from data_store.reserve_daily_sources import fetch_tushare_daily_market_batch
+
+            target_day = day.replace("-", "")
+            collection_purpose = (
+                "current_review" if target_day == time.strftime("%Y%m%d", time.localtime())
+                else "historical_research"
+            )
+            batch_frame, tushare_batch_meta = fetch_tushare_daily_market_batch(
+                day, purpose=collection_purpose,
+            )
+            if tushare_batch_meta.get("status") == "returned" and not batch_frame.empty:
+                for row in batch_frame.to_dict(orient="records"):
+                    provider_code = str(row.get("ts_code") or "").strip().upper()
+                    stamp = str(row.get("timestamps") or "")[:10].replace("-", "")
+                    if provider_code and stamp == day.replace("-", ""):
+                        tushare_daily_by_code[provider_code] = row
+                requests_attempted += 1
+                permission_checked = True
+                source_stats["tushare_batch"]["stocks_attempted"] = len(codes)
+                source_stats["tushare_batch"]["returned"] = len(tushare_daily_by_code)
+                source_stats["tushare_batch"]["empty_or_invalid"] = max(0, len(codes) - len(tushare_daily_by_code))
+            else:
+                source_stats["tushare_batch"]["request_error"] += 1
+                errors.append(f"tushare_batch_unavailable:{tushare_batch_meta.get('status', 'unknown')}")
+        except Exception as exc:  # one bulk failure falls through to per-stock source adapters
+            tushare_batch_meta = {"status": "request_error", "error_type": type(exc).__name__}
+            source_stats["tushare_batch"]["request_error"] += 1
+            errors.append(f"tushare_batch_failed:{type(exc).__name__}")
+    params["tushare_batch"] = {
+        key: tushare_batch_meta.get(key)
+        for key in ("status", "provider", "endpoint", "trade_date", "provider_rows",
+                    "valid_rows", "excluded_invalid_rows", "response_sha256", "received_at")
+        if tushare_batch_meta.get(key) is not None
+    }
+    from data_store.reserve_daily_sources import RESERVE_SOURCES, fetch_reserve_daily
+
+    # Date-specific ST evidence is batched through the shared dataset adapter.
+    # Current names cannot certify a historical session, so historical runs
+    # use the provider's complete dated ST-list endpoint instead.
+    dated_st_checks = {}
+    terminal_names = {}
+    if codes and 'pingan_terminal' in sources:
+        try:
+            from data_store.pingan_terminal_source import load_eod_day
+
+            terminal_names = {
+                str(row['ts_code']).split('.')[0]: str(row.get('name') or '').strip()
+                for row in load_eod_day(day)
+            }
+        except Exception as exc:
+            params['terminal_st_check_error_type'] = type(exc).__name__
+    identity_batch = {"status": "not_attempted", "records": [], "providers": []}
+    if codes:
+        try:
+            from data_store import market_data_service
+            identity_batch = market_data_service.acquire_dataset(
+                "security_identity",
+                {"ts_codes": codes, "trade_date": day, "st_list_only": True,
+                 "allow_exact_quote_date": True},
+                source_order=("sina", "tushare"), strategy="fill_missing_codes",
+            )
+        except Exception as exc:
+            identity_batch = {"status": "error", "records": [],
+                              "error": f"{type(exc).__name__}: {exc}", "providers": []}
+    identity_by_code = {
+        str(row.get("ts_code") or "").strip().upper(): row
+        for row in identity_batch.get("records", []) if isinstance(row, dict)
+    }
+    blocked_codes = set()
+    st_check_records = []
+    day_iso = day if '-' in day else f'{day[:4]}-{day[4:6]}-{day[6:8]}'
+    # A bounded number of official dated ST flags can rescue a partial batch
+    # when all configured name providers are unavailable.
+    dated_st_budget = 10
 
     for code_index, code in enumerate(codes, start=1):
         if code_index == 1 or code_index % 10 == 0 or code_index == len(codes):
@@ -117,7 +206,7 @@ def fetch_eod_daily_batch(
                 "EOD adapter progress: trade_date=%s stocks=%s/%s candidates=%s",
                 day, code_index, len(codes), len(candidates),
             )
-        if last_request_started is not None:
+        if last_request_started is not None and "tushare_batch" not in sources:
             wait_seconds = 1.25 - (time.monotonic() - last_request_started)
             if wait_seconds > 0:
                 time.sleep(wait_seconds)
@@ -127,9 +216,108 @@ def fetch_eod_daily_batch(
             errors.append(f"invalid_stock_code:{code}")
             provider_attempt_log.append({"ts_code": code, "source_runs": [], "terminal_error_type": "InvalidStockCode"})
             continue
+        # A name is display metadata, not PIT proof. Only an identity record
+        # carrying the exact code/date, source contract, response digest and
+        # actual receipt time can certify the status used by this batch.
+        name = terminal_names.get(digits, '')
+        identity = identity_by_code.get(code) or {}
+        identity_as_of = str(identity.get('identity_as_of') or '').replace('-', '')
+        identity_flag = str(identity.get('is_st') or '').strip()
+        identity_source = str(identity.get('source_id') or '').strip()
+        identity_received_at = str(identity.get('received_at') or '').strip()
+        identity_response_sha256 = str(identity.get('response_sha256') or '').strip().lower()
+        identity_contract_id = str(identity.get('source_contract_id') or '').strip()
+        if (identity_as_of == day.replace('-', '') and identity_flag in {'0', '1'}):
+            name = str(identity.get('name') or '').strip()
+        identity_evidence_present = bool(
+            identity.get('ts_code') == code
+            and identity_source
+            and identity_contract_id
+            and identity_as_of == day.replace('-', '')
+            and identity_flag in {'0', '1'}
+            and identity_received_at
+            and len(identity_response_sha256) == 64
+            and all(ch in '0123456789abcdef' for ch in identity_response_sha256)
+        )
+        if identity_evidence_present:
+            st = identity_flag
+        else:
+            st = None
+        if st is None and dated_st_budget:
+            dated_st_budget -= 1
+            frame, status_meta = fetch_reserve_daily('baostock', digits, day_iso, day_iso)
+            dated_st_checks[code] = (frame, status_meta)
+            dated_flag = (status_meta.get('st_by_date') or {}).get(day_iso)
+            dated_received_at = str(status_meta.get('received_at') or '').strip()
+            dated_sha256 = str(status_meta.get('response_sha256') or '').strip().lower()
+            if (dated_flag in {'0', '1'} and dated_received_at
+                    and len(dated_sha256) == 64
+                    and all(ch in '0123456789abcdef' for ch in dated_sha256)):
+                st, identity_source = dated_flag, 'baostock'
+                identity_as_of = day.replace('-', '')
+                identity_received_at = dated_received_at
+                identity_response_sha256 = dated_sha256
+                identity_contract_id = str(status_meta.get('identity_source_contract_id')
+                                           or 'baostock-dated-status-v1')
+                identity_evidence_present = True
+            if status_meta.get('status') in {'blocked_by_policy', 'request_error'}:
+                dated_st_budget = 0
+        st_check = {
+            'ts_code': code, 'status': 'excluded_st' if st == '1' else 'verified_non_st' if st == '0' else 'unknown',
+            'is_st': st, 'source': identity_source or 'none',
+            'identity_as_of': identity_as_of,
+            'source_contract_id': identity_contract_id or None,
+            'received_at': identity_received_at or None,
+            'response_sha256': identity_response_sha256 or None,
+            'reason': None if identity_evidence_present else 'dated_identity_evidence_missing_or_incomplete',
+        }
+        st_check_records.append(st_check)
+        if st != '0':
+            blocked_codes.add(code)
+            reason = 'st_security' if st == '1' else 'st_status_unknown'
+            errors.append(f'{reason}:{code}')
+            provider_attempt_log.append({
+                'ts_code': code, 'source_runs': [], 'status': reason,
+                'identity_source': identity_source or None, 'provider_requests_started': False,
+            })
+            continue
+        batch_row = tushare_daily_by_code.get(code.upper())
+        if batch_row is not None:
+            adjustment = tushare_batch_meta.get("adjustment_contract") or {
+                "adjustment_mode": "raw", "basis_reference_status": "known",
+                "basis_reference": "unadjusted", "provider": "tushare_daily_raw",
+                "parameters": {"trade_date": day.replace("-", ""), "frequency": "1d"},
+            }
+            candidate = dict(batch_row)
+            candidate.update({
+                "ts_code": code,
+                "trade_date": day.replace("-", ""),
+                "source_id": "tushare",
+                "collector_client": "tushare_batch",
+                "source_contract_id": "tushare-pro-daily-batch-v1",
+                "provider_endpoint": tushare_batch_meta.get("endpoint") or "https://api.tushare.pro/daily",
+                "adjustment_basis": "raw",
+                "adjustment_contract": adjustment,
+                "provider_received_at": tushare_batch_meta.get("received_at"),
+                "acquisition_purpose": collection_purpose,
+            })
+            candidates.append(candidate)
+            provider_attempt_log.append({
+                "ts_code": code,
+                "source_runs": [{
+                    "requested_source": "tushare_batch",
+                    "attempts": [{
+                        "source": "tushare", "status": "returned", "row_count": 1,
+                        "batch_response_sha256": tushare_batch_meta.get("response_sha256"),
+                    }],
+                }],
+            })
+            continue
         deadline_at = time.monotonic() + float(os.getenv("EOD_PER_STOCK_DEADLINE_SECONDS", "90"))
         code_attempts = []
         for requested_source in sources:
+            if requested_source == "tushare_batch":
+                continue
             if requested_source in source_circuit_open:
                 code_attempts.append({
                     "requested_source": requested_source,
@@ -247,6 +435,10 @@ def fetch_eod_daily_batch(
                     "adjustment_basis": adjustment.get("adjustment_mode") or "unknown",
                     "adjustment_contract": adjustment,
                     "provider_received_at": provenance.get("received_at"),
+                    "acquisition_purpose": (
+                        "current_review" if day.replace("-", "") == time.strftime("%Y%m%d", time.localtime())
+                        else "historical_research"
+                    ),
                 })
                 candidates.append(candidate)
         provider_attempt_log.append({"ts_code": code, "source_runs": code_attempts})
@@ -254,18 +446,29 @@ def fetch_eod_daily_batch(
     # Reserve providers are queried only for missing rows or fields. The
     # public-source attempts above remain intact for audit and cross-checking.
     reserve_log=[]
-    from data_store.reserve_daily_sources import RESERVE_SOURCES, fetch_reserve_daily
-    from data_store.daily_data_reconciliation import _basis_key, _agree, _number
+    from data_store.daily_data_reconciliation import _amount_valid_for_volume, _basis_key, _agree, _number
     for code in codes:
+        if code in dated_st_checks:
+            _, check_meta = dated_st_checks[code]
+            if check_meta.get('status') in {'returned', 'empty', 'suspended', 'request_error', 'supplier_rejected'}:
+                requests_attempted += 1
+        if code in blocked_codes:
+            continue
         for reserve in RESERVE_SOURCES:
             same=[row for row in candidates if row['ts_code']==code and _basis_key(row)==('raw','unadjusted')]
-            complete=any(all(_number(row.get(f)) is not None for f in (*REQUIRED_BAR_FIELDS,*OPTIONAL_BAR_FIELDS)) for row in same)
+            complete=any(
+                all(_number(row.get(f)) is not None for f in (*REQUIRED_BAR_FIELDS,*OPTIONAL_BAR_FIELDS))
+                and _amount_valid_for_volume(row.get('amount'), row.get('volume'))
+                for row in same
+            )
             if complete:
                 reserve_log.append({'ts_code':code,'source':reserve,'status':'not_needed'})
                 break
-            frame, meta=fetch_reserve_daily(reserve,code.split('.')[0],day,day)
+            reused_st_check = reserve == 'baostock' and code in dated_st_checks
+            frame, meta = (dated_st_checks[code] if reused_st_check
+                           else fetch_reserve_daily(reserve,code.split('.')[0],day,day))
             reserve_log.append({'ts_code':code,**meta})
-            if meta.get('status') in {'returned','empty','request_error','supplier_rejected'}:
+            if not reused_st_check and meta.get('status') in {'returned','empty','request_error','supplier_rejected'}:
                 requests_attempted+=1
             if frame is None or frame.empty: continue
             permission_checked=True
@@ -275,6 +478,21 @@ def fetch_eod_daily_batch(
                     'adjustment_contract':meta['adjustment_contract'],
                     'provider_received_at':meta['received_at']})
     params['reserve_attempts']=reserve_log
+    params['st_checks'] = st_check_records
+    params['security_identity_batch'] = {
+        'status': identity_batch.get('status'),
+        'providers': identity_batch.get('providers') or [],
+        'dated_status_attempts': [
+            {'ts_code': code, 'source_id': 'baostock', 'status': meta.get('status'),
+             'error_type': meta.get('error_type')}
+            for code, (_, meta) in dated_st_checks.items()
+        ],
+        'metadata': identity_batch.get('metadata') or {},
+        'error': identity_batch.get('error'),
+        'verified_non_st': sum(1 for row in st_check_records if row.get('status') == 'verified_non_st'),
+        'excluded_st': sum(1 for row in st_check_records if row.get('status') == 'excluded_st'),
+        'unknown': sum(1 for row in st_check_records if row.get('status') == 'unknown'),
+    }
     # EOD canonical table uses raw prices. A qfq response must not outrank
     # a verified raw fallback simply because the primary source is earlier.
     raw_sources=[row['source_id'] for row in candidates if _basis_key(row)==('raw','unadjusted')]
@@ -290,7 +508,20 @@ def fetch_eod_daily_batch(
             for field in OPTIONAL_BAR_FIELDS:
                 if _number(row.get(field)) is None and _number(other.get(field)) is not None:
                     row[field]=_number(other[field]); field_sources[field]=other['source_id']
-        if field_sources: row['field_sources']=field_sources
+        if field_sources:
+            row['field_sources']=field_sources
+            quality = row.get('field_quality')
+            if isinstance(quality, dict):
+                quality = dict(quality)
+                for field, source_id in field_sources.items():
+                    item = quality.get(field)
+                    if isinstance(item, dict):
+                        quality[field] = {
+                            **item,
+                            'status': 'replaced_by_agreeing_source',
+                            'replacement_source_id': source_id,
+                        }
+                row['field_quality'] = quality
 
     for report in reconciliation_reports:
         if report.get("status") == "conflict_unresolved":
@@ -301,17 +532,32 @@ def fetch_eod_daily_batch(
     params["source_reconciliation"] = reconciliation_reports
     params["field_coverage"] = field_coverage
     params["selected_sources"] = sorted({str(row.get("source_id")) for row in rows if row.get("source_id")})
-    source_count = len({str(row.get("source_id")) for row in rows if row.get("source_id")})
+    selected_sources = {str(row.get("source_id")) for row in rows if row.get("source_id")}
+    source_count = len(selected_sources)
+    row_contracts = {
+        str(row.get("source_contract_id") or "").strip()
+        for row in rows
+    }
+    if source_count == 1 and len(row_contracts) == 1:
+        selected_source_contract = next(iter(row_contracts)) or "unverified"
+    elif source_count > 1 and row_contracts and "" not in row_contracts and "unverified" not in row_contracts:
+        selected_source_contract = "composite-eod-v1:" + hashlib.sha256(
+            json.dumps(sorted((str(row.get("source_id") or ""),
+                               str(row.get("source_contract_id") or "")) for row in rows),
+                       separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    else:
+        selected_source_contract = "mixed_unverified" if source_count > 1 else "unverified"
     adjustment_bases = sorted({str(row.get("adjustment_basis")) for row in rows if row.get("adjustment_basis")})
     row_codes = {str(row.get("ts_code")) for row in rows}
     return {
         "rows": rows,
         "request_count": requests_attempted,
-        "status": "success" if len(row_codes) == len(codes) else "partial" if rows else "not_ready",
+        "status": "success" if codes and len(row_codes) == len(codes) else "partial" if rows else "not_ready",
         "errors": errors,
         "params": params,
         "source_id": next(iter(params["selected_sources"])) if source_count == 1 else "multi_source" if source_count else "none",
-        "source_contract_id": "unverified" if source_count <= 1 else "mixed_unverified",
+        "source_contract_id": selected_source_contract,
         "adjustment_version": adjustment_bases[0] if len(adjustment_bases) == 1 else "mixed_per_row" if adjustment_bases else "unknown",
         "permission_status": "verified" if permission_checked else "unknown",
         "required_fields_status": field_coverage["required_fields_status"],
@@ -321,5 +567,108 @@ def fetch_eod_daily_batch(
             "providers": source_stats,
             "reserve_attempts": reserve_log,
             "circuit_open_sources": source_circuit_open,
+            "security_identity": params["security_identity_batch"],
+            "security_identity_checks": st_check_records,
         },
+        "excluded_out_of_scope_count": excluded_roster_count,
     }
+
+
+def fetch_mainboard_daily_batch(day: str) -> dict[str, Any]:
+    """Fetch all traded SH/SZ mainboard rows without relying on a desktop roster.
+
+    TuShare's dated daily batch supplies the exact traded-code set. The dated
+    ST-list adapter removes risk-warning names before the rows are passed back
+    through the same reconciler used by candidate EOD collection.
+    """
+    from data_store.stock_universe import is_sh_sz_mainboard_code
+    from data_store.reserve_daily_sources import fetch_tushare_daily_market_batch
+    from data_store import market_data_service
+
+    target_day = str(day or "").replace("-", "")[:8]
+    if len(target_day) != 8 or not target_day.isdigit():
+        return {"status": "not_ready", "rows": [], "errors": ["invalid_trade_date"],
+                "request_count": 0, "params": {"trade_date": day}}
+    purpose = "current_review" if target_day == time.strftime("%Y%m%d", time.localtime()) else "historical_research"
+    try:
+        frame, daily_meta = fetch_tushare_daily_market_batch(target_day, purpose=purpose)
+    except PermissionError as exc:
+        return {"status": "not_ready", "rows": [], "errors": [type(exc).__name__],
+                "request_count": 0, "permission_status": "blocked",
+                "params": {"trade_date": target_day}}
+    if daily_meta.get("status") != "returned" or frame is None or frame.empty:
+        return {"status": "not_ready", "rows": [], "errors": [
+            f"tushare_daily:{daily_meta.get('status', 'unavailable')}"],
+            "request_count": 1, "permission_status": "verified",
+            "params": {"trade_date": target_day, "tushare_batch": daily_meta}}
+
+    mainboard = frame.loc[frame["ts_code"].map(is_sh_sz_mainboard_code)].copy()
+    codes = list(dict.fromkeys(str(code).strip().upper() for code in mainboard["ts_code"] if str(code).strip()))
+    if not codes:
+        return {"status": "not_ready", "rows": [], "errors": ["no_mainboard_rows_in_provider_batch"],
+                "request_count": 1, "permission_status": "verified",
+                "params": {"trade_date": target_day, "tushare_batch": daily_meta}}
+
+    identity = market_data_service.acquire_dataset(
+        "security_identity",
+        {"ts_codes": codes, "trade_date": target_day, "st_list_only": True,
+         "allow_exact_quote_date": True},
+        source_order=("sina", "tushare"), strategy="fill_missing_codes",
+    )
+    identity_by_code = {
+        str(row.get("ts_code") or "").strip().upper(): row
+        for row in identity.get("records", []) if isinstance(row, dict)
+    }
+    verified = {
+        code: row for code, row in identity_by_code.items()
+        if str(row.get("identity_as_of") or "").replace("-", "") == target_day
+        and str(row.get("is_st") or "").strip() in {"0", "1"}
+    }
+    missing_identity = sorted(set(codes) - set(verified))
+    if missing_identity:
+        return {
+            "status": "not_ready", "rows": [],
+            "errors": [f"dated_st_identity_incomplete:{len(missing_identity)}"],
+            "request_count": 2, "permission_status": "verified",
+            "params": {
+                "trade_date": target_day,
+                "tushare_batch": daily_meta,
+                "identity": {"status": identity.get("status"),
+                             "verified_codes": len(verified),
+                             "requested_codes": len(codes),
+                             "missing_codes_sample": missing_identity[:20],
+                             "providers": identity.get("providers")},
+            },
+        }
+    st_codes = {code for code, row in verified.items() if str(row.get("is_st")) == "1"}
+    roster = [{"ts_code": code, "name": verified[code].get("name") or ""}
+              for code in codes if code not in st_codes]
+    roster_metadata = {
+        "source": "tushare_daily_batch_plus_exact_date_security_identity",
+        "trade_date": target_day,
+        "provider_rows": len(frame),
+        "mainboard_traded_codes": len(codes),
+        "verified_non_st_codes": len(roster),
+        "excluded_st_codes": len(st_codes),
+        "daily_response_sha256": daily_meta.get("response_sha256"),
+        "identity_response_sha256": next((
+            provider.get("metadata", {}).get("response_sha256")
+            for provider in identity.get("providers", [])
+            if provider.get("record_count")
+        ), None),
+    }
+    result = fetch_eod_daily_batch(
+        target_day, roster, source_order=("tushare_batch",),
+        roster_metadata=roster_metadata,
+    )
+    result["params"]["market_wide_scope"] = {
+        **roster_metadata,
+        "st_identity_status": identity.get("status"),
+        "st_identity_provider": next((
+            provider.get("source_id") for provider in identity.get("providers", [])
+            if provider.get("record_count")
+        ), None),
+        "provider_rows_outside_sh_sz_mainboard": max(0, len(frame) - len(mainboard)),
+    }
+    result["request_count"] = max(result.get("request_count", 0), 2)
+    return result

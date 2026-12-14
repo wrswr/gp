@@ -3,9 +3,21 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import math
 from typing import Generic, Literal, Optional, TypeVar
 
 T = TypeVar("T")
+
+
+def optional_float(value) -> Optional[float]:
+    """Parse a provider numeric field without turning absence into zero."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 DataStatus = Literal["fresh", "stale", "unavailable"]
 

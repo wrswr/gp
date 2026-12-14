@@ -3,9 +3,15 @@
     if (!toggle) return;
     const statusEl = document.getElementById("eodCollectorStatus");
     const summaryEl = document.getElementById("eodCollectorSummary");
+    const runBadgeEl = document.getElementById("eodCollectorRunBadge");
+    const sliderEl = document.getElementById("eodCollectorSlider");
+    const configStateEl = document.getElementById("eodCollectorConfigState");
+    const retryBtnEl = document.getElementById("eodCollectorRetryBtn");
     const lastEl = document.getElementById("eodCollectorLastRun");
     const nextEl = document.getElementById("eodCollectorNextRun");
     const errorEl = document.getElementById("eodCollectorError");
+    const pinganClientEl = document.getElementById("pinganTerminalStatus");
+    const pinganSummaryEl = document.getElementById("pinganTerminalSummary");
     const scheduleEl = document.getElementById("eodCollectorSchedule");
     const blockersEl = document.getElementById("eodCollectorBlockers");
     const rosterInput = document.getElementById("eodCollectorStockCodes");
@@ -88,6 +94,27 @@
     function render(data) {
         toggle.checked = Boolean(data.enabled);
         toggle.disabled = !data.enabled && (!data.can_enable || rosterDirty);
+        if (retryBtnEl) retryBtnEl.hidden = true;
+        const workerUnavailable = data.worker_state === "worker_unavailable";
+        if (sliderEl) sliderEl.classList.toggle("is-paused", Boolean(data.enabled) && workerUnavailable);
+        if (configStateEl) {
+            configStateEl.textContent = data.enabled
+                ? (workerUnavailable ? "配置：开（服务未启）" : "配置：开")
+                : "配置：关";
+            configStateEl.className = "switch-state-text " + (data.enabled ? (workerUnavailable ? "is-paused" : "is-on") : "");
+        }
+        if (runBadgeEl) {
+            if (!data.enabled) {
+                runBadgeEl.className = "sched-badge is-off";
+                runBadgeEl.textContent = "已关闭";
+            } else if (workerUnavailable) {
+                runBadgeEl.className = "sched-badge is-paused";
+                runBadgeEl.textContent = "已暂停（服务未启）";
+            } else {
+                runBadgeEl.className = "sched-badge is-running";
+                runBadgeEl.textContent = data.worker_state === "running" ? "采集中" : "运行中（待命）";
+            }
+        }
         if (rosterInput && !rosterDirty) {
             rosterInput.value = Array.isArray(data.stock_codes) ? data.stock_codes.join("\n") : "";
         }
@@ -142,13 +169,47 @@
         const blockers = Array.isArray(data.blockers) ? data.blockers : [];
         blockersEl.textContent = blockers.length ? "开启前需完成：" + blockers.join("；") : "";
     }
+    async function refreshPingAnStatus() {
+        if (!pinganClientEl) return;
+        try {
+            const response = await fetch("/api/status/pingan-terminal", { cache: "no-store" });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "状态读取失败");
+            let message;
+            if (!data.bridge_running) {
+                message = "平安客户端：无法检测（Windows 采集桥未运行）";
+            } else if (data.client_state === "opened") {
+                const work = data.bridge_state === "processing" ? " · 正在处理采集请求" : " · 采集桥在线";
+                message = "平安客户端：已打开" + work + "；登录状态请在客户端确认";
+            } else if (data.client_state === "not_open") {
+                message = "平安客户端：未打开；手动打开后会自动识别 · 采集桥在线";
+            } else if (data.client_state === "ambiguous") {
+                message = "平安客户端：检测到多个窗口；采集请求等待只剩一个窗口";
+            } else {
+                message = "平安客户端：状态未知；采集桥在线";
+            }
+            if (data.last_error && data.bridge_state === "error") message += " · 最近错误：" + data.last_error;
+            pinganClientEl.textContent = message;
+            if (pinganSummaryEl) pinganSummaryEl.textContent = message.split("；")[0];
+        } catch (error) {
+            const message = "平安客户端：状态读取失败（" + (error.message || "未知错误") + "）";
+            pinganClientEl.textContent = message;
+            if (pinganSummaryEl) pinganSummaryEl.textContent = "平安客户端：状态读取失败";
+        }
+    }
     async function refresh() {
         try { render(await call()); }
         catch (error) {
             toggle.disabled = true;
             statusEl.textContent = "状态读取失败：" + error.message;
             summaryEl.textContent = "后台状态不可用";
+            if (runBadgeEl) { runBadgeEl.className = "sched-badge is-error"; runBadgeEl.textContent = "连接异常"; }
+            if (configStateEl) { configStateEl.textContent = "未知"; configStateEl.className = "switch-state-text"; }
+            if (retryBtnEl) retryBtnEl.hidden = false;
         }
+    }
+    if (retryBtnEl) {
+        retryBtnEl.addEventListener("click", () => { void refresh(); });
     }
     if (rosterInput) {
         rosterInput.addEventListener("input", () => {
@@ -176,5 +237,7 @@
         }
     });
     refresh();
+    refreshPingAnStatus();
     window.setInterval(() => { if (!document.hidden) refresh(); }, 30000);
+    window.setInterval(() => { if (!document.hidden) refreshPingAnStatus(); }, 5000);
 })();

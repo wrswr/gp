@@ -13,11 +13,15 @@ class _FakeSuite:
             "risk_control": {"available": True},
             "cached_reports": {},
             "ai_interpretation": {
-                "status": "not_generated",
-                "report": None,
-                "token_usage": None,
-                "generated_at": None,
-                "trigger_endpoint": f"/api/stock-analysis-suite/{code}/ai",
+                "status": "ready",
+                "report": "LEGACY_STOCK_AI_SENTINEL",
+                "token_usage": 123,
+                "generated_at": "2026-05-23T14:32:05",
+            },
+            "analysis_overlay": {
+                "data_status": "fresh",
+                "reviewed": True,
+                "narrative_override": "LEGACY_OVERLAY_SENTINEL",
             },
             "stub_tabs": [],
             "warnings": [],
@@ -58,7 +62,13 @@ def test_get_suite_returns_jsonable_dict(monkeypatch):
         "market": "XSHE",
     }
     assert "overview" in out
-    assert out["ai_interpretation"]["trigger_endpoint"] == "/api/stock-analysis-suite/000001/ai"
+    assert out["ai_interpretation"]["status"] == "disabled"
+    assert out["ai_interpretation"]["reason"] == "third_party_ai_judgment_disabled"
+    assert "trigger_endpoint" not in out["ai_interpretation"]
+    assert out["analysis_overlay"]["reviewed"] is False
+    assert out["analysis_overlay"]["reason"] == "third_party_ai_judgment_disabled"
+    assert "LEGACY_STOCK_AI_SENTINEL" not in str(out)
+    assert "LEGACY_OVERLAY_SENTINEL" not in str(out)
     assert "capital_rankings" in out
 
 
@@ -247,18 +257,18 @@ class _OverlaySuite:
         return self.payload
 
 
-def test_get_suite_merges_reviewed_overlay_into_panel_on_reload():
-    """重载时，已审阅 overlay 的金句/逐人 insight 应在展示层 merge 进 panel。"""
+def test_get_suite_excludes_reviewed_historical_overlay_from_current_panel():
+    """已审阅的历史第三方判断不得 merge 到当前规则 panel。"""
     panel = _baseline_panel()
     fake = _OverlaySuite(panel, _reviewed_overlay())
     svc = StockSuiteService(orchestrator=fake)
     out = svc.get_suite("000001", name="x")
-    # 金句被 override
-    assert out["panel"]["great_divide"]["punchline"] == "LLM 升档金句"
-    # 逐人 insight 挂到对应 analyst
-    zhao = next(a for a in out["panel"]["analysts"] if a["id"] == "zhao")
-    assert zhao["insight"] == "量化席位进场，打板情绪高"
-    # 源 panel（缓存对象）不被原地改写 —— 否则会污染下次重生成喂给 LLM 的规则基线
+    assert out["panel"]["great_divide"]["punchline"] == "规则基线金句"
+    assert out["analysis_overlay"]["reviewed"] is False
+    assert out["analysis_overlay"]["reason"] == "third_party_ai_judgment_disabled"
+    assert "LLM 升档金句" not in str(out)
+    assert "量化席位进场，打板情绪高" not in str(out)
+    # Source panel/cache remains unchanged; only third-party overlay is stripped from this response.
     assert panel["great_divide"]["punchline"] == "规则基线金句"
     assert all("insight" not in a for a in panel["analysts"])
 

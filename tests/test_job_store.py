@@ -107,3 +107,45 @@ def test_progress_roundtrip_and_migration(tmp_path):
 
     store.create({"id": "j2", "type": "x"})
     assert store.get("j2")["progress"] is None
+
+
+def test_recent_summaries_keep_compact_terminal_market_scan_state(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite")
+    store.create({
+        "id": "market1",
+        "type": "stock_push_scan",
+        "status": "queued",
+        "created_at": "2026-12-14T16:00:00",
+        "params": {
+            "manual_scan": True,
+            "scan_scope": "submitted_batch",
+            "stock_codes": ["600460", "600418"],
+            "market_expansion_codes": [],
+            "market_scan": {
+                "scope": "full_market_eod",
+                "status": "unavailable",
+                "as_of": "2026-12-11",
+                "reason": "market source returned no rows",
+                "watchlist_count": 2,
+            },
+        },
+        "logs": ["全市场筛选未完成，仅处理名单 2 只"],
+    })
+    store.update("market1", status="finished", progress={
+        "kind": "stock_push_scan",
+        "manual_scan": True,
+        "scope": "full_market_eod",
+        "status": "unavailable",
+        "as_of": "2026-12-11",
+        "reason": "market source returned no rows",
+        "watchlist_count": 2,
+        "processed_stock_count": 2,
+        "phase": "finished",
+    })
+
+    summary = store.list_recent_summaries()[0]
+
+    assert summary["params"]["manual_scan"] is True
+    assert summary["params"]["market_scan"]["status"] == "unavailable"
+    assert summary["progress"]["processed_stock_count"] == 2
+    assert "stock_codes" not in summary["params"]

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import math
-import re
+import hashlib
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -12,22 +12,43 @@ from analysis.review_evidence import has_minimum_support, VERSION as EVIDENCE_VE
 
 DEFAULT_CONFIG = {
     "enabled": True,
-    "min_decision_score": 70.0,
+    "min_rank_percentile": 70.0,
     "max_risk": 60.0,
     "replacement_mode": "manual",
 }
 MAX_SLOTS = 10
 EVIDENCE_POLICY_V1 = "recommendation-evidence-count-v1"
 EVIDENCE_POLICY_V2 = "recommendation-no-positive-count-shadow-v2"
+ADMISSION_CONTEXT_SCHEMA = "stock-push-admission-context-v1"
+ADMISSION_POLICY_VERSION = "kg-p0-t4-cross-sectional-admission-v2"
+SINGLE_REVIEW_ENTRYPOINT = "quick-review-single-v1"
 
 
-def _in_sh_sz_universe(code: str) -> bool:
-    value = str(code or "").strip()
-    if "." in value:
-        value = value.split(".", 1)[0]
-    if value[:2].lower() in {"sh", "sz"}:
-        value = value[2:]
-    return len(value) == 6 and value.isdigit() and value.startswith(("60", "68", "00", "30"))
+def trusted_review_mode_for_job(job_type: object, params: object, job_id: object = None) -> str:
+    """Resolve review mode from server-owned job context, never from a stock row."""
+    kind = str(job_type or "").strip().lower()
+    job_params = params if isinstance(params, dict) else {}
+    raw_codes = job_params.get("stock_codes")
+    if isinstance(raw_codes, str):
+        codes = [part.strip() for part in raw_codes.replace("，", ",").split(",") if part.strip()]
+    elif isinstance(raw_codes, (list, tuple)):
+        codes = [str(code).strip() for code in raw_codes if str(code).strip()]
+    else:
+        codes = []
+    if (kind == "batch_analysis"
+            and job_params.get("_admission_entrypoint") == SINGLE_REVIEW_ENTRYPOINT
+            and len(codes) == 1
+            and str(job_id or "").strip()
+            and job_params.get("update_recommendations") is True):
+        return "single"
+    if kind in {"batch_analysis", "stock_push_scan", "daily_review_batch", "opportunity_discovery"}:
+        return "batch"
+    return "unknown"
+
+
+def _in_sh_sz_universe(code: str, name: str = "") -> bool:
+    from data_store.stock_universe import is_current_stock_universe_member
+    return is_current_stock_universe_member(code, name)
 
 
 def normalize_config(raw: dict | None) -> dict:
@@ -35,7 +56,7 @@ def normalize_config(raw: dict | None) -> dict:
     result = dict(DEFAULT_CONFIG)
     result["enabled"] = str(raw.get("enabled", result["enabled"])).strip().lower() in {"1", "true", "yes", "on"}
     for key, low, high, default in (
-        ("min_decision_score", 0, 100, 70.0),
+        ("min_rank_percentile", 0, 100, 70.0),
         ("max_risk", 0, 100, 60.0),
     ):
         try:
@@ -57,61 +78,372 @@ def _finite(value):
         return None
 
 
+def _valid_sha256(value: object) -> bool:
+    digest = str(value or "").strip().lower()
+    return len(digest) == 64 and all(char in "0123456789abcdef" for char in digest)
+
+
+def _iso_day(value: object) -> str:
+    digits = "".join(char for char in str(value or "") if char.isdigit())
+    if len(digits) != 8:
+        return ""
+    try:
+        return datetime.strptime(digits, "%Y%m%d").date().isoformat()
+    except ValueError:
+        return ""
+
+
+def _rank_cohort_digest(pool_id: str, as_of_date: str, model_snapshot_id: str,
+                        rank_version: str, eligible_codes: list[str]) -> str:
+    payload = {
+        "pool_id": pool_id,
+        "as_of_date": as_of_date,
+        "model_snapshot_id": model_snapshot_id,
+        "rank_version": rank_version,
+        "eligible_codes": eligible_codes,
+    }
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _cross_sectional_rank_contract(rank: dict, *, stock_code: str,
+                                   model_snapshot_id: str, expected_as_of: str,
+                                   percentile: float | None,
+                                   minimum_percentile: float) -> tuple[bool, str]:
+    """Validate a rank against its frozen pool, model, date and member manifest.
+
+    A numeric percentile alone (including one computed from a one-stock input)
+    is not evidence of a same-pool cross-sectional rank.
+    """
+    if str(rank.get("status") or "").strip().lower() != "available":
+        return False, "KG 同池横截面排名未生成"
+    if str(rank.get("scope") or "").strip() != "same_model_same_anchor_cross_section":
+        return False, "横截面排名 scope 不符合合同"
+    pool_id = str(rank.get("pool_id") or "").strip()
+    rank_version = str(rank.get("rank_version") or "").strip()
+    as_of_date = _iso_day(rank.get("as_of_date"))
+    rank_model_id = str(rank.get("model_snapshot_id") or "").strip()
+    row_code = "".join(char for char in str(rank.get("security_code") or "") if char.isdigit())
+    if not pool_id or not rank_version or not as_of_date:
+        return False, "横截面排名缺少股票池、日期或排名版本身份"
+    if as_of_date != expected_as_of:
+        return False, "横截面排名日期与本轮冻结行情日期不一致"
+    if not model_snapshot_id or rank_model_id != model_snapshot_id:
+        return False, "横截面排名模型版本与本轮候选模型不一致"
+    if row_code != stock_code:
+        return False, "横截面排名证券身份与当前股票不一致"
+    raw_codes = rank.get("eligible_codes")
+    if not isinstance(raw_codes, list) or not raw_codes:
+        return False, "横截面排名缺少有效股票池成员清单"
+    codes = ["".join(char for char in str(code or "") if char.isdigit()) for code in raw_codes]
+    if any(len(code) != 6 or not _in_sh_sz_universe(code) for code in codes):
+        return False, "横截面排名成员含无效或非沪深主板代码"
+    if len(codes) != len(set(codes)):
+        return False, "横截面排名成员清单存在重复股票"
+    eligible_count = rank.get("eligible_count")
+    effective_count = rank.get("effective_count")
+    if (isinstance(eligible_count, bool) or not isinstance(eligible_count, int)
+            or isinstance(effective_count, bool) or not isinstance(effective_count, int)
+            or eligible_count < 2 or effective_count != eligible_count
+            or len(codes) != effective_count):
+        return False, "横截面排名有效样本数与成员清单不一致或不足两只"
+    if stock_code not in codes:
+        return False, "当前股票不在横截面排名成员清单中"
+    cohort_id = str(rank.get("cohort_id") or "").strip().lower()
+    expected_cohort_id = _rank_cohort_digest(
+        pool_id, as_of_date, rank_model_id, rank_version, codes,
+    )
+    if not _valid_sha256(cohort_id) or cohort_id != expected_cohort_id:
+        return False, "横截面排名 cohort 标识与冻结成员清单不匹配"
+    if percentile is None or not 0 <= percentile <= 100:
+        return False, "KG 横截面排名数值无效"
+    if percentile < minimum_percentile:
+        return False, f"KG 横截面排名 {percentile:g} < 门槛 {minimum_percentile:g}"
+    return True, None
+
+
+def _identity_evidence_valid(evidence: object, *, stock_code: str,
+                             expected_as_of: str, cutoff_at: object) -> tuple[bool, str]:
+    """Require source-backed, target-day non-ST identity available by freeze."""
+    if not isinstance(evidence, dict):
+        return False, "缺少目标日主板非 ST 身份证据"
+    code = "".join(char for char in str(evidence.get("ts_code") or evidence.get("code") or "") if char.isdigit())
+    identity_day = _iso_day(evidence.get("identity_as_of"))
+    status = str(evidence.get("identity_status") or evidence.get("status") or "").strip().lower()
+    is_st = str(evidence.get("is_st") or "").strip().lower()
+    source = str(evidence.get("status_source") or evidence.get("source_id") or "").strip()
+    contract_id = str(evidence.get("status_contract_id") or evidence.get("source_contract_id") or "").strip()
+    received_raw = evidence.get("status_available_at") or evidence.get("received_at")
+    try:
+        received = datetime.fromisoformat(str(received_raw).replace("Z", "+00:00"))
+        cutoff = datetime.fromisoformat(str(cutoff_at).replace("Z", "+00:00"))
+        time_valid = received.tzinfo is not None and cutoff.tzinfo is not None and received <= cutoff
+    except (TypeError, ValueError):
+        time_valid = False
+    if code != stock_code or not _in_sh_sz_universe(code):
+        return False, "目标日证券身份代码不匹配或不属于沪深主板"
+    if identity_day != _iso_day(expected_as_of) or status != "verified_non_st" or is_st not in {"0", "false"}:
+        return False, "目标日非 ST 身份状态未核验或日期不匹配"
+    if not source or not contract_id or not _valid_sha256(evidence.get("status_evidence_sha256") or evidence.get("evidence_sha256")):
+        return False, "目标日证券身份缺来源合同或证据摘要"
+    if not time_valid:
+        return False, "目标日证券身份接收时间缺失、无时区或晚于冻结截止"
+    return True, None
+
+
+def _normalize_fallback_review(item: dict) -> dict:
+    """Expose only short-term research diagnostics in non-recommendation rows."""
+    result = dict(item)
+    result['risk'] = None
+    result['coverage_pct'] = None
+    admission = assess_review_admission(result)
+    result['rank_percentile'] = admission.get('rank_percentile')
+    result['admission'] = admission
+    return result
+
+
 def assess_review_admission(item: dict, config: dict | None = None, *,
-                            policy_version: str = EVIDENCE_POLICY_V1) -> dict:
-    """Versioned admission policy; v1 remains the only active/default policy."""
+                            policy_version: str = EVIDENCE_POLICY_V1,
+                            review_mode: str | None = None) -> dict:
+    """Admit only a formally approved KG candidate with cohort-relative rank.
+
+    Legacy composite scores, original-model filters, weighted coverage, and
+    single-stock short-term research diagnostics are not selection inputs. The
+    short-term engine supplies red-line risk checks only; promotion requires a
+    bound KG model, a same-cohort cross-sectional rank, and approved OOS review.
+    """
     if policy_version not in {EVIDENCE_POLICY_V1, EVIDENCE_POLICY_V2}:
         raise ValueError("unknown_recommendation_policy_version")
     config = normalize_config(config)
-    score, risk, coverage = (_finite(item.get(key)) for key in ('score', 'risk', 'coverage_pct'))
-    evidence = item.get('evidence') or {}
-    support_count = sum(bool(record.get('counted')) and record.get('direction') == 'support'
-                        for record in evidence.get('items', []) if isinstance(record, dict))
-    evidence_passed = has_minimum_support(evidence)
-    validation_passed = item.get('score_validation_status') == 'validated_oos'
-    original_incomplete = item.get('original_score_status') == 'incomplete'
-    checks = [
-        ('universe', _in_sh_sz_universe(item.get('code')), '不在沪深A股推荐范围'),
-        ('original_filter', item.get('original_filter_passed') is True,
-         '原模型评分未完成，需补齐数据或处理评分错误' if original_incomplete else '原模型筛选未通过'),
-        ('complete', item.get('status') == 'complete', '研判数据不完整'),
-        ('score', score is not None and 0 <= score <= 100 and score >= config['min_decision_score'],
-         '研判分缺失或无效' if score is None or not 0 <= score <= 100 else f"研判分 {score:g} < 门槛 {config['min_decision_score']:g}"),
-        ('score_validation', validation_passed,
-         str(item.get('score_validation_note') or '70/20/10排序分尚未通过独立样本外收益验证，仅能作为研究观察，不能进入正式推荐榜')),
-        ('risk', risk is not None and 0 <= risk <= 100 and risk <= config['max_risk'],
-         '风险分缺失或无效' if risk is None or not 0 <= risk <= 100 else f"风险分 {risk:g} > 上限 {config['max_risk']:g}"),
-        ('short_heat', not bool((item.get('short_heat') or {}).get('block_recommendation')),
-         str((item.get('short_heat') or {}).get('block_reason')
-             or '短线热度退潮高风险：过热后出现多组转弱线索，暂缓进入推荐')),
-        ('coverage', coverage is not None and 60 <= coverage <= 100,
-         '研判覆盖率缺失或无效' if coverage is None or not 0 <= coverage <= 100 else f'加权覆盖率 {coverage:g}% < 60%'),
-    ]
-    if policy_version == EVIDENCE_POLICY_V1:
-        checks.append(('evidence', evidence_passed,
-                       f'支持依据 {support_count}/5，至少需要5条'
-                       if support_count < 5 else '支持依据缺失或已过期，需重新核验'))
-    reasons = [reason for _, passed, reason in checks if not passed]
-    evidence_insufficient = not evidence_passed
-    non_evidence_failed = any(not passed for name, passed, _ in checks if name not in {'evidence', 'score_validation'})
-    only_validation_blocked = bool(reasons) and not validation_passed and not non_evidence_failed and (
-        evidence_passed or policy_version == EVIDENCE_POLICY_V2
-    )
-    label = ('研判达标' if not reasons else
-             '研究观察，评分逻辑未完成收益验证' if only_validation_blocked else
-             '未达到推荐门槛' if non_evidence_failed else
-             '证据不足，暂不推荐' if evidence_insufficient else '待核验')
-    return {'eligible': not reasons, 'label': label,
-              'policy_version': policy_version,
-              'evidence_status': '充分' if evidence_passed else '不足',
-            'score_validation_status': item.get('score_validation_status') or 'research_only',
-            'direction_status': '未由门槛判定方向',
-            'reasons': reasons, 'checks': {name: bool(passed) for name, passed, _ in checks},
-            'thresholds': {'min_score': config['min_decision_score'], 'max_risk': config['max_risk'],
-                           'min_coverage_pct': 60,
-                           'min_support': 5 if policy_version == EVIDENCE_POLICY_V1 else 0},
-            'coverage_pct': coverage, 'basis': '按当前推荐门槛核对，原筛选结果另行保留'}
+    stock = item if isinstance(item, dict) else {}
+    review = stock.get('short_term_data_driven') if isinstance(stock.get('short_term_data_driven'), dict) else {}
+    input_data = review.get('input_data') if isinstance(review.get('input_data'), dict) else {}
+    kg_candidate = stock.get('candidate_diagnostics') if isinstance(stock.get('candidate_diagnostics'), dict) else {}
+    model_score = kg_candidate.get('factor_model_score') if isinstance(kg_candidate.get('factor_model_score'), dict) else {}
+    rank_contract = kg_candidate.get('cross_sectional_rank') if isinstance(kg_candidate.get('cross_sectional_rank'), dict) else {}
+    gates = review.get('redline_gates') if isinstance(review.get('redline_gates'), dict) else {}
+    gate_items = gates.get('items') if isinstance(gates.get('items'), list) else []
+    percentile = _finite(rank_contract.get('percentile'))
+    model_snapshot_id = str(model_score.get('model_snapshot_id') or '').strip()
+    model_status = str(model_score.get('status') or '').strip()
+    candidate_direction = str(model_score.get('direction') or '').strip().lower()
+    direction_valid = candidate_direction in {'up', 'down'}
+    direction_long_ok = candidate_direction == 'up'
+    if direction_long_ok:
+        direction_fail_reason = None
+    elif candidate_direction == 'down':
+        direction_fail_reason = 'KG 候选模型预测方向为看空(down)，不符合多头推荐准入'
+    else:
+        direction_fail_reason = 'KG 候选模型没有可用方向；保持弃权'
 
+    rank_status = str(rank_contract.get('status') or '').strip().lower()
+    trusted_mode = str(review_mode or "").strip().lower()
+    declared_modes = [
+        str(value).strip().lower()
+        for value in (
+            stock.get('review_mode'), kg_candidate.get('review_mode'),
+            rank_contract.get('review_mode'),
+        )
+        if value is not None and str(value).strip()
+    ]
+    context_valid = trusted_mode in {"batch", "single"}
+    context_conflict = (
+        any(value not in {"batch", "single"} for value in declared_modes)
+        or len(set(declared_modes)) > 1
+        or any(value != trusted_mode for value in declared_modes)
+    )
+    if context_conflict:
+        context_valid = False
+    rank_explicit_failure = (
+        rank_status in {'error', 'failed', 'timeout', 'corrupted', 'invalid'}
+        or bool(rank_contract.get('error'))
+    )
+    if not context_valid:
+        rank_passed = False
+        rank_fail_reason = '任务研判模式缺失或冲突，不能核验横截面排名豁免'
+    elif rank_explicit_failure:
+        # An error flag wins over an apparently valid percentile. This catches
+        # partially written or internally contradictory rank contracts.
+        rank_passed = False
+        rank_fail_reason = str(
+            rank_contract.get('error')
+            or rank_contract.get('reason')
+            or '横截面排名状态与错误标记冲突，按失败处理'
+        )
+    else:
+        expected_rank_day = str(
+            input_data.get('data_as_of') or input_data.get('adjustment_anchor_date') or ''
+        ).strip()[:10]
+        rank_passed, rank_fail_reason = _cross_sectional_rank_contract(
+            rank_contract,
+            stock_code="".join(char for char in str(stock.get('code') or '') if char.isdigit()),
+            model_snapshot_id=model_snapshot_id,
+            expected_as_of=expected_rank_day,
+            percentile=percentile,
+            minimum_percentile=config['min_rank_percentile'],
+        )
+    expected_identity_day = str(
+        input_data.get('data_as_of') or input_data.get('adjustment_anchor_date') or ''
+    ).strip()[:10]
+    market_provenance = review.get('market_data_provenance') if isinstance(review.get('market_data_provenance'), dict) else {}
+    identity_cutoff = (
+        input_data.get('observation_cutoff_at')
+        or market_provenance.get('observation_cutoff_at')
+        or stock.get('market_observation_cutoff_at')
+    )
+    identity_evidence = (
+        stock.get('identity_evidence')
+        or kg_candidate.get('identity_evidence')
+        or input_data.get('identity_evidence')
+    )
+    identity_valid, identity_fail_reason = _identity_evidence_valid(
+        identity_evidence,
+        stock_code="".join(char for char in str(stock.get('code') or '') if char.isdigit()),
+        expected_as_of=expected_identity_day,
+        cutoff_at=identity_cutoff,
+    )
+    model_bound = bool(
+        model_snapshot_id
+        and model_status == 'candidate_score_only'
+        and kg_candidate.get('status') in {'candidate_only', 'available'}
+    )
+    validation_status = str(kg_candidate.get('validation_status') or '').strip()
+    promotion_status = str(kg_candidate.get('promotion_status') or '').strip()
+    approval_id = str(kg_candidate.get('promotion_approval_id') or '').strip()
+    formal_validation = bool(
+        validation_status == 'validated_oos'
+        and promotion_status == 'approved'
+        and approval_id
+    )
+    source = str(input_data.get('source') or '').strip()
+    basis_anchor = str(input_data.get('adjustment_anchor_date') or '').strip()
+    basis_reference = str(input_data.get('basis_reference') or '').strip()
+    qfq_bar_count = _finite(input_data.get('bar_count'))
+    qfq_source_ok = bool(
+        source and source.lower() not in {'unknown', 'none'}
+        and input_data.get('status') == 'available'
+        and input_data.get('verified_contract') is True
+        and input_data.get('adjustment_mode') == 'qfq'
+        and input_data.get('basis_reference_status') == 'known'
+        and basis_anchor
+        and basis_reference == f'front_adjusted_as_of_{basis_anchor}'
+        and input_data.get('coverage_status') == 'complete'
+        and qfq_bar_count is not None and qfq_bar_count >= 90
+    )
+    gate_items_valid = isinstance(gates.get('items'), list)
+    required_gate_ids = {
+        'short_heat_fade', 'liquidity_floor', 'unlock_supply', 'fundamental_mine',
+    }
+    seen_gate_ids: dict[str, int] = {}
+    invalid_gate_reasons: list[str] = []
+    for row in gate_items if gate_items_valid else []:
+        if not isinstance(row, dict):
+            invalid_gate_reasons.append('风险门禁列表包含无效项目')
+            continue
+        gate_id = str(row.get('id') or '').strip()
+        status = str(row.get('status') or '').strip().lower()
+        evidence_state = str(row.get('evidence_status') or '').strip().lower()
+        if not gate_id:
+            invalid_gate_reasons.append('风险门禁项目缺少身份')
+            continue
+        seen_gate_ids[gate_id] = seen_gate_ids.get(gate_id, 0) + 1
+        if gate_id not in required_gate_ids:
+            invalid_gate_reasons.append(f'{gate_id} 风险门禁身份未知')
+        if status not in {'pass', 'warn', 'block'}:
+            invalid_gate_reasons.append(f'{gate_id} 风险状态未知')
+        if evidence_state not in {'verified', 'missing', 'invalid'}:
+            invalid_gate_reasons.append(f'{gate_id} 证据状态缺失或未知')
+        if not str(row.get('detail') or '').strip():
+            invalid_gate_reasons.append(f'{gate_id} 缺少风险说明')
+    missing_gate_ids = sorted(gate_id for gate_id in required_gate_ids if seen_gate_ids.get(gate_id, 0) == 0)
+    duplicate_gate_ids = sorted(gate_id for gate_id, count in seen_gate_ids.items() if count > 1)
+    if missing_gate_ids:
+        invalid_gate_reasons.append('缺少必需风险证据项：' + '、'.join(missing_gate_ids))
+    if duplicate_gate_ids:
+        invalid_gate_reasons.append('必需风险证据项重复：' + '、'.join(duplicate_gate_ids))
+    missing_evidence_gates = [
+        str(row.get('id') or 'unknown') for row in gate_items
+        if isinstance(row, dict) and str(row.get('id') or '').strip() in required_gate_ids
+        and str(row.get('evidence_status') or '').strip().lower() != 'verified'
+    ]
+    gate_structure_valid = gate_items_valid and not invalid_gate_reasons
+    gate_blocked_item = any(
+        isinstance(row, dict) and str(row.get('status') or '').strip().lower() == 'block'
+        for row in (gates.get('items') if gate_items_valid else [])
+    )
+    gate_flag_valid = isinstance(gates.get('blocked'), bool)
+    redline_blocked = gates.get('blocked') is True or gate_blocked_item
+    declared_block = gates.get('blocked') is True
+    item_block = gate_blocked_item
+    block_state_consistent = declared_block == item_block
+    redline_clear = (
+        gate_flag_valid and gate_structure_valid and block_state_consistent
+        and not redline_blocked and not missing_evidence_gates
+    )
+    short_heat = stock.get('short_heat') if isinstance(stock.get('short_heat'), dict) else {}
+    short_heat_blocked = bool(short_heat.get('block_recommendation'))
+    redline_detail = '；'.join(
+        str(row.get('detail') or row.get('label') or '')
+        for row in gate_items
+        if isinstance(row, dict) and row.get('status') == 'block'
+    ) or '触发短线硬红线'
+    checks = [
+        ('risk_observation', bool(review), '短线风险观察未生成'),
+        ('review_context', context_valid,
+         '任务研判模式缺失或冲突，正式准入不接受未核验身份'),
+        ('universe', _in_sh_sz_universe(stock.get('code'), stock.get('name') or stock.get('stock_name')),
+         '不在当前沪深主板范围'),
+        ('identity_evidence', identity_valid, identity_fail_reason),
+        ('qfq_source', qfq_source_ok, '缺少来源、基准和覆盖均已核验的前复权输入'),
+        ('kg_candidate_model', model_bound,
+         str(model_score.get('reason') or 'KG P0/T4 候选模型未绑定到本轮冻结研判')),
+        ('candidate_direction', direction_long_ok, direction_fail_reason),
+        ('cross_sectional_rank', rank_passed, rank_fail_reason),
+        ('short_heat', not short_heat_blocked,
+         str(short_heat.get('block_reason') or '触发短线热度防追高规则') if short_heat_blocked else None),
+        ('redline', redline_clear,
+         redline_detail if redline_blocked else
+         '；'.join(invalid_gate_reasons) if invalid_gate_reasons else
+         '缺少有效的关键风险证据：' + '、'.join(sorted(set(missing_evidence_gates))) if missing_evidence_gates else
+         '风险门禁汇总状态与项目状态不一致' if not block_state_consistent else
+         '风险红线状态缺失或格式无效' if not redline_clear else None),
+        ('formal_validation', formal_validation,
+         'KG 候选尚未通过冻结样本外验证及晋升审批' if not formal_validation else None),
+    ]
+    reasons = [reason for _, passed, reason in checks if not passed]
+    check_details = [
+        {'name': name, 'status': 'pass' if passed else 'fail',
+         'reason': None if passed else reason}
+        for name, passed, reason in checks
+    ]
+    other_failures = [name for name, passed, _ in checks
+                      if not passed and name != 'formal_validation']
+    single_observation_only = trusted_mode == 'single' and not rank_passed
+    label = ('KG候选模型正式准入' if not reasons else
+             '单股研判观察 · 无有效同池排名，不进入推荐' if single_observation_only else
+             'KG研究候选未通过正式准入'
+             if not formal_validation and not other_failures else
+             '未达到KG候选准入')
+    return {
+        'eligible': not reasons,
+        'label': label,
+        'result_role': (
+            'formal_recommendation_candidate' if not reasons else
+            'single_review_observation' if trusted_mode == 'single' else
+            'research_or_blocked_candidate'
+        ),
+        'policy_version': ADMISSION_POLICY_VERSION,
+        'evidence_status': '由 KG 候选、同 cohort 横截面排名、独立验证与风险红线核验',
+        'candidate_validation_status': validation_status or 'research_only',
+        'direction_status': candidate_direction or 'unknown',
+        'direction_valid': direction_valid,
+        'reasons': reasons,
+        'checks': {name: bool(passed) for name, passed, _ in checks},
+        'check_details': check_details,
+        'thresholds': {'min_rank_percentile': config['min_rank_percentile']},
+        'rank_percentile': percentile,
+        'basis': '方向与排名仅来自冻结 KG P0/T4 候选；短线引擎只提供风险红线，不参与排序或准入',
+    }
 
 def build_evidence_gate_shadow(item: dict, config: dict | None = None, *,
                                outcome_rows: list[dict] | None = None) -> dict:
@@ -155,9 +487,11 @@ def build_evidence_gate_shadow(item: dict, config: dict | None = None, *,
         'flat': sum(row.get('direction') == 'flat' for row in matured),
         'status': 'available' if labels else 'not_attached',
     }
-    old = assess_result_row(stock, config)
+    stored_mode = StockPushService._stored_review_mode(stock)
+    old = assess_result_row(stock, config, review_mode=stored_mode)
     proposed = assess_review_admission(
-        _admission_input_from_stock(stock), config, policy_version=EVIDENCE_POLICY_V2
+        _admission_input_from_stock(stock), config, policy_version=EVIDENCE_POLICY_V2,
+        review_mode=stored_mode,
     )
     return {
         'schema_version': 'recommendation-admission-shadow-v1',
@@ -178,42 +512,35 @@ def build_evidence_gate_shadow(item: dict, config: dict | None = None, *,
 
 
 def _admission_input_from_stock(stock: dict) -> dict:
-    coverage = _finite(stock.get('total_coverage_pct'))
-    if coverage is None:
-        parts = [re.search(label + r'\s*(\d+(?:\.\d+)?)\s*%', str(stock.get('coverage') or ''))
-                 for label in ('信息', '技术', '周期')]
-        if all(parts):
-            coverage = round(sum(float(match.group(1)) * weight for match, weight in zip(parts, (.7, .2, .1))), 2)
     return {
-        'code': stock.get('code'), 'score': stock.get('decision_score'), 'risk': stock.get('risk'),
-        'coverage_pct': coverage, 'evidence': stock.get('evidence'),
-        'score_validation_status': stock.get('score_validation_status'),
-        'score_validation_note': stock.get('score_validation_note'),
+        'code': stock.get('code'), 'name': stock.get('name') or stock.get('stock_name'),
+        'identity_evidence': stock.get('identity_evidence'),
+        'market_observation_cutoff_at': stock.get('market_observation_cutoff_at'),
+        'candidate_diagnostics': stock.get('candidate_diagnostics'),
+        'short_term_data_driven': stock.get('short_term_data_driven'),
         'short_heat': stock.get('short_heat'),
-        'status': 'complete' if _finite(stock.get('decision_score')) is not None else 'incomplete',
-        'original_filter_passed': stock.get('filter_status') == '通过',
-        'original_score_status': stock.get('score_status'),
+        'review_mode': stock.get('review_mode'),
+        '_admission_context': stock.get('_admission_context'),
+        'short_term_validation_status': stock.get('short_term_validation_status'),
+        'short_term_validation_note': stock.get('short_term_validation_note'),
     }
 
 
-def assess_result_row(stock: dict, config: dict | None = None) -> dict:
+def assess_result_row(stock: dict, config: dict | None = None, *,
+                      review_mode: str | None = None) -> dict:
     """Adapt current and historical job-result rows without rewriting stored jobs."""
-    coverage = _finite(stock.get('total_coverage_pct'))
-    if coverage is None:
-        parts = [re.search(label + r'\s*(\d+(?:\.\d+)?)\s*%', str(stock.get('coverage') or ''))
-                 for label in ('信息', '技术', '周期')]
-        if all(parts):
-            coverage = round(sum(float(match.group(1)) * weight for match, weight in zip(parts, (.7, .2, .1))), 2)
     return assess_review_admission({
-        'code': stock.get('code'), 'score': stock.get('decision_score'), 'risk': stock.get('risk'),
-        'coverage_pct': coverage, 'evidence': stock.get('evidence'),
-        'score_validation_status': stock.get('score_validation_status'),
-        'score_validation_note': stock.get('score_validation_note'),
+        'code': stock.get('code'), 'name': stock.get('name') or stock.get('stock_name'),
+        'identity_evidence': stock.get('identity_evidence'),
+        'market_observation_cutoff_at': stock.get('market_observation_cutoff_at'),
+        'candidate_diagnostics': stock.get('candidate_diagnostics'),
+        'short_term_data_driven': stock.get('short_term_data_driven'),
         'short_heat': stock.get('short_heat'),
-        'status': 'complete' if _finite(stock.get('decision_score')) is not None else 'incomplete',
-        'original_filter_passed': stock.get('filter_status') == '通过',
-        'original_score_status': stock.get('score_status'),
-    }, config)
+        'review_mode': stock.get('review_mode'),
+        '_admission_context': stock.get('_admission_context'),
+        'short_term_validation_status': stock.get('short_term_validation_status'),
+        'short_term_validation_note': stock.get('short_term_validation_note'),
+    }, config, review_mode=review_mode)
 
 
 class StockPushService:
@@ -231,8 +558,24 @@ class StockPushService:
         except (OSError, ValueError):
             return dict(DEFAULT_CONFIG)
 
-    def admission_for_result(self, stock: dict, config: dict | None = None) -> dict:
-        return assess_result_row(stock, self.config() if config is None else config)
+    @staticmethod
+    def _stored_review_mode(stock: dict) -> str | None:
+        context = stock.get('_admission_context') if isinstance(stock, dict) else None
+        if (not isinstance(context, dict)
+                or context.get('schema_version') != ADMISSION_CONTEXT_SCHEMA
+                or context.get('origin') != 'stock_push_service'
+                or context.get('review_mode') not in {'batch', 'single'}
+                or not str(context.get('job_id') or '').strip()
+                or str(context.get('job_id') or '').strip()
+                   != str(stock.get('batch_id') or '').strip()):
+            return None
+        return context['review_mode']
+
+    def admission_for_result(self, stock: dict, config: dict | None = None, *,
+                             review_mode: str | None = None) -> dict:
+        return assess_result_row(
+            stock, self.config() if config is None else config, review_mode=review_mode,
+        )
 
     def admission_policy_shadow_for_result(self, stock: dict, config: dict | None = None) -> dict:
         return build_evidence_gate_shadow(stock, self.config() if config is None else config)
@@ -259,23 +602,44 @@ class StockPushService:
         with self._lock:
             state = self._load_state()
             slots = [item for item in state.get("slots", [])
-                     if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"))
-                     and assess_review_admission(item, config)['eligible']][:MAX_SLOTS]
+                     if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"), item.get("name"))
+                     and assess_review_admission(
+                         item, config, review_mode=self._stored_review_mode(item),
+                     )['eligible']][:MAX_SLOTS]
             pending = [item for item in state.get("pending", [])
-                       if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"))
-                       and assess_review_admission(item, config)['eligible']][:20]
+                       if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"), item.get("name"))
+                       and assess_review_admission(
+                           item, config, review_mode=self._stored_review_mode(item),
+                       )['eligible']][:20]
+            policy_and_config_match = (
+                state.get('admission_policy_version') == ADMISSION_POLICY_VERSION
+                and state.get('admission_config_snapshot') == config
+            )
+            stored_qualified_count = _finite(state.get('last_qualified_count'))
+            qualified_count = (
+                max(0, int(stored_qualified_count))
+                if policy_and_config_match and stored_qualified_count is not None
+                else len(slots) + len(pending)
+            )
             return {"items": slots,
-                    "fallback_items": ([item for item in state.get("fallback_items", [])
-                                        if isinstance(item, dict)][:MAX_SLOTS]
-                                       if int(state.get("last_qualified_count") or 0) == 0 else []),
+                    "fallback_items": ([_normalize_fallback_review(item) for item in state.get("fallback_items", [])
+                                        if isinstance(item, dict)
+                                        and isinstance(item.get("short_term_data_driven"), dict)
+                                        and _in_sh_sz_universe(item.get("code"), item.get("name"))][:MAX_SLOTS]
+                                       if qualified_count == 0 else []),
                     "pending": pending,
                     "updated_at": state.get("last_scan_at"),
+                    "scan_scope": state.get("last_scan_scope") or "full_market",
                     "scanned_count": int(state.get("last_scan_count") or 0),
                     "filter_pass_count": int(state.get("last_filter_pass_count") or 0),
-                    "qualified_count": int(state.get("last_qualified_count") or 0) if state.get('evidence_rule_version') == EVIDENCE_VERSION else len(slots) + len(pending),
+                    "qualified_count": qualified_count,
+                    "admission_policy_version": state.get('admission_policy_version'),
                     "evidence_requirement": 5,
                     "evidence_hidden_count": sum(not has_minimum_support(item.get("evidence")) for item in state.get("slots", []) if isinstance(item, dict)),
-                    "admission_hidden_count": max(0, len(state.get('slots', [])) - len(slots)),
+                    "admission_hidden_count": (
+                        max(0, len(state.get('slots', [])) - len(slots))
+                        + max(0, len(state.get('pending', [])) - len(pending))
+                    ),
                     "enabled": self.config().get("enabled", False),
                     "slot_count": len(slots)}
 
@@ -298,11 +662,15 @@ class StockPushService:
         with self._lock:
             state = self._load_state()
             slots = [dict(item) for item in state.get("slots", [])
-                     if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"))
-                     and assess_review_admission(item, config)['eligible']][:MAX_SLOTS]
+                     if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"), item.get("name"))
+                     and assess_review_admission(
+                         item, config, review_mode=self._stored_review_mode(item),
+                     )['eligible']][:MAX_SLOTS]
             pending = [dict(item) for item in state.get("pending", [])
-                       if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"))
-                       and assess_review_admission(item, config)['eligible']]
+                       if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"), item.get("name"))
+                       and assess_review_admission(
+                           item, config, review_mode=self._stored_review_mode(item),
+                       )['eligible']]
             candidate = next((item for item in pending if str(item.get("code")) == candidate_code), None)
             if candidate is None:
                 return {"success": False, "error": "待确认候选已不存在或已处理"}
@@ -313,11 +681,11 @@ class StockPushService:
                                    if str(item.get("code")) == replace_code), None)
                 if target_idx is None:
                     return {"success": False, "error": "请选择一个当前推荐位"}
-                if float(candidate.get("score") or 0) <= float(slots[target_idx].get("score") or 0):
-                    return {"success": False, "error": "新候选分数必须高于要替换的推荐"}
+                if float(candidate.get("rank_percentile") or 0) <= float(slots[target_idx].get("rank_percentile") or 0):
+                    return {"success": False, "error": "新候选历史分位必须高于要替换的推荐"}
                 slots[target_idx] = candidate
                 pending = [item for item in pending if str(item.get("code")) != candidate_code]
-                slots.sort(key=lambda item: float(item.get("score") or 0), reverse=True)
+                slots.sort(key=lambda item: float(item.get("rank_percentile") or 0), reverse=True)
             state.update({"slots": slots[:MAX_SLOTS], "pending": pending[:20]})
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_path.with_suffix(".tmp")
@@ -333,8 +701,14 @@ class StockPushService:
 
     def promote_assessed(self, candidates: list[dict], *, batch_id: str = "", force: bool = False,
                          scanned_count: int | None = None, replace_snapshot: bool = False,
-                         fallback_candidates: list[dict] | None = None) -> dict:
-        config = self.config()
+                         fallback_candidates: list[dict] | None = None,
+                         scan_scope: str | None = None,
+                         review_mode: str = "unknown",
+                         config: dict | None = None) -> dict:
+        config = self.config() if config is None else normalize_config(config)
+        trusted_mode = str(review_mode or "").strip().lower()
+        if trusted_mode not in {"batch", "single"} or not str(batch_id or "").strip():
+            trusted_mode = "unknown"
         if not config["enabled"] and not force:
             return {"enabled": False, "replaced": 0, "skipped": len(candidates or [])}
 
@@ -342,19 +716,26 @@ class StockPushService:
         qualified, skipped = [], 0
         for item in candidates or []:
             code = str(item.get("code") or "").strip()
-            score, risk, coverage = item.get("score"), item.get("risk"), item.get("coverage_pct")
-            if not assess_review_admission(item, config)['eligible']:
+            admission = assess_review_admission(item, config, review_mode=trusted_mode)
+            if not admission['eligible']:
                 skipped += 1
                 continue
-            qualified.append({**item, "code": code, "score": round(float(score), 1),
-                              "risk": round(float(risk), 1), "coverage_pct": round(float(coverage), 1),
-                              "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"), "batch_id": batch_id})
+            qualified.append({
+                **item, "code": code, "risk": None, "coverage_pct": None,
+                "rank_percentile": admission["rank_percentile"], "admission": admission,
+                "_admission_context": {
+                    "schema_version": ADMISSION_CONTEXT_SCHEMA,
+                    "origin": "stock_push_service", "review_mode": trusted_mode,
+                    "job_id": str(batch_id or "").strip(),
+                },
+                "updated_at": now.strftime("%Y-%m-%d %H:%M:%S"), "batch_id": batch_id,
+            })
 
-        qualified.sort(key=lambda item: item["score"], reverse=True)
+        qualified.sort(key=lambda item: item["rank_percentile"], reverse=True)
         unique = {}
         for item in qualified:
             previous = unique.get(item["code"])
-            if previous is None or item["score"] > previous["score"]:
+            if previous is None or item["rank_percentile"] > previous["rank_percentile"]:
                 unique[item["code"]] = item
         qualified = list(unique.values())
         fallback_by_code = {}
@@ -362,32 +743,38 @@ class StockPushService:
             if not isinstance(item, dict):
                 continue
             code = str(item.get('code') or '').strip()
-            score, risk, coverage = (_finite(item.get(key)) for key in ('score', 'risk', 'coverage_pct'))
-            if not _in_sh_sz_universe(code) or score is None or not 0 <= score <= 100:
+            if not _in_sh_sz_universe(code, item.get('name') or item.get('stock_name')):
                 continue
+            admission = assess_review_admission(item, config)
             candidate = {
-                **item, 'code': code, 'score': round(score, 1),
-                'risk': round(risk, 1) if risk is not None else None,
-                'coverage_pct': round(coverage, 1) if coverage is not None else None,
-                'admission': assess_review_admission(item, config),
+                **item, 'code': code,
+                'risk': None, 'coverage_pct': None,
+                'rank_percentile': admission.get('rank_percentile'), 'admission': admission,
             }
             previous = fallback_by_code.get(code)
-            if previous is None or candidate['score'] > previous['score']:
+            def fallback_rank(row):
+                value = _finite(row.get('rank_percentile'))
+                return (0, -value) if value is not None else (1, 0.0)
+            if previous is None or fallback_rank(candidate) < fallback_rank(previous):
                 fallback_by_code[code] = candidate
         fallback = sorted(
             fallback_by_code.values(),
-            key=lambda item: (-item['score'], item['risk'] if item['risk'] is not None else 101,
-                              -(item['coverage_pct'] if item['coverage_pct'] is not None else -1)),
+            key=lambda item: _finite(item.get('rank_percentile')) or -1,
+            reverse=True,
         )[:MAX_SLOTS]
         replaced = 0
         with self._lock:
             state = self._load_state()
             slots = [dict(item) for item in state.get("slots", [])
-                     if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"))
-                     and assess_review_admission(item, config)['eligible']][:MAX_SLOTS]
+                     if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"), item.get("name"))
+                     and assess_review_admission(
+                         item, config, review_mode=self._stored_review_mode(item),
+                     )['eligible']][:MAX_SLOTS]
             pending = [dict(item) for item in state.get("pending", [])
-                       if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"))
-                       and assess_review_admission(item, config)['eligible']]
+                       if isinstance(item, dict) and _in_sh_sz_universe(item.get("code"), item.get("name"))
+                       and assess_review_admission(
+                           item, config, review_mode=self._stored_review_mode(item),
+                       )['eligible']]
             if replace_snapshot:
                 # A completed full-market scan is a fresh snapshot, not an incremental
                 # contest with stale recommendations from a previous market day.
@@ -405,7 +792,7 @@ class StockPushService:
                 for item in qualified:
                     existing_idx = by_code.get(item["code"])
                     if existing_idx is not None:
-                        if item["score"] > float(slots[existing_idx].get("score") or 0):
+                        if item["rank_percentile"] > float(slots[existing_idx].get("rank_percentile") or 0):
                             slots[existing_idx] = item
                             replaced += 1
                         continue
@@ -414,8 +801,8 @@ class StockPushService:
                         by_code[item["code"]] = len(slots) - 1
                         replaced += 1
                         continue
-                    weakest_idx = min(range(len(slots)), key=lambda idx: float(slots[idx].get("score") or 0))
-                    if item["score"] > float(slots[weakest_idx].get("score") or 0):
+                    weakest_idx = min(range(len(slots)), key=lambda idx: float(slots[idx].get("rank_percentile") or 0))
+                    if item["rank_percentile"] > float(slots[weakest_idx].get("rank_percentile") or 0):
                         if config.get("replacement_mode") == "auto":
                             del by_code[str(slots[weakest_idx].get("code"))]
                             slots[weakest_idx] = item
@@ -423,14 +810,19 @@ class StockPushService:
                             replaced += 1
                         elif not any(str(value.get("code")) == item["code"] for value in pending):
                             pending.append(item)
-            slots.sort(key=lambda item: float(item.get("score") or 0), reverse=True)
+            slots.sort(key=lambda item: float(item.get("rank_percentile") or 0), reverse=True)
             state = {"slots": slots[:MAX_SLOTS],
                      "fallback_items": fallback_items[:MAX_SLOTS],
                      "evidence_rule_version": EVIDENCE_VERSION,
                      "pending": pending[:20],
                      "last_scan_at": now.strftime("%Y-%m-%d %H:%M:%S"),
-                     # candidates already passed the original filter; scanned_count is all
-                     # rows analyzed in the batch. Keep the two numbers separate for UI clarity.
+                     "last_scan_scope": str(scan_scope or (
+                         "full_market" if replace_snapshot else "submitted_batch"
+                     )),
+                     "admission_policy_version": ADMISSION_POLICY_VERSION,
+                     "admission_config_snapshot": dict(config),
+                     # ``scanned_count`` is all rows analyzed in the batch; keep it
+                     # separate from the number that passed formal short-term admission.
                      "last_scan_count": max(0, int(scanned_count)) if scanned_count is not None else len(candidates or []),
                      "last_filter_pass_count": len(candidates or []),
                      "last_qualified_count": len(qualified),

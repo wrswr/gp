@@ -112,7 +112,7 @@ def main() -> int:
 
     from data_store.eod_control_state import configured_collection_sources
     from data_store.eod_collector import collect_eod_snapshot
-    from data_store.eod_history_reader import read_daily_snapshot_history
+    from data_store.market_data_service import read_scheduled_daily_history
     from scripts.eod_collector_scheduler import _fetch_daily
 
     sources = configured_collection_sources()
@@ -155,7 +155,7 @@ def main() -> int:
     # adapter wrote a usable row representation. Then drop fetched payload refs.
     round_trip_n = sum(
         1 for item in roster
-        if read_daily_snapshot_history(item["ts_code"], root=pilot_root / "snapshots")
+        if read_scheduled_daily_history(item["ts_code"], root=pilot_root / "snapshots")
     )
     request_params = batch.get("params") or {}
     attempts = request_params.get("provider_attempts") or []

@@ -848,69 +848,6 @@ _MIGRATIONS: List[Tuple[int, str]] = [
         """,
     ),
     (
-        26,
-        """
-        -- Frozen point-in-time multi-day decision pools and later outcomes.
-        CREATE TABLE IF NOT EXISTS multi_day_decision_snapshot (
-          snapshot_id TEXT PRIMARY KEY,
-          trade_date TEXT NOT NULL,
-          decision_cutoff_at TEXT NOT NULL,
-          created_at TEXT NOT NULL,
-          pool_type TEXT NOT NULL,
-          source_run_id TEXT,
-          universe_version TEXT,
-          framework_version TEXT,
-          ruleset_version TEXT,
-          config_hash TEXT,
-          source_metadata_json TEXT NOT NULL,
-          member_count INTEGER NOT NULL,
-          lineage_status TEXT NOT NULL DEFAULT 'partial'
-        );
-        CREATE INDEX IF NOT EXISTS idx_multiday_snapshot_date
-          ON multi_day_decision_snapshot(trade_date, created_at);
-
-        CREATE TABLE IF NOT EXISTS multi_day_decision_member (
-          snapshot_id TEXT NOT NULL REFERENCES multi_day_decision_snapshot(snapshot_id) ON DELETE CASCADE,
-          code TEXT NOT NULL,
-          item_rank INTEGER,
-          original_filter_passed INTEGER,
-          candidate_sources_json TEXT NOT NULL,
-          input_snapshot_json TEXT NOT NULL,
-          assessment_json TEXT NOT NULL,
-          qualification_json TEXT NOT NULL,
-          label_status TEXT NOT NULL DEFAULT 'pending',
-          forward_return_pct REAL,
-          max_drawdown_pct REAL,
-          outcome_at TEXT,
-          outcome_received_at TEXT,
-          outcome_source_id TEXT,
-          outcome_payload_hash TEXT,
-          PRIMARY KEY(snapshot_id, code)
-        ) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS idx_multiday_member_label
-          ON multi_day_decision_member(snapshot_id, label_status, original_filter_passed);
-
-        CREATE TABLE IF NOT EXISTS multi_day_decision_outcome_revision (
-          snapshot_id TEXT NOT NULL,
-          code TEXT NOT NULL,
-          observed_at TEXT,
-          received_at TEXT NOT NULL,
-          source_id TEXT NOT NULL,
-          payload_hash TEXT NOT NULL,
-          label_status TEXT NOT NULL,
-          forward_return_pct REAL,
-          max_drawdown_pct REAL,
-            benchmark_return_pct REAL,
-            outcome_horizon TEXT,
-            outcome_definition TEXT,
-          recorded_at TEXT NOT NULL,
-          PRIMARY KEY(snapshot_id, code, payload_hash),
-          FOREIGN KEY(snapshot_id, code)
-            REFERENCES multi_day_decision_member(snapshot_id, code) ON DELETE CASCADE
-        ) WITHOUT ROWID;
-        """,
-    ),
-    (
         27,
         """
         -- Source permission and field/time contracts are explicit records;
@@ -1043,6 +980,250 @@ _MIGRATIONS: List[Tuple[int, str]] = [
         "",
     ),
     (32, ""),
+    (33, ""),
+    (34, ""),
+    (
+        35,
+        """
+        -- 平安终端行业分类快照。按日期和原始文件哈希追加保存，保留同日不同版本，
+        -- 供对应日期板块汇总使用；不得用当前分类覆盖未知日期的历史行业。
+        CREATE TABLE IF NOT EXISTS pingan_industry_mapping_snapshot (
+          snapshot_date       TEXT NOT NULL,
+          source_file_sha256  TEXT NOT NULL,
+          code                TEXT NOT NULL,
+          industry            TEXT NOT NULL,
+          source              TEXT NOT NULL CHECK(source='pingan_terminal'),
+          source_file         TEXT NOT NULL,
+          source_version      TEXT NOT NULL,
+          file_mtime_at       TEXT NOT NULL,
+          imported_at         TEXT NOT NULL,
+          row_sha256          TEXT NOT NULL,
+          PRIMARY KEY(snapshot_date, source_file_sha256, code)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_pims_code_date
+          ON pingan_industry_mapping_snapshot(code, snapshot_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_pims_date_imported
+          ON pingan_industry_mapping_snapshot(snapshot_date DESC, imported_at DESC);
+        """,
+    ),
+    (
+        36,
+        """
+        -- Derived sector metrics keep a separate append-only lineage row so
+        -- the compact serving table never loses its source, QFQ anchor, or
+        -- aggregation contract.
+        CREATE TABLE IF NOT EXISTS sector_daily_metrics_lineage (
+          trade_date                    TEXT NOT NULL,
+          sector                        TEXT NOT NULL,
+          sector_type                   TEXT NOT NULL,
+          validation_status             TEXT NOT NULL,
+          source_id                     TEXT NOT NULL,
+          source_data_date              TEXT NOT NULL,
+          flow_source_file_sha256       TEXT NOT NULL,
+          mapping_snapshot_date         TEXT NOT NULL,
+          mapping_source_file_sha256    TEXT NOT NULL,
+          adjustment_basis              TEXT NOT NULL CHECK(adjustment_basis='qfq'),
+          adjustment_anchor_date        TEXT NOT NULL,
+          qfq_source_counts_json        TEXT NOT NULL,
+          qfq_input_manifest_sha256     TEXT NOT NULL,
+          formula_version               TEXT NOT NULL,
+          included_member_count         INTEGER NOT NULL,
+          excluded_missing_qfq_count    INTEGER NOT NULL DEFAULT 0,
+          evidence_json                 TEXT NOT NULL,
+          created_at                    TEXT NOT NULL,
+          PRIMARY KEY (trade_date, sector, sector_type),
+          FOREIGN KEY (trade_date, sector, sector_type)
+            REFERENCES sector_daily_metrics(trade_date, sector, sector_type)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_sdm_lineage_validation
+          ON sector_daily_metrics_lineage(validation_status, trade_date DESC);
+        """,
+    ),
+    (
+        37,
+        """
+        -- Third-party/public money-flow observations stay separate from the
+        -- serving table because providers use different estimation methods.
+        -- This table is archival and is not consumed by scoring automatically.
+        CREATE TABLE IF NOT EXISTS external_moneyflow_observation (
+          source_id                 TEXT NOT NULL,
+          trade_date                TEXT NOT NULL,
+          ts_code                   TEXT NOT NULL,
+          name                      TEXT,
+          close_raw                 REAL,
+          pct_change                REAL,
+          turnover_rate             REAL,
+          inflow_amount_cny         REAL,
+          outflow_amount_cny        REAL,
+          net_amount_cny            REAL,
+          turnover_amount_cny       REAL,
+          method                    TEXT NOT NULL,
+          detail_level              TEXT NOT NULL,
+          price_basis               TEXT NOT NULL,
+          trade_date_basis          TEXT NOT NULL,
+          source_url                TEXT NOT NULL,
+          source_page_number        INTEGER NOT NULL,
+          source_rank               INTEGER NOT NULL,
+          source_page_sha256        TEXT NOT NULL,
+          raw_row_sha256            TEXT NOT NULL,
+          captured_at               TEXT NOT NULL,
+          provider_published_at     TEXT,
+          raw_fields_json           TEXT NOT NULL,
+          quality_json              TEXT NOT NULL,
+          PRIMARY KEY (source_id, trade_date, ts_code)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_external_moneyflow_code_date
+          ON external_moneyflow_observation(ts_code, trade_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_external_moneyflow_source_date
+          ON external_moneyflow_observation(source_id, trade_date DESC);
+        """,
+    ),
+    (
+        38,
+        """-- Preserve short source-provided excerpts and acquisition metadata.
+        -- Excerpts remain unverified and are not treated as original disclosure text.
+        """,
+    ),
+    (
+        39,
+        """
+        CREATE TABLE IF NOT EXISTS pingan_flow_conflict_observation (
+          trade_date TEXT NOT NULL,
+          ts_code TEXT NOT NULL,
+          payload_sha256 TEXT NOT NULL,
+          file_sha256 TEXT NOT NULL,
+          incoming_json TEXT NOT NULL,
+          existing_sources_json TEXT NOT NULL,
+          conflict_reason TEXT NOT NULL,
+          recorded_at TEXT NOT NULL,
+          PRIMARY KEY (trade_date, ts_code, payload_sha256)
+        ) WITHOUT ROWID;
+        """,
+    ),
+    (
+        40,
+        """
+        -- 个股资金摘要按 top_n + trade_date 选最近窗口。
+        -- 旧索引以 ts_code 开头，无法避免扫描全量资金榜日期。
+        CREATE INDEX IF NOT EXISTS idx_moneyflow_topn_date_code
+          ON moneyflow_dc(top_n, trade_date, ts_code);
+        """,
+    ),
+    (
+        41,
+        """
+        -- 个股资金流分析按代码读取最近记录；主键以日期开头会导致全表扫描。
+        CREATE INDEX IF NOT EXISTS idx_market_flow_code_date
+          ON market_flow_daily(ts_code, trade_date DESC);
+        """,
+    ),
+    (
+        43,
+        """
+        -- A successful empty source response is distinct from missing rows.
+        -- Persist the provider window so local review can say "verified not listed".
+        CREATE TABLE IF NOT EXISTS dragon_tiger_coverage (
+          stock_code           TEXT NOT NULL,
+          window_start          TEXT NOT NULL,
+          window_end            TEXT NOT NULL,
+          status                TEXT NOT NULL CHECK(status IN ('available','verified_empty','partial','unavailable')),
+          record_count          INTEGER NOT NULL DEFAULT 0 CHECK(record_count >= 0),
+          query_complete        INTEGER NOT NULL CHECK(query_complete IN (0,1)),
+          source_ids_json       TEXT NOT NULL DEFAULT '[]',
+          provider_status_json  TEXT NOT NULL DEFAULT '[]',
+          captured_at           TEXT NOT NULL,
+          contract_version      TEXT NOT NULL DEFAULT 'dragon-tiger-coverage-v1',
+          PRIMARY KEY (stock_code, window_start, window_end)
+        );
+        CREATE INDEX IF NOT EXISTS idx_dragon_tiger_coverage_code_end
+          ON dragon_tiger_coverage(stock_code, window_end DESC);
+        """,
+    ),
+    (
+        44,
+        """-- QFQ current-review backfills filter observation batches by source,
+        -- adjustment mode/anchor and observed end. Keep the large append-only
+        -- history searchable without a full-table JSON scan on every run.
+        """,
+    ),
+    (
+        45,
+        """
+        -- Keep the last per-stock news adapter attempt and each provider outcome
+        -- durable so the review page can distinguish empty, filtered, failed,
+        -- and successful source responses after a process restart.
+        CREATE TABLE IF NOT EXISTS stock_related_news_acquisition (
+          id                         INTEGER PRIMARY KEY AUTOINCREMENT,
+          code                       TEXT NOT NULL,
+          requested_as_of            TEXT,
+          started_at                 TEXT NOT NULL,
+          completed_at               TEXT,
+          status                     TEXT NOT NULL CHECK(status IN
+                                       ('ready','partial','empty','unavailable','failed','blocked_source_rights','unsupported')),
+          provider_status            TEXT,
+          record_count               INTEGER NOT NULL DEFAULT 0 CHECK(record_count >= 0),
+          written_count              INTEGER NOT NULL DEFAULT 0 CHECK(written_count >= 0),
+          source_status_json         TEXT NOT NULL DEFAULT '{}',
+          source_errors_json         TEXT NOT NULL DEFAULT '{}',
+          excluded_by_validity_json  TEXT NOT NULL DEFAULT '{}',
+          error                      TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_srna_code_recent
+          ON stock_related_news_acquisition(code, id DESC);
+        """,
+    ),
+    (
+        46,
+        """-- Preserve source and publication-time lineage for institutional survey rows.
+        CREATE INDEX IF NOT EXISTS idx_jgdy_source_code_date
+          ON jgdy_detail(source_id, ts_code, survey_date DESC);
+        """,
+    ),
+    (
+        47,
+        """-- Keep provider-reported order-size net-flow buckets as immutable observations.
+        -- These are source estimates, not verified investor identities or canonical market_flow_daily rows.
+        CREATE TABLE IF NOT EXISTS external_moneyflow_order_size_observation (
+          source_id                 TEXT NOT NULL,
+          trade_date                TEXT NOT NULL,
+          ts_code                   TEXT NOT NULL,
+          main_net_cny              REAL NOT NULL,
+          super_large_net_cny       REAL NOT NULL,
+          large_net_cny             REAL NOT NULL,
+          medium_net_cny            REAL NOT NULL,
+          small_net_cny             REAL NOT NULL,
+          method                    TEXT NOT NULL,
+          source_url                TEXT NOT NULL,
+          raw_row_sha256            TEXT NOT NULL,
+          captured_at               TEXT NOT NULL,
+          provider_published_at     TEXT,
+          raw_fields_json           TEXT NOT NULL,
+          quality_json              TEXT NOT NULL,
+          PRIMARY KEY (source_id, trade_date, ts_code, raw_row_sha256)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_external_moneyflow_order_size_latest
+          ON external_moneyflow_order_size_observation(ts_code, source_id, trade_date DESC, captured_at DESC);
+        """,
+    ),
+    (
+        48,
+        """-- Keep provider revisions that conflict with the first archived row for audit;
+        -- never replace canonical source/day observations with a conflicting payload.
+        CREATE TABLE IF NOT EXISTS external_moneyflow_conflict_observation (
+          source_id                 TEXT NOT NULL,
+          trade_date                TEXT NOT NULL,
+          ts_code                   TEXT NOT NULL,
+          existing_raw_row_sha256   TEXT NOT NULL,
+          incoming_raw_row_sha256   TEXT NOT NULL,
+          conflict_reason           TEXT NOT NULL,
+          incoming_json             TEXT NOT NULL,
+          recorded_at               TEXT NOT NULL,
+          PRIMARY KEY (source_id, trade_date, ts_code, incoming_raw_row_sha256)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_external_moneyflow_conflict_code_date
+          ON external_moneyflow_conflict_observation(ts_code, trade_date DESC);
+        """,
+    ),
 ]
 
 
@@ -1139,6 +1320,13 @@ def _add_intraday_completeness_columns(conn: sqlite3.Connection) -> None:
         _add_column_if_missing(conn, table, "completeness_evidence", "completeness_evidence TEXT")
 
 
+def _add_review_news_excerpt_columns(conn: sqlite3.Connection) -> None:
+    """Keep source excerpts and their provenance instead of dropping them at ingest."""
+    _add_column_if_missing(conn, "stock_related_news", "source_excerpt", "source_excerpt TEXT")
+    _add_column_if_missing(conn, "stock_related_news", "source_excerpt_kind", "source_excerpt_kind TEXT")
+    _add_column_if_missing(conn, "stock_related_news", "source_metadata_json", "source_metadata_json TEXT")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     """Apply pending migrations. Returns the final version.
 
@@ -1172,6 +1360,50 @@ def migrate(conn: sqlite3.Connection) -> int:
         elif version == 32:
             _add_intraday_audit_columns(conn)
             _add_intraday_completeness_columns(conn)
+        elif version == 33:
+            _add_column_if_missing(conn, "market_flow_daily", "source", "source TEXT")
+            _add_column_if_missing(conn, "market_flow_daily", "detail_level", "detail_level TEXT")
+        elif version == 34:
+            # The OHLCV observation tables are owned by data_coverage_repo and
+            # may not exist in older installations. Add the lookup index only
+            # when the append-only batch table has already been created.
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ohlcv_observation_batch'"
+            ).fetchone()
+            if exists:
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_ohlcv_observation_batch_code_recent
+                       ON ohlcv_observation_batch(
+                           code, frequency, fetch_status, received_at DESC, batch_id DESC,
+                           adjustment_contract_id
+                       )"""
+                )
+        elif version == 44:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ohlcv_observation_batch'"
+            ).fetchone()
+            if exists:
+                conn.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_ohlcv_observation_batch_review_qfq
+                       ON ohlcv_observation_batch(
+                           source,
+                           json_extract(adjustment_contract_json,
+                                        '$.parameters.adjustment_anchor_date'),
+                           observed_end, received_at DESC, batch_id DESC
+                       )
+                       WHERE dataset='ohlcv' AND frequency='1d'
+                         AND json_extract(adjustment_contract_json,
+                                          '$.adjustment_mode')='qfq'"""
+                )
+        elif version == 46:
+            _add_column_if_missing(conn, "jgdy_detail", "source_id", "source_id TEXT")
+            _add_column_if_missing(conn, "jgdy_detail", "source_record_id", "source_record_id TEXT")
+            _add_column_if_missing(conn, "jgdy_detail", "notice_date", "notice_date TEXT")
+            _add_column_if_missing(conn, "jgdy_detail", "raw_payload_json", "raw_payload_json TEXT")
+            if sql.strip():
+                conn.executescript(sql)
+        elif version == 38:
+            _add_review_news_excerpt_columns(conn)
         elif sql.strip():
             conn.executescript(sql)
         conn.execute(

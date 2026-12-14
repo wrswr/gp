@@ -129,3 +129,54 @@ def test_efinance_moneyflow_denied_rights_blocks_process_cache_before_read(monke
         assert "SOURCE_RIGHTS_PENDING" in str(exc)
     finally:
         adapter._flow_cache.pop(cache_key, None)
+
+
+def test_efinance_moneyflow_requests_registered_snapshot_scope(monkeypatch):
+    from data_store import efinance_fallback as adapter
+    from data_store import source_rights_gate
+
+    cache_key = "600000"
+    cached = pd.DataFrame([{"date": "2026-11-20", "net_amount": 12.0}])
+    adapter._flow_cache[cache_key] = (adapter.time.monotonic(), cached)
+    decisions = []
+    monkeypatch.setattr(
+        source_rights_gate,
+        "require_source_rights",
+        lambda *args, **kwargs: decisions.append((args, kwargs)),
+    )
+    try:
+        result = adapter.fetch_efinance_moneyflow_history("600000")
+        assert result.to_dict("records") == cached.to_dict("records")
+        assert decisions == [(
+            ("eastmoney", "sentiment", "current_review"),
+            {"frequency": "snapshot"},
+        )]
+    finally:
+        adapter._flow_cache.pop(cache_key, None)
+
+
+def test_efinance_moneyflow_preserves_provider_order_size_net_fields(monkeypatch, fake_efinance_package):
+    ef, _ = fake_efinance_package
+    from data_store import efinance_fallback as adapter
+    from data_store import source_rights_gate
+
+    monkeypatch.setattr(source_rights_gate, "require_source_rights", lambda *args, **kwargs: None)
+    monkeypatch.setattr(adapter, "_bound_efinance_http", lambda: None)
+    adapter._flow_cache.clear()
+    adapter._flow_failures.clear()
+    ef.stock.get_history_bill = lambda _code: pd.DataFrame([{
+        "日期": "2026-12-08", "股票代码": "600460", "股票名称": "士兰微",
+        "主力净流入": 294440921.0, "超大单净流入": 279051380.0,
+        "大单净流入": 15389541.0, "中单净流入": -104297268.0,
+        "小单净流入": -190143651.0, "涨跌幅": 10.02, "收盘价": 24.49,
+    }])
+    try:
+        result = adapter.fetch_efinance_moneyflow_history("600460", limit=5)
+    finally:
+        adapter._flow_cache.clear()
+        adapter._flow_failures.clear()
+
+    assert result.iloc[0]["super_large_net"] == pytest.approx(279051380.0)
+    assert result.iloc[0]["large_net"] == pytest.approx(15389541.0)
+    assert result.iloc[0]["medium_net"] == pytest.approx(-104297268.0)
+    assert result.iloc[0]["small_net"] == pytest.approx(-190143651.0)

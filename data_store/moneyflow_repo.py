@@ -179,15 +179,61 @@ def get_stock_aggregated(
     end_date: str | None = None,
     days: int = 5,
     snapshot_top_n: int = 0,
+    include_market_rank: bool = True,
 ) -> pd.DataFrame:
-    """个股资金榜近 N 个有数据交易日聚合。
+    """Aggregate one stock's recent money-flow window.
 
-    rank 为该股在同窗口全市场累计主力净流入额榜单中的名次,而不是过滤后名次。
+    With include_market_rank=False, detail pages read only the target stock's
+    real rows and leave market_rank null. Dedicated ranking endpoints retain
+    the default full-market rank calculation.
     """
     core = _bare_code(ts_code)
     as_of = _date_key(end_date) or str(latest_date(snapshot_top_n) or "")
     if not core or not as_of:
         return pd.DataFrame()
+    if not include_market_rank:
+        suffix = ".SH" if core.startswith("6") else ".SZ"
+        return pd.read_sql_query(
+            """
+            WITH recent_dates AS (
+                SELECT DISTINCT trade_date FROM moneyflow_dc
+                WHERE trade_date <= ? AND top_n = ?
+                ORDER BY trade_date DESC
+                LIMIT ?
+            )
+            SELECT ts_code,
+                   MAX(name)              AS name,
+                   MAX(close)             AS close,
+                   MAX(pct_change)        AS pct_change,
+                   SUM(net_amount)        AS net_amount,
+                   AVG(net_amount_rate)   AS net_amount_rate,
+                   SUM(buy_elg_amount)    AS buy_elg_amount,
+                   AVG(buy_elg_amount_rate) AS buy_elg_amount_rate,
+                   SUM(buy_lg_amount)     AS buy_lg_amount,
+                   AVG(buy_lg_amount_rate) AS buy_lg_amount_rate,
+                   SUM(buy_md_amount)     AS buy_md_amount,
+                   AVG(buy_md_amount_rate) AS buy_md_amount_rate,
+                   SUM(buy_sm_amount)     AS buy_sm_amount,
+                   AVG(buy_sm_amount_rate) AS buy_sm_amount_rate,
+                   SUM(COALESCE(buy_elg_amount, 0) + COALESCE(buy_lg_amount, 0)) AS main_buy_amount,
+                   SUM(COALESCE(buy_md_amount, 0) + COALESCE(buy_sm_amount, 0)) AS retail_buy_amount,
+                   MAX(amount_unit)       AS amount_unit,
+                   COUNT(DISTINCT trade_date) AS list_count,
+                   MIN(trade_date) AS first_date,
+                   MAX(trade_date) AS last_date,
+                   GROUP_CONCAT(raw_json, '\n') AS raw_json,
+                   NULL AS market_rank
+            FROM moneyflow_dc INDEXED BY idx_mf_code_date
+            WHERE ts_code IN (?, ?) AND top_n = ?
+              AND trade_date IN (SELECT trade_date FROM recent_dates)
+            GROUP BY ts_code
+            """,
+            get_conn(),
+            params=(
+                as_of, int(snapshot_top_n), int(days),
+                core, f"{core}{suffix}", int(snapshot_top_n),
+            ),
+        )
     return pd.read_sql_query(
         """
         WITH recent_dates AS (
@@ -233,7 +279,6 @@ def get_stock_aggregated(
         get_conn(),
         params=(as_of, int(snapshot_top_n), int(days), int(snapshot_top_n), core, f"{core}.%"),
     )
-
 
 def get_stock_range_aggregated(
     ts_code: str,

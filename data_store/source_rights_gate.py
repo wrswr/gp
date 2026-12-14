@@ -1,4 +1,4 @@
-"""Fail-closed, source/dataset/purpose-specific W0 market-data rights gate.
+"""Source/dataset/purpose-specific W0 market-data access gate.
 
 This module reads a local, non-secret JSON rights registry and an optional
 project-owner access confirmation. Documented mode validates provider evidence;
@@ -7,7 +7,9 @@ Neither mode performs
 network I/O and does not infer data rights from transport reachability or a
 client-library license. Existing fetch paths must explicitly call
 ``require_source_rights`` before they read, cache, persist, research, or display
-market data; this module is not a global network interceptor.
+market data; this module is not a global network interceptor. A narrow,
+owner-directed development-page policy permits daily OHLCV display while
+keeping provider and commercial rights unasserted.
 """
 from __future__ import annotations
 
@@ -70,7 +72,80 @@ REASON_MESSAGES = {
     "SOURCE_RIGHTS_EXPIRED": "许可已到期。",
     "SOURCE_RIGHTS_RETENTION_EXPIRED": "本地留存期限已到期。",
     "SOURCE_RIGHTS_OPERATION_INVALID": "附加请求权限名称无效。",
+    "SOURCE_ACCESS_DEVELOPMENT_DISPLAY": (
+        "项目负责人已允许开发环境展示本地日线数据；此状态不表示供应商书面授权、商业使用或外部分发权利。"
+    ),
 }
+
+
+def _development_display_scope_allowed(
+    registry: Mapping[str, Any], access: Mapping[str, Any], *,
+    source_id: str, dataset: str, frequency: str | None, purpose: str,
+    operations: Iterable[str], use: str | None,
+) -> bool:
+    """Allow the owner's narrow dev-page display scope without claiming provider rights.
+
+    This is deliberately limited to daily OHLCV in the development UI. It does
+    not permit model training, formal research/validation, or redistribution,
+    and any explicit source/purpose/operation denial still wins.
+    """
+    policy = registry.get("development_display_policy")
+    context = registry.get("project_context")
+    if not isinstance(policy, dict) or not isinstance(context, dict):
+        return False
+    if (policy.get("enabled") is not True
+            or policy.get("environment") != "development"
+            or context.get("environment") != "development"
+            or access.get("mode") != "documented"):
+        return False
+    sources = policy.get("sources")
+    datasets = policy.get("datasets")
+    frequencies = policy.get("frequencies")
+    purposes = policy.get("purposes")
+    uses = policy.get("uses")
+    allowed_operations = policy.get("operations")
+    if not all(isinstance(items, list) for items in
+               (sources, datasets, frequencies, purposes, uses, allowed_operations)):
+        return False
+    if (source_id not in sources or dataset not in datasets
+            or frequency not in frequencies or purpose not in purposes
+            or use not in uses):
+        return False
+    required_operations = set(PURPOSE_OPERATIONS.get(purpose, ())) | set(operations)
+    if not required_operations <= set(allowed_operations):
+        return False
+
+    # Local files are already inside the owner's machine and are separately
+    # listed in the explicit policy. Provider sources must exist in the
+    # registry and be pending; an approved scope follows normal evidence checks.
+    if source_id == "ohlcv_local_files":
+        return True
+    source = (registry.get("sources") or {}).get(source_id)
+    if not isinstance(source, dict):
+        return False
+    source_status = source.get("rights_status", "pending_written_evidence")
+    if source_status == "denied":
+        return False
+    if source_status != "pending_written_evidence":
+        return False
+    try:
+        scope = source["datasets"][dataset]["frequencies"][frequency]["purposes"][purpose]
+    except (KeyError, TypeError):
+        return False
+    if not isinstance(scope, dict):
+        return False
+    purpose_status = scope.get("rights_status", "pending_written_evidence")
+    if purpose_status == "denied" or purpose_status != "pending_written_evidence":
+        return False
+    permissions = scope.get("permissions")
+    if not isinstance(permissions, dict):
+        return False
+    if any(permissions.get(operation) == "denied" for operation in required_operations):
+        return False
+    if any(permissions.get(operation, "unconfirmed") not in VALID_PERMISSION_STATES
+           for operation in required_operations):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -230,6 +305,7 @@ def check_source_rights(
     frequency: str | None = None,
     requested_source_contract_version: str | None = None,
     operations: Iterable[str] = (),
+    development_use: str | None = None,
     at: datetime | None = None,
     registry_path: str | Path | None = None,
     access_policy_path: str | Path | None = None,
@@ -238,7 +314,8 @@ def check_source_rights(
 
     ``operations`` can add permission checks but cannot remove requirements
     built into the purpose. No network, credential, SDK license or connectivity
-    state is consulted. Missing/malformed entries fail closed.
+    state is consulted. Missing/malformed entries fail closed, except for the
+    explicitly allowlisted default-runtime development display scope.
 
     ``registry_path`` and ``at`` are trusted internal offline/replay inputs.
     Online integration must use the controlled default registry and current
@@ -295,6 +372,18 @@ def check_source_rights(
               load_access_settings() if registry_path is None else {"mode": "documented"})
     if access["mode"] == "invalid":
         return result("SOURCE_ACCESS_CONFIG_INVALID")
+    if (registry_path is None and access_policy_path is None
+            and _development_display_scope_allowed(
+                registry, access, source_id=source_key, dataset=dataset_key,
+                frequency=frequency_key, purpose=purpose_key, operations=extra_ops,
+                use=development_use,
+            )):
+        return _decision(
+            allowed=True, code="SOURCE_ACCESS_DEVELOPMENT_DISPLAY",
+            source_id=source_key, dataset=dataset_key, frequency=frequency_key,
+            purpose=purpose_key, checked_at=checked_at,
+            evidence_ref=str(registry["development_display_policy"].get("policy_id") or "owner-development-policy"),
+        )
     if access["mode"] == "owner_confirmed":
         source = registry["sources"].get(source_key)
         if not isinstance(source, dict):

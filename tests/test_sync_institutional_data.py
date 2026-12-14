@@ -34,10 +34,12 @@ def test_provider_jobs_dedupes_holders():
     # top10 与 gdhs 同由 holders 一次抓取 → 去重为单个 job，jgdy 不在其中
     assert sync._provider_jobs(["top10", "gdhs", "lhb"]) == ["holders", "lhb"]
     assert sync._provider_jobs(["jgdy"]) == []
+    assert sync._provider_jobs(["survey_stock"]) == ["survey"]
 
 
 def test_parse_tables_all_and_validation():
     assert set(sync._parse_tables("all")) == set(sync._ALL_TABLES)
+    assert sync._parse_tables("survey_stock") == ["survey_stock"]
     assert sync._parse_tables("lhb,fund") == ["lhb", "fund"]
     with pytest.raises(SystemExit):
         sync._parse_tables("lhb,bogus")
@@ -48,24 +50,50 @@ def test_exit_code():
     assert sync._exit_code(["ok", "ok"]) == 0
     assert sync._exit_code(["ok", "failed"]) == 1
     assert sync._exit_code(["failed", "failed"]) == 2
+    assert sync._exit_code(["partial"]) == 2
 
 
 def test_normalize_jgdy_defensive():
     df = pd.DataFrame({
-        "代码": ["600519", "000001", "bad"],
-        "名称": ["贵州茅台", "平安银行", "x"],
-        "接待日期": ["2026-05-20", "2026-05-21", "2026-05-22"],
-        "调研机构": ["高瓴", "", "睿远"],
-        "接待方式": ["特定对象调研", "电话会议", "现场"],
-        "接待地点": ["公司", "线上", "公司"],
+        "代码": ["600519", "000001", "600460", "600460", "bad"],
+        "名称": ["贵州茅台", "平安银行", "士兰微", "士兰微", "x"],
+        "接待日期": ["2026-05-20", "2026-05-21", None, "2026-05-22", "2026-05-22"],
+        "调研机构": ["高瓴", "", "有效日期缺失", "睿远", "无效代码"],
+        "接待方式": ["特定对象调研", "电话会议", "现场", "现场", "现场"],
+        "接待地点": ["公司", "线上", "公司", "公司", "公司"],
     })
-    rows = sync._normalize_jgdy(df, "2026-05-19")
-    assert len(rows) == 2                                  # "bad" 非 6 位被剔除
+    rows = sync._normalize_jgdy(df)
+    assert len(rows) == 2                                  # 无机构名、无日期和非六位代码均剔除
     assert rows[0]["ts_code"] == "600519.SH"
     assert rows[0]["survey_date"] == "2026-05-20"
     assert rows[0]["inst_name"] == "高瓴"
-    # 机构名为空时用「接待方式#序号」占位，保证主键唯一
-    assert rows[1]["inst_name"].startswith("电话会议#")
+    assert rows[1]["ts_code"] == "600460.SH"
+    assert rows[1]["survey_date"] == "2026-05-22"
+    assert rows[1]["inst_name"] == "睿远"
+    assert rows[0]["source_id"] == "eastmoney"
+    assert rows[0]["source_record_id"]
+    from data_store.survey_normalization import iso_date
+    assert iso_date("20260523") == "2026-05-23"
+    assert iso_date("not-a-date") is None
+
+
+def test_jgdy_backfill_excludes_incomplete_current_session(conn):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from data_store import calendar_repo
+
+    calendar_repo.upsert(["20261204", "20261207", "20261208"])
+    tz = ZoneInfo("Asia/Shanghai")
+    before_close = sync._trade_dates_since(
+        "2026-12-01", 0, now=datetime(2026, 12, 7, 9, 0, tzinfo=tz),
+    )
+    after_close = sync._trade_dates_since(
+        "2026-12-01", 0, now=datetime(2026, 12, 7, 15, 5, tzinfo=tz),
+    )
+
+    assert "20261207" not in before_close
+    assert "20261207" in after_close
+    assert "20261208" not in after_close
 
 
 # --------------------------------------------------------------------------- run() 落库
@@ -108,24 +136,47 @@ def _synclog_count(conn, status=None):
     return conn.execute("SELECT COUNT(*) FROM sync_log").fetchone()[0]
 
 
-def test_run_partial_writes_synclog_and_exit_1(conn):
+def test_run_stale_cache_is_failed_while_fresh_data_is_ok(conn):
     providers = {
         "lhb": _Prov("stale", data={"history_90d": [1, 2]}),
-        "fund": _Prov("unavailable", reason="重仓基金：数据源熔断中"),
+        "fund": _Prov("fresh", data={"rows": [1]}),
     }
     rc = sync.run(_args(codes="000001,600519", tables="lhb,fund"), providers=providers)
-    assert rc == 1                                   # 2 ok + 2 failed
+    assert rc == 1                                   # 2 fresh + 2 stale
     assert _synclog_count(conn) == 4
     assert _synclog_count(conn, "ok") == 2
     assert _synclog_count(conn, "failed") == 2
     assert providers["lhb"].fetched == ["000001.SZ", "600519.SH"]  # 强制回填两只
+    stale_rows = conn.execute(
+        "SELECT status,rows,error FROM sync_log WHERE source='lhb' ORDER BY ts_code"
+    ).fetchall()
+    assert all(row[0] == "failed" and row[1] == 0 for row in stale_rows)
+    assert all("仅有过期缓存" in row[2] for row in stale_rows)
 
 
 def test_run_all_ok_exit_0(conn):
-    providers = {"lhb": _Prov("stale", data={"history_90d": []})}
+    providers = {"lhb": _Prov("fresh", data={"history_90d": []})}
     rc = sync.run(_args(codes="000001", tables="lhb"), providers=providers)
     assert rc == 0
     assert _synclog_count(conn, "ok") == 1
+
+
+def test_run_single_stock_survey_persists_verified_empty_status(conn):
+    providers = {
+        "survey": _Prov("fresh", data={
+            "recent_90d": [],
+            "coverage": {
+                "status": "verified_empty", "source_id": "eastmoney",
+                "window_start": "2026-09-08", "window_end": "2026-12-07",
+            },
+        }),
+    }
+    rc = sync.run(_args(codes="600460", tables="survey_stock"), providers=providers)
+    assert rc == 0
+    row = conn.execute(
+        "SELECT status,rows FROM sync_log WHERE source='jgdy' AND ts_code='600460.SH'"
+    ).fetchone()
+    assert row == ("ok", 0)
 
 
 def test_run_all_failed_exit_2(conn):
@@ -135,8 +186,9 @@ def test_run_all_failed_exit_2(conn):
     assert _synclog_count(conn, "failed") == 2
 
 
-def test_run_jgdy_market_wide(conn):
+def test_run_jgdy_market_wide(conn, monkeypatch):
     from data_store import calendar_repo, survey_repo
+    monkeypatch.setattr(sync, "require_source_rights", lambda *_args, **_kwargs: None)
     calendar_repo.upsert(["20260520", "20260521"])    # 两个交易日
 
     class _Adapter:
@@ -156,8 +208,36 @@ def test_run_jgdy_market_wide(conn):
 
     rc = sync.run(_args(codes="600519", tables="jgdy", since="2026-05-01"), providers=providers)
     assert rc == 0
-    assert set(adapter.dates) == {"20260520", "20260521"}
+    # date is the provider's start-date filter, so overlapping per-session
+    # calls are a bug; one inclusive-range request starts one day before floor.
+    assert adapter.dates == ["20260519"]
     # jgdy 行已落 survey 表
     df = survey_repo.get_by_code("600519.SH", since="2026-01-01")
     assert not df.empty
     assert (df["inst_name"] == "高瓴").any()
+
+
+def test_jgdy_rights_denial_precedes_adapter_fetch(conn, monkeypatch):
+    from data_store.source_rights_gate import RightsDecision, SourceRightsBlocked
+
+    decision = RightsDecision(
+        allowed=False, reason_code="SOURCE_ACCESS_NOT_CONFIRMED", source_id="eastmoney",
+        dataset="sentiment", frequency="snapshot", purpose="historical_research",
+        checked_at="2026-12-07T00:00:00+00:00",
+    )
+    monkeypatch.setattr(
+        sync, "require_source_rights",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(SourceRightsBlocked(decision)),
+    )
+
+    class _MustNotFetch:
+        def fetch(self, *_args, **_kwargs):
+            pytest.fail("source-rights denial must precede adapter fetch")
+
+    result = sync._sync_jgdy(_MustNotFetch(), "2026-12-01", 1, "2026-12-07T00:00:00")
+    assert result == ["failed"]
+    row = conn.execute(
+        "SELECT status,error FROM sync_log WHERE source='jgdy' AND ts_code='market'"
+    ).fetchone()
+    assert row[0] == "failed"
+    assert "SOURCE_ACCESS_NOT_CONFIRMED" in row[1]

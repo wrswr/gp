@@ -26,6 +26,55 @@ def test_batch_collection_payload_reaches_scoring_without_refetch():
     assert scorer._collected_inputs('000001') == {}
 
 
+def test_recent_local_direct_announcements_reach_event_scorer_without_future_rows(monkeypatch):
+    from data_store import stock_related_news_repo
+    from webui.services import capture_kline_service
+
+    scorer = AsyncOpportunityScorer.__new__(AsyncOpportunityScorer)
+    scorer.collected_data = {'600036': {'comprehensive': {
+        'fundamental_data': {},
+        'sentiment_data': {'news': [{'title': 'already collected'}]},
+    }}}
+    monkeypatch.setattr(
+        capture_kline_service, '_expected_latest_eod_session',
+        lambda now: '2026-11-27',
+    )
+    monkeypatch.setattr(stock_related_news_repo, 'latest_for_code', lambda code: {
+        'items': [
+            {
+                'tier': 'direct', 'relation_reason': 'announcement:shareholder_capital',
+                'title': '关于回购股份注销完成暨股份变动公告',
+                'published_at': '2026-11-20', 'url': 'https://static.cninfo.com.cn/a.pdf',
+                'source': '巨潮资讯网', 'source_excerpt': '官方原文' * 30,
+                'source_excerpt_kind': 'cninfo_pdf_text',
+                'source_metadata_json': '{"event_category":"shareholder_capital"}',
+            },
+            {
+                'tier': 'direct', 'relation_reason': 'announcement:general',
+                'title': '未来公告', 'published_at': '2026-11-28',
+                'url': 'https://static.cninfo.com.cn/future.pdf',
+            },
+            {
+                'tier': 'direct', 'relation_reason': 'announcement:general',
+                'title': '过期公告', 'published_at': '2026-10-01',
+                'url': 'https://static.cninfo.com.cn/old.pdf',
+            },
+            {
+                'tier': 'board', 'relation_reason': 'news:general',
+                'title': '板块新闻', 'published_at': '2026-11-25',
+                'url': 'https://example.org/news',
+            },
+        ],
+    })
+
+    news_data = scorer._collected_inputs('600036')['news_data']
+    assert news_data['news'] == [{'title': 'already collected'}]
+    assert [item['title'] for item in news_data['announcements']] == [
+        '关于回购股份注销完成暨股份变动公告'
+    ]
+    assert news_data['announcements'][0]['source_excerpt_kind'] == 'cninfo_pdf_text'
+
+
 def test_explicit_missing_collection_does_not_trigger_network(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError('duplicate collection')

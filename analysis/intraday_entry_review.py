@@ -24,7 +24,7 @@ def attach_probability_assessment(review: dict[str, Any], forecast: dict[str, An
 
     The annual replay rejected the bullish breakout rule. Independently tested
     probability distributions may add downside context, but cannot turn that
-    rule into an entry instruction or into a calibrated 70/20/10 total score.
+    rule into an entry instruction or into a composite score.
     """
     rows = []
     for horizon, item in (forecast.get("horizons") or {}).items():

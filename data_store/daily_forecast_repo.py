@@ -13,6 +13,7 @@ import re
 import tempfile
 import threading
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo
 
 
 NAMESPACE = "daily-forecast-v1"
@@ -552,6 +553,161 @@ class DailyForecastRepository:
         """Return newest entries; use the scoped method for evaluation."""
         return self.list_forecasts_with_scope(limit=limit)["entries"]
 
+    def target_forecasts(self, code: str, target_dates: list[str]) -> dict[str, Any]:
+        """Return the latest eligible frozen forecast for each requested session.
+
+        Only prospective snapshots generated before the target session and based
+        on known QFQ inputs are eligible. The result is intentionally compact so
+        chart pages never receive the archived model-input bars.
+        """
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code):
+            raise ValueError("daily_forecast_target_code_invalid")
+        if (not isinstance(target_dates, list) or not 1 <= len(target_dates) <= 6
+                or any(not isinstance(day, str) for day in target_dates)
+                or len(set(target_dates)) != len(target_dates)):
+            raise ValueError("daily_forecast_target_dates_invalid")
+        targets = {_safe_date(day, "target_date") for day in target_dates}
+        best: dict[str, tuple[tuple[datetime, str], str, dict[str, Any]]] = {}
+
+        namespace = self._namespace_path()
+        if not _path_exists(namespace):
+            return {"status": "available", "forecasts": []}
+        if _path_is_symlink(namespace) or not _path_is_dir(namespace):
+            raise ValueError("repository_namespace_invalid")
+
+        for folder in namespace.iterdir():
+            name = folder.name
+            if name.startswith(".stg-"):
+                continue
+            if not name.startswith(".f-"):
+                continue
+            is_junction = getattr(folder, "is_junction", lambda: False)()
+            if (not re.fullmatch(r"\.f-[0-9a-f]{32}", name)
+                    or folder.is_symlink() or is_junction or not folder.is_dir()):
+                raise ValueError("daily_forecast_archive_entry_invalid")
+            snapshot_path = folder / "snapshot.jsonl"
+            is_junction = getattr(snapshot_path, "is_junction", lambda: False)()
+            if snapshot_path.is_symlink() or is_junction:
+                raise ValueError("snapshot.jsonl_must_not_be_symlink")
+            if not snapshot_path.is_file():
+                raise ValueError("missing_stream:snapshot.jsonl")
+            raw_snapshot = snapshot_path.read_bytes()
+            if not raw_snapshot or not raw_snapshot.endswith(b"\n"):
+                raise ValueError("snapshot.jsonl_invalid")
+            snapshot_lines = raw_snapshot.splitlines()
+            if len(snapshot_lines) != 1 or not snapshot_lines[0]:
+                raise ValueError("daily_forecast_archive_snapshot_count_invalid")
+            candidate = _json_loads(snapshot_lines[0])
+            if not isinstance(candidate, dict):
+                raise ValueError("daily_forecast_archive_snapshot_invalid")
+            forecast_id = candidate.get("forecast_id")
+            if (not isinstance(forecast_id, str)
+                    or self._storage_key(forecast_id) != name):
+                raise ValueError("daily_forecast_archive_identity_mismatch")
+            if (candidate.get("code") != code
+                    or candidate.get("origin_mode") != "prospective"
+                    or candidate.get("data_status") != "available"):
+                continue
+            input_ref = candidate.get("input_ref")
+            target_contract = candidate.get("target_contract")
+            if (not isinstance(input_ref, dict)
+                    or input_ref.get("price_adjustment") != "qfq"
+                    or not str(input_ref.get("price_adjustment_evidence") or "").startswith(
+                        "front_adjusted_as_of_"
+                    )
+                    or input_ref.get("completeness") != "complete"
+                    or input_ref.get("analysis_scope") != "current_review"
+                    or input_ref.get("purpose") != "current_review"
+                    or not isinstance(target_contract, dict)
+                    or target_contract.get("target_resolution") != "confirmed"):
+                continue
+            generated_at_value = candidate.get("generated_at")
+            try:
+                generated_at = datetime.fromisoformat(
+                    _aware_iso(generated_at_value, "generated_at").replace("Z", "+00:00")
+                ).astimezone(ZoneInfo("Asia/Shanghai"))
+            except ValueError:
+                continue
+            try:
+                analysis_as_of = _safe_date(candidate.get("analysis_as_of"), "analysis_as_of")
+            except ValueError:
+                continue
+            anchor = candidate.get("anchor")
+            if (not isinstance(anchor, dict)
+                    or anchor.get("date") != analysis_as_of
+                    or target_contract.get("target_dates") is None):
+                continue
+            model_ref = candidate.get("model_ref")
+            model_id = (model_ref.get("model_id") if isinstance(model_ref, dict)
+                        else str(model_ref or "unknown"))
+            for horizon in candidate.get("horizon_results", []):
+                if not isinstance(horizon, dict):
+                    continue
+                target_date = horizon.get("target_date")
+                point_price = horizon.get("point_price")
+                if (target_date not in targets
+                        or horizon.get("availability") != "available"
+                        or horizon.get("target_resolution") != "confirmed"
+                        or isinstance(point_price, bool)
+                        or not isinstance(point_price, (int, float))
+                        or not math.isfinite(point_price) or point_price <= 0
+                        or target_date not in target_contract.get("target_dates", [])
+                        or analysis_as_of >= target_date
+                        or generated_at.date().isoformat() >= target_date):
+                    continue
+                interval = horizon.get("interval")
+                interval = interval if isinstance(interval, dict) else {}
+                anchor_price = anchor.get("price")
+                if (isinstance(anchor_price, bool)
+                        or not isinstance(anchor_price, (int, float))
+                        or not math.isfinite(anchor_price) or anchor_price <= 0):
+                    continue
+                forecast = {
+                    "forecast_id": forecast_id,
+                    "code": code,
+                    "target_date": target_date,
+                    "horizon_sessions": horizon.get("horizon_sessions"),
+                    "anchor_date": anchor.get("date"),
+                    "anchor_price": anchor_price,
+                    "point_price": point_price,
+                    "point_return": horizon.get("point_return"),
+                    "lower_scenario": horizon.get("lower_scenario"),
+                    "upper_scenario": horizon.get("upper_scenario"),
+                    "interval_method": interval.get("method"),
+                    "generated_at": generated_at_value,
+                    "model_id": model_id,
+                    "source": input_ref.get("source"),
+                    "price_adjustment": input_ref.get("price_adjustment"),
+                    "price_adjustment_evidence": input_ref.get("price_adjustment_evidence"),
+                }
+                current = best.get(target_date)
+                order_key = (generated_at, forecast_id)
+                if current is None or order_key > current[0]:
+                    best[target_date] = (order_key, forecast_id, forecast)
+        # Verify only the winning immutable snapshots. Parsing every full event
+        # and label stream on each page render would turn this lookup into a
+        # full archive audit; snapshot hashes and commit markers still get
+        # checked before any displayed value is returned.
+        validated: dict[str, dict[str, Any]] = {}
+        forecasts = []
+        for day in sorted(best):
+            _order_key, forecast_id, forecast = best[day]
+            if forecast_id not in validated:
+                validated[forecast_id] = self._load_committed(forecast_id)
+            committed = validated[forecast_id]
+            committed_row = next((row for row in committed.get("horizon_results", [])
+                                  if row.get("target_date") == day), None)
+            if (committed.get("code") != code
+                    or not isinstance(committed_row, dict)
+                    or committed_row.get("point_price") != forecast["point_price"]):
+                raise ValueError("daily_forecast_target_snapshot_mismatch")
+            forecasts.append(forecast)
+
+        return {
+            "status": "available",
+            "forecasts": forecasts,
+        }
+
     def list_forecasts_with_scope(self, *, limit: int = 1000) -> dict[str, Any]:
         """Read committed snapshots and their latest labels without creating files.
 
@@ -644,6 +800,140 @@ class DailyForecastRepository:
             stream.flush()
             os.fsync(stream.fileno())
         _fsync_directory(folder)
+
+    def _review_cohort_path(self, cohort_id: str) -> Path:
+        if not isinstance(cohort_id, str) or not cohort_id or len(cohort_id) > 200:
+            raise ValueError("review_cohort_id_invalid")
+        key = sha256_json({"review_cohort_id": cohort_id})
+        return self._require_local_file(
+            self._namespace_path(), f"cohort-{key}-manifest.jsonl",
+        )
+
+    def create_review_cohort(self, manifest: dict[str, Any]) -> dict[str, Any]:
+        """Freeze the requested denominator before any stock is evaluated."""
+        record = _json_loads(canonical_json(manifest))
+        cohort_id = record.get("cohort_id")
+        codes = record.get("codes")
+        if (not isinstance(codes, list) or not codes
+                or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code) for code in codes)
+                or len(set(codes)) != len(codes)):
+            raise ValueError("review_cohort_codes_invalid")
+        record["manifest_sha256"] = sha256_json(_without(record, "manifest_sha256"))
+        namespace = self._namespace_path(create=True)
+        with _file_lock(self._lock_path(create=True)):
+            path = self._review_cohort_path(cohort_id)
+            if _path_exists(path):
+                previous = self._read_jsonl(path, allow_empty=False)
+                if len(previous) != 1:
+                    raise ValueError("review_cohort_manifest_invalid")
+                frozen = previous[0]
+                if frozen.get("manifest_sha256") != sha256_json(_without(frozen, "manifest_sha256")):
+                    raise ValueError("review_cohort_manifest_hash_mismatch")
+                comparable_prior = _without(frozen, "manifest_sha256")
+                comparable_prior.pop("created_at", None)
+                comparable_request = _without(record, "manifest_sha256")
+                comparable_request.pop("created_at", None)
+                if comparable_prior != comparable_request:
+                    raise ValueError("review_cohort_manifest_conflict")
+                return frozen
+            staging = namespace / (".cohort-stage-" + os.urandom(16).hex())
+            self._write_fsync(staging, self._line(record))
+            _replace_path(staging, path)
+            _fsync_directory(namespace)
+        return record
+
+    def _read_review_cohort_unlocked(self, cohort_id: str, *, include_events: bool = True) -> dict[str, Any]:
+        rows = self._read_jsonl(self._review_cohort_path(cohort_id), allow_empty=False)
+        if len(rows) != 1 or rows[0].get("cohort_id") != cohort_id:
+            raise ValueError("review_cohort_manifest_invalid")
+        manifest = rows[0]
+        if manifest.get("manifest_sha256") != sha256_json(_without(manifest, "manifest_sha256")):
+            raise ValueError("review_cohort_manifest_hash_mismatch")
+        events = []
+        if include_events:
+            key = sha256_json({"review_cohort_id": cohort_id})
+            for entry in self._namespace_path().glob(f"cohort-{key}-event-*.jsonl"):
+                path = self._require_local_file(self._namespace_path(), entry.name)
+                records = self._read_jsonl(path, allow_empty=False)
+                if len(records) != 1:
+                    raise ValueError("review_cohort_event_file_invalid")
+                if entry.name != f"cohort-{key}-event-{sha256_json(records[0].get('event_id'))}.jsonl":
+                    raise ValueError("review_cohort_event_filename_invalid")
+                events.extend(records)
+            events.sort(key=lambda item: (item.get("recorded_at", ""), item.get("status") != "running", item.get("event_id", "")))
+        self._verify_hashed_rows(events, "event_sha256", "event_id")
+        attempts: dict[str, dict[str, dict[str, Any]]] = {}
+        for event in events:
+            event_id = event.get("event_id")
+            match = re.fullmatch(r"([0-9a-f]{32})-(started|terminal)", str(event_id or ""))
+            if (event.get("cohort_id") != cohort_id or event.get("code") not in manifest["codes"]
+                    or event.get("manifest_sha256") != manifest["manifest_sha256"] or match is None):
+                raise ValueError("review_cohort_event_identity_mismatch")
+            attempt_id, phase = match.groups()
+            if (event.get("attempt_id") != attempt_id
+                    or (phase == "started") != (event.get("status") == "running")):
+                raise ValueError("review_cohort_attempt_phase_invalid")
+            phases = attempts.setdefault(attempt_id, {})
+            if phase in phases:
+                raise ValueError("review_cohort_attempt_phase_duplicate")
+            phases[phase] = event
+        for phases in attempts.values():
+            started, terminal = phases.get("started"), phases.get("terminal")
+            if terminal is not None and (started is None or any(
+                terminal.get(key) != started.get(key)
+                for key in ("cohort_id", "manifest_sha256", "code", "attempt_id", "unit_id", "request_id")
+            )):
+                raise ValueError("review_cohort_terminal_without_matching_start")
+        return {"manifest": manifest, "events": events}
+
+    def get_review_cohort(self, cohort_id: str) -> dict[str, Any]:
+        with _file_lock(self._lock_path()):
+            return self._read_review_cohort_unlocked(cohort_id)
+
+    def append_review_cohort_event(self, cohort_id: str, event: dict[str, Any]) -> dict[str, Any]:
+        record = _json_loads(canonical_json(event))
+        event_id = record.get("event_id")
+        match = re.fullmatch(r"([0-9a-f]{32})-(started|terminal)", str(event_id or ""))
+        if match is None or record.get("attempt_id") != match.group(1):
+            raise ValueError("review_cohort_event_id_invalid")
+        is_started = match.group(2) == "started"
+        if ((is_started and record.get("status") != "running")
+                or (not is_started and record.get("status") not in {
+                    "produced", "abstained", "no_output", "blocked_data", "run_failed",
+                })):
+            raise ValueError("review_cohort_event_status_invalid")
+        with _file_lock(self._lock_path()):
+            stored = self._read_review_cohort_unlocked(cohort_id, include_events=False)
+            manifest = stored["manifest"]
+            if record.get("code") not in manifest["codes"]:
+                raise ValueError("review_cohort_code_not_requested")
+            record.update(cohort_id=cohort_id, manifest_sha256=manifest["manifest_sha256"])
+            record["event_sha256"] = sha256_json(_without(record, "event_sha256"))
+            namespace = self._namespace_path()
+            key = sha256_json({"review_cohort_id": cohort_id})
+            if not is_started:
+                start_id = match.group(1) + "-started"
+                start_path = self._require_local_file(
+                    namespace, f"cohort-{key}-event-{sha256_json(start_id)}.jsonl",
+                )
+                if not _path_exists(start_path):
+                    raise ValueError("review_cohort_terminal_without_start")
+                started = self._read_jsonl(start_path, allow_empty=False)
+                if len(started) != 1 or any(
+                    started[0].get(field) != record.get(field)
+                    for field in ("cohort_id", "manifest_sha256", "code", "attempt_id", "unit_id", "request_id")
+                ):
+                    raise ValueError("review_cohort_terminal_identity_mismatch")
+            path = self._require_local_file(namespace, f"cohort-{key}-event-{sha256_json(record['event_id'])}.jsonl")
+            if _path_exists(path):
+                if self._read_jsonl(path, allow_empty=False) != [record]:
+                    raise ValueError("review_cohort_event_conflict")
+                return record
+            staging = namespace / (".cohort-stage-" + os.urandom(16).hex())
+            self._write_fsync(staging, self._line(record))
+            _replace_path(staging, path)
+            _fsync_directory(namespace)
+        return record
 
     def append_status(self, forecast_id: str, event: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(event, dict):

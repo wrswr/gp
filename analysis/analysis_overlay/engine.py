@@ -77,6 +77,7 @@ def build_overlay(
     now_iso: Optional[str] = None,
 ) -> Dict[str, Any]:
     """生成 overlay。lite 不调 LLM；medium/deep 调用 + 校验 + 至多 retries 次重试，全失败回退。"""
+    return _unavailable(tier if tier in TIERS else "medium", "third_party_ai_judgment_disabled", now_iso)
     if tier not in TIERS:
         tier = "medium"
     if tier == "lite":

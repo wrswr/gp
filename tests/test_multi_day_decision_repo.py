@@ -21,7 +21,12 @@ def conn():
     connection.close()
 
 
-def _snapshot(conn):
+def _snapshot(conn, *, snapshot_id="snapshot-1", manifest=None):
+    from data_store.multi_day_decision_repo import payload_hash
+
+    source_metadata = {"market_source": "fixture"}
+    if manifest is not None:
+        source_metadata.update(scorer_manifest=manifest, scorer_manifest_hash=payload_hash(manifest))
     return save_decision_snapshot(
         conn,
         trade_date="2026-10-22",
@@ -32,7 +37,7 @@ def _snapshot(conn):
         framework_version="framework-v1",
         ruleset_version="rules-v1",
         config_hash="config-hash",
-        source_metadata={"market_source": "fixture"},
+        source_metadata=source_metadata,
         members=[
             {"code": "600001", "original_filter_passed": True,
              "input_snapshot": {"x": float("nan")},
@@ -41,7 +46,7 @@ def _snapshot(conn):
             {"code": "600001", "original_filter_passed": False},
         ],
         lineage_status="partial",
-        snapshot_id="snapshot-1",
+        snapshot_id=snapshot_id,
     )
 
 
@@ -59,6 +64,154 @@ def test_freezes_unique_pool_and_marks_source_lineage_partial(conn):
     assert '"x":null' in member[0]
     with pytest.raises(sqlite3.IntegrityError):
         _snapshot(conn)
+
+
+def test_scorer_manifest_is_stable_versioned_and_kept_with_each_snapshot(conn):
+    import json
+    from copy import deepcopy
+
+    from data_store.multi_day_decision_repo import payload_hash
+    from webui.services.formal_factor_release_service import build_review_scorer_manifest
+
+    release = {
+        "status": "ready", "revision": 3, "approval_id": "approval-1",
+        "created_at": "2026-10-20T12:00:00Z", "rollback_to": 1,
+        "model_snapshot_id": "model-1", "model_payload_sha256": "a" * 64,
+        "score_mapping": {"version": "v1", "slope": 1.2},
+    }
+    manifest = build_review_scorer_manifest(release)
+    digest = payload_hash(manifest)
+    assert digest == payload_hash(build_review_scorer_manifest({
+        **dict(reversed(list(release.items()))), "display_note": "different text",
+        "request_id": "new request", "selected_at": "2026-10-22T12:00:00Z",
+    }))
+    for change in (
+        {"revision": 4}, {"model_payload_sha256": "b" * 64},
+        {"score_mapping": {**release["score_mapping"], "slope": 1.5}},
+    ):
+        assert digest != payload_hash(build_review_scorer_manifest({**deepcopy(release), **change}))
+
+    _snapshot(conn, manifest=manifest)
+    new_manifest = build_review_scorer_manifest({**release, "revision": 4, "rollback_to": 3})
+    _snapshot(conn, snapshot_id="snapshot-2", manifest=new_manifest)
+    rows = conn.execute(
+        "SELECT snapshot_id, source_metadata_json FROM multi_day_decision_snapshot ORDER BY snapshot_id"
+    ).fetchall()
+    assert len(rows) == 2
+    for row, expected in zip(rows, (manifest, new_manifest)):
+        metadata = json.loads(row["source_metadata_json"])
+        assert metadata["scorer_manifest"] == expected
+        assert metadata["scorer_manifest_hash"] == payload_hash(expected)
+
+
+def test_release_intervals_use_ledger_time_and_rollback_preserves_original_snapshot(conn, tmp_path, monkeypatch):
+    import json
+    from research.knowledge_graph.service import KnowledgeGraphResearchService
+    from research.knowledge_graph.store import KnowledgeGraphStore
+    from webui.services.formal_factor_release_service import build_review_scorer_manifest
+
+    store = KnowledgeGraphStore(tmp_path / "research", allowed_root=tmp_path)
+    service = KnowledgeGraphResearchService(store)
+    approval_id = "a" * 64
+    monkeypatch.setattr(service, "get_factor_promotion_approval", lambda _: {
+        "status": "approved", "approval": {"model_snapshot_id": "model-1"},
+    })
+    monkeypatch.setattr(service, "_load_candidate_model_snapshot", lambda *args, **kwargs: (
+        {"metadata": {}, "weights": {}}, None,
+    ))
+    store.append("factor_release", {
+        "schema_version": 1, "revision": 1, "release_id": "daily-direction",
+        "approval_id": approval_id, "rollback_to": None, "operator_ref": "test",
+        "reason": "fixture", "created_at": "2026-01-01T00:00:00Z",
+    })
+    first = store.get_record("factor_release", "daily-direction", 1)
+    before = service.get_daily_factor_release(selected_at="2026-01-01T00:00:00Z")
+    assert before["revision"] == 0
+    active = service.get_daily_factor_release(selected_at=first["created_at"])
+    assert active["revision"] == 1
+    assert active["effective_interval"]["effective_to"] is None
+    manifest = build_review_scorer_manifest({**active["release"], **active})
+    _snapshot(conn, manifest=manifest)
+    assert service.change_daily_factor_release(
+        expected_revision=1, rollback_to=0, operator_ref="test", reason="fixture rollback",
+    )["status"] == "recorded"
+    second = store.get_record("factor_release", "daily-direction", 2)
+    historical = service.get_daily_factor_release(selected_at=first["created_at"])
+    rolled_back = service.get_daily_factor_release(selected_at=second["created_at"])
+    assert historical["revision"] == 1
+    assert historical["effective_interval"]["effective_to"] == rolled_back["effective_interval"]["effective_from"]
+    assert rolled_back["status"] == "baseline" and rolled_back["revision"] == 2
+    assert rolled_back["release"]["rollback_to"] == 0
+    stored = conn.execute("SELECT source_metadata_json FROM multi_day_decision_snapshot").fetchone()
+    assert json.loads(stored[0])["scorer_manifest"] == manifest
+
+
+def test_release_reader_observes_approved_publish_conflict_and_rollback(tmp_path, monkeypatch):
+    import json
+    from research.knowledge_graph.service import KnowledgeGraphResearchService
+    from research.knowledge_graph.store import KnowledgeGraphStore
+    from webui.services import knowledge_graph_application_service
+    from webui.services.formal_factor_release_service import resolve_daily_factor_release
+
+    store = KnowledgeGraphStore(tmp_path / "research", allowed_root=tmp_path)
+    service = KnowledgeGraphResearchService(store)
+    approvals = {
+        ref * 64: {"approval_id": ref * 64, "model_snapshot_id": model,
+                   "model_payload_sha256": ref * 64}
+        for ref, model in (("a", "model-a"), ("b", "model-b"))
+    }
+    mapping = {"rule_id": "bounded_logit_delta_v1", "version": "mapping-v1", "baseline_score_contract": "baseline-v1",
+               "slope": 1, "center": 0, "max_abs_delta": 2}
+    monkeypatch.setattr(service, "get_factor_promotion_approval", lambda key: (
+        {"status": "approved", "approval": approvals[key]} if key in approvals else {"status": "unavailable"}
+    ))
+    monkeypatch.setattr(service, "_load_candidate_model_snapshot", lambda *args, **kwargs: (
+        {"weights": {}, "metadata": {"formal_score_mapping": mapping}}, None,
+    ))
+
+    def dispatch(**request):
+        assert request["path"] == "/api/research/knowledge/factor-release"
+        return 200, {}, json.dumps(service.get_daily_factor_release()).encode("utf-8")
+
+    monkeypatch.setattr(knowledge_graph_application_service, "dispatch", dispatch)
+    def read():
+        return resolve_daily_factor_release(user_root=tmp_path, token="t" * 32)
+
+    def write(revision, **kwargs):
+        return service.change_daily_factor_release(
+            expected_revision=revision, operator_ref="test", reason="fixture", **kwargs,
+        )
+
+    assert read()["revision"] == 0
+    assert write(0, approval_id="c" * 64)["status"] == "unavailable"
+    assert write(0, approval_id="a" * 64)["status"] == "recorded"
+    first = read()
+    assert first["status"] == "ready" and first["revision"] == 1
+    assert first["model_snapshot_id"] == "model-a"
+    assert first["model_payload_sha256"] == "a" * 64
+    assert first["score_mapping"] == mapping
+    assert write(0, approval_id="b" * 64)["status"] == "conflict"
+
+    assert write(1, approval_id="b" * 64)["status"] == "recorded"
+    assert read()["model_snapshot_id"] == "model-b"
+    entry = approvals.pop("b" * 64)
+    assert read()["status"] == "unavailable"
+    approvals["b" * 64] = entry
+
+    assert write(2, rollback_to=1)["status"] == "recorded"
+    restored = read()
+    assert restored["revision"] == 3 and restored["rollback_to"] == 1
+    assert restored["model_snapshot_id"] == first["model_snapshot_id"]
+    assert restored["score_mapping"] == first["score_mapping"]
+    assert write(3, rollback_to=0)["status"] == "recorded"
+    baseline = read()
+    assert baseline["status"] == "baseline" and baseline["revision"] == 4
+    assert store.get_record("factor_release", "daily-direction", 1)["payload"]["approval_id"] == "a" * 64
+
+    rows = list(store.iter_records("factor_release", record_id="daily-direction"))
+    rows[-1]["payload_sha256"] = "f" * 64
+    monkeypatch.setattr(store, "iter_records", lambda *args, **kwargs: iter(rows))
+    assert read()["status"] == "unavailable"
 
 
 def test_outcome_requires_post_cutoff_observation_and_immutable_revisions(conn):

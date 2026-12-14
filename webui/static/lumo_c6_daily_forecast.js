@@ -23,13 +23,46 @@
   let modelLoadSequence = 0;
   let sessionToken = null;
   let serverModelReady = false;
+  const targetForecastCache = new Map();
+
+  window.lumoC6LoadTargetForecasts = async (code, targetDates) => {
+    if (!sessionToken) {
+      return { success: false, status: "unauthenticated", error: "daily_forecast_archive_login_required" };
+    }
+    const dates = Array.isArray(targetDates) ? targetDates.map(String) : [];
+    if (!/^\d{6}$/.test(String(code || "")) || dates.length < 1 || dates.length > 6) {
+      return { success: false, status: "invalid_request", error: "daily_forecast_target_request_invalid" };
+    }
+    const cacheKey = `${code}:${dates.slice().sort().join(",")}`;
+    if (targetForecastCache.has(cacheKey)) return targetForecastCache.get(cacheKey);
+    const query = new URLSearchParams({ code: String(code), target_dates: dates.join(",") });
+    const response = await fetch(`/api/daily-forecast/target-history?${query.toString()}`, {
+      method: "GET", credentials: "same-origin", cache: "no-store",
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    const payload = await response.json();
+    if (!response.ok || payload?.success !== true) {
+      return { success: false, status: "unavailable", error: payload?.error || `HTTP ${response.status}` };
+    }
+    targetForecastCache.set(cacheKey, payload);
+    return payload;
+  };
 
   function hasUsableContext() {
     const context = window.__lumoC6KlineContext;
-    return context?.payload?.period === "daily"
-      && context?.payload?.available === true
-      && Array.isArray(context?.payload?.records)
-      && context.payload.records.length >= 21;
+    const payload = context?.payload;
+    const contract = payload?.adjustment_contract;
+    const records = payload?.records;
+    return payload?.period === "daily"
+      && payload?.available === true
+      && Array.isArray(records)
+      && records.length >= 21
+      && payload?.price_adjustment === "qfq"
+      && contract?.adjustment_mode === "qfq"
+      && contract?.basis_reference_status === "known"
+      && String(contract?.basis_reference || "").startsWith("front_adjusted_as_of_")
+      && payload?.range_coverage?.complete === true
+      && payload?.data_stale !== true;
   }
 
   function buildPreviewInput(payload) {
@@ -72,17 +105,23 @@
     if (typeof window.lumoC6RenderQuoteSnapshot === "function") {
       window.lumoC6RenderQuoteSnapshot(window.__lumoC6KlineContext?.payload ?? null);
     }
-    runButton.disabled = !usable;
-    if (formalButton) formalButton.disabled = !usable || !sessionToken || (modelSelect.value === "KRONOS" && !serverModelReady);
+    const kronosSelected = modelSelect.value === "KRONOS";
+    runButton.disabled = !usable || (kronosSelected && !serverModelReady);
+    if (formalButton) formalButton.disabled = !usable || !sessionToken || kronosSelected;
     if (loadModelButton) loadModelButton.disabled = !sessionToken;
     if (evaluationButton) evaluationButton.disabled = !sessionToken;
     results.replaceChildren();
     if (!usable) {
       status.textContent = "先加载至少 21 根日线；仅生成研究基准预览，不做交易决策。";
     } else {
-      status.textContent = modelSelect.value === "KRONOS"
-        ? "Kronos 只能走登录后的服务端固定权重路径；此预览按钮仍只运行 B1 基准。来源、复权口径、日历和预测效果均未核验。"
-        : "点击生成 B0/B1 日线基准。来源、复权口径、日历和预测效果均未核验。";
+      const selectedModel = String(modelSelect.value || "B0").toUpperCase();
+      status.textContent = selectedModel === "KRONOS"
+        ? (serverModelReady
+          ? "Kronos 本地预训练模型仅生成未归档研究预览；未通过正式准入，不参与正式预测、评分或推荐。"
+          : "先登录并加载本地 Kronos 固定权重，再运行未归档研究预览；该模型未通过正式准入。")
+        : selectedModel === "B1"
+          ? "B1 趋势漂移是研究对照点位，不代表已验证方向或优于 B0；来源、复权口径、日历和预测效果仍需核验。"
+          : "B0 是零漂移控制点位基线，不判断涨跌；来源、复权口径、日历和预测效果仍需核验。";
     }
   }
 
@@ -94,6 +133,43 @@
       return;
     }
     const model = forecast.model_ref?.model_id || "P3";
+    const modelId = String(model).toLowerCase();
+    const modelLabel = modelId === "zero-return-b0-v1"
+      ? "B0 零漂移控制基线"
+      : modelId === "legacy-drift-b1-v1"
+        ? "B1 趋势漂移研究对照"
+        : modelId.includes("kronos")
+          ? "Kronos 本地研究模型"
+          : String(model);
+    const featureAudit = forecast.model_ref?.input_feature_audit;
+    const featureLabels = {
+      open: "开盘价", high: "最高价", low: "最低价", close: "收盘价", volume: "成交量",
+      amount: "成交额", index: "指数", sector: "行业/板块", news: "公告/资讯",
+      money_flow: "资金流",
+    };
+    const featureList = (value) => Array.isArray(value)
+      ? value.map((feature) => feature === "volume" && featureAudit?.volume_unit === "shares"
+        ? "成交量（股）" : (featureLabels[feature] || feature)).join("、")
+      : "";
+    const featureAuditParts = [];
+    if (featureAudit) {
+      const pointFeatures = featureList(featureAudit.used_for_point_estimate) || featureList(featureAudit.used);
+      const uncertaintyFeatures = featureList(featureAudit.used_for_uncertainty);
+      const availableFeatures = featureList(featureAudit.available_in_input);
+      const unavailableFeatures = featureList(featureAudit.unavailable_in_input);
+      const unusedFeatures = featureList(featureAudit.unused_available);
+      const excludedFeatures = featureList(featureAudit.not_in_model_input)
+        || featureList(Object.keys(featureAudit.excluded || {}));
+      if (pointFeatures) featureAuditParts.push(`点估计使用 ${pointFeatures}`);
+      if (uncertaintyFeatures) featureAuditParts.push(`波动区间使用 ${uncertaintyFeatures}`);
+      if (availableFeatures) featureAuditParts.push(`本次输入包含 ${availableFeatures}`);
+      if (unavailableFeatures) featureAuditParts.push(`本次输入缺失或不完整 ${unavailableFeatures}`);
+      if (unusedFeatures) featureAuditParts.push(`输入中有但模型未使用 ${unusedFeatures}`);
+      if (excludedFeatures) featureAuditParts.push(`模型未接入 ${excludedFeatures}`);
+    }
+    const modelInputSummary = featureAuditParts.length
+      ? `；模型输入审计：${featureAuditParts.join("；")}`
+      : "；模型实际输入因子审计未返回";
     const anchor = forecast.anchor || {};
     const targetCrosswalk = payload?.target_contract_compatibility;
     const targetCompatibility = targetCrosswalk?.structurally_compatible === true
@@ -130,17 +206,20 @@
       }).join("；")}`
       : "；历史窗口覆盖未返回";
     const formalLabel = formal
-      ? `服务端预测已归档（${payload.archive?.forecast_id || forecast.forecast_id || "ID 未知"}）；效果未确认`
+      ? `服务端快照已归档（${payload.archive?.forecast_id || forecast.forecast_id || "ID 未知"}）；效果未确认`
       : modelSelect.value === "KRONOS"
-        ? "基准预览；未归档（Kronos 仅走正式服务端路径）"
-        : "基准预览；未归档";
-    status.textContent = `${model} ${formalLabel} · 锚点 ${anchor.date || "未知"} / ${anchor.price ?? "未知"} · 目标版本 ${forecast.target_contract?.version || "未知"} · 来源 ${forecast.input_ref?.source || "未知"} · 数据截止 ${forecast.input_evidence_ref?.decision_cutoff || "未核验"} · 请求 ${forecast.request_id || "未知"} · ${targetCompatibility} · ${evidenceSummary}${windowSummary}；准确率仍未确认。`;
+        ? "本地模型研究预览；未归档、未正式准入"
+        : `${modelLabel}预览；未归档`;
+    status.textContent = `${modelLabel} · ${formalLabel} · 锚点 ${anchor.date || "未知"} / ${anchor.price ?? "未知"} · 目标版本 ${forecast.target_contract?.version || "未知"} · 来源 ${forecast.input_ref?.source || "未知"} · 数据截止 ${forecast.input_evidence_ref?.decision_cutoff || "未核验"} · 请求 ${forecast.request_id || "未知"} · ${targetCompatibility} · ${evidenceSummary}${modelInputSummary}${windowSummary}；预测效果仍未确认。`;
     for (const row of forecast.horizon_results) {
       const item = document.createElement("li");
       const horizon = Number(row?.horizon_sessions ?? row?.target_horizon);
       const price = row?.point_price;
       const change = row?.point_return;
-      item.textContent = `第 ${horizon} 个交易日${formal && modelSelect.value === "KRONOS" ? "预测值" : "基准值"}：${Number.isFinite(price) ? price.toFixed(3) : "不可用"}`
+      const valueLabel = modelSelect.value === "KRONOS"
+        ? "研究模型点位"
+        : modelId === "legacy-drift-b1-v1" ? "趋势漂移对照点位" : "零漂移控制基线点位";
+      item.textContent = `第 ${horizon} 个交易日${valueLabel}：${Number.isFinite(price) ? price.toFixed(3) : "不可用"}`
         + `；参考涨跌 ${Number.isFinite(change) ? `${(change * 100).toFixed(2)}%` : "不可用"}`
         + ((row?.target_date || row?.target_at)
           ? `；目标日期 ${row.target_date || row.target_at}`
@@ -163,9 +242,9 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           code: context.code,
-          // Browser K-lines are only eligible for the unarchived B0/B1
-          // preview. Kronos runs only through the authenticated server path.
-          model: modelSelect.value === "KRONOS" ? "B1" : modelSelect.value,
+          // The browser rows are untrusted and the preview is never archived.
+          // Kronos is a local research-only run, separate from formal output.
+          model: modelSelect.value,
           kline_payload: buildPreviewInput(context.payload),
         }),
       });
@@ -195,19 +274,39 @@
       loadBarsButton.disabled = true;
       status.textContent = `正在请求 ${code} 的日线…`;
       try {
-        const response = await fetch(`/api/stock-kline/${encodeURIComponent(code)}?period=daily&limit=120`, {
+        const query = new URLSearchParams({
+          period: "daily",
+          limit: "120",
+          purpose: "three_day_forecast",
+          prefer_adjusted: "1",
+        });
+        const response = await fetch(`/api/stock-kline/${encodeURIComponent(code)}?${query}`, {
           method: "GET", credentials: "same-origin", cache: "no-store",
           headers: { Accept: "application/json" },
         });
         const body = await response.json();
         const payload = body?.data;
+        const adjustment = payload?.adjustment_contract;
         if (!response.ok || body?.success !== true || payload?.period !== "daily"
-            || payload?.available !== true || !Array.isArray(payload?.records)) {
+            || payload?.available !== true || !Array.isArray(payload?.records)
+            || payload?.price_adjustment !== "qfq"
+            || adjustment?.basis_reference_status !== "known"
+            || payload?.range_coverage?.complete !== true
+            || payload?.data_stale === true) {
+          const missing = Array.isArray(payload?.range_coverage?.missing_ranges)
+            ? payload.range_coverage.missing_ranges.join(", ")
+            : String(payload?.missing_ranges || "");
+          if (body?.success === true && payload?.available === true) {
+            throw new Error(`前复权口径、锚点或交易日覆盖未核验${missing ? `；缺口 ${missing}` : ""}`);
+          }
           throw new Error(body?.error || payload?.error || `HTTP ${response.status}`);
         }
         window.__lumoC6KlineContext = { code, payload };
         setContextChanged();
-        status.textContent = `已加载 ${payload.records.length} 根日线；日线来源/复权口径仍未认证，预览不会归档。`;
+        const source = payload.source || "未知来源";
+        const asOf = payload.data_as_of || payload.records.at(-1)?.date || "未知日期";
+        const anchor = adjustment.parameters?.adjustment_anchor_date || adjustment.basis_reference;
+        status.textContent = `已加载 ${payload.records.length} 根 ${source} 前复权日线，截至 ${asOf}（锚点 ${anchor}）；仅生成不归档的研究预览，预测效果未确认。`;
       } catch (error) {
         window.__lumoC6KlineContext = null;
         setContextChanged();
@@ -240,6 +339,7 @@
           throw new Error(payload?.error || `HTTP ${response.status}`);
         }
         sessionToken = payload.access_token;
+        targetForecastCache.clear();
         serverModelReady = false;
         passwordInput.value = "";
         loginButton.hidden = true;
@@ -249,6 +349,7 @@
         setContextChanged();
       } catch (error) {
         sessionToken = null;
+        targetForecastCache.clear();
         if (evaluationButton) evaluationButton.disabled = true;
         authStatus.textContent = `登录失败：${error?.message || "请求异常"}`;
         setContextChanged();
@@ -262,6 +363,7 @@
     logoutButton.addEventListener("click", async () => {
       const token = sessionToken;
       sessionToken = null;
+      targetForecastCache.clear();
       modelLoadSequence += 1;
       serverModelReady = false;
       if (loadModelButton) loadModelButton.disabled = true;
@@ -306,7 +408,7 @@
       } catch (error) {
         if (sequence !== modelLoadSequence || token !== sessionToken) return;
         serverModelReady = false;
-        authStatus.textContent = `Kronos-mini 加载失败：${error?.message || "请求异常"}；正式预测未启用。`;
+        authStatus.textContent = `Kronos-mini 加载失败：${error?.message || "请求异常"}；研究预览不可用，正式预测未启用。`;
         setContextChanged();
       } finally {
         if (sequence === modelLoadSequence) loadModelButton.disabled = !sessionToken;
@@ -335,7 +437,7 @@
         body: JSON.stringify({ code: context.code, exchange, mode: anchor ? "historical" : "current",
           ...(anchor ? { anchor_date: anchor } : {}),
           request_id: `review-${Date.now()}-${Math.random().toString(16).slice(2)}`,
-          model_id: "legacy-drift-b1-v1" }),
+          model_id: "zero-return-b0-v1" }),
       });
       const payload = await response.json();
       if (sequence !== requestSequence || token !== sessionToken) return;
@@ -349,7 +451,7 @@
       results.replaceChildren();
       for (const row of data.daily_forecast?.horizon_results || []) {
         const item = document.createElement("li");
-        item.textContent = `第${row.horizon_sessions}个有效交易日：${row.availability === "available" && Number.isFinite(row.point_return) ? (row.point_return * 100).toFixed(2) + "%（B1基准情景）" : "证据不足"}`;
+        item.textContent = `第${row.horizon_sessions}个有效交易日：${row.availability === "available" && Number.isFinite(row.point_return) ? (row.point_return * 100).toFixed(2) + "%（B0零漂移点位基线；不判断涨跌，效果仍待前瞻验证）" : "证据不足"}`;
         results.appendChild(item);
       }
     } catch (_) {
@@ -369,6 +471,7 @@
     request_identity_context_unverified: "登录身份尚未通过服务端核验",
     kronos_daily_runner_not_configured: "Kronos 日预测运行器尚未就绪",
     kronos_model_identity_unavailable: "Kronos 模型或分词器缺少可核验的版本身份",
+    kronos_not_admitted_for_formal_forecast: "Kronos 尚未通过正式预测准入，仅可用于未归档研究预览",
     daily_input_not_admitted: "日线输入未通过正式预测准入",
     target_calendar_evidence_missing: "缺少已签名的目标交易日历",
     p3_forecast_not_fully_resolved: "预测目标合同尚未完整解析",
@@ -378,7 +481,7 @@
     formalButton.addEventListener("click", async () => {
       const context = window.__lumoC6KlineContext;
       const token = sessionToken;
-      if (formalButton.disabled || !context?.payload || !token || (modelSelect.value === "KRONOS" && !serverModelReady)) return;
+      if (formalButton.disabled || !context?.payload || !token || modelSelect.value === "KRONOS") return;
       const dates = context.payload.records.map((row) => String(row?.date || "").slice(0, 10))
         .filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day)).sort();
       if (dates.length < 21) {
@@ -415,7 +518,7 @@
       } catch (error) {
         if (sequence === requestSequence) authStatus.textContent = `正式预测请求失败：${error?.message || "请求异常"}`;
       } finally {
-        if (sequence === requestSequence) formalButton.disabled = !hasUsableContext() || !sessionToken || !serverModelReady;
+      if (sequence === requestSequence) formalButton.disabled = !hasUsableContext() || !sessionToken || modelSelect.value === "KRONOS";
       }
     });
   }

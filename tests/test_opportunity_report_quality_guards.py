@@ -138,3 +138,29 @@ def test_backtest_annualized_handles_empty_and_missing_returns():
     assert mod.backtest_annualized_return(pd.DataFrame(columns=["report_date", "return_5d"])) is None
     frame = pd.DataFrame([{"report_date": "2026-05-06", "return_5d": None}])
     assert mod.backtest_annualized_return(frame) is None
+
+
+def test_new_reports_ignore_cached_third_party_stock_judgments(tmp_path):
+    from scripts.opportunity_report_generator import OpportunityReportGenerator
+    from scripts.html_report_generator import LumoHTMLReportGenerator
+
+    sentinel = "VENDOR_DIRECTION_SENTINEL_987654"
+    stock = {
+        "stock_code": "600460",
+        "llm_analysis": {
+            "llm_model": "fixture/vendor",
+            "operation_advice": {"action": sentinel},
+            "summary": sentinel,
+        },
+        "llm_predicted_kline": [{"close": sentinel}],
+    }
+
+    opportunity = OpportunityReportGenerator.__new__(OpportunityReportGenerator)
+    assert opportunity._build_ai_brief_for_table(stock) == ""
+    assert opportunity._build_ai_analysis_for_card(stock) == ""
+    assert opportunity._generate_llm_analysis_section([stock]) == ""
+
+    html = LumoHTMLReportGenerator(str(tmp_path))
+    assert html._generate_llm_analysis_section(stock["llm_analysis"], stock["llm_predicted_kline"]) == ""
+    # Sanitization is output-only: historical source records are not rewritten.
+    assert stock["llm_analysis"]["summary"] == sentinel

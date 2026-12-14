@@ -462,6 +462,7 @@ def compute_daily_factors(records: Any, *, input_contract: Any = None) -> dict[s
         "reason_codes": reason_codes,
         "observation_counts": observation_counts,
         "overall_status": overall_status,
+        "eligible_for_model": bool(overall_status == "available" and not overall_reasons),
         "overall_reason_codes": sorted(overall_reasons),
     })
     return base

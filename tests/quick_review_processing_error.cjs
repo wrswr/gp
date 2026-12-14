@@ -2,7 +2,7 @@ const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('nod
 const html=fs.readFileSync('webui/templates/stock_analysis_home.html','utf8');
 const start=html.indexOf('        function renderQuickReviewJob(');
 const end=html.indexOf('\n        function ',start+20);
-const context={escapeHtml:s=>String(s).replaceAll('<','&lt;'),console};
+const context={escapeHtml:s=>String(s).replaceAll('<','&lt;'),$:()=>null,console};
 vm.createContext(context); vm.runInContext(html.slice(start,end),context);
 const host={dataset:{},hidden:true,innerHTML:''};
 context.renderQuickReviewJob([{id:'failure',status:'finished',logs:['评分异常'],result:{rows:0,statistics:{scoring_errors:1},processing_errors:[{code:'600460',stage:'scoring',message:'复权口径无法确认'}]}}],host,'failure',null);

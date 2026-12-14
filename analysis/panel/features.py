@@ -1,6 +1,7 @@
 """从既有 inputs + 已装配 payload 段抽标准化特征。所有特征 Optional。"""
 from __future__ import annotations
 
+from datetime import date, timedelta
 from typing import Any, Dict, Optional
 
 import numpy as np
@@ -34,6 +35,54 @@ def _last(series: Any) -> Optional[float]:
         return float(s.iloc[-1])
     except Exception:  # noqa: BLE001
         return None
+
+
+def _parse_day(value: Any) -> date | None:
+    try:
+        return date.fromisoformat(str(value or "").strip()[:10])
+    except ValueError:
+        return None
+
+
+def _verified_empty_lhb_window(data: Dict[str, Any], required_days: int) -> bool:
+    """Only treat absent LHB fields as zero when a complete, same-anchor window proves it."""
+    if (data.get("data_status") != "verified_empty"
+            or data.get("has_records") is not False
+            or data.get("query_complete") is not True):
+        return False
+    start = _parse_day(data.get("query_start"))
+    end = _parse_day(data.get("query_end"))
+    if start is None or end is None or start > end:
+        return False
+    if start > end - timedelta(days=required_days):
+        return False
+    providers = data.get("provider_status") or []
+    return any(
+        isinstance(item, dict)
+        and str(item.get("source_id") or "") in {"eastmoney_lhb", "sina_lhb"}
+        and item.get("status") == "empty"
+        and isinstance(item.get("metadata"), dict)
+        and item["metadata"].get("query_complete") is True
+        for item in providers
+    )
+
+
+def _verified_local_market_regime(inputs: Dict[str, Any]) -> str | None:
+    """Use local index state only when all included indices are current and sourced."""
+    snapshot = inputs.get("local_index_regime") or {}
+    if not isinstance(snapshot, dict) or snapshot.get("status") != "available":
+        return None
+    as_of = str(snapshot.get("as_of") or "")[:10]
+    expected = str(snapshot.get("expected_as_of") or "")[:10]
+    latest = snapshot.get("latest_by_index") or {}
+    evidence_ids = snapshot.get("evidence_ids") or []
+    level = str(snapshot.get("level") or "").strip()
+    if (not as_of or as_of != expected or not latest
+            or any(str(value or "")[:10] != as_of for value in latest.values())
+            or not evidence_ids
+            or level not in {"risk_off", "caution", "neutral", "risk_on"}):
+        return None
+    return level
 
 
 def _technical_features(df: Optional[pd.DataFrame]) -> Dict[str, Any]:
@@ -102,17 +151,37 @@ def extract_features(inputs: Dict[str, Any], sections: Dict[str, Any]) -> Dict[s
 
     cf_details = (inputs.get("capital_flow") or {}).get("details") or {}
     order = cf_details.get("order_analysis") or {}
+    if order.get("available") is False:
+        order = {}
     f["main_net_inflow"] = _num(order.get("main_net_inflow"))
     f["super_large_net"] = _num(order.get("super_large_net"))
     f["retail_net_inflow"] = _num(order.get("retail_net_inflow"))
+    f["capital_flow_source"] = order.get("data_source")
+    f["capital_flow_data_as_of"] = order.get("data_as_of")
+    f["capital_flow_source_url"] = order.get("source_url")
+    f["capital_flow_basis"] = order.get("order_size_basis") or order.get("main_flow_basis")
+    f["capital_flow_formal_usable"] = order.get("formal_usable_for_prediction") is True
     f["main_positive_days_5d"] = _num(cf_details.get("positive_days_5d"))
 
     mfd = sections.get("main_force_deep") or {}
     hsgt = mfd.get("hsgt") or {}
     f["north_delta_30d"] = _num(hsgt.get("delta_30d_pct"))
     dt = mfd.get("dragon_tiger") or {}
-    f["quant_seat_appearances"] = _num(dt.get("quant_seat_appearances"))
-    f["lhb_net_inst_buy"] = _num(dt.get("net_inst_buy_30d"))
+    seats = _num(dt.get("quant_seat_appearances"))
+    lhb_net = _num(dt.get("net_inst_buy_30d"))
+    if seats is None and _verified_empty_lhb_window(dt, 90):
+        seats = 0.0
+    if lhb_net is None and _verified_empty_lhb_window(dt, 30):
+        lhb_net = 0.0
+    f["quant_seat_appearances"] = seats
+    f["lhb_net_inst_buy"] = lhb_net
+    f["dragon_tiger_data_status"] = dt.get("data_status") or dt.get("status") or "unavailable"
+    f["dragon_tiger_has_records"] = dt.get("has_records")
+    f["dragon_tiger_source_ids"] = dt.get("source_ids") or []
+    f["dragon_tiger_provider_status"] = dt.get("provider_status") or []
+    f["dragon_tiger_query_complete"] = dt.get("query_complete") is True
+    f["dragon_tiger_window_start"] = dt.get("query_start")
+    f["dragon_tiger_window_end"] = dt.get("query_end") or dt.get("last_date")
 
     f.update(_technical_features(inputs.get("ohlcv")))
 
@@ -149,11 +218,18 @@ def extract_features(inputs: Dict[str, Any], sections: Dict[str, Any]) -> Dict[s
     bull, bear, neu = (_num(reso.get(k)) for k in ("bull", "bear", "neutral"))
     f["model_bull"] = bull
     f["model_bear"] = bear
-    total = (bull or 0) + (bear or 0) + (neu or 0)
-    f["model_total"] = total if total else None
-    f["model_bull_ratio"] = (bull / total) if (total and bull is not None) else None
+    if bull is not None and bear is not None and neu is not None:
+        total = bull + bear + neu
+        f["model_total"] = total if total > 0 else None
+        f["model_bull_ratio"] = bull / total if total > 0 else None
+    else:
+        f["model_total"] = None
+        f["model_bull_ratio"] = None
 
-    f["market_regime"] = inputs.get("market_regime")
+    regime = inputs.get("market_regime")
+    if regime in (None, "", "unknown", "unavailable"):
+        regime = _verified_local_market_regime(inputs)
+    f["market_regime"] = regime
 
     # ★ 差异化两项：Kronos 运行时 Phase 2（暂留 None）；回测胜率 Phase 3 已接入（纯 OHLCV）。
     f["kronos_direction"] = None

@@ -7,10 +7,11 @@ import threading
 
 import pandas as pd
 
-from analysis.institutional.base import BaseProvider, ProviderResult, humanize_unavailable
+from analysis.institutional.base import BaseProvider, ProviderResult, humanize_unavailable, optional_float
 from analysis.institutional.quant_seat_registry import QuantSeatRegistry
 from data_store import dragon_tiger_repo, tushare_client
 from data_store.akshare_adapter import AkshareUnavailable
+from data_store.source_rights_gate import SourceRightsBlocked, require_source_rights
 
 logger = logging.getLogger(__name__)
 
@@ -31,12 +32,8 @@ def _classify_quant(name: str) -> tuple[int, float]:
     return is_q, 0.6 if is_q else 0.0
 
 
-def _to_f(v) -> float:
-    try:
-        f = float(v)
-        return f if f == f else 0.0  # NaN → 0
-    except (TypeError, ValueError):
-        return 0.0
+def _to_f(v) -> float | None:
+    return optional_float(v)
 
 
 class LhbProvider(BaseProvider):
@@ -45,11 +42,19 @@ class LhbProvider(BaseProvider):
         self._adapter = akshare_adapter
         self._last_error: str | None = None
 
-    def _fetch_and_save(self, ts_code: str) -> None:
+    def _fetch_and_save(self, ts_code: str, *, purpose: str = "current_review") -> None:
         self._last_error = None
         symbol = ts_code.split(".")[0]
         end = _dt.date.today().strftime("%Y%m%d")
         start = (_dt.date.today() - _dt.timedelta(days=365)).strftime("%Y%m%d")
+        try:
+            require_source_rights(
+                "eastmoney", "sentiment", purpose, frequency="snapshot",
+            )
+        except SourceRightsBlocked as exc:
+            self._last_error = f"来源权限门禁阻止 Eastmoney 龙虎榜采集：{exc.reason_code}"
+            logger.info("lhb Eastmoney rights blocked for %s: %s", ts_code, exc.reason_code)
+            return
         try:
             df = self._adapter.fetch("lhb_jgmm", start_date=start, end_date=end)
         except AkshareUnavailable as exc:
@@ -67,24 +72,30 @@ class LhbProvider(BaseProvider):
         for _, r in df.iterrows():
             raw_date = r.get("上榜日期")
             trade_date = pd.to_datetime(raw_date).strftime("%Y-%m-%d") if raw_date is not None else ""
-            buy_total = float(r.get("机构买入总额") or 0.0)
-            sell_total = float(r.get("机构卖出总额") or 0.0)
-            net = float(r.get("机构买入净额") or (buy_total - sell_total))
-            buyers = int(r.get("买方机构数") or 0)
-            sellers = int(r.get("卖方机构数") or 0)
+            buy_total = optional_float(r.get("机构买入总额"))
+            sell_total = optional_float(r.get("机构卖出总额"))
+            net = optional_float(r.get("机构买入净额"))
+            if net is None and buy_total is not None and sell_total is not None:
+                net = buy_total - sell_total
+            buyers = optional_float(r.get("买方机构数"))
+            sellers = optional_float(r.get("卖方机构数"))
+            buy_label = f"机构买入({int(buyers)}家)" if buyers is not None else "机构买入汇总"
+            sell_label = f"机构卖出({int(sellers)}家)" if sellers is not None else "机构卖出汇总"
             # 机构买入席位聚合行
             rows.append({
                 "ts_code": ts_code, "trade_date": trade_date,
-                "inst_name": f"机构买入({buyers}家)", "side": "buy",
-                "net_amount": net, "buy_amount": buy_total, "sell_amount": 0.0,
+                "inst_name": buy_label, "side": "buy",
+                "net_amount": net, "buy_amount": buy_total, "sell_amount": None,
                 "is_quant": 0, "quant_confidence": 0.0,
                 "reason": str(r.get("上榜原因") or ""),
             })
             # 机构卖出席位聚合行
             rows.append({
                 "ts_code": ts_code, "trade_date": trade_date,
-                "inst_name": f"机构卖出({sellers}家)", "side": "sell",
-                "net_amount": -sell_total, "buy_amount": 0.0, "sell_amount": sell_total,
+                "inst_name": sell_label, "side": "sell",
+                # The provider's net already includes sells. Keeping a second
+                # negative sell net would subtract the sell amount twice downstream.
+                "net_amount": None, "buy_amount": None, "sell_amount": sell_total,
                 "is_quant": 0, "quant_confidence": 0.0,
                 "reason": str(r.get("上榜原因") or ""),
             })
@@ -92,18 +103,28 @@ class LhbProvider(BaseProvider):
             dragon_tiger_repo.upsert_rows(rows)
             logger.info("lhb: saved %d rows for %s", len(rows), ts_code)
 
-    def _fetch_tushare(self, ts_code: str) -> None:
+    def _fetch_tushare(self, ts_code: str, *, purpose: str = "current_review") -> None:
         """Tushare 回退源：top_inst 龙虎榜机构/营业部席位（akshare datacenter 不可达时）。
 
         top_inst 按 trade_date 返回全市场，无单股查询；故回填最近 _LHB_WINDOW 个交易日
         的全市场席位一次落库，整张自选都受益。本进程内同一最新交易日只回填一次
         （未上榜的票回填后查库仍空，靠 _backfilled_dates 避免重复打网络）。
         """
+        try:
+            require_source_rights(
+                "tushare_pro", "sentiment", purpose, frequency="snapshot",
+            )
+        except SourceRightsBlocked as exc:
+            self._last_error = f"来源权限门禁阻止 Tushare 龙虎榜采集：{exc.reason_code}"
+            logger.info("lhb Tushare rights blocked for %s: %s", ts_code, exc.reason_code)
+            return
         pro = tushare_client.get_pro()
         if pro is None:
+            self._last_error = "Tushare Pro 未初始化；未发起 top_inst 请求"
             return
         dates = tushare_client.recent_trade_dates(_LHB_WINDOW)
         if not dates:
+            self._last_error = "本地交易日历没有可回填的龙虎榜交易日"
             return
         newest = dates[0]
         with _backfill_lock:
@@ -158,19 +179,22 @@ class LhbProvider(BaseProvider):
                 with _backfill_lock:
                     _backfilled_dates.discard(newest)
 
-    def get(self, ts_code: str, days: int = 90, **kwargs) -> ProviderResult:
+    def get(self, ts_code: str, days: int = 90, allow_fetch: bool = True, **kwargs) -> ProviderResult:
+        purpose = str(kwargs.get("purpose") or "current_review")
         since = (_dt.date.today() - _dt.timedelta(days=days)).isoformat()
         df = dragon_tiger_repo.get_by_code(ts_code)
-        if df.empty:
-            self._fetch_and_save(ts_code)
+        if df.empty and allow_fetch:
+            self._fetch_and_save(ts_code, purpose=purpose)
             df = dragon_tiger_repo.get_by_code(ts_code)
         if df.empty:
             # akshare 不可达 → Tushare 全市场窗口回填
-            self._fetch_tushare(ts_code)
-            df = dragon_tiger_repo.get_by_code(ts_code)
+            if allow_fetch:
+                self._fetch_tushare(ts_code, purpose=purpose)
+                df = dragon_tiger_repo.get_by_code(ts_code)
         if df.empty:
             return ProviderResult.unavailable(
-                reason=humanize_unavailable("龙虎榜机构席位", self._last_error)
+                reason=(humanize_unavailable("龙虎榜机构席位", self._last_error)
+                        if allow_fetch else "本页采用本地快照模式；后台采集尚无该股龙虎榜记录")
             )
         # Filter to recent N days
         df = df[df["trade_date"] >= since]
@@ -181,7 +205,14 @@ class LhbProvider(BaseProvider):
         records = df.to_dict("records")
         latest_date = df["trade_date"].max()
         quant_count = int((df["is_quant"] == 1).sum())
-        net_inst_buy = float(df["net_amount"].sum())
+        # Older rows stored the same vendor net again as a negative value on the
+        # synthetic institution-sell summary row. Exclude that legacy duplicate;
+        # the corresponding buy summary already carries the source net.
+        net_rows = df[~df["inst_name"].astype(str).str.startswith("机构卖出")]
+        net_values = [_to_f(value) for value in net_rows["net_amount"].tolist()]
+        net_valid = [value for value in net_values if value is not None]
+        net_complete = bool(net_values) and len(net_valid) == len(net_values)
+        net_inst_buy = sum(net_valid) if net_complete else None
         highlights = (
             df.sort_values("net_amount", ascending=False)
               .head(5)[["trade_date", "inst_name", "side", "net_amount",
@@ -193,6 +224,8 @@ class LhbProvider(BaseProvider):
                 "history_90d": records,
                 "quant_seat_appearances": quant_count,
                 "net_inst_buy_30d": net_inst_buy,
+                "net_amount_rows_available": len(net_valid),
+                "net_amount_rows_total": len(net_values),
                 "highlight_seats": highlights,
             },
             data_status="stale",

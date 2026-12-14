@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import unittest
 from zoneinfo import ZoneInfo
+from unittest.mock import patch
 
 from webui.services.daily_forecast_preview_service import build_preview
 
@@ -21,6 +22,22 @@ def _payload(count=25, *, period="daily"):
 
 
 class DailyForecastPreviewServiceTests(unittest.TestCase):
+    def test_missing_model_request_uses_zero_return_point_baseline(self):
+        now = datetime(2026, 11, 3, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        for model in (None, ""):
+            with self.subTest(model=model):
+                result = build_preview("600000.SH", _payload(), model=model, now=now)
+                self.assertEqual(
+                    result["forecast"]["model_ref"]["model_id"],
+                    "zero-return-b0-v1",
+                )
+                self.assertEqual(
+                    result["candidate_diagnostics"]["baseline_model_id"],
+                    "zero-return-b0-v1",
+                )
+                self.assertEqual(result["forecast"]["horizon_results"][0]["point_return"], 0.0)
+                self.assertIsNone(result["forecast"]["horizon_results"][0]["interval"])
+
     def test_preview_is_unconfirmed_display_only_and_excludes_current_bar(self):
         payload = _payload()
         payload["records"].append({
@@ -76,6 +93,46 @@ class DailyForecastPreviewServiceTests(unittest.TestCase):
     def test_preview_rejects_oversized_input(self):
         with self.assertRaisesRegex(ValueError, "daily_records_limit_exceeded"):
             build_preview("600000.SH", _payload(count=501))
+
+    def test_kronos_runs_as_local_unarchived_research_preview(self):
+        sessions = [(f"202611{day:02d}", 1) for day in (4, 5, 6)]
+        model_ref = {"model_id": "NeoQuasar/Kronos-mini", "weights_sha256": "a" * 64,
+                     "tokenizer_sha256": "b" * 64, "artifact_source": "local_hash_pinned"}
+        calls = []
+        with patch("data_store.official_calendar.calendar_rows", return_value=(sessions, {})):
+            result = build_preview(
+                "600000.SH", _payload(), model="KRONOS", now=datetime(
+                    2026, 11, 3, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+                kronos_model_ref=model_ref,
+                kronos_runner=lambda rows, dates: (calls.append((rows, dates)) or
+                    ([{"close": 10.5}, {"close": 10.4}, {"close": 10.8}], model_ref)),
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], ["2026-11-04", "2026-11-05", "2026-11-06"])
+        self.assertFalse(result["persisted"])
+        self.assertEqual(result["status"], "not_confirmed")
+        self.assertTrue(result["forecast"]["research_only"])
+        self.assertTrue(result["forecast"]["model_ref"]["research_only"])
+        self.assertEqual(result["forecast"]["model_ref"]["prediction_method"],
+                         "kronos_daily_preview_unconfirmed")
+        self.assertEqual(result["forecast"]["horizon_results"][0]["point_price"], 10.5)
+
+    def test_kronos_never_silently_falls_back_when_runner_is_unavailable(self):
+        with self.assertRaisesRegex(ValueError, "local_kronos_research_runner_not_configured"):
+            build_preview("600000.SH", _payload(), model="KRONOS")
+
+    def test_kronos_requires_reviewed_target_calendar_and_valid_output(self):
+        model_ref = {"model_id": "NeoQuasar/Kronos-mini", "weights_sha256": "a" * 64,
+                     "tokenizer_sha256": "b" * 64}
+        with patch("data_store.official_calendar.calendar_rows", return_value=([], {})):
+            with self.assertRaisesRegex(ValueError, "local_kronos_research_target_calendar_unavailable"):
+                build_preview("600000.SH", _payload(), model="KRONOS",
+                              kronos_model_ref=model_ref, kronos_runner=lambda *_args: ([], model_ref))
+        with patch("data_store.official_calendar.calendar_rows", return_value=(
+                [("20261104", 1), ("20261105", 1), ("20261106", 1)], {})):
+            with self.assertRaisesRegex(ValueError, "local_kronos_research_output_incomplete"):
+                build_preview("600000.SH", _payload(), model="KRONOS",
+                              kronos_model_ref=model_ref, kronos_runner=lambda *_args: ([], model_ref))
 
     def test_preview_identity_changes_when_cache_or_freshness_evidence_changes(self):
         payload = _payload()

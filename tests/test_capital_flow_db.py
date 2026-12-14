@@ -23,6 +23,7 @@ def db(tmp_path, monkeypatch):
     getter = lambda: c  # noqa: E731
     monkeypatch.setattr(connection, "get_conn", getter)
     monkeypatch.setattr(market_snapshot_repo, "get_conn", getter)
+    monkeypatch.setattr("data_store.source_rights_gate.require_source_rights", lambda *args, **kwargs: None)
     yield c
     c.close()
 
@@ -31,15 +32,16 @@ def _flow_rows(rows):
     """rows: list of (trade_date, net, elg, lg, md, sm)（单位：万元，东财各档净额）。"""
     return pd.DataFrame([{
         "trade_date": td, "ts_code": "000001.SZ", "name": "平安银行",
+        "source": "eastmoney",
         "pct_change": 0.0, "close": 12.0,
         "net_amount": net, "buy_elg_amount": elg, "buy_lg_amount": lg,
         "buy_md_amount": md, "buy_sm_amount": sm,
     } for (td, net, elg, lg, md, sm) in rows])
 
 
-def _fake_ohlcv(n=20):
+def _fake_ohlcv(n=20, as_of="2026-02-05"):
     close = np.linspace(10, 11, n)
-    return pd.DataFrame({"close": close, "volume": np.full(n, 1e6),
+    return pd.DataFrame({"timestamps": pd.bdate_range(end=as_of, periods=n), "close": close, "volume": np.full(n, 1e6),
                          "amount": np.full(n, 1e7)})
 
 
@@ -64,7 +66,7 @@ def test_order_sizes_prefer_db(db, monkeypatch):
     analyzer = CapitalFlowAnalyzer()
     _no_net(analyzer, monkeypatch)
     oa = analyzer._analyze_order_sizes("000001", _fake_ohlcv())
-    assert oa["data_source"] == "market_flow_daily"
+    assert oa["data_source"] == "eastmoney"
     # 万元 ×1e4 → 元
     assert oa["super_large_net"] == pytest.approx(17116.47 * 1e4)
     assert oa["main_net_inflow"] == pytest.approx(15228.21 * 1e4)            # =(elg+lg)×1e4=net×1e4
@@ -81,9 +83,15 @@ def test_continuity_prefer_db(db, monkeypatch):
     ]))
     analyzer = CapitalFlowAnalyzer()
     _no_net(analyzer, monkeypatch)
-    cont = analyzer._analyze_main_force_continuity("000001", _fake_ohlcv())
+    cont = analyzer._analyze_main_force_continuity("000001", _fake_ohlcv(as_of="2026-02-06"), source="eastmoney")
     assert cont["consecutive_inflow_days"] == 3
     assert cont["trend"] == "inflow"
+    assert not analyzer._analyze_main_force_continuity(
+        "000001", _fake_ohlcv(as_of="2026-02-09"), source="eastmoney",
+    )["available"]
+    assert not analyzer._analyze_main_force_continuity(
+        "000001", _fake_ohlcv(as_of="2026-02-06"), source="pingan_terminal",
+    )["available"]
 
 
 def test_db_miss_returns_none(db):
@@ -104,6 +112,6 @@ def test_analyze_uses_db_real_thresholds(db, monkeypatch):
     analyzer = CapitalFlowAnalyzer()
     _no_net(analyzer, monkeypatch)
     res = analyzer.analyze("000001", _fake_ohlcv())
-    assert res["details"]["data_source"] == "market_flow_daily"
+    assert res["details"]["data_source"] == "eastmoney"
     assert res["score"] > 50
     assert any("亿" in s for s in res["signals"])  # 1.52亿 → 元级文案

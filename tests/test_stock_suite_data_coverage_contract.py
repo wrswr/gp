@@ -33,10 +33,10 @@ def test_unavailable_or_stale_truthy_sources_are_explained_not_called_high_confi
     coverage = next(item for item in signals if item["label"] == "数据覆盖/时效")
 
     assert coverage["value"] != "高"
-    assert coverage["sources"] == {
-        "chip": {"status": "fresh", "complete": False},
-        "capital_flow": {"status": "unavailable", "complete": False},
-        "models": {"status": "fresh", "complete": True},
-        "fundamental": {"status": "partial", "complete": False},
-        "main_force_deep": {"status": "stale", "complete": False},
-    }
+    sources = coverage["sources"]
+    for name in ("chip", "capital_flow", "fundamental", "main_force_deep"):
+        assert sources[name]["status"] == "unavailable"
+        assert sources[name]["complete"] is False
+    assert sources["models"]["status"] == "available"
+    assert sources["models"]["model_count"] == 30
+    assert sources["models"]["complete"] is False

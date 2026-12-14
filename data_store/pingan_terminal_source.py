@@ -21,11 +21,16 @@ from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from data_store.stock_universe import (
+    SH_SZ_MAINBOARD_PREFIXES,
+    is_sh_sz_mainboard_code,
+    is_st_security_name,
+)
 
 _ROOT = Path(__file__).resolve().parents[1]
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 _CANON = ["timestamps", "open", "high", "low", "close", "volume", "amount"]
-_MAINBOARD_PREFIXES = ("000", "001", "002", "003", "600", "601", "603", "605")
+_MAINBOARD_PREFIXES = SH_SZ_MAINBOARD_PREFIXES
 _HEADERS = {
     "code": {"代码", "证券代码", "股票代码"},
     "name": {"名称", "股票名称", "证券名称"},
@@ -103,7 +108,7 @@ def _stock_code(value: Any) -> str:
 
 
 def _is_mainboard(code: str) -> bool:
-    return len(code) == 6 and code.startswith(_MAINBOARD_PREFIXES)
+    return is_sh_sz_mainboard_code(code)
 
 
 def _resolve_volume_and_amount(raw_volume: float, raw_amount: float, low: float, high: float):
@@ -162,7 +167,7 @@ def parse_terminal_exports(paths: Iterable[str | Path], trade_date: str):
             if not _is_mainboard(code):
                 reject("outside_shanghai_shenzhen_mainboard")
                 continue
-            if re.match(r"^\*?ST", name, flags=re.IGNORECASE):
+            if is_st_security_name(name):
                 reject("st_stock")
                 continue
 
@@ -194,6 +199,7 @@ def parse_terminal_exports(paths: Iterable[str | Path], trade_date: str):
 
             row = {
                 "ts_code": code,
+                "name": name,
                 "trade_date": day,
                 "timestamps": f"{day[:4]}-{day[4:6]}-{day[6:]} 00:00:00",
                 "open": values["open"], "high": values["high"], "low": values["low"],
@@ -494,6 +500,12 @@ def _load_eod_day_index(root_text: str, day: str, signature):
             if prior is None:
                 merged[code] = row
             elif all(prior.get(field) == row.get(field) for field in _CANON[1:]):
+                prior_name = str(prior.get('name') or '').strip()
+                row_name = str(row.get('name') or '').strip()
+                if prior_name and row_name and prior_name != row_name:
+                    raise PingAnExportError(f"{day} 多个平安终端批次的 {code} 证券简称冲突")
+                if not prior_name and row_name:
+                    merged[code] = row
                 continue
             else:
                 raise PingAnExportError(f"{day} 多个平安终端批次的 {code} 日线冲突")

@@ -18,9 +18,11 @@ FILENAME = "source_access_settings.json"
 SOURCE_NAMES = {
     "jvquant": "jvQuant",
     "eastmoney": "东方财富", "tencent": "腾讯财经", "sina": "新浪财经",
+    "sohu": "搜狐证券公开历史行情",
     "baostock": "BaoStock", "tushare_pro": "TuShare Pro",
     "jin10": "金十数据", "10jqka": "同花顺",
     "pingan_terminal": "平安证券金融终端（本地导出）",
+    "tongdaxin_terminal": "通达信金融终端（用户本地导出）",
 }
 OWNER_PURPOSES = ("display_history", "current_review", "historical_research")
 OWNER_OPERATIONS = frozenset({"data_access", "local_storage", "current_review", "derived_output_display", "offline_research"})
@@ -39,6 +41,17 @@ def settings_path(config_dir: str | Path | None = None) -> Path | None:
             root = active / "config" if active is not None else (
                 Path(base) / "accounts" / uid / "config" if base else None
             )
+    # Standalone research/maintenance scripts run outside the web process and
+    # therefore do not always receive KRONOS_CONFIG_DIR.  Reuse the explicitly
+    # saved runtime owner-confirmation file when it exists.  The project scope
+    # is "个人账户（仅内部研究）": this opens only the owner's internal-research
+    # gate, never commercial publication or redistribution.  This is a path
+    # discovery fallback only: load_access_settings still validates the signed
+    # shape, owner-confirmed mode, selected sources/purposes, and timestamps.
+    if root is None:
+        runtime_config = Path(__file__).resolve().parents[1] / "runtime" / "config"
+        if (runtime_config / FILENAME).is_file():
+            root = runtime_config
     return Path(root) / FILENAME if root else None
 
 

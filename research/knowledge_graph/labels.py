@@ -20,6 +20,21 @@ def _as_instant(value: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def target_anchor_day(snapshot: dict[str, Any]) -> date:
+    """Keep the market-bar target date distinct from the information cutoff."""
+    cutoff_day = _as_instant(snapshot["anchor_at"]).astimezone(ZoneInfo("Asia/Shanghai")).date()
+    metadata = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), dict) else {}
+    explicit = metadata.get("target_anchor_date")
+    if explicit is None:
+        return cutoff_day
+    if not isinstance(explicit, str):
+        raise ValueError("target_anchor_date_invalid")
+    day = date.fromisoformat(explicit)
+    if day.isoformat() != explicit or day > cutoff_day:
+        raise ValueError("target_anchor_date_after_information_cutoff")
+    return day
+
+
 def _digest(value: Any) -> bool:
     return (
         isinstance(value, str) and len(value) == 64
@@ -59,7 +74,7 @@ def build_label(
     """
     snapshot = validate_record("forecast_snapshot", snapshot)
     anchor = _as_instant(snapshot["anchor_at"])
-    anchor_day = anchor.astimezone(ZoneInfo("Asia/Shanghai")).date()
+    anchor_day = target_anchor_day(snapshot)
     try:
         maturity_clock = _as_instant(matured_at)
     except (ValueError, TypeError, AttributeError):

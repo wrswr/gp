@@ -124,3 +124,38 @@ def test_window_slices_latest_rows_and_sorts_input():
 def test_invalid_window_falls_back_to_40():
     result = ad.detect(_accum_rows(), window=37)
     assert result["window"] == 40
+
+
+def test_missing_required_fields_do_not_become_zero_inputs():
+    rows = _accum_rows()
+    rows[0]["net_amount_rate"] = None
+    assert ad.detect(rows, window=40) is None
+
+    rows = _accum_rows()
+    rows[0]["buy_lg_amount"] = None
+    assert ad.detect(rows, window=40) is None
+
+    rows = _accum_rows()
+    rows[0]["amount_unit"] = None
+    assert ad.detect(rows, window=40) is None
+
+    rows = _accum_rows()
+    for row in rows:
+        row["close"] = None
+        row["pct_change"] = None
+    assert ad.detect(rows, window=40) is None
+
+
+def test_flow_source_lineage_rejects_missing_or_mixed_provider_contracts():
+    rows = _accum_rows(n=2)
+    assert ad.flow_source_lineage(rows)[0] == "unknown"
+
+    trusted = [{**row, "source": "provider_a", "source_contract_version": "a-v1",
+                "detail_level": "order_buckets"} for row in rows]
+    assert ad.flow_source_lineage(trusted)[0] == "comparable"
+
+    mixed = [trusted[0], {**trusted[1], "source": "provider_b"}]
+    status, reason, sources = ad.flow_source_lineage(mixed)
+    assert status == "incomparable"
+    assert reason
+    assert sources == ["provider_a", "provider_b"]

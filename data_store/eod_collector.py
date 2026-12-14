@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -15,6 +16,7 @@ from data_store.eod_snapshot import (
     build_eod_manifest,
     build_request_record,
     canonical_json,
+    _iso_utc,
     sha256_json,
     validate_expected_roster,
     write_immutable_manifest,
@@ -23,6 +25,28 @@ from data_store.eod_snapshot import (
 
 def _rows_to_json(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [json.loads(canonical_json(dict(row))) for row in rows]
+
+
+def _calendar_fingerprint(anchor_date: str) -> tuple[str, str]:
+    """Fingerprint the exact local official-calendar row used for this batch."""
+    from data_store.official_calendar import calendar_rows
+
+    day = str(anchor_date or "").strip().replace("-", "")[:8]
+    if len(day) != 8 or not day.isdigit():
+        raise ValueError("calendar_anchor_date_invalid")
+    iso_day = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+    rows, schedule = calendar_rows(iso_day, iso_day)
+    if len(rows) != 1 or rows[0][0] != day or int(rows[0][1]) != 1:
+        raise ValueError(f"official_calendar_session_unavailable:{day}")
+    version = str(schedule.get("version") or "").strip()
+    if not version:
+        raise ValueError("official_calendar_version_missing")
+    material = canonical_json({
+        "version": version,
+        "exchange": str(schedule.get("exchange") or ""),
+        "rows": [list(row) for row in rows],
+    }).encode("utf-8")
+    return hashlib.sha256(material).hexdigest(), version
 
 
 def collect_eod_snapshot(
@@ -42,6 +66,7 @@ def collect_eod_snapshot(
     request_ledger_path: str | Path | None = None,
     request_started_at: Any | None = None,
     request_finished_at: Any | None = None,
+    freeze_at_fetch_completion: bool = False,
     fetch_status: str = "success",
     fetch_error: str = "",
     persist_daily: Callable[[list[dict[str, Any]], dict[str, Any]], Mapping[str, Any]] | None = None,
@@ -56,11 +81,28 @@ def collect_eod_snapshot(
     fetch_meta: Mapping[str, Any] = fetched if isinstance(fetched, Mapping) and "rows" in fetched else {}
     row_source = fetch_meta.get("rows", []) if fetch_meta else fetched
     rows = _rows_to_json(row_source)
+    target_day = str(anchor_date or "").replace("-", "")[:8]
+    try:
+        from zoneinfo import ZoneInfo
+        today_shanghai = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+    except Exception:  # pragma: no cover - ZoneInfo is available on supported Python
+        today_shanghai = datetime.now().strftime("%Y%m%d")
+    # A caller must explicitly opt into freezing today's newly collected batch
+    # at acquisition completion. All replays and ad-hoc callers keep their
+    # explicit PIT cutoff, even when the target date is today.
+    if freeze_at_fetch_completion and target_day != today_shanghai:
+        raise ValueError("fetch_completion_freeze_only_current_session")
+    effective_cutoff_at = actual_finished_at if freeze_at_fetch_completion else batch_cutoff_at
     request_count = int(fetch_meta.get("request_count", 1))
     if request_count < 0:
         raise ValueError("request_count cannot be negative")
     request_errors = [str(item) for item in fetch_meta.get("errors", []) if str(item)]
-    request_params = fetch_meta.get("params") or {"trade_date": anchor_date}
+    request_params = dict(fetch_meta.get("params") or {"trade_date": anchor_date})
+    request_params["collector_requested_cutoff_at"] = _iso_utc(batch_cutoff_at)
+    request_params["freeze_cutoff_policy"] = (
+        "actual_fetch_completion_for_current_session"
+        if freeze_at_fetch_completion else "explicit_caller_cutoff"
+    )
     final_fetch_status = str(fetch_meta.get("status") or fetch_status)
     effective_permission_status = str(fetch_meta.get("permission_status") or permission_status)
     effective_required_fields_status = str(
@@ -74,12 +116,18 @@ def collect_eod_snapshot(
     source_contract_id = str(fetch_meta.get("source_contract_id") or source_contract_id)
     adjustment_version = str(fetch_meta.get("adjustment_version") or adjustment_version)
     final_error_code = ";".join([item for item in [fetch_error, *request_errors] if item])
+    source_details = fetch_meta.get("source_details") or {}
+    identity_evidence = request_params.get("st_checks") or request_params.get("security_identity_checks")
+    if not identity_evidence and isinstance(source_details, Mapping):
+        identity_evidence = source_details.get("security_identity_checks") or []
     coverage = validate_expected_roster(
         expected_roster,
         rows,
         anchor_date=anchor_date,
-        batch_cutoff_at=batch_cutoff_at,
+        batch_cutoff_at=effective_cutoff_at,
+        identity_evidence=identity_evidence or [],
     )
+    calendar_sha256, calendar_version = _calendar_fingerprint(coverage["anchor_date"])
     response_sha256 = sha256_json(rows)
     request_record = build_request_record(
         source_id,
@@ -99,12 +147,12 @@ def collect_eod_snapshot(
     # <trade_date>/<snapshot_id>/raw/，避免同日不同批次互相覆盖。
     manifest = build_eod_manifest(
         coverage["anchor_date"],
-        batch_cutoff_at,
+        effective_cutoff_at,
         source_id=source_id,
         source_contract_id=source_contract_id,
         source_revision=source_revision,
         adjustment_version=adjustment_version,
-        calendar_sha256="0" * 64,
+        calendar_sha256=calendar_sha256,
         expected_roster_sha256=coverage["expected_roster_sha256"],
         input_sha256=response_sha256,
         coverage=coverage,
@@ -116,6 +164,7 @@ def collect_eod_snapshot(
         raw_paths=[],
         failures=[item for item in [fetch_error, *request_errors] if item],
     )
+    manifest["calendar_version"] = calendar_version
     raw_path = Path(output_root) / str(coverage["anchor_date"]) / str(manifest["snapshot_id"]) / "raw" / "daily.json"
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     raw_payload = canonical_json(rows) + "\n"
@@ -132,7 +181,10 @@ def collect_eod_snapshot(
         except Exception as exc:  # noqa: BLE001 — the immutable snapshot survives cache-write failures
             persistence = {"status": "failed", "written_rows": 0, "error_type": type(exc).__name__}
     manifest["persistence"] = persistence
-    manifest["formal_chain_touched"] = int(persistence.get("written_rows") or 0) > 0
+    # Persisting collected bars to the canonical market-data cache is an
+    # ingestion side effect, not consumption by the prediction/recommendation
+    # chain.  Keep the immutable snapshot eligible for its readers; the
+    # persistence receipt separately records exactly what was written.
     ledger_added = False
     if request_ledger_path:
         ledger_added = append_request_record(request_ledger_path, request_record)

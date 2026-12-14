@@ -40,6 +40,7 @@ PIPELINE_SOURCE_FILES = (
     "research/knowledge_graph/lab_app.py",
     "research/knowledge_graph/requirements-research.txt",
     "analysis/daily_forecast_service.py",
+    "analysis/formal_factor_mapping.py",
     "analysis/factors/daily.py",
     "analysis/factors/registry.py",
 )

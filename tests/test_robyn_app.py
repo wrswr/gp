@@ -1,5 +1,7 @@
 import importlib
 import sys
+import datetime as dt
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -33,6 +35,7 @@ def test_robyn_route_manifest_contains_native_routes(robyn_module):
         ("GET", "/api/stock-context/:stock_code"),
         ("POST", "/api/opportunity-discovery/start"),
         ("POST", "/api/batch-analysis/start"),
+        ("POST", "/api/quick-review/start"),
         ("POST", "/api/pattern-search/match"),
         ("POST", "/api/pattern-search/refresh"),
         ("GET", "/api/trading-clients"),
@@ -192,6 +195,16 @@ def test_robyn_native_json_routes(robyn_module, monkeypatch):
 
     monkeypatch.setattr(
         robyn_module.webui_core,
+        "_online_quote_for_analysis",
+        lambda code: ({
+            "code": code, "name": "贵州茅台", "price": 1200.0,
+            "change_pct": 0.5, "source": "eastmoney",
+            "data_as_of": "2026-12-08T15:00:00+08:00",
+            "received_at": "2026-12-08T07:00:01+00:00",
+        }, None),
+    )
+    monkeypatch.setattr(
+        robyn_module.webui_core,
         "_get_stock_kline_payload",
         lambda code, period="daily", limit=120: (
             {
@@ -231,15 +244,69 @@ def test_robyn_native_json_routes(robyn_module, monkeypatch):
     assert "kronos-small" in models_response.json()["models"]
     assert context_response.status_code == 200
     assert context_response.json()["stock"]["code"] == "600519"
+    assert context_response.json()["quote"]["price"] == 1200.0
+    assert context_response.json()["quote"]["source"] == "eastmoney"
     assert match_response.status_code == 400
     assert "curve 必须" in match_response.json()["error"]
+
+
+def test_stock_context_keeps_missing_sources_explicit(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+    from data_store import sector_map_repo, stock_related_news_repo
+
+    monkeypatch.setattr(
+        robyn_module.webui_core,
+        "_online_quote_for_analysis",
+        lambda code: (None, "行情适配器没有返回可核验报价"),
+    )
+    monkeypatch.setattr(sector_map_repo, "build_map", lambda **kwargs: {})
+    monkeypatch.setattr(
+        stock_related_news_repo,
+        "latest_for_code",
+        lambda code: {"items": [], "fetched_at": None},
+    )
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/stock-context/600460")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["stock"]["code"] == "600460"
+    assert payload["quote"]["available"] is False
+    assert payload["quote"]["price"] is None
+    assert payload["availability"]["quote"]["reason"] == "行情适配器没有返回可核验报价"
+    assert payload["availability"]["sector"]["status"] == "no_local_mapping"
+    assert payload["availability"]["news"]["status"] == "no_local_records"
 
 
 def test_screener_query_persists_complete_matches_before_display_limit(
         robyn_module, monkeypatch, tmp_path):
     from robyn.testing import TestClient
+    import webui.core as webui_core
+    import data_store.official_calendar as official_calendar
 
     monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user-data"))
+    monkeypatch.setattr(official_calendar, "latest_completed_session", lambda _now=None: "2026-11-03")
+    market_rows = [
+        {"code": f"{index:06d}", "name": f"Stock {index}", "trade_date": "20261103"}
+        for index in range(3000)
+    ]
+    universe_coverage = {
+        "complete": True,
+        "target_universe": "shenzhen_shanghai_mainboard_non_st",
+        "trade_date": "20261103",
+        "source": "verified-test-roster",
+        "source_version": "fixture-v1",
+        "evidence_id": "fixture-eod-roster-20261103",
+        "expected_roster": [
+            {"code": f"{index:06d}", "status": "verified_non_st", "identity_as_of": "20261103"}
+            for index in range(3000)
+        ],
+    }
+    monkeypatch.setattr(webui_core, "_market_cloud_payload", lambda **_kwargs: {
+        "stocks": market_rows, "trade_date": "20261103", "source": "fixture-eod",
+        "error": None, "row_validation": {"unique_rows": 3000},
+        "universe_coverage": universe_coverage,
+    })
 
     def fake_screen(conditions, **kwargs):
         assert conditions == {"market": {"exclude_st": True}, "limit": 10}
@@ -279,6 +346,7 @@ def test_screener_query_persists_complete_matches_before_display_limit(
                        "persist_candidate_query": True},
             headers={"Authorization": f"Bearer {'A' * 54}"},
         )
+        assert response.status_code == 200, response.text
         query_id = response.json()["candidate_snapshot"]["query_id"]
         listed = client.get("/api/c6/candidate-snapshots",
                             headers={"Authorization": f"Bearer {'A' * 54}"})
@@ -300,11 +368,52 @@ def test_screener_query_persists_complete_matches_before_display_limit(
     saved = restored.json()["snapshot"]
     assert saved["snapshot_sha256"] == body["candidate_snapshot"]["snapshot_sha256"]
     assert saved["query"]["filters"] == {"market": {"exclude_st": True}, "limit": 10}
-    assert saved["query"]["result_scope"] == "complete_base_universe_decisions"
+    assert saved["query"]["result_scope"] == "complete_point_in_time_target_universe_decisions"
     assert saved["query"]["result_metadata"]["returned_for_display"] == 10
     assert len(saved["members"]) == saved["denominator"]["requested"] == 120
     assert saved["query"]["result_metadata"]["decision_denominator_complete"] is True
+    assert saved["query"]["result_metadata"]["point_in_time_status"] == "verified_target_universe_for_trade_date"
     assert sum(member["disposition"] == "included" for member in saved["members"]) == 42
+
+
+def test_screener_does_not_persist_candidates_without_dated_target_roster(
+        robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    import webui.core as webui_core
+    import data_store.official_calendar as official_calendar
+
+    monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user-data"))
+    monkeypatch.setattr(official_calendar, "latest_completed_session", lambda _now=None: "2026-11-03")
+    market_rows = [
+        {"code": f"{index:06d}", "name": f"Stock {index}", "trade_date": "20261103"}
+        for index in range(3000)
+    ]
+    monkeypatch.setattr(webui_core, "_market_cloud_payload", lambda **_kwargs: {
+        "stocks": market_rows, "trade_date": "20261103", "source": "fixture-eod",
+        "error": None, "row_validation": {"unique_rows": 3000},
+    })
+    screen_calls = []
+    monkeypatch.setattr(
+        robyn_module.stock_screener_service, "screen",
+        lambda *args, **kwargs: screen_calls.append((args, kwargs)) or pytest.fail("incomplete target roster must stop persisted screening"),
+    )
+
+    class FakeC6Auth:
+        def user_for_token(self, token):
+            return {"id": "test-user", "username": "test"} if token == "A" * 54 else None
+
+    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
+    with TestClient(robyn_module.app) as client:
+        response = client.post(
+            "/api/screener/run",
+            json_data={"market": {"exclude_st": True}, "persist_candidate_query": True},
+            headers={"Authorization": f"Bearer {'A' * 54}"},
+        )
+
+    assert response.status_code == 409
+    assert response.json()["error"] == "target_universe_coverage_unverified"
+    assert response.json()["candidate_snapshot"]["status"] == "not_saved"
+    assert screen_calls == []
 
 
 def test_c6_candidate_snapshot_api_requires_authenticated_session(robyn_module, monkeypatch):
@@ -561,50 +670,17 @@ def test_formal_daily_forecast_maps_runtime_unavailable_to_503(robyn_module, mon
     assert response.json()["reasons"] == ["daily_storage_open_failed"]
 
 
-def test_formal_kronos_route_uses_only_loaded_server_model_identity(robyn_module, monkeypatch):
-    from types import SimpleNamespace
+def test_formal_kronos_route_is_blocked_until_model_admission(robyn_module, monkeypatch):
     from robyn.testing import TestClient
-    from webui.services import model_runtime
 
     class FakeC6Auth:
         def user_for_token(self, token):
             return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
 
-    server_model_ref = {"model_id": "northwind9898/Kronos-small", "version": "content-pinned",
-                        "model_version": "content-pinned", "weights_sha256": "b" * 64,
-                        "tokenizer_sha256": "c" * 64, "context_length": 512}
-    predictor = object()
-    runtime_context = SimpleNamespace(
-        get_loaded_model_descriptor=lambda: server_model_ref,
-        get_predictor=lambda: predictor,
-        pandas=object(),
-    )
     monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
-    monkeypatch.setattr(robyn_module, "_C6_DAILY_EVIDENCE_RESOLVER",
-                        lambda **_kwargs: {"identity_context_verified": True})
-    monkeypatch.setattr(robyn_module.webui_core, "_model_runtime_context", lambda: runtime_context)
-    runner_calls = []
-
-    def fake_kronos_runner(records, target_dates, *, predictor, pandas, model_ref):
-        runner_calls.append((records, target_dates, predictor, pandas, model_ref))
-        return ([{"close": 11.0}, {"close": 11.1}, {"close": 11.2}],
-                {**server_model_ref, "prediction_parameters": {"pred_len": 3}})
-
-    monkeypatch.setattr(model_runtime, "run_kronos_daily_bars", fake_kronos_runner)
-    formal_calls = {}
-
-    def fake_formal_service(**kwargs):
-        formal_calls.update(kwargs)
-        bars, descriptor = kwargs["kronos_runner"](
-            [{"date": "2026-11-03", "close": 10.0}],
-            ["2026-11-04", "2026-11-05", "2026-11-06"],
-        )
-        assert bars[0]["close"] == 11.0
-        assert descriptor["weights_sha256"] == "b" * 64
-        return {"success": True, "status": "forecast_generated_not_accuracy_confirmed",
-                "forecast_accuracy_confirmed": False}
-
-    monkeypatch.setattr(robyn_module, "run_formal_daily_forecast", fake_formal_service)
+    formal_calls = []
+    monkeypatch.setattr(robyn_module, "run_formal_daily_forecast",
+                        lambda **kwargs: formal_calls.append(kwargs))
     with TestClient(robyn_module.app) as client:
         response = client.post("/api/daily-forecast/run", json_data={
             "code": "600000.SH", "requested_start": "2026-10-01",
@@ -613,11 +689,9 @@ def test_formal_kronos_route_uses_only_loaded_server_model_identity(robyn_module
             "records": [{"date": "2026-11-03", "close": 999.0}],
         }, headers={"Authorization": f"Bearer {'A' * 54}"})
 
-    assert response.status_code == 201
-    assert formal_calls["model"] == "KRONOS"
-    assert formal_calls["kronos_model_ref"] == server_model_ref
-    assert runner_calls[0][2] is predictor
-    assert runner_calls[0][3] is runtime_context.pandas
+    assert response.status_code == 422
+    assert response.json()["reasons"] == ["kronos_not_admitted_for_formal_forecast"]
+    assert formal_calls == []
 
 
 def test_c6_model_load_requires_auth_and_limits_profile(robyn_module, monkeypatch):
@@ -667,7 +741,7 @@ def test_stock_analysis_page_exposes_read_only_daily_forecast_preview(robyn_modu
         response = client.get("/")
     assert response.status_code == 200
     assert 'id="c6DailyForecastRun"' in response.text
-    assert '<option value="KRONOS">Kronos（服务端就绪后可归档）</option>' in response.text
+    assert '<option value="KRONOS">Kronos' in response.text
     assert 'id="c6DailyForecastResults"' in response.text
     assert 'id="c6DailyForecastEvaluate"' in response.text
     assert 'id="c6DailyForecastEvaluationStatus"' in response.text
@@ -768,6 +842,46 @@ def test_robyn_native_job_start_validation(robyn_module):
     assert bad_trading_response.json() == {"success": False, "error": "参数不完整"}
 
 
+def test_single_quick_review_mode_is_server_owned_and_batch_stays_batch(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    started = []
+
+    def fake_start(job_type, params, runner):
+        started.append((job_type, dict(params)))
+        return {"id": f"job-{len(started)}"}
+
+    monkeypatch.setattr(robyn_module.webui_core.JOB_SERVICE, "start", fake_start)
+    monkeypatch.setattr(
+        robyn_module.webui_core, "_get_job_snapshot",
+        lambda job_id: {"id": job_id, "status": "queued"},
+    )
+    with TestClient(robyn_module.app) as client:
+        batch = client.post("/api/batch-analysis/start", json_data={
+            "stock_codes": ["600460"], "data_types": ["comprehensive"],
+            "update_recommendations": True,
+            "_admission_entrypoint": "single_quick_review",
+        })
+        single = client.post("/api/quick-review/start", json_data={
+            "stock_codes": ["600460"], "data_types": ["comprehensive"],
+            "_admission_entrypoint": "forged_by_client",
+        })
+
+    assert batch.status_code == 200
+    assert single.status_code == 200
+    assert started[0][0] == "batch_analysis"
+    assert started[0][1]["_admission_entrypoint"] == "batch-analysis-v1"
+    assert started[1][0] == "batch_analysis"
+    assert started[1][1]["_admission_entrypoint"] == robyn_module.webui_core.SINGLE_REVIEW_ENTRYPOINT
+    assert started[1][1]["update_recommendations"] is True
+    assert robyn_module.webui_core.trusted_review_mode_for_job(
+        started[0][0], started[0][1], job_id="job-1",
+    ) == "batch"
+    assert robyn_module.webui_core.trusted_review_mode_for_job(
+        started[1][0], started[1][1], job_id="job-2",
+    ) == "single"
+
+
 def test_robyn_desktop_discovery_live_page(robyn_module):
     from robyn.testing import TestClient
 
@@ -848,6 +962,7 @@ def test_robyn_stock_analysis_suite_get(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
     captured = {}
+    today = dt.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 
     class _StubSvc:
         def get_suite(self, code, name="", **kwargs):
@@ -855,6 +970,10 @@ def test_robyn_stock_analysis_suite_get(robyn_module, monkeypatch):
             return {
                 "success": True,
                 "stock": {"code": code, "name": name, "market": "XSHE", "sector": "—"},
+                "risk_control": {
+                    "available": True,
+                    "price_basis": {"source": "realtime_quote", "current_price": 66.66},
+                },
                 "warnings": [],
             }
 
@@ -862,7 +981,12 @@ def test_robyn_stock_analysis_suite_get(robyn_module, monkeypatch):
     monkeypatch.setattr(
         robyn_module.webui_core,
         "_online_quote_for_analysis",
-        lambda _code: ({"price": 66.66, "quote_date": "2026-10-23", "source": "tencent"}, None),
+        lambda _code: ({
+            "price": 66.66,
+            "quote_date": today,
+            "provider_published_at": f"{today}T14:59:58+08:00",
+            "source": "tencent",
+        }, None),
     )
 
     client = TestClient(robyn_module.app)
@@ -873,7 +997,73 @@ def test_robyn_stock_analysis_suite_get(robyn_module, monkeypatch):
     assert body["stock"]["code"] == "000001"
     assert body["stock"]["name"] == "平安银行"
     assert captured["current_price"] == 66.66
-    assert captured["force_refresh"] is True
+    assert captured["force_refresh"] is False
+    assert body["review_data_basis"]["quote_time_verified"] is True
+    assert body["review_data_basis"]["same_day_online_quote_available"] is True
+    assert body["review_data_basis"]["realtime_quote_available"] is False
+    assert body["risk_control"]["price_basis"]["provider_published_at"] == f"{today}T14:59:58+08:00"
+    assert body["risk_control"]["price_basis"]["same_day_quote"] is True
+    assert body["risk_control"]["price_basis"]["realtime"] is False
+
+
+def test_dated_quote_does_not_reprice_or_label_risk_as_intraday(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    yesterday = (
+        dt.datetime.now(ZoneInfo("Asia/Shanghai")).date() - dt.timedelta(days=1)
+    ).isoformat()
+    captured = {}
+
+    class _StubSvc:
+        def get_suite(self, code, name="", **kwargs):
+            captured.update(kwargs)
+            return {
+                "success": True,
+                "stock": {"code": code, "name": name, "market": "XSHG", "sector": "—"},
+                "daily_ohlcv_input": {
+                    "as_of": yesterday,
+                    "rows": 20,
+                    "source": "tencent",
+                    "adjustment_mode": "qfq",
+                    "basis_reference_status": "known",
+                    "adjustment_anchor_date": yesterday,
+                    "coverage_status": "complete",
+                },
+                "risk_control": {
+                    "available": True,
+                    "price_basis": {
+                        "source": "realtime_quote",
+                        "current_price": kwargs.get("current_price") or 24.49,
+                    },
+                },
+                "warnings": [],
+            }
+
+    monkeypatch.setattr(robyn_module.webui_core, "STOCK_SUITE_SERVICE", _StubSvc())
+    monkeypatch.setattr(
+        robyn_module.webui_core,
+        "_online_quote_for_analysis",
+        lambda _code: ({
+            "price": 26.00,
+            "quote_date": yesterday,
+            "provider_published_at": f"{yesterday}T15:00:00+08:00",
+            "source": "tencent",
+        }, None),
+    )
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/stock-analysis-suite/600460")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert captured["current_price"] is None
+    assert body["review_data_basis"]["status"] == "dated_online_quote"
+    assert body["review_data_basis"]["same_day_online_quote_available"] is False
+    assert body["review_data_basis"]["realtime_quote_available"] is False
+    assert body["risk_control"]["price_basis"]["current_price"] == 24.49
+    assert body["risk_control"]["price_basis"]["as_of"] == yesterday
+    assert body["risk_control"]["price_basis"]["same_day_quote"] is False
+    assert body["risk_control"]["price_basis"]["realtime"] is False
 
 
 def test_robyn_stock_analysis_suite_stops_without_online_quote(robyn_module, monkeypatch):
@@ -948,32 +1138,16 @@ def test_robyn_stock_analysis_suite_invalid_code(robyn_module, monkeypatch):
     assert "invalid" in body["error"]
 
 
-def test_robyn_stock_analysis_suite_ai_post_success(robyn_module, monkeypatch):
+def test_robyn_stock_analysis_suite_ai_post_is_blocked_before_quote_or_service(robyn_module, monkeypatch):
     from robyn.testing import TestClient
-
-    captured = {}
 
     class _StubSvc:
         def trigger_ai_interpretation(self, code, name="", model_full_key=None, force_refresh=False):
-            captured["code"] = code
-            captured["name"] = name
-            captured["model_full_key"] = model_full_key
-            captured["force_refresh"] = force_refresh
-            return {
-                "success": True,
-                "status": "ready",
-                "report": "## 1. 核心定性\n平安银行...",
-                "token_usage": 3651,
-                "generated_at": "2026-05-23T14:32:05",
-                "cached_path": "reports/stock_suite/000001_20260523_143205.md",
-            }
+            raise AssertionError("third-party judgment service must not be called")
 
     monkeypatch.setattr(robyn_module.webui_core, "STOCK_SUITE_SERVICE", _StubSvc())
-    monkeypatch.setattr(
-        robyn_module.webui_core,
-        "_online_quote_for_analysis",
-        lambda _code: ({"price": 66.66, "quote_date": "2026-10-23", "source": "tencent"}, None),
-    )
+    monkeypatch.setattr(robyn_module.webui_core, "_online_quote_for_analysis",
+                        lambda _code: (_ for _ in ()).throw(AssertionError("quote must not be requested")))
 
     with TestClient(robyn_module.app) as client:
         response = client.post(
@@ -981,20 +1155,14 @@ def test_robyn_stock_analysis_suite_ai_post_success(robyn_module, monkeypatch):
             json_data={"name": "平安银行", "force_refresh": True, "model_full_key": "DeepSeek/v3"},
         )
 
-    assert response.status_code == 200
+    assert response.status_code == 410
     body = response.json()
-    assert body["success"] is True
-    assert body["status"] == "ready"
-    assert body["token_usage"] == 3651
-    assert captured == {
-        "code": "000001",
-        "name": "平安银行",
-        "model_full_key": "DeepSeek/v3",
-        "force_refresh": True,
-    }
+    assert body["success"] is False
+    assert body["status"] == "disabled"
+    assert body["reason"] == "third_party_ai_judgment_disabled"
 
 
-def test_robyn_stock_analysis_suite_ai_stops_without_online_quote(robyn_module, monkeypatch):
+def test_robyn_stock_analysis_suite_ai_block_does_not_depend_on_online_quote(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
     class _MustNotRun:
@@ -1005,16 +1173,16 @@ def test_robyn_stock_analysis_suite_ai_stops_without_online_quote(robyn_module, 
     monkeypatch.setattr(
         robyn_module.webui_core,
         "_online_quote_for_analysis",
-        lambda _code: (None, "在线行情源未返回该股票的当日行情，已停止本次研判。"),
+        lambda _code: (_ for _ in ()).throw(AssertionError("blocked endpoint must not request a quote")),
     )
     with TestClient(robyn_module.app) as client:
         response = client.post("/api/stock-analysis-suite/000001/ai", json_data={})
 
-    assert response.status_code == 503
+    assert response.status_code == 410
     body = response.json()
     assert body["success"] is False
-    assert body["report"] is None
-    assert "数据不足" not in body["error"]
+    assert body["status"] == "disabled"
+    assert body["reason"] == "third_party_ai_judgment_disabled"
 
 
 def test_robyn_stock_analysis_suite_ai_post_invalid_code(robyn_module, monkeypatch):
@@ -1036,6 +1204,54 @@ def test_robyn_stock_analysis_suite_ai_post_invalid_code(robyn_module, monkeypat
     body = response.json()
     assert body["success"] is False
     assert "invalid" in body["error"]
+
+
+def test_robyn_stock_ai_get_and_panel_overlay_routes_are_blocked_before_quote(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    class _MustNotRun:
+        def __getattr__(self, name):
+            raise AssertionError(f"third-party judgment service called: {name}")
+
+    monkeypatch.setattr(robyn_module.webui_core, "STOCK_SUITE_SERVICE", _MustNotRun())
+    monkeypatch.setattr(robyn_module.webui_core, "_online_quote_for_analysis",
+                        lambda _code: (_ for _ in ()).throw(AssertionError("quote must not be requested")))
+    with TestClient(robyn_module.app) as client:
+        get_response = client.get("/api/stock-analysis-suite/000001/ai")
+        overlay_response = client.post(
+            "/api/stock-analysis-suite/000001/panel-overlay",
+            json_data={"tier": "deep"},
+        )
+
+    for response in (get_response, overlay_response):
+        assert response.status_code == 410
+        body = response.json()
+        assert body["success"] is False
+        assert body["status"] == "disabled"
+        assert body["reason"] == "third_party_ai_judgment_disabled"
+
+
+def test_robyn_ai_brief_routes_are_blocked_before_vendor_or_cache_use(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    class _Watchlist:
+        def list_items(self):
+            return [{"code": "600460"}]
+
+    monkeypatch.setattr(robyn_module.webui_core, "WATCHLIST_SERVICE", _Watchlist())
+    with TestClient(robyn_module.app) as client:
+        responses = [
+            client.post("/api/ai-brief/analyze", json_data={"code": "600460"}),
+            client.post("/api/ai-brief/news-events", json_data={"code": "600460"}),
+            client.get("/api/ai-brief/watchlist-digest"),
+            client.post("/api/ai-brief/watchlist-digest/refresh", json_data={}),
+        ]
+
+    for response in responses:
+        assert response.status_code == 410
+        body = response.json()
+        assert body["status"] == "disabled"
+        assert body["reason"] == "third_party_ai_judgment_disabled"
 
 
 def test_diagnostics_data_sources_returns_summary(robyn_module, tmp_path, monkeypatch):

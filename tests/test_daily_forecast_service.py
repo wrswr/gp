@@ -11,6 +11,8 @@ import pytest
 
 from analysis.quant_contracts import build_kline_input_contract
 from analysis.daily_forecast_service import DailyForecastService
+from data_store.eod_snapshot import sha256_json
+from research.knowledge_graph.forecast import build_daily_research_candidates
 from lab_tmp.p3_integration_20261027.b1_oracle import b0 as b0_oracle, b1 as b1_oracle
 
 
@@ -369,6 +371,104 @@ def test_f09_snapshot_contract_is_strict_json_immutable_and_idempotent_over_time
     with_calendar_a = _predict(snapshot, MODEL_B1, request_id="stable-calendar", calendar_ref=calendar_a)
     with_calendar_b = _predict(snapshot, MODEL_B1, request_id="stable-calendar", calendar_ref=calendar_b)
     assert with_calendar_a["forecast_id"] != with_calendar_b["forecast_id"]
+
+
+def test_eod_adjustment_evidence_is_bound_through_forecast_input_ref():
+    rows = _records(21)
+    for index, row in enumerate(rows, start=1):
+        row.update(volume=1000 + index, amount=100000 + index)
+    evidence_rows = [{
+        "trade_date": row["date"], "code": "600000", "manifest_row_index": index - 1,
+        "snapshot_id": f"snapshot-{index}",
+        "manifest_input_sha256": f"{index:064x}",
+        "manifest_created_at": "2026-10-27T08:45:00+00:00",
+        "manifest_source_id": "multi_source", "manifest_source_contract_id": "per_row_source_contract",
+        "manifest_adjustment_version": "per_row_source_contract", "source_id": "sina",
+        "row_adjustment_basis": "raw",
+        "adjustment_contract": {
+            "adjustment_mode": "raw", "basis_reference_status": "known",
+            "basis_reference": "unadjusted",
+        },
+    } for index, row in enumerate(rows, start=1)]
+    evidence_payload = {
+        "schema_version": "eod-adjustment-evidence-v1", "status": "verified",
+        "price_adjustment": "raw", "basis_reference": "unadjusted", "rows": evidence_rows,
+    }
+    evidence_ref = {**evidence_payload, "evidence_sha256": sha256_json(evidence_payload)}
+    payload = {
+        "code": "600000", "period": "daily", "purpose": "current_review",
+        "source": "eod_snapshot", "price_adjustment": "raw",
+        "adjustment_contract": {
+            "adjustment_mode": "raw", "basis_reference_status": "known",
+            "basis_reference": "unadjusted",
+        }, "adjustment_evidence_ref": evidence_ref,
+        "received_at": "2026-10-27T16:58:00+08:00", "data_as_of": rows[-1]["date"],
+        "available": True, "data_stale": False, "provisional": False,
+        "range_fill_persisted": True, "range_latest_refreshed": True,
+        "range_coverage": {
+            "timeline_trusted": True, "complete": True, "coverage_status": "complete", "persisted": True,
+            "latest_refreshed": True,
+        }, "records": rows,
+    }
+    contract = build_kline_input_contract(payload, request_at=REQUEST_AT)
+    snapshot = {
+        "code": "600000", "exchange": "SSE", "anchor_date": rows[-1]["date"],
+        "analysis_as_of": rows[-1]["date"], "origin_mode": "prospective",
+        "records": rows, "input_contract": contract,
+    }
+    result = DailyForecastService().predict(
+        snapshot, MODEL_B1, request_id="eod-evidence-binding",
+        generated_at=GENERATED_AT, calendar_ref=_calendar(rows[-1]["date"]),
+    )
+    assert result["data_status"] == "available"
+    assert result["input_ref"]["price_adjustment"] == "raw"
+    assert result["input_ref"]["price_adjustment_evidence"] == "unadjusted"
+    assert result["input_ref"]["price_adjustment_evidence_ref"] == evidence_ref
+    candidate = build_daily_research_candidates(
+        {**snapshot, "candidate": {"provisional": False}},
+        request_id="eod-candidate-evidence", generated_at=GENERATED_AT,
+        anchor_at=GENERATED_AT, calendar_ref=_calendar(rows[-1]["date"]),
+    )
+    assert candidate["input_ref"]["price_adjustment_evidence_ref"] == evidence_ref
+
+
+def test_eod_raw_without_manifest_evidence_is_unavailable():
+    rows = _records(21)
+    for index, row in enumerate(rows, start=1):
+        row.update(volume=1000 + index, amount=100000 + index)
+    payload = {
+        "code": "600000", "period": "daily", "purpose": "current_review",
+        "source": "eod_snapshot", "price_adjustment": "raw",
+        "received_at": "2026-10-27T16:58:00+08:00", "data_as_of": rows[-1]["date"],
+        "available": True, "data_stale": False, "provisional": False,
+        "range_fill_persisted": True, "range_latest_refreshed": True,
+        "range_coverage": {
+            "timeline_trusted": True, "complete": True, "coverage_status": "complete", "persisted": True,
+            "latest_refreshed": True,
+        }, "records": rows,
+    }
+    contract = build_kline_input_contract(payload, request_at=REQUEST_AT)
+    assert contract["price_adjustment"] == "unknown"
+    assert contract["price_adjustment_evidence"] is None
+    snapshot = {
+        "code": "600000", "exchange": "SSE", "anchor_date": rows[-1]["date"],
+        "analysis_as_of": rows[-1]["date"], "origin_mode": "prospective",
+        "records": rows, "input_contract": contract,
+    }
+    result = DailyForecastService().predict(
+        snapshot, MODEL_B1, request_id="eod-evidence-missing",
+        generated_at=GENERATED_AT, calendar_ref=_calendar(rows[-1]["date"]),
+    )
+    assert result["data_status"] == "unavailable"
+    assert "input_price_adjustment_unknown" in result["reason_codes"]
+    candidate = build_daily_research_candidates(
+        {**snapshot, "candidate": {"provisional": False}},
+        request_id="eod-candidate-evidence-missing", generated_at=GENERATED_AT,
+        anchor_at=GENERATED_AT, calendar_ref=_calendar(rows[-1]["date"]),
+    )
+    assert candidate["status"] == "unavailable"
+    assert candidate["input_ref"]["price_adjustment"] == "unknown"
+    assert candidate["input_ref"]["price_adjustment_evidence_ref"] is None
 
 
 @pytest.mark.parametrize("generated_at", [None, "2026-10-27T17:00:00", "not-a-time"])

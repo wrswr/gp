@@ -1,5 +1,5 @@
 from webui.services.quick_review_llm_service import (
-    MAX_PROMPT_CHARS, QuickReviewLLMService, _parse_json, _prompt, _validate_output,
+    MAX_PROMPT_CHARS, QuickReviewLLMService, _make_facts, _parse_json, _prompt, _validate_output,
 )
 
 
@@ -7,7 +7,7 @@ def test_prompt_keeps_filter_risk_and_counter_evidence_within_budget():
     facts = [
         {"id": "F01", "kind": "snapshot", "label": "股票", "text": "股票：示例（600000）",
          "source": "snapshot", "date": "2026-10-23", "verified_for_gate": True},
-        {"id": "F02", "kind": "snapshot", "label": "原筛选结果", "text": "原筛选结果：通过",
+        {"id": "F02", "kind": "snapshot", "label": "当前推荐准入状态", "text": "当前推荐准入状态：未通过",
          "source": "snapshot", "date": "2026-10-23", "verified_for_gate": True},
         {"id": "F03", "kind": "snapshot", "label": "规则风险因子", "text": "规则风险因子：数据不足",
          "source": "snapshot", "date": "2026-10-23", "verified_for_gate": True},
@@ -24,7 +24,7 @@ def test_prompt_keeps_filter_risk_and_counter_evidence_within_budget():
                       "admission": {"label": "未验证研究观察"}}, facts)
 
     assert len(prompt) <= MAX_PROMPT_CHARS
-    assert "原筛选结果" in prompt
+    assert "当前推荐准入状态" in prompt
     assert "规则风险因子" in prompt
     assert "当前门槛未通过原因" in prompt
     assert "F27" in prompt  # adverse/unverified counter evidence outranks generic positives
@@ -32,6 +32,26 @@ def test_prompt_keeps_filter_risk_and_counter_evidence_within_budget():
     assert '"items"' in prompt
     assert '"template_id"' in prompt
     assert "不写任何自然语言内容" in prompt
+
+
+def test_facts_use_current_admission_not_retired_filter_fields():
+    facts = _make_facts({
+        "code": "600460", "name": "士兰微",
+        "filter_status": "旧评级筛选失败",
+        "filter_reason": "等级C不在通过列表中",
+        "admission": {
+            "eligible": False, "label": "候选模型未确认",
+            "reasons": ["candidate_model_not_supplied"],
+        },
+        "evidence": {"as_of": "2026-12-11"},
+    })
+
+    labels = [fact["label"] for fact in facts]
+    rendered = " ".join(fact["text"] for fact in facts)
+    assert "当前推荐准入状态" in labels
+    assert "候选模型未确认" in rendered
+    assert "旧评级筛选失败" not in rendered
+    assert "等级C不在通过列表中" not in rendered
 
 
 def test_model_selects_fact_slot_and_program_renders_text_and_provenance():
@@ -67,6 +87,43 @@ def test_no_enabled_model_returns_local_fact_template(monkeypatch):
     assert result["result"]["model"] == "本地事实模板"
     assert result["result"]["token_usage"] is None
     assert result["result"]["claims"]
+
+
+def test_explicit_model_call_only_selects_validated_fact_ids(monkeypatch):
+    import json
+    import threading
+
+    from webui.services import quick_review_llm_service as module
+
+    service = QuickReviewLLMService()
+    monkeypatch.setattr(service, "_model_name", lambda: "fixture/model")
+
+    class FakeAnalyzer:
+        def interpret_stock_markdown(self, _payload, *, model_full_key):
+            assert model_full_key == "fixture/model"
+            return True, json.dumps({"items": [{
+                "template_id": "fact_record", "fact_ids": ["F01"], "tag": "observation",
+            }]}), None
+
+    class ImmediateThread:
+        def __init__(self, *, target, args, **_kwargs):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(module.threading, "Thread", ImmediateThread)
+    monkeypatch.setattr("analysis.llm_service.LLMAnalyzer", FakeAnalyzer)
+
+    started = service.start({"code": "600460", "name": "士兰微", "decision_score": 49.5,
+                             "evidence": {"as_of": "2026-12-11"}})
+    result = service.get(started["job_id"])
+
+    assert result["status"] == "ready"
+    assert result["result"]["claims"][0]["text"].startswith("本次快照记录：")
+    assert result["result"]["claims"][0]["evidence_ids"] == ["F01"]
+    assert "上涨" not in result["result"]["claims"][0]["text"]
+    assert result["result"]["model"] == "fixture/model"
 
 
 def test_fake_fact_reference_and_truncated_json_fail_closed():

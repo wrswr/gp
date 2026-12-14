@@ -21,8 +21,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from data_store import market_daily_fetch  # noqa: E402
 from data_store.connection import get_conn  # noqa: E402
+from data_store.market_data_service import (  # noqa: E402
+    ensure_market_daily_dates,
+    latest_market_daily_date,
+    market_daily_open_days,
+)
 
 
 def _run_span() -> tuple[str, str]:
@@ -47,17 +51,17 @@ def main() -> int:
     span_start, span_end = _run_span()
     start = args.start or span_start
     end = args.end or span_end
-    days = market_daily_fetch.open_days(start, end)
+    days = market_daily_open_days(start, end)
     if not days:
         print(f"✗ 取不到 {start}~{end} 的交易日历(Tushare Token 缺失或不可用)")
         return 1
     print(f"区间 {start} ~ {end}:{len(days)} 个交易日")
-    stats = market_daily_fetch.ensure_dates(days, max_fetch=args.max_days)
+    stats = ensure_market_daily_dates(days, max_fetch=args.max_days)
     print(
         f"✓ 已有 {stats['filled']} 天 / 本次补 {stats['fetched']} 天 / "
         f"仍缺 {stats['remaining']} 天"
     )
-    latest = market_daily_fetch.latest_filled_date()
+    latest = latest_market_daily_date()
     print(f"  最新可用行情日: {latest or '(无)'}")
     return 0 if stats["remaining"] == 0 else 2
 

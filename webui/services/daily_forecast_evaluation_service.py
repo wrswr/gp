@@ -49,7 +49,7 @@ def _model_identity(model_ref: Any) -> tuple[str, str, dict[str, Any]]:
                        for value in normalized_hashes.values())
     normalized_model_id = model_id.casefold()
     is_baseline = normalized_model_id in {
-        "zero-return-b0-v1", "legacy-drift-b1-v1", "b0", "b1",
+        "zero-return-b0-v1", "legacy-drift-b1-v1", "asym-shrink-b2-v1", "b0", "b1", "b2",
     }
     is_kronos = "kronos" in normalized_model_id.rsplit("/", 1)[-1]
     required_hashes = (("weights_sha256", "tokenizer_sha256")
@@ -88,6 +88,32 @@ def _model_identity(model_ref: Any) -> tuple[str, str, dict[str, Any]]:
         "identity_sha256": identity_sha256,
         "identity_status": identity_status,
         **normalized_hashes,
+    }
+
+
+DEFAULT_ROUND_TRIP_COST_PP = 0.20  # 0.05% 印花税 + 0.05% 双边佣金 + 0.10% 冲击滑点
+
+
+def compute_net_tradable_return(
+    gross_return_pp: float,
+    *,
+    round_trip_cost_pp: float = DEFAULT_ROUND_TRIP_COST_PP,
+    entry_day_change_pct: float | None = None,
+    exit_day_change_pct: float | None = None,
+    limit_threshold_pct: float = 9.8,
+) -> dict[str, Any]:
+    """Deduct A-share round-trip friction cost and flag limit-up/down tradability blocks."""
+    entry_limit_blocked = entry_day_change_pct is not None and entry_day_change_pct >= limit_threshold_pct
+    exit_limit_blocked = exit_day_change_pct is not None and exit_day_change_pct <= -limit_threshold_pct
+    tradable = not (entry_limit_blocked or exit_limit_blocked)
+    net_pp = round(float(gross_return_pp) - float(round_trip_cost_pp), 4)
+    return {
+        "gross_return_pp": round(float(gross_return_pp), 4),
+        "round_trip_cost_pp": round(float(round_trip_cost_pp), 4),
+        "net_return_pp": net_pp,
+        "tradable": tradable,
+        "entry_limit_blocked": entry_limit_blocked,
+        "exit_limit_blocked": exit_limit_blocked,
     }
 
 
@@ -198,6 +224,21 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                 sum(predicted == actual for predicted, actual in direction) / len(direction)
                 if direction else None
             )
+            long_actuals = [actual for predicted, actual in scored if predicted > 0]
+            mean_gross_long_pp = (
+                round(math.fsum(long_actuals) / len(long_actuals), 4)
+                if long_actuals else None
+            )
+            mean_net_long_pp = (
+                round(
+                    math.fsum(
+                        compute_net_tradable_return(actual)["net_return_pp"]
+                        for actual in long_actuals
+                    ) / len(long_actuals),
+                    4,
+                )
+                if long_actuals else None
+            )
             horizons[str(horizon)] = {
                 "requested_denominator": requested,
                 "scored_denominator": len(scored),
@@ -207,6 +248,10 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                 "rmse_pp": rmse,
                 "directional_accuracy_nonzero_only": directional_accuracy,
                 "directional_denominator": len(direction),
+                "round_trip_cost_pp": DEFAULT_ROUND_TRIP_COST_PP,
+                "mean_gross_long_return_pp": mean_gross_long_pp,
+                "mean_net_long_return_pp": mean_net_long_pp,
+                "long_signal_denominator": len(long_actuals),
                 "direction_diagnostics": build_direction_diagnostics(
                     scored,
                     requested_denominator=requested,

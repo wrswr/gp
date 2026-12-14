@@ -57,6 +57,8 @@ def compute_backtest_winrate(
     """
     if df is None or "close" not in getattr(df, "columns", []) or len(df) < 60:
         return None
+    if horizon < 1:
+        raise ValueError("horizon must be positive")
     close = df["close"].reset_index(drop=True)
     n = len(close)
     ma5 = TA.calculate_ma(close, 5)
@@ -69,7 +71,7 @@ def compute_backtest_winrate(
     end = n - horizon  # 需 i+horizon <= n-1
     wins = total = 0
     state_wins = state_total = 0
-    for i in range(start, end):
+    for i in range(end - 1, start - 1, -horizon):
         c0 = _f(close, i)
         cN = _f(close, i + horizon)
         if c0 is None or cN is None or c0 <= 0:
@@ -88,10 +90,10 @@ def compute_backtest_winrate(
         return {
             "winrate": state_wins / state_total, "sample": state_total,
             "horizon": horizon, "state": cur_state,
-            "base_rate": base_rate, "base_sample": total, "confident": True,
+            "base_rate": base_rate, "base_sample": total, "confident": False, "conditional": True, "calibrated": False,
         }
     return {
         "winrate": base_rate, "sample": total, "horizon": horizon,
         "state": cur_state, "base_rate": base_rate, "base_sample": total,
-        "confident": False,
+        "confident": False, "conditional": False, "calibrated": False,
     }

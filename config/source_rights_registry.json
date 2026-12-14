@@ -5,6 +5,35 @@
     "licensee_subject": null,
     "environment": "development"
   },
+  "development_display_policy": {
+    "policy_id": "owner-directed-development-daily-display-v1",
+    "enabled": true,
+    "environment": "development",
+    "sources": [
+      "sina",
+      "eastmoney",
+      "ohlcv_local_files"
+    ],
+    "datasets": [
+      "ohlcv"
+    ],
+    "frequencies": [
+      "1d"
+    ],
+    "purposes": [
+      "display_history"
+    ],
+    "uses": [
+      "cache_read",
+      "fetch_and_cache"
+    ],
+    "operations": [
+      "data_access",
+      "local_storage",
+      "derived_output_display"
+    ],
+    "note": "项目负责人要求本地开发环境展示已获取的真实日线数据。该配置只表示项目内部开发展示范围，不宣称供应商书面授权、商业使用、模型训练或外部分发权利。"
+  },
   "sources": {
     "baostock": {
       "product_id": "unknown-unlicensed-product",
@@ -44,20 +73,6 @@
                   },
                   "evidence": null
                 },
-                "historical_research": {
-                  "rights_status": "pending_written_evidence",
-                  "terms_version": "unknown",
-                  "terms_document_sha256": null,
-                  "permissions": {
-                    "data_access": "unconfirmed",
-                    "local_storage": "unconfirmed",
-                    "offline_research": "unconfirmed",
-                    "model_training": "unconfirmed",
-                    "raw_redistribution": "unconfirmed",
-                    "external_sharing": "unconfirmed"
-                  },
-                  "evidence": null
-                },
                 "prospective_validation": {
                   "rights_status": "pending_written_evidence",
                   "terms_version": "unknown",
@@ -66,6 +81,20 @@
                     "data_access": "unconfirmed",
                     "local_storage": "unconfirmed",
                     "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
                     "model_training": "unconfirmed",
                     "raw_redistribution": "unconfirmed",
                     "external_sharing": "unconfirmed"
@@ -127,6 +156,94 @@
                     "data_access": "unconfirmed",
                     "local_storage": "unconfirmed",
                     "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "turnover_rate": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
+        "daily_valuation": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
                     "model_training": "unconfirmed",
                     "raw_redistribution": "unconfirmed",
                     "external_sharing": "unconfirmed"
@@ -1010,6 +1127,43 @@
               }
             }
           }
+        },
+        "security_identity": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -1367,6 +1521,43 @@
                     "derived_output_display": "unconfirmed",
                     "external_sharing": "unconfirmed"
                   }
+                }
+              }
+            }
+          }
+        },
+        "quote": {
+          "frequencies": {
+            "realtime": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
                 }
               }
             }
@@ -1815,6 +2006,82 @@
               }
             }
           }
+        },
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
         }
       }
     },
@@ -1906,6 +2173,43 @@
       "rights_status": "pending_written_evidence",
       "source_contract_version": "unknown",
       "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        },
         "news": {
           "frequencies": {
             "snapshot": {
@@ -2053,6 +2357,68 @@
               }
             }
           }
+        },
+        "capital_flow": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          },
+          "notes": "Owner-confirmed local current-review scope for official terminal export; written commercial or redistribution rights are not asserted."
+        },
+        "sector_classification": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          },
+          "notes": "Project-owner-confirmed local use of the terminal's dated industry classification snapshot for internal review/research only. Written commercial, training, redistribution, and external-sharing rights are not asserted."
         }
       },
       "notes": "Local manual export adapter; access, storage, review and output rights have not been verified."
@@ -2178,6 +2544,154 @@
                     "data_access": "unconfirmed",
                     "local_storage": "unconfirmed",
                     "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "tdx_aidata": {
+      "product_id": "tongdaxin-tdxaidata-data-service",
+      "source_contract_version": "official-api-current-terms-unreviewed",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "display_history": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "evidence": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "evidence": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "evidence": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "evidence": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "notes": "Official TdxAiData backend API. Vendor documentation requires a data-service Key and states that the backend mode does not require the desktop client. Access, retention, research, model-training and redistribution scopes remain blocked until the applicable terms are reviewed and recorded."
+    },
+    "tongdaxin_terminal": {
+      "product_id": "tongdaxin-financial-terminal-v7.73-local-export",
+      "source_contract_version": "tdx-advanced-export-v7.73",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "evidence": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "evidence": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "notes": "Owner-authorized local export for this task, limited to internal current review and historical research. Written commercial, redistribution, external sharing, and model-training rights are not asserted."
+    },
+    "sohu": {
+      "product_id": "sohu_hisHq_public_web",
+      "source_contract_version": "sohu-hisHq-daily-raw-v1",
+      "rights_status": "pending_written_evidence",
+      "datasets": {
+        "ohlcv": {
+          "frequencies": {
+            "1d": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
                     "model_training": "unconfirmed",
                     "raw_redistribution": "unconfirmed",
                     "external_sharing": "unconfirmed"

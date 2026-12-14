@@ -54,7 +54,7 @@
       <input id="c6DailyForecastCode" value="600460.SH" autocomplete="off" maxlength="32">
       <button id="c6DailyForecastLoadBars" type="button">加载日线</button>
       <label for="c6DailyForecastModel">基准</label>
-      <select id="c6DailyForecastModel"><option value="B0">B0 零收益基准</option><option value="B1" selected>B1 P3 漂移基准</option><option value="KRONOS">Kronos 服务端正式模型</option></select>
+      <select id="c6DailyForecastModel"><option value="B0" selected>B0 零漂移点位基线（无方向判断）</option><option value="B1">B1 趋势漂移对照（研究比较）</option><option value="KRONOS">Kronos 本地研究预览（未归档、未正式准入）</option></select>
       <button id="c6DailyForecastRun" type="button" disabled>生成未归档预览</button>
     </div>
     <p id="c6DailyForecastStatus" class="meta" role="status" aria-live="polite">先加载至少 21 根日线；仅生成研究基准预览。</p>
@@ -65,7 +65,7 @@
       <label for="c6DailyAuthPassword">密码</label><input id="c6DailyAuthPassword" type="password" autocomplete="current-password">
       <button id="c6DailyAuthLogin" type="button">登录</button>
       <button id="c6DailyAuthLogout" type="button" hidden>退出</button>
-      <button id="c6DailyForecastLoadModel" type="button" disabled>加载固定 Kronos</button>
+      <button id="c6DailyForecastLoadModel" type="button" disabled>加载本地 Kronos 研究模型</button>
       <button id="c6DailyForecastFormalRun" type="button" disabled>正式预测并归档</button>
       <button id="c6DailyForecastEvaluate" type="button" disabled>只读评估本账户归档</button>
     </div>

@@ -26,15 +26,15 @@ def rule_buffett(f: Features) -> Verdict:
     roe = f.get("roe")
     if roe is not None:
         if roe >= 20:
-            score += 25; reasons.append(f"ROE {roe:.0f}% 优秀，护城河深厚")
+            score += 25; reasons.append(f"ROE {roe:.0f}% 较高，持续性与杠杆需核查")
         elif roe >= 15:
             score += 12; reasons.append(f"ROE {roe:.0f}% 稳健")
         elif roe < 8:
-            score -= 20; reasons.append(f"ROE {roe:.0f}% 偏低，缺乏护城河")
+            score -= 20; reasons.append(f"ROE {roe:.0f}% 偏低，原因待核查")
     rank = f.get("pe_industry_rank")
     if rank is not None:
         if rank <= 30:
-            score += 15; reasons.append("行业估值分位低，有安全边际")
+            score += 15; reasons.append("行业估值分位低，需核查盈利质量")
         elif rank >= 80:
             score -= 15; reasons.append("估值偏贵，安全边际不足")
     yoy = f.get("net_profit_yoy")
@@ -48,15 +48,15 @@ def rule_munger(f: Features) -> Verdict:
     roe = f.get("roe")
     if roe is not None:
         if roe >= 18:
-            score += 28; reasons.append(f"高质量生意 ROE {roe:.0f}%")
+            score += 28; reasons.append(f"已披露 ROE {roe:.0f}%")
         elif roe < 10:
-            score -= 22; reasons.append("生意质量平庸")
+            score -= 22; reasons.append("ROE偏低，经营质量需进一步核查")
     rank = f.get("pe_industry_rank")
     if rank is not None:
         if rank >= 85:
             score -= 18; reasons.append("好公司但出价过高")
         elif rank <= 40:
-            score += 10; reasons.append("合理价格的好公司")
+            score += 10; reasons.append("估值分位较低，业务质量待核查")
     return {"score": _clamp(score), "reasons": reasons}
 
 
@@ -65,7 +65,7 @@ def rule_graham(f: Features) -> Verdict:
     rank = f.get("pe_industry_rank")
     if rank is not None:
         if rank <= 20:
-            score += 30; reasons.append("深度低估，烟蒂级安全边际")
+            score += 30; reasons.append("行业估值分位较低，不单独判断低估")
         elif rank <= 40:
             score += 12; reasons.append("估值偏低")
         elif rank >= 60:
@@ -92,7 +92,7 @@ def rule_fisher(f: Features) -> Verdict:
             score -= 22; reasons.append("成长性恶化")
     roe = f.get("roe")
     if roe is not None and roe >= 15:
-        score += 8; reasons.append("高质量成长")
+        score += 8; reasons.append("利润增长与ROE条件满足，持续性待核查")
     return {"score": _clamp(score), "reasons": reasons}
 
 
@@ -137,8 +137,16 @@ def rule_soros(f: Features) -> Verdict:
     regime = f.get("market_regime")
     if regime == "bull":
         score += 16; reasons.append("顺大势：牛市趋势可加杠杆")
+    elif regime == "risk_on":
+        score += 16; reasons.append("多指数趋势偏 risk_on；环境项加分，不等同于牛市或加杠杆依据")
     elif regime == "bear":
         score -= 18; reasons.append("逆大势：熊市风险高")
+    elif regime == "risk_off":
+        score -= 18; reasons.append("多指数趋势偏 risk_off；环境项扣分，不等同于宏观周期判断")
+    elif regime == "caution":
+        reasons.append("多指数处于谨慎区；环境项不加方向分")
+    elif regime in {"neutral", "sideways"}:
+        reasons.append("多指数趋势中性；环境项不加方向分")
     mh = f.get("macd_hist")
     if mh is not None:
         if mh > 0:
@@ -153,8 +161,16 @@ def rule_dalio(f: Features) -> Verdict:
     regime = f.get("market_regime")
     if regime == "bull":
         score += 10; reasons.append("经济机器扩张期")
+    elif regime == "risk_on":
+        score += 10; reasons.append("多指数趋势偏 risk_on；环境项加分，不代表经济周期扩张")
     elif regime == "bear":
         score -= 14; reasons.append("去杠杆周期，防御为主")
+    elif regime == "risk_off":
+        score -= 14; reasons.append("多指数趋势偏 risk_off；环境项扣分，不代表去杠杆周期")
+    elif regime == "caution":
+        reasons.append("多指数处于谨慎区；环境项不加方向分")
+    elif regime in {"neutral", "sideways"}:
+        reasons.append("多指数趋势中性；环境项不加方向分")
     rsi = f.get("rsi")
     if rsi is not None and (rsi >= 80 or rsi <= 20):
         score -= 10; reasons.append("情绪极端，风险平价减仓")
@@ -434,7 +450,7 @@ METRIC_FEATURE: Dict[str, Any] = {
     "revenue_yoy": None,          # 营收同比暂无特征，不参与计分
     "trend": "ma_alignment",
     "momentum": "macd_hist",
-    "volatility": "boll_position",
+    "volatility": None,
     "volume": "volume_ratio",
 }
 
@@ -473,7 +489,7 @@ def _nudge_metric(token: str, f: Features):
         return 2.0, "行业估值分位中性"
     if token == "pb":
         if v < 1.5:
-            return 8.0, f"PB {v:.2f} 安全垫厚"
+            return 8.0, f"PB {v:.2f} 较低，资产质量待核查"
         if v > 8:
             return -8.0, f"PB {v:.1f} 偏高"
         return 2.0, f"PB {v:.1f} 适中"

@@ -28,7 +28,7 @@ from data_store.source_rights_gate import check_source_rights
 class EventAnalyzer:
     """利好利空事件分析器 - 基于真实公告提取"""
 
-    def __init__(self, stock_code, news_data=None):
+    def __init__(self, stock_code, news_data=None, as_of=None):
         """
         初始化事件分析器
 
@@ -38,6 +38,10 @@ class EventAnalyzer:
         """
         self.stock_code = stock_code
         self.news_data = news_data
+        try:
+            self.as_of_date = datetime.strptime(str(as_of)[:10], '%Y-%m-%d').date() if as_of else None
+        except ValueError:
+            self.as_of_date = None
         self.ambiguous_events = []
         self.company_name = None  # 用于提升新闻关联性判断
         self.company_name_lookup_status = "not_attempted"
@@ -269,10 +273,21 @@ class EventAnalyzer:
             source = announcement.get('source') or '公告来源未记录'
             importance = announcement.get('importance', '中')
             verification = classify_news_evidence(
-                title, summary, source, url, record_kind='announcement')
+                title, summary, source, url, record_kind='announcement',
+                official_original_verified=(announcement.get('source_excerpt_kind') == 'cninfo_pdf_text'))
 
             # 只保留“大事件提醒”级别
             if not self._is_major_event(title):
+                continue
+
+            if not verification['can_drive_directional_conclusion']:
+                self.ambiguous_events.append({
+                    'event': title, 'date': date, 'source': source,
+                    'url': url, 'summary': summary, 'record_kind': 'announcement',
+                    'reason': verification['reason'],
+                    'source_level': verification['source_level'],
+                    'verification_status': verification['verification_status'],
+                })
                 continue
 
             # 计算影响分数(重要性越高,分数越高)
@@ -283,10 +298,10 @@ class EventAnalyzer:
             try:
                 from datetime import datetime
                 d = datetime.strptime(date[:10], '%Y-%m-%d')
-                days = (datetime.now() - d).days
-                if days <= 3:
+                days = ((self.as_of_date or datetime.now().date()) - d.date()).days
+                if 0 <= days <= 3:
                     recency_bonus = 2
-                elif days <= 7:
+                elif 0 <= days <= 7:
                     recency_bonus = 1
             except Exception:
                 pass
@@ -481,7 +496,14 @@ class EventAnalyzer:
                 continue
 
             # 增加强关联性过滤(包含摘要用于关联关键词匹配)
-            related_ok = self._is_strongly_related_news(title, url, source, summary)
+            exact_adapter_relation = (
+                str(news.get('code') or '') == str(self.stock_code)
+                and str(news.get('tier') or '') == 'direct'
+                and str(news.get('relation_reason') or '').startswith(
+                    ('announcement:', 'news:', 'research_report:')
+                )
+            )
+            related_ok = exact_adapter_relation or self._is_strongly_related_news(title, url, source, summary)
             # 若未强关联，但为可信来源且含显式利好/利空关键词，则放宽（避免错过行业/公司重要新闻）
             if not related_ok and (prelim_positive or prelim_negative):
                 credible_sources = ['证券时报', '上证报', '财联社', '新华社', '央广网', '同花顺', '东方财富']
@@ -516,10 +538,10 @@ class EventAnalyzer:
             try:
                 from datetime import datetime
                 d = datetime.strptime(date[:10], '%Y-%m-%d')
-                days = (datetime.now() - d).days
-                if days <= 3:
+                days = ((self.as_of_date or datetime.now().date()) - d.date()).days
+                if 0 <= days <= 3:
                     recency_bonus = 2
-                elif days <= 7:
+                elif 0 <= days <= 7:
                     recency_bonus = 1
             except Exception:
                 pass

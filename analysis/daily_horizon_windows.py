@@ -53,6 +53,7 @@ def build_horizon_window_diagnostics(
     bars: Sequence[Mapping[str, Any]],
     *,
     anchor_date: str,
+    model_id: str,
 ) -> dict[str, Any]:
     """Describe long/year/20-day windows without changing forecast math.
 
@@ -73,8 +74,33 @@ def build_horizon_window_diagnostics(
         if recent_year_start <= date.fromisoformat(str(row["date"])) <= anchor
     ]
     recent_20 = normalized[-_RECENT_20_REQUIRED_BARS:]
+    model_profiles = {
+        "zero-return-b0-v1": {
+            "role": "zero_drift_reference",
+            "directional": False,
+            "formal_forecast_uses": "anchor_close_zero_drift_reference_no_direction",
+        },
+        "legacy-drift-b1-v1": {
+            "role": "legacy_recent_return_drift",
+            "directional": True,
+            "formal_forecast_uses": "legacy_b1_recent_5_and_recent_20_returns",
+        },
+        "asym-shrink-b2-v1": {
+            "role": "research_asymmetric_shrink_candidate",
+            "directional": True,
+            "formal_forecast_uses": "asymmetric_shrink_candidate_formula",
+        },
+    }
+    model_profile = model_profiles.get(str(model_id), {
+        "role": "unknown_model",
+        "directional": None,
+        "formal_forecast_uses": "unknown",
+    })
     return {
         "schema_version": SCHEMA_VERSION,
+        "model_id": str(model_id),
+        "forecast_role": model_profile["role"],
+        "directional_model": model_profile["directional"],
         "anchor_date": anchor.isoformat(),
         "windows": [
             _window(
@@ -99,6 +125,6 @@ def build_horizon_window_diagnostics(
                 coverage_evidence="tail_of_input_snapshot_rows",
             ),
         ],
-        "formal_forecast_uses": "legacy_b1_recent_5_and_recent_20_returns",
+        "formal_forecast_uses": model_profile["formal_forecast_uses"],
         "formal_scoring_impact": "none",
     }
