@@ -314,34 +314,121 @@ def test_d12_panel_adds_identical_factor_evidence_without_changing_old_fields():
     assert inputs["ohlcv"].to_dict("records") == pd.DataFrame(rows).to_dict("records")
 
 
-def test_d13_decision_passes_evidence_through_without_changing_legacy_fields():
-    from analysis.decision_framework import build_decision_assessment
+def test_d13_research_factors_do_not_change_batch_risk_or_formal_freeze(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    from analysis.review_context import build_review_context
+    from data_store.daily_forecast_repo import DailyForecastRepository
+    from webui.services.daily_review_batch_service import DailyReviewBatchService
 
     rows = _records(25)
-    evidence = _result(rows)
-    score_data = {"daily_factor_evidence": evidence}
-    before_module = _load_before_module("p2_before_decision_framework", "analysis/decision_framework.py")
-    before = before_module.build_decision_assessment(score_data, {})
-    current = build_decision_assessment(score_data, {})
-    if os.environ.get("P2_BASELINE_MODE") == "1":
-        assert current == before
-        pytest.skip("decision evidence passthrough is a new P2 field absent from before baseline")
-    assert current["daily_factor_evidence"] == evidence
-    assert {k: v for k, v in current.items() if k != "daily_factor_evidence"} == before
-    assert current["input_ref"]["input_sha256"] == before["input_ref"]["input_sha256"]
-    # This framework has no recommendation output field; its complete old
-    # payload equality above covers every existing output key.
-    for field in ("score", "risk", "risk_band"):
-        assert current[field] == before[field]
+    factor_contract = {
+        "schema_version": "lumo-quant-input-v1",
+        "frequency": "1d",
+        "input_hash": "c" * 64,
+        "record_count": len(rows),
+        "last_bar_at": rows[-1]["date"],
+        "data_as_of": rows[-1]["date"],
+        "received_at": "2026-01-26T09:00:00+08:00",
+        "data_status": "available",
+        "analysis_allowed": True,
+        "provisional": False,
+        "reason_codes": [],
+    }
+    evidence = _result(rows, input_contract=factor_contract)
+    assert evidence["overall_status"] == "available"
+    assert evidence["eligible_for_model"] is True
 
-    for payload, expected_status in (
-        ({}, "not_provided"),
-        ({"daily_factor_evidence": {"schema_version": "wrong"}}, "invalid"),
-    ):
-        old = before_module.build_decision_assessment(payload, {})
-        new = build_decision_assessment(payload, {})
-        assert new["daily_factor_evidence"]["status"] == expected_status
-        assert {k: v for k, v in new.items() if k != "daily_factor_evidence"} == old
+    review = {
+        "stock_code": "600460",
+        "scores": {"quantitative": 64, "technical": 57},
+        "details": {
+            "technical": {"rsi": 82},
+            "momentum": {"chase_risk_score": 74},
+            "quantitative": {"sell_count": 1},
+            "price_changes": {"change_3d": 8.0},
+            "fundamental": {"is_st": False, "halt": False},
+        },
+        "review_evidence": {
+            "status": "insufficient", "valid_count": 2,
+            "recommendation_eligible": False, "support_gap": 3,
+        },
+    }
+    pulse = {"level": "caution", "reasons": ["frozen market warning"]}
+    context_without_research = build_review_context(review, pulse)
+    context_with_research = build_review_context(
+        {**review, "daily_factor_evidence": evidence}, pulse,
+    )
+    assert context_with_research == context_without_research
+    assert context_with_research["evidence"] == review["review_evidence"]
+    assert context_with_research["risk"] is not None
+    warning_names = {item["name"] for item in context_with_research["risk_factors"]}
+    assert "市场周期偏谨慎" in warning_names
+    assert "连续涨停板状态未核验" in warning_names
+    assert not {"score", "decision_score", "framework"} & set(context_with_research)
+
+    cutoff = "2026-01-26T09:00:00+08:00"
+    market_ref = {
+        "code": "600460",
+        "source": "local-qfq",
+        "trade_date": "2026-01-23",
+        "adjustment_mode": "qfq",
+        "basis_reference_status": "known",
+        "basis_reference": "front_adjusted_as_of_2026-01-23",
+        "data_as_of": "2026-01-23",
+        "input_sha256": "a" * 64,
+        "observation_cutoff_at": cutoff,
+        "observation_batch_refs": [{
+            "code": "600460", "source": "local-qfq", "batch_id": "freeze-600460",
+            "payload_sha256": "b" * 64, "received_at": "2026-01-26T08:30:00+08:00",
+        }],
+    }
+    formal_forecast = {
+        "forecast_id": "frozen-b0-fixture",
+        "model_ref": {"model_id": "zero-return-b0-v1"},
+        "input_ref": {"input_hash": market_ref["input_sha256"]},
+        "horizon_results": [{"horizon_sessions": 1, "label_state": "pending"}],
+    }
+    calls = []
+
+    def runner(request):
+        calls.append(request)
+        return {
+            "daily_forecast": formal_forecast,
+            "candidate_diagnostics": {
+                "status": "candidate_only",
+                "factor_model_score": {
+                    "status": "not_confirmed",
+                    "reason": "candidate_model_not_supplied",
+                },
+            },
+        }
+
+    monkeypatch.setattr(
+        "research.knowledge_graph.pipeline_manifest.pipeline_code_manifest",
+        lambda: {"status": "complete", "pipeline_code_sha256": "d" * 64},
+    )
+    repository = DailyForecastRepository(tmp_path)
+    service = DailyReviewBatchService(
+        repository, runner,
+        clock=lambda: datetime.fromisoformat("2026-01-26T10:00:00+08:00"),
+    )
+    batch = service.run(
+        cohort_id="research-factor-isolation",
+        codes=["600460"], executable_codes=["600460"], submitted_codes=["600460"],
+        market_input_refs={"600460": market_ref}, enforce_market_input_freeze=True,
+    )
+    assert len(calls) == 1
+    assert calls[0]["batch_context"]["market_input_freeze"]["market_input_ref"] == market_ref
+    assert batch["manifest"]["candidate_model_binding"] == "not_configured"
+    assert batch["counts"]["no_output"] == 1
+    assert batch["counts"]["blocked_data"] == 0
+    assert batch["by_code"]["600460"]["daily_forecast"] == formal_forecast
+    assert batch["by_code"]["600460"]["batch_candidate_attempt"]["status"] == "no_output"
+    archived = repository.get_review_cohort("research-factor-isolation")
+    terminal = next(event for event in archived["events"] if event["status"] == "no_output")
+    assert terminal["result"]["daily_forecast"] == formal_forecast
+    assert not {"score", "decision_score", "framework"} & set(formal_forecast)
 
 
 def test_d14_repeatable_results_and_metadata_does_not_change_data_identity():

@@ -70,6 +70,34 @@ def test_indicators_fall_through_when_db_empty(db):
     assert collector._get_indicators_from_daily_basic() is None
 
 
+def test_fundamental_collector_passes_explicit_valuation_receipt_cutoff(monkeypatch):
+    from data_store import daily_valuation_repo, official_calendar
+
+    cutoff = "2026-12-14T16:40:00+08:00"
+    calls = []
+
+    def read_for_date(code, trade_date, *, source, received_at_cutoff=None):
+        calls.append((code, trade_date, source, received_at_cutoff))
+        return None
+
+    monkeypatch.setattr(daily_valuation_repo, "read_daily_valuation_for_date", read_for_date)
+    monkeypatch.setattr(
+        official_calendar, "latest_completed_session",
+        lambda: pytest.fail("historical valuation must use its requested session, not latest session"),
+    )
+    collector = FundamentalDataCollector(
+        "600460", minimal_api_mode=True, valuation_received_at_cutoff=cutoff,
+        valuation_trade_date="2026-12-14",
+    )
+    collector._attach_local_baostock_valuation({"data_as_of": "2026-12-13"})
+    assert collector._get_local_baostock_daily_valuation() is None
+
+    assert calls == [
+        ("600460", "2026-12-13", "baostock", cutoff),
+        ("600460", "2026-12-14", "baostock", cutoff),
+    ]
+
+
 def test_verified_provider_negative_pe_marked_loss(db, monkeypatch):
     # Negative PE remains a valid loss marker when it comes from a provider path.
     collector = FundamentalDataCollector("300750")
@@ -93,6 +121,7 @@ def test_failed_indicator_sources_return_missing_with_attempt_diagnostics(monkey
     collector._get_indicators_from_daily_basic = lambda: None
     collector._get_financial_indicators_tencent = lambda: None
     collector._get_financial_indicators_fallback = lambda: None
+    collector._get_local_baostock_daily_valuation = lambda: None
     monkeypatch.setattr(
         collector, "_request_get",
         lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionError("fixture provider unavailable")),
@@ -105,6 +134,7 @@ def test_failed_indicator_sources_return_missing_with_attempt_diagnostics(monkey
         {"source": "eastmoney_stock_get", "status": "error",
          "error_type": "ConnectionError", "reason": "fixture provider unavailable"},
         {"source": "eastmoney_list_fallback", "status": "empty"},
+        {"source": "baostock_local_daily_valuation", "status": "missing_or_stale"},
     ]
 
 
@@ -118,6 +148,7 @@ def test_tushare_daily_basic_fills_only_missing_share_and_free_turnover_fields(m
         daily_basic=lambda **kwargs: (
             requested.update(kwargs)
             or pd.DataFrame([{
+                    "ts_code": "600460.SH",
                 "trade_date": "20261208",
                 "turnover_rate": 2.41,
                 "turnover_rate_f": 3.12,
@@ -137,6 +168,10 @@ def test_tushare_daily_basic_fills_only_missing_share_and_free_turnover_fields(m
         source_rights_gate,
         "check_source_rights",
         lambda *args, **kwargs: SimpleNamespace(allowed=True, reason_code="TEST_OWNER_AUTHORIZED"),
+    )
+    monkeypatch.setattr(
+        "data_store.official_calendar.latest_completed_session",
+        lambda *_args, **_kwargs: "2026-12-14",
     )
 
     collector = FundamentalDataCollector("600460", minimal_api_mode=True)
@@ -203,6 +238,127 @@ def test_tushare_daily_basic_never_requests_latest_without_review_anchor(monkeyp
     assert attempts[-1]["source"] == "tushare_daily_basic"
     assert attempts[-1]["status"] == "unavailable"
     assert attempts[-1]["requested_as_of"] is None
+
+
+def test_historical_valuation_cutoff_blocks_live_provider_fallback(monkeypatch):
+    collector = FundamentalDataCollector(
+        "600460", minimal_api_mode=True,
+        valuation_trade_date="2026-12-08",
+        valuation_received_at_cutoff="2026-12-08T16:00:00+08:00",
+    )
+    monkeypatch.setattr(collector, "_get_local_baostock_daily_valuation", lambda: None)
+    for name in (
+        "_get_indicators_from_daily_basic", "_get_financial_indicators_tencent",
+        "_get_financial_indicators_fallback", "_request_get",
+    ):
+        monkeypatch.setattr(
+            collector, name,
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("historical valuation must not call live providers")
+            ),
+        )
+
+    assert collector.get_financial_indicators() is None
+    assert collector.last_financial_indicator_attempts == [
+        {"source": "baostock_local_daily_valuation", "status": "missing_or_stale"},
+    ]
+
+
+def test_historical_tushare_augmentation_is_blocked_before_adapter_call(monkeypatch):
+    from data_store import data_acquisition_adapter
+
+    monkeypatch.setattr(
+        data_acquisition_adapter, "acquire_dataset",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("a live Tushare response cannot satisfy an old receipt cutoff")
+        ),
+    )
+    collector = FundamentalDataCollector(
+        "600460", minimal_api_mode=True,
+        valuation_trade_date="2026-12-08",
+        valuation_received_at_cutoff="2026-12-08T16:00:00+08:00",
+    )
+    incoming = {"financial_indicators": {"data_as_of": "2026-12-08", "free_float_shares": None}}
+
+    result = collector._augment_with_tushare(incoming)
+
+    assert result["financial_indicators"]["free_float_shares"] is None
+    attempt = result["financial_indicator_acquisition"]["attempts"][-1]
+    assert attempt["status"] == "blocked_historical_receipt_archive_unavailable"
+    assert attempt["requested_as_of"] == "2026-12-08"
+
+
+def test_tushare_daily_basic_consumer_rejects_cross_day_or_uncontracted_rows(monkeypatch):
+    from data_store import data_acquisition_adapter
+    from data_store import tushare_client
+
+    monkeypatch.setattr(
+        data_acquisition_adapter, "acquire_dataset",
+        lambda *args, **kwargs: {
+            "status": "ready", "records": [{
+                "ts_code": "600460.SH", "trade_date": "2026-12-07",
+                "source_id": "tushare_daily_basic",
+                "source_contract_version": "tushare-daily-basic-v1",
+                "turnover_rate_free_pct": 3.12,
+                "total_shares": 1_664_069_000,
+                "circulating_shares": 1_664_069_000,
+                "free_float_shares": 1_180_000_000,
+            }], "providers": [],
+        },
+    )
+    monkeypatch.setattr(tushare_client, "get_pro", lambda: None)
+    collector = FundamentalDataCollector("600460", minimal_api_mode=True)
+    incoming = {
+        "financial_indicators": {
+            "data_as_of": "2026-12-08", "pe": 22.0, "pb": 2.0, "pb_ratio": 2.0,
+            "turnover_rate_f": float("nan"),
+            "total_shares": None, "circulating_shares": None,
+            "free_float_shares": None,
+        },
+        "financial_reports": {"roe": 8.0, "net_profit_yoy": 3.0},
+    }
+
+    result = collector._augment_with_tushare(incoming)
+
+    assert pd.isna(result["financial_indicators"]["turnover_rate_f"])
+    assert result["financial_indicators"]["total_shares"] is None
+    assert result["financial_indicators"]["circulating_shares"] is None
+    assert result["financial_indicators"]["free_float_shares"] is None
+    attempt = result["financial_indicator_acquisition"]["attempts"][-1]
+    assert attempt["status"] == "error"
+    assert attempt["reason"] == "provider_row_identity_date_or_contract_mismatch"
+
+
+def test_tushare_missing_free_share_is_not_derived_from_float_share(monkeypatch):
+    from data_store import data_acquisition_adapter
+
+    monkeypatch.setattr(
+        data_acquisition_adapter, "acquire_dataset",
+        lambda *args, **kwargs: {
+            "status": "ready", "records": [{
+                "ts_code": "600460.SH", "trade_date": "2026-12-08",
+                "source_id": "tushare_daily_basic",
+                "source_contract_version": "tushare-daily-basic-v1",
+                "total_shares": 1_664_069_000,
+                "circulating_shares": 1_664_069_000,
+                "free_float_shares": None,
+            }], "providers": [],
+        },
+    )
+    collector = FundamentalDataCollector("600460", minimal_api_mode=True)
+    result = collector._augment_with_tushare({
+        "financial_indicators": {
+            "data_as_of": "2026-12-08", "pe": 22.0, "pb": 2.0, "pb_ratio": 2.0,
+            "total_shares": None,
+            "circulating_shares": None, "free_float_shares": None,
+        },
+        "financial_reports": {"roe": 8.0, "net_profit_yoy": 3.0},
+    })
+
+    indicators = result["financial_indicators"]
+    assert indicators["total_shares"] == 1_664_069_000
+    assert indicators["circulating_shares"] == 1_664_069_000
+    assert indicators["free_float_shares"] is None
 
 
 def test_missing_financial_fields_are_not_numeric_defaults():

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 import hashlib
 import heapq
 import json
@@ -562,12 +562,27 @@ class DailyForecastRepository:
         """
         if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code):
             raise ValueError("daily_forecast_target_code_invalid")
+        result = self.target_forecasts_for_codes([code], target_dates)
+        return {"status": result["status"], "forecasts": result["forecasts"]}
+
+    def target_forecasts_for_codes(self, codes: list[str], target_dates: list[str], *,
+                                   anchor_date: str | None = None,
+                                   model_id: str | None = None, include_all_ids: bool = False) -> dict[str, Any]:
+        """Verify committed prospective forecasts in one archive scan."""
+        if (not isinstance(codes, list) or not 1 <= len(codes) <= 1000
+                or any(not isinstance(c, str) or not re.fullmatch(r"[0-9]{6}", c) for c in codes)
+                or len(set(codes)) != len(codes)):
+            raise ValueError("daily_forecast_target_codes_invalid")
+        wanted = set(codes)
+        if anchor_date is not None:
+            anchor_date = _safe_date(anchor_date, "anchor_date")
         if (not isinstance(target_dates, list) or not 1 <= len(target_dates) <= 6
                 or any(not isinstance(day, str) for day in target_dates)
                 or len(set(target_dates)) != len(target_dates)):
             raise ValueError("daily_forecast_target_dates_invalid")
         targets = {_safe_date(day, "target_date") for day in target_dates}
-        best: dict[str, tuple[tuple[datetime, str], str, dict[str, Any]]] = {}
+        best: dict[tuple[str, str], tuple[tuple[datetime, str], str, dict[str, Any]]] = {}
+        eligible_ids = {}
 
         namespace = self._namespace_path()
         if not _path_exists(namespace):
@@ -604,7 +619,8 @@ class DailyForecastRepository:
             if (not isinstance(forecast_id, str)
                     or self._storage_key(forecast_id) != name):
                 raise ValueError("daily_forecast_archive_identity_mismatch")
-            if (candidate.get("code") != code
+            code = candidate.get("code")
+            if (not isinstance(code, str) or code not in wanted
                     or candidate.get("origin_mode") != "prospective"
                     or candidate.get("data_status") != "available"):
                 continue
@@ -632,14 +648,23 @@ class DailyForecastRepository:
                 analysis_as_of = _safe_date(candidate.get("analysis_as_of"), "analysis_as_of")
             except ValueError:
                 continue
+            if anchor_date and (
+                analysis_as_of != anchor_date or generated_at.date().isoformat() != anchor_date
+                or generated_at.time() < time(15, 5)
+                or input_ref.get("data_as_of") != anchor_date or input_ref.get("last_bar_at") != anchor_date
+                or input_ref.get("price_adjustment_evidence") != f"front_adjusted_as_of_{anchor_date}"
+            ):
+                continue
             anchor = candidate.get("anchor")
             if (not isinstance(anchor, dict)
                     or anchor.get("date") != analysis_as_of
                     or target_contract.get("target_dates") is None):
                 continue
             model_ref = candidate.get("model_ref")
-            model_id = (model_ref.get("model_id") if isinstance(model_ref, dict)
+            candidate_model = (model_ref.get("model_id") if isinstance(model_ref, dict)
                         else str(model_ref or "unknown"))
+            if model_id is not None and candidate_model != model_id:
+                continue
             for horizon in candidate.get("horizon_results", []):
                 if not isinstance(horizon, dict):
                     continue
@@ -675,38 +700,50 @@ class DailyForecastRepository:
                     "upper_scenario": horizon.get("upper_scenario"),
                     "interval_method": interval.get("method"),
                     "generated_at": generated_at_value,
-                    "model_id": model_id,
+                    "model_id": candidate_model,
                     "source": input_ref.get("source"),
                     "price_adjustment": input_ref.get("price_adjustment"),
                     "price_adjustment_evidence": input_ref.get("price_adjustment_evidence"),
                 }
-                current = best.get(target_date)
+                key = (code, target_date)
+                if include_all_ids:
+                    eligible_ids[forecast_id] = (code, target_date, point_price)
+                current = best.get(key)
                 order_key = (generated_at, forecast_id)
                 if current is None or order_key > current[0]:
-                    best[target_date] = (order_key, forecast_id, forecast)
+                    best[key] = (order_key, forecast_id, forecast)
         # Verify only the winning immutable snapshots. Parsing every full event
         # and label stream on each page render would turn this lookup into a
         # full archive audit; snapshot hashes and commit markers still get
         # checked before any displayed value is returned.
-        validated: dict[str, dict[str, Any]] = {}
-        forecasts = []
-        for day in sorted(best):
-            _order_key, forecast_id, forecast = best[day]
-            if forecast_id not in validated:
-                validated[forecast_id] = self._load_committed(forecast_id)
-            committed = validated[forecast_id]
-            committed_row = next((row for row in committed.get("horizon_results", [])
-                                  if row.get("target_date") == day), None)
-            if (committed.get("code") != code
-                    or not isinstance(committed_row, dict)
-                    or committed_row.get("point_price") != forecast["point_price"]):
+        verified_ids = {}
+        for fid, (expected_code, target_day, price) in eligible_ids.items():
+            committed = self._load_committed(fid)
+            row = next((h for h in committed.get("horizon_results", []) if h.get("target_date") == target_day), None)
+            if committed.get("code") != expected_code or not isinstance(row, dict) or row.get("point_price") != price:
                 raise ValueError("daily_forecast_target_snapshot_mismatch")
+            verified_ids[fid] = expected_code
+        forecasts = []
+        for code, day in sorted(best):
+            _order_key, forecast_id, forecast = best[(code, day)]
+            if verified_ids.get(forecast_id) != code:
+                committed = self._load_committed(forecast_id)
+                committed_row = next((row for row in committed.get("horizon_results", [])
+                                      if row.get("target_date") == day), None)
+                if (committed.get("code") != code
+                        or not isinstance(committed_row, dict)
+                        or committed_row.get("point_price") != forecast["point_price"]):
+                    raise ValueError("daily_forecast_target_snapshot_mismatch")
+                verified_ids[forecast_id] = code
             forecasts.append(forecast)
 
-        return {
+        result = {
             "status": "available",
             "forecasts": forecasts,
         }
+        if include_all_ids:
+            result["verified_ids"] = verified_ids
+        return result
 
     def list_forecasts_with_scope(self, *, limit: int = 1000) -> dict[str, Any]:
         """Read committed snapshots and their latest labels without creating files.

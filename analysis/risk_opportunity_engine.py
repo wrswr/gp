@@ -11,6 +11,28 @@ RISK_BANDS = {"low": 40.0, "high": 60.0}
 RISK_BLEND = {"stock": 0.55, "sector": 0.20, "market": 0.25}
 STOCK_RISK_BASE = 30.0
 
+
+def momentum_chase_risk(position_pct, change_5d, change_20d, consecutive_up, distance_from_high):
+    """Shared price-position chase rules. Rising closes are not limit-up boards."""
+    score, factors = 0, []
+    for points, label in (
+        (40, '接近年内最高点') if position_pct > .85 else
+        (25, '处于高位区间') if position_pct > .70 else
+        (10, '处于中高位') if position_pct > .50 else (0, ''),
+        (35, f'5日涨幅{change_5d:.1f}%过大') if change_5d > 20 else
+        (20, f'5日涨幅{change_5d:.1f}%偏高') if change_5d > 10 else (0, ''),
+        (30, f'20日涨幅{change_20d:.1f}%过大') if change_20d > 40 else
+        (15, f'20日涨幅{change_20d:.1f}%偏高') if change_20d > 25 else (0, ''),
+        (20, f'连涨{consecutive_up}天') if consecutive_up >= 5 else
+        (10, '') if consecutive_up >= 3 else (0, ''),
+        (25, '距高点<5%') if distance_from_high < 5 else
+        (10, '距高点<10%') if distance_from_high < 10 else (0, ''),
+    ):
+        score += points
+        if label:
+            factors.append(label)
+    return max(0, min(100, score)), factors
+
 _ACTION_TABLE = {
     ("high", "low"): ("重点出手", "act", "green"),
     ("high", "mid"): ("可做·控仓", "do", "amber"),

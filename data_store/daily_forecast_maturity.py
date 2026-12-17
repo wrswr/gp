@@ -417,7 +417,9 @@ def _process_account_due_labels(
             else:
                 row = matches[0]
                 row_code, row_exchange = _identity(row)
-                if row_code != code_value or row_exchange != expected_exchange:
+                if row_code == code_value and row_exchange is None:
+                    state, reasons = "unavailable", ["forecast_security_identity_unconfirmed"]
+                elif row_code != code_value or row_exchange != expected_exchange:
                     state, reasons = "unavailable", ["forecast_security_identity_mismatch"]
                 else:
                     contract = row.get("adjustment_contract")
@@ -480,7 +482,7 @@ def _process_account_due_labels(
         elif not appended:
             counts["append_failures"] += 1
         elif state in {"mature", "missing", "ambiguous", "unavailable"}:
-            counts[state] += 1
+            counts["matured" if state == "mature" else state] += 1
     return counts
 
 

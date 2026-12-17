@@ -19,6 +19,14 @@ function extract(name, nextName) {
 }
 const host = {hidden: true, dataset: {}, innerHTML: '', querySelector: () => null, querySelectorAll: () => []};
 const previewRequests = [];
+const rankRequests = [];
+const outcomeRequests = [];
+const conditionalModuleContext = vm.createContext({});
+vm.runInContext(
+  fs.readFileSync(path.join(__dirname, '../webui/static/lumo_conditional_scenarios.js'), 'utf8'),
+  conditionalModuleContext,
+);
+const conditionalScenarios = conditionalModuleContext.LumoConditionalScenarios;
 const context = vm.createContext({
   escapeHtml: (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[char])),
   formatPrice: (value) => Number(value).toFixed(2),
@@ -26,8 +34,15 @@ const context = vm.createContext({
   normalizeKlineRecords: (records) => records,
   clamp: (value, min, max) => Math.max(min, Math.min(max, value)),
   classifyThreeDayPattern: () => ({label: 'test-only pattern', evidence: [], conflicts: []}),
-  requestJson: async (_url, options) => {
-    if (!options) return {data: {available: false, message: '测试用前复权缺口'}};
+  requestJson: async (url, options) => {
+    if (String(url).startsWith('/api/stock-kline/')) {
+      outcomeRequests.push(String(url));
+      return {success: false, message: '测试用目标日行情缺口'};
+    }
+    if (!options) {
+      rankRequests.push(String(url));
+      return {data: {available: false, message: '测试用同池排名缺口'}};
+    }
     previewRequests.push(JSON.parse(options.body));
     return {success: true, status: 'not_confirmed', forecast: {
     horizon_results: [
@@ -41,7 +56,8 @@ const context = vm.createContext({
   fetch: async () => ({ok: true, json: async () => ({events: []})}),
   chartStock: {code: '000001'},
   setChartStock: () => {},
-  window: {},
+  window: {LumoConditionalScenarios: conditionalScenarios},
+  URLSearchParams,
   selectedKline: null,
   selectedStock: {code: '600460', price_adjustment: 'raw', source_counts: [{platform: '旧全局来源', count: 99}], evidence: {items: []}},
   $: (selector) => selector === '#quickReviewResult' ? host : selector === '#jobList' ? jobListHost : {value: selector === '#klinePeriod' ? 'daily' : ''},
@@ -64,7 +80,9 @@ const cursor = new Date('2026-04-20T12:00:00Z');
 while (records.length < 120) {
   if (![0, 6].includes(cursor.getUTCDay())) {
     const index = records.length;
-    records.push({date: cursor.toISOString().slice(0, 10), close: 20 + index / 10 + Math.sin(index) / 10, high: 21 + index / 10, low: 19 + index / 10});
+    const close = 20 + index / 10 + Math.sin(index) / 10;
+    records.push({date: cursor.toISOString().slice(0, 10), open: close - 0.1,
+      close, high: close + 0.2, low: close - 0.2, volume: 1000 + index});
   }
   cursor.setUTCDate(cursor.getUTCDate() + 1);
 }
@@ -80,52 +98,54 @@ assert.equal(six[3].close, 33); // Forecast anchor must not become an extra seve
 const panel = {hidden: true, innerHTML: ''};
 const stockContext = {code: '000001', price_adjustment: 'qfq', data_stale: false,
   forecast_target_session: '2026-10-19', next_session_after_data: '2026-10-19',
-  data_received_at: '2026-10-16T08:00:00+08:00', source_counts: [{platform: '本次股票来源', count: 2}], evidence: {items: []}};
+  data_received_at: '2026-10-16T08:00:00+08:00', market_observation_cutoff_at: '2026-10-16T16:00:00+08:00',
+  market_data_provenance: {data_as_of: '2026-10-16', observation_batch_refs: [{
+    code: '000001', batch_id: 'fixture-batch', payload_sha256: 'a'.repeat(64), source: 'fixture-source',
+    received_at: '2026-10-16T15:00:00+08:00',
+  }]}, source_counts: [{platform: '本次股票来源', count: 2}], evidence: {items: []},
+  adjustment_contract: {adjustment_mode: 'qfq', basis_reference: 'front_adjusted_as_of_2026-10-16', basis_reference_status: 'known'},
+  data_as_of: '2026-10-16', source_observation_refs: [{code: '000001', batch_id: 'fixture-batch',
+    payload_sha256: 'a'.repeat(64), source: 'fixture-source', received_at: '2026-10-16T15:00:00+08:00'}]};
 await context.renderThreeDayScenario(records, 'fixture-source', panel, null, stockContext);
-assert.equal((panel.innerHTML.match(/data-six-day-type="actual"/g) || []).length, 3);
-assert.equal((panel.innerHTML.match(/data-six-day-type="scenario"/g) || []).length, 3);
-assert.ok(panel.innerHTML.includes('预测只使用起点及之前日 K'));
-assert.ok(panel.innerHTML.includes('历史窗口覆盖'));
-assert.ok(panel.innerHTML.includes('按当前实有日线窗口统计'));
-assert.ok(panel.innerHTML.includes('研究状态 未确认'));
-assert.ok(!panel.innerHTML.includes('B2'));
-assert.ok(panel.innerHTML.includes('data-history-count="3" data-future-count="3"'));
-assert.ok(panel.innerHTML.includes('本次股票来源：<b>2 条</b>'));
+assert.equal((panel.innerHTML.match(/<td>实际日线<\/td>/g) || []).length, 3);
+assert.ok(panel.innerHTML.includes('盘后条件路径'));
+assert.ok(panel.innerHTML.includes('证据不足或条件未确认，暂不设主线'));
+assert.ok(panel.innerHTML.includes('同日 M1 分位 待核'));
+assert.ok(panel.innerHTML.includes('不代表概率或逐日预测价格'));
 assert.ok(!panel.innerHTML.includes('旧全局来源'));
 assert.ok(!/NaN|Infinity/.test(panel.innerHTML));
-assert.equal(previewRequests.length, 1);
-assert.equal(previewRequests[0].kline_payload.data_stale, false);
-assert.equal(previewRequests[0].kline_payload.price_adjustment, 'qfq');
+assert.equal(previewRequests.length, 0);
+assert.equal(rankRequests.length, 1);
+assert.ok(rankRequests[0].startsWith('/api/stock/chart-rank-evidence?'));
+assert.equal(outcomeRequests.length, 1);
+assert.ok(outcomeRequests[0].includes('purpose=verified_target_outcome'));
 context.selectedKline = {source: 'sina:stale-cache', data_stale: true,
   forecast_target_session: '2026-10-19', next_session_after_data: '2026-10-19',
   data_received_at: '2026-10-16T08:00:00+08:00', cache_status: 'stale_fallback',
   cache_source: 'sina', price_adjustment: 'raw'};
 await context.renderThreeDayScenario(records, 'fixture-source', panel, null, stockContext, context.selectedKline);
-assert.equal(previewRequests.length, 1);
-assert.ok(panel.innerHTML.includes('待补齐日线'));
+assert.equal(previewRequests.length, 0);
+assert.equal(rankRequests.length, 1);
+assert.ok(panel.innerHTML.includes('行情过期或覆盖未通过核验'));
+assert.equal((panel.innerHTML.match(/data-candle=/g) || []).length, 3);
+assert.ok(!panel.innerHTML.includes('盘后条件路径'));
 context.selectedKline = null;
 const unknownAdjustmentContext = {...stockContext};
-delete unknownAdjustmentContext.price_adjustment;
-delete unknownAdjustmentContext.forecast_target_session;
+delete unknownAdjustmentContext.adjustment_contract;
 await context.renderThreeDayScenario(records, 'fixture-source', panel, null, unknownAdjustmentContext);
-assert.ok(panel.innerHTML.includes('前复权行情待核验'));
-assert.ok(panel.innerHTML.includes('测试用前复权缺口'));
+assert.ok(panel.innerHTML.includes('前复权批次、基准或截止时间未核验'));
 assert.ok(panel.innerHTML.includes('2026-10-16'));
-assert.ok(!panel.innerHTML.includes('不在浏览器回退计算另一套中线'));
+assert.ok(!panel.innerHTML.includes('彩色虚线'));
 const unknownFreshnessContext = {...stockContext};
 delete unknownFreshnessContext.data_stale;
+const rankCountBeforeUnknownFreshness = rankRequests.length;
 await context.renderThreeDayScenario(records, 'fixture-source', panel, null, unknownFreshnessContext);
-assert.equal(previewRequests[1].kline_payload.data_stale, null);
-const requestPreview = context.requestJson;
-context.requestJson = async (...args) => {
-    const result = await requestPreview(...args);
-    result.forecast.horizon_results[0].point_price = null;
-    return result;
-};
-await context.renderThreeDayScenario(records, 'fixture-source', panel, null, stockContext);
-assert.ok(panel.innerHTML.includes('未生成'));
-assert.doesNotMatch(panel.innerHTML, /data-six-day-type="scenario"/);
-context.requestJson = requestPreview;
+assert.equal(rankRequests.length, rankCountBeforeUnknownFreshness + 1);
+assert.ok(panel.innerHTML.includes('同日 M1 分位 待核'));
+await context.renderThreeDayScenario(records.slice(-2), 'fixture-source', panel, null, stockContext, stockContext);
+assert.equal((panel.innerHTML.match(/data-candle=/g) || []).length, 2);
+assert.ok(panel.innerHTML.includes('仅有 2 根有效日线'));
+assert.ok(!panel.innerHTML.includes('盘后条件路径'));
 
 const explicitZero = context.renderSourceCounts({source_counts: [{platform: '零计数来源', count: 0}]});
 assert.ok(explicitZero.includes('零计数来源：<b>0 条</b>'));
@@ -219,6 +239,55 @@ context.renderJobs([{id: 'legacy-job', type: 'batch_analysis', status: 'finished
 assert.ok(jobListHost.innerHTML.includes('评分筛选通过 未返回'));
 assert.ok(jobListHost.innerHTML.includes('正式推荐准入通过 未返回'));
 assert.ok(!jobListHost.innerHTML.includes('评分筛选通过 0'));
+
+// A completed source screen does not imply completed review or recommendation.
+vm.runInContext(extract('marketScanStatusText', 'syncStockPushScanButton'), context);
+const partialScanText = context.marketScanStatusText({status: 'finished'}, {
+  status: 'complete', as_of: '2026-12-15', candidate_count: 2,
+  candidate_input_coverage: {target_count: 2, qfq_verified_count: 2, identity_verified_count: 1, both_verified_count: 1},
+  review_accounting: {candidate_scored_count: 1, screened_candidate_count: 2, scored_count: 1,
+    requested_count: 2, formal_qualified_count: 0, unscored_count: 1, complete: false},
+});
+assert.ok(partialScanText.includes('候选研判完成 1/2'));
+assert.ok(partialScanText.includes('保留原推荐快照'));
+assert.ok(context.marketScanStatusText({status: 'failed'}, {status: 'complete'}).includes('研判任务失败'));
+assert.ok(context.marketScanStatusText({}, {status: 'unavailable', reason: '无快照', watchlist_count: 3})
+  .includes('全市场筛选未完成'));
+assert.ok(context.marketScanStatusText({}, {status: 'complete', candidate_count: 0})
+  .includes('研判覆盖尚未核验'));
+
+// Submitted scope is not progress, even when the queue has 51 codes.
+const queuedScan = {status: 'unavailable', watchlist_count: 51, reason: '缺快照'};
+const queuedText = context.marketScanStatusText({status: 'queued'}, queuedScan);
+assert.ok(queuedText.includes('待处理名单 51 只'));
+assert.ok(!queuedText.includes('评分完成') && !queuedText.includes('仅处理'));
+const runningText = context.marketScanStatusText({status: 'running'}, {
+  ...queuedScan, phase: 'analysis_running', processed_stock_count: 0,
+});
+assert.ok(runningText.includes('评分完成 0 只'));
+assert.ok(runningText.includes('名单 51 只'));
+assert.ok(context.marketScanStatusText({status: 'running'}, {
+  ...queuedScan, processed_stock_count: null,
+}).includes('评分完成数未核实'));
+const partialText = context.marketScanStatusText({status: 'failed'}, {
+  ...queuedScan, phase: 'failed', processed_stock_count: 7, review_accounting: {scored_count: 6},
+});
+assert.ok(partialText.includes('评分完成 6 只') && partialText.includes('缺快照') && partialText.includes('任务失败'));
+assert.ok(context.marketScanStatusText({status: 'finished'}, {
+  ...queuedScan, phase: 'finished', processed_stock_count: 0,
+}).includes('评分完成 0 只'));
+assert.ok(context.marketScanStatusText({status: 'finished'}, {
+  status: 'coverage_unverified', watchlist_count: 51, reason: '名单未接入',
+}).includes('评分完成数未核实'));
+assert.ok(context.marketScanStatusText({status: 'queued'}, {
+  status: 'coverage_unverified', watchlist_count: 0, processed_stock_count: 9,
+}).includes('待处理名单 0 只'));
+assert.ok(context.marketScanStatusText({status: 'finished'}, {
+  status: 'unavailable', watchlist_count: 51, processed_stock_count: ' ',
+}).includes('评分完成数未核实'));
+assert.ok(context.marketScanStatusText({status: 'running'}, {
+  status: 'complete', processed_stock_count: 0,
+}).includes('评分完成 0 只'));
 
 Object.assign(job.result.stocks[0], {
   code: '600460', name: '士兰微', short_term_rank_percentile: null,

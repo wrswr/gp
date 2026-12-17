@@ -39,11 +39,12 @@ def _iso_day(value: object) -> str:
         return ""
 
 
-def _empty(reason: str) -> pd.DataFrame:
+def _empty(reason: str, **details) -> pd.DataFrame:
     frame = pd.DataFrame(columns=["timestamps", *_PRICE_FIELDS, "volume", "amount"])
     frame.attrs["provider_observation"] = {
         "status": reason,
         "provider_contract_version": TENCENT_CONTRACT_VERSION,
+        **details,
     }
     return frame
 

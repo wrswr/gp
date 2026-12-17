@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from webui.services.stock_push_service import (
     SINGLE_REVIEW_ENTRYPOINT,
@@ -10,6 +11,8 @@ from webui.services.stock_push_service import (
     _rank_cohort_digest,
     assess_result_row,
     assess_review_admission,
+    normalize_security_identity_batch,
+    summarize_identity_evidence_cutoff,
     trusted_review_mode_for_job,
 )
 
@@ -34,7 +37,7 @@ def candidate(**overrides):
         "identity_evidence": {
             "ts_code": "600460", "identity_as_of": "2026-12-04",
             "identity_status": "verified_non_st", "is_st": "0",
-            "status_source": "official_roster", "status_contract_id": "roster-v1",
+            "status_source": "tushare", "status_contract_id": "tushare-pro-stock-st-dated-v1",
             "status_evidence_sha256": "a" * 64,
             "status_available_at": "2026-12-04T16:00:00+08:00",
         },
@@ -325,6 +328,226 @@ class AdmissionTests(unittest.TestCase):
         row.pop("identity_evidence")
         self.assertFalse(assess_review_admission(row, review_mode="batch")["checks"]["identity_evidence"])
 
+    def test_identity_is_st_accepts_explicit_non_st_types_and_rejects_ambiguous_values(self):
+        for raw_value in (False, 0, "0", "false", " FALSE "):
+            with self.subTest(raw_value=raw_value):
+                row = candidate()
+                row["identity_evidence"]["is_st"] = raw_value
+                result = assess_review_admission(row, review_mode="batch")
+                self.assertTrue(result["checks"]["identity_evidence"])
+
+        invalid_values = (None, "", "   ", True, 1, "1", "true", "no", 0.0, 2, [])
+        for raw_value in invalid_values:
+            with self.subTest(raw_value=raw_value):
+                row = candidate()
+                row["identity_evidence"]["is_st"] = raw_value
+                result = assess_review_admission(row, review_mode="batch")
+                self.assertFalse(result["checks"]["identity_evidence"])
+
+        missing = candidate()
+        missing["identity_evidence"].pop("is_st")
+        self.assertFalse(
+            assess_review_admission(missing, review_mode="batch")["checks"]["identity_evidence"]
+        )
+
+    def test_identity_alias_conflicts_fail_closed(self):
+        conflicts = (
+            {"identity_status": "verified_non_st", "status": "unknown"},
+            {"source_id": "source-a", "status_source": "source-b"},
+            {"source_contract_id": "contract-a", "status_contract_id": "contract-b"},
+            {"received_at": "2026-12-04T16:00:00+08:00",
+             "status_available_at": "2026-12-04T18:00:00+08:00"},
+            {"ts_code": "600460.SH", "code": "600699"},
+        )
+        for conflict in conflicts:
+            with self.subTest(conflict=conflict):
+                row = candidate()
+                row["identity_evidence"].update(conflict)
+                self.assertFalse(
+                    assess_review_admission(row, review_mode="batch")["checks"]["identity_evidence"]
+                )
+
+    def test_identity_source_contract_must_be_registered(self):
+        for source, contract in (
+            ("unknown_provider", "unknown-contract"),
+            ("tushare", "unreviewed-contract"),
+        ):
+            with self.subTest(source=source, contract=contract):
+                row = candidate()
+                row["identity_evidence"]["status_source"] = source
+                row["identity_evidence"]["status_contract_id"] = contract
+                result = assess_review_admission(row, review_mode="batch")
+                self.assertFalse(result["checks"]["identity_evidence"])
+
+    def test_identity_batch_counts_only_non_st_records_available_before_freeze(self):
+        valid = candidate()["identity_evidence"]
+        late = dict(valid, status_available_at="2026-12-04T18:00:00+08:00")
+        verified_st = dict(valid, identity_status="verified_st", is_st=True)
+        summary = summarize_identity_evidence_cutoff(
+            {"600460": valid, "600699": late, "600703": verified_st},
+            expected_as_of="2026-12-04",
+            cutoff_at="2026-12-04T17:00:00+08:00",
+        )
+        self.assertEqual(summary["cutoff_checked_record_count"], 3)
+        self.assertEqual(summary["accepted_record_count"], 1)
+        self.assertEqual(summary["accepted_codes"], ["600460"])
+        self.assertEqual(summary["cutoff_rejected_count"], 2)
+
+    def test_identity_adapter_batch_projection_preserves_only_unique_exact_day_evidence(self):
+        base = {
+            "ts_code": "600460.SH", "identity_as_of": "2026-12-14",
+            "is_st": False, "identity_basis": "complete_dated_st_list_complement",
+            "source_id": "tushare", "source_contract_id": "tushare-pro-stock-st-dated-v1",
+            "received_at": "2026-12-14T17:10:00+08:00", "response_sha256": "a" * 64,
+        }
+        evidence, summary = normalize_security_identity_batch(
+            {"status": "ready", "records": [base]},
+            requested_codes=["600460"], target_day="20261214",
+        )
+        self.assertEqual(summary["status"], "ready")
+        self.assertEqual(summary["verified_non_st_count"], 1)
+        self.assertEqual(evidence["600460"]["identity_status"], "verified_non_st")
+        self.assertEqual(evidence["600460"]["status_evidence_sha256"], "a" * 64)
+
+        duplicated, duplicate_summary = normalize_security_identity_batch(
+            {"status": "ready", "records": [base, dict(base)]},
+            requested_codes=["600460"], target_day="2026-12-14",
+        )
+        self.assertEqual(duplicated, {})
+        self.assertEqual(duplicate_summary["conflict_count"], 1)
+
+        wrong_day = dict(base, identity_as_of="2026-12-13")
+        missing, missing_summary = normalize_security_identity_batch(
+            {"status": "partial", "records": [wrong_day]},
+            requested_codes=["600460", "600699"], target_day="2026-12-14",
+        )
+        self.assertEqual(missing, {})
+        self.assertEqual(missing_summary["missing_count"], 2)
+
+        invalid = dict(base, is_st=None)
+        unavailable, invalid_summary = normalize_security_identity_batch(
+            {"status": "ready", "records": [invalid]},
+            requested_codes=["600460"], target_day="2026-12-14",
+        )
+        self.assertEqual(unavailable, {})
+        self.assertEqual(invalid_summary["invalid_record_count"], 1)
+
+        contradictory = dict(base, identity_status="verified_st")
+        rejected, contradiction_summary = normalize_security_identity_batch(
+            {"status": "ready", "records": [contradictory]},
+            requested_codes=["600460"], target_day="2026-12-14",
+        )
+        self.assertEqual(rejected, {})
+        self.assertEqual(contradiction_summary["contract_valid_record_count"], 0)
+
+        failed_batch, failed_summary = normalize_security_identity_batch(
+            {"status": "error", "records": [base]},
+            requested_codes=["600460"], target_day="2026-12-14",
+        )
+        self.assertEqual(failed_batch, {})
+        self.assertEqual(failed_summary["adapter_returned_record_count"], 1)
+        self.assertEqual(failed_summary["contract_valid_record_count"], 0)
+        self.assertEqual(failed_summary["status"], "unavailable")
+
+        partial, partial_summary = normalize_security_identity_batch(
+            {"status": "partial", "records": [base]},
+            requested_codes=["600460", "600699"], target_day="2026-12-14",
+        )
+        self.assertEqual(set(partial), {"600460"})
+        self.assertEqual(partial_summary["status"], "partial")
+        self.assertEqual(partial_summary["contract_valid_record_count"], 1)
+        self.assertEqual(partial_summary["missing_count"], 1)
+
+        contradictory_bad_duplicate = dict(
+            base, is_st="1", identity_status="verified_st", response_sha256=None,
+        )
+        duplicate_conflict, duplicate_conflict_summary = normalize_security_identity_batch(
+            {"status": "ready", "records": [base, contradictory_bad_duplicate]},
+            requested_codes=["600460"], target_day="2026-12-14",
+        )
+        self.assertEqual(duplicate_conflict, {})
+        self.assertEqual(duplicate_conflict_summary["conflict_codes"], ["600460"])
+        self.assertEqual(duplicate_conflict_summary["contract_valid_record_count"], 0)
+
+    def test_identity_batch_keeps_codes_and_evidence_bound_per_stock(self):
+        # Synthetic 51-code cohort fixture: mapping behavior only, not live roster validation.
+        codes = ["600460", "600576", "000001", *[f"600{index:03d}" for index in range(100, 148)]]
+        self.assertEqual(len(codes), 51)
+        base = {
+            "identity_as_of": "2026-12-14", "is_st": False,
+            "identity_basis": "complete_dated_st_list_complement",
+            "source_id": "tushare", "source_contract_id": "tushare-pro-stock-st-dated-v1",
+            "received_at": "2026-12-14T17:10:00+08:00",
+        }
+        records = []
+        expected = {}
+        for index, code in enumerate(codes, start=1):
+            exchange = "SH" if code[0] in "69" else "SZ"
+            digest = f"{index:064x}"
+            expected[code] = digest
+            records.append(dict(base, ts_code=f"{code}.{exchange}", code=code, response_sha256=digest))
+
+        with patch("webui.services.stock_push_service._in_sh_sz_universe", return_value=True):
+            reversed_evidence, reversed_summary = normalize_security_identity_batch(
+                {"status": "ready", "records": list(reversed(records))},
+                requested_codes=list(reversed(codes)), target_day="2026-12-14",
+            )
+            self.assertEqual(reversed_summary["status"], "ready")
+            self.assertEqual(reversed_summary["contract_valid_record_count"], 51)
+            self.assertEqual(set(reversed_evidence), set(codes))
+            for code, evidence in reversed_evidence.items():
+                exchange = "SH" if code[0] in "69" else "SZ"
+                self.assertEqual(evidence["ts_code"], f"{code}.{exchange}")
+                self.assertEqual(evidence["code"], code)
+                self.assertEqual(evidence["status_evidence_sha256"], expected[code])
+                self.assertEqual(evidence["status_source"], "tushare")
+                self.assertEqual(evidence["status_available_at"], base["received_at"])
+
+            # A malformed trailing row must not overwrite another stock's code or digest.
+            with_trailing_invalid = [*records, {"ts_code": "invalid", "identity_as_of": "2026-12-14"}]
+            evidence_with_invalid, invalid_summary = normalize_security_identity_batch(
+                {"status": "ready", "records": with_trailing_invalid},
+                requested_codes=codes, target_day="2026-12-14",
+            )
+            self.assertEqual(set(evidence_with_invalid), set(codes))
+            self.assertEqual(invalid_summary["status"], "partial")
+            for code, evidence in evidence_with_invalid.items():
+                self.assertEqual(evidence["ts_code"][:6], code)
+                self.assertEqual(evidence["status_evidence_sha256"], expected[code])
+
+            # Conflicting aliases/exchanges invalidate implicated keys rather than being hidden by dict keys.
+            mismatch = dict(records[0], code="600576.SH")
+            mismatch_evidence, mismatch_summary = normalize_security_identity_batch(
+                {"status": "ready", "records": [records[0], mismatch]},
+                requested_codes=["600460", "600576"], target_day="2026-12-14",
+            )
+            self.assertEqual(mismatch_evidence, {})
+            self.assertEqual(mismatch_summary["conflict_codes"], ["600460", "600576"])
+
+            wrong_exchange = dict(records[0], ts_code="600460.SZ")
+            exchange_evidence, exchange_summary = normalize_security_identity_batch(
+                {"status": "ready", "records": [wrong_exchange]},
+                requested_codes=["600460"], target_day="2026-12-14",
+            )
+            self.assertEqual(exchange_evidence, {})
+            self.assertEqual(exchange_summary["conflict_codes"], ["600460"])
+
+            duplicate = [records[0], dict(records[0], response_sha256=f"{99:064x}")]
+            duplicate_evidence, duplicate_summary = normalize_security_identity_batch(
+                {"status": "ready", "records": duplicate},
+                requested_codes=["600460"], target_day="2026-12-14",
+            )
+            self.assertEqual(duplicate_evidence, {})
+            self.assertEqual(duplicate_summary["conflict_codes"], ["600460"])
+
+            partial, partial_summary = normalize_security_identity_batch(
+                {"status": "partial", "records": [records[0]]},
+                requested_codes=["600460", "600576"], target_day="2026-12-14",
+            )
+            self.assertEqual(set(partial), {"600460"})
+            self.assertEqual(partial_summary["status"], "partial")
+            self.assertEqual(partial_summary["missing_codes"], ["600576"])
+
     def test_rank_requires_matching_pool_manifest_model_date_and_security(self):
         mutations = [
             {"pool_id": ""}, {"rank_version": ""}, {"as_of_date": "2026-12-03"},
@@ -408,3 +631,14 @@ class AdmissionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_nineteen_of_twenty_liquidity_observations_blocks_formal_but_keeps_observation():
+    row = candidate()
+    gate = next(item for item in row["short_term_data_driven"]["redline_gates"]["items"]
+                if item["id"] == "liquidity_floor")
+    gate.update({"status": "warn", "evidence_status": "missing",
+                 "detail": "成交额已达底线，但换手率19/20日，保持待核验，不视为通过"})
+    result = assess_review_admission(row, review_mode="batch")
+    assert result["eligible"] is False
+    assert result["checks"]["redline"] is False
+    assert result["result_role"] == "research_or_blocked_candidate"

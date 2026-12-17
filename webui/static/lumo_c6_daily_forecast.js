@@ -22,6 +22,7 @@
   let requestSequence = 0;
   let modelLoadSequence = 0;
   let sessionToken = null;
+  window.lumoReviewSessionToken = () => sessionToken;
   let serverModelReady = false;
   const targetForecastCache = new Map();
 
@@ -346,6 +347,7 @@
         if (logoutButton) logoutButton.hidden = false;
         if (evaluationButton) evaluationButton.disabled = false;
         authStatus.textContent = `已登录 ${payload.user?.username || "用户"}；令牌仅保存在当前页面内存`;
+        window.dispatchEvent(new Event("lumo-review-session-changed"));
         setContextChanged();
       } catch (error) {
         sessionToken = null;
@@ -377,6 +379,7 @@
         logoutButton.hidden = true;
         if (loginButton) loginButton.hidden = false;
         authStatus.textContent = "已退出；正式预测需重新登录";
+        window.dispatchEvent(new Event("lumo-review-session-changed"));
         setContextChanged();
       }
     });

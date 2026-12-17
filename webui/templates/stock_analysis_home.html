@@ -6,6 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" type="image/png" href="/assets/lumo_trade_icon.png">
     <title>Lumo Trade 股票分析中枢</title>
+    <script src="/static/lumo_conditional_scenarios.js?v={{ asset_v('lumo_conditional_scenarios.js') }}"></script>
     <script src="/static/lumo_intraday_review_chart.js?v={{ asset_v('lumo_intraday_review_chart.js') }}"></script>
     <style>
         :root {
@@ -716,12 +717,16 @@
             gap: 8px;
         }
 
-        .three-day-scenario { padding: 12px; border: 1px solid #dbe4f0; border-radius: 10px; background: #fff; }
+        .three-day-scenario { min-width:0; padding: 12px; border: 1px solid #dbe4f0; border-radius: 10px; background: #fff; overflow-wrap:anywhere; }
         .three-day-scenario[hidden] { display: none; }
         .three-day-scenario-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; flex-wrap:wrap; }
         .three-day-scenario h3 { margin:0; color:var(--ink); font-size:15px; }
         .three-day-scenario p { margin:5px 0 0; color:var(--muted); font-size:12px; line-height:1.55; }
         .three-day-scenario svg { display:block; width:100%; height:175px; margin-top:8px; }
+        .three-day-chart-pair { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:10px; align-items:start; }
+        .three-day-forecast-card,.three-day-outcome-card { min-width:0; padding:8px; border:1px solid #e2e8f0; border-radius:9px; background:#fff; overflow-wrap:anywhere; }
+        .three-day-outcome-card { background:#fbfdff; }
+        .three-day-outcome-card svg { height:190px; }
         .three-day-probability-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:10px 0; }
         .three-day-probability-card { min-width:0; padding:12px; border:1px solid #e2e8f0; border-radius:9px; background:#fff; }
         .three-day-probability-card.up { border-color:#fecaca; background:#fffafa; }
@@ -806,7 +811,7 @@
         .review-evidence-other { margin-top:8px; }
         .stock-push-slot { flex-wrap:wrap; }
         .stock-push-slot > .review-evidence { width:100%; margin:4px 0 0; }
-        @media (max-width:700px) { .three-day-scenario-metrics, .three-day-probability-grid { grid-template-columns:1fr; } }
+        @media (max-width:700px) { .three-day-scenario-metrics, .three-day-probability-grid, .three-day-chart-pair { grid-template-columns:1fr; } }
 
         .mini-stat {
             border: 1px solid #e2e8f0;
@@ -2112,6 +2117,8 @@
         @media (max-width: 600px) {
             .cockpit-kpi-strip { grid-template-columns: 1fr; }
         }
+        .research-chain-card { overflow-x: auto; min-width: 0; }
+        .research-chain-card table { width: 100%; min-width: 460px; }
     </style>
     <script src="https://cdn.plot.ly/plotly-2.32.0.min.js" charset="utf-8"></script>
 </head>
@@ -2160,7 +2167,7 @@
                 <div id="kpiRegimeSub" class="cockpit-kpi-sub">站上 MA20 比例读取中</div>
             </div>
             <div id="kpiTop1Card" class="cockpit-kpi kpi-top1 cockpit-kpi-clickable" title="点击将今日榜首填入快速研判">
-                <div class="cockpit-kpi-label"><span>今日 M1.0 榜首</span><span>点击研判</span></div>
+                <div class="cockpit-kpi-label"><span>最近 M1.0 榜首</span><span>点击研判</span></div>
                 <div id="kpiTop1Value" class="cockpit-kpi-value">读取中…</div>
                 <div id="kpiTop1Sub" class="cockpit-kpi-sub">3因子动量/低波/量比排名第一</div>
             </div>
@@ -2176,6 +2183,29 @@
             </div>
         </section>
 
+        <section id="marketTurnoverGateBar" style="margin:10px 0 14px;padding:10px 14px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <strong style="font-size:13px;color:#0f172a;">全市场成交额闸门</strong>
+                <span id="turnoverGateBadge" class="pill">读取中…</span>
+                <span id="turnoverGateSummary" style="font-size:12px;color:#475569;">正在读取沪深京全市场成交额…</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:#334155;">
+                <label for="turnoverGateInput">低迷期红线：</label>
+                <input id="turnoverGateInput" type="number" step="0.1" min="0.3" max="10" value="1.50" style="width:68px;padding:3px 6px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;" />
+                <span>万亿</span>
+                <button id="turnoverGateSaveBtn" type="button" class="button secondary compact">保存</button>
+            </div>
+        </section>
+
+        <section id="externalWindvaneBar" style="margin:0 0 14px;padding:9px 14px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <strong style="font-size:13px;color:#0f172a;">外围风向标</strong>
+                <span id="externalWindvaneBadge" class="pill">读取中…</span>
+                <span id="externalWindvaneSummary" style="font-size:12px;color:#475569;">正在读取 A50 / 纳斯达克 / 离岸人民币…</span>
+            </div>
+            <span id="externalWindvaneUpdated" style="font-size:11px;color:#64748b;"></span>
+        </section>
+
         <section class="quick-review panel" aria-labelledby="quickReviewTitle">
             <div class="cockpit-hero-card">
                 <div class="quick-review-heading">
@@ -2186,8 +2216,21 @@
                     <div class="quick-review-actions">
                         <button id="predictionHistoryBtn" class="button secondary quick-review-secondary" type="button">预测历史</button>
                         <button id="startQuickReviewBtn" class="button quick-review-submit" type="button" title="研判你在下方输入的个股代码">研判个股</button>
+                        <button id="generateWatchSamples" class="button secondary quick-review-secondary" type="button" title="从我的自选读取，已归档的当日样本自动跳过">批量生成样本</button>
                         <button id="runStockPushNow" class="button secondary quick-review-secondary" type="button" title="自动扫描全市场候选股票并筛选，不使用上方输入框的代码">全市场筛股</button>
                     </div>
+                </div>
+                <div class="muted" id="watchSampleStatus" role="status" style="overflow-wrap:anywhere;margin-bottom:8px">批量生成默认使用我的自选，盘后核验通过后归档。</div>
+                <div class="quick-review-secondary" style="display:none !important;" hidden>
+                    <label><input id="watchAutoArchive" type="checkbox" disabled> 本账户盘后自动归档自选样本</label>
+                    <span id="watchAutoArchiveStatus" class="muted" role="status"></span>
+                </div>
+                <div class="c6-daily-forecast-auth" hidden>
+                    <label>账户 <input id="c6DailyAuthUsername" autocomplete="username" maxlength="32" placeholder="用户名"></label>
+                    <label>密码 <input id="c6DailyAuthPassword" type="password" autocomplete="current-password" maxlength="128" placeholder="密码"></label>
+                    <button id="c6DailyAuthLogin" class="soft-button" type="button">登录</button>
+                    <button id="c6DailyAuthLogout" class="soft-button" type="button" hidden>退出</button>
+                    <span id="c6DailyAuthStatus" role="status">登录后可研判和查看本账户样本。</span>
                 </div>
                 <label class="sr-only" for="quickStockCodes">股票代码</label>
                 <textarea id="quickStockCodes" class="quick-stock-input" rows="2" placeholder="输入股票代码（逗号/空格/换行分隔），或直接点击下方 M1.0 强股 / 自选股自动填入，例如：000538 600460 002242"></textarea>
@@ -2219,7 +2262,7 @@
                 <div style="padding:14px 18px;display:grid;gap:14px;">
                     <div class="workbench-section">
                         <div class="workbench-section-head">
-                            <span class="workbench-section-title"><span class="dot" style="background:#2563eb;"></span>① 今日 M1.0 强股 Top-10（3因子动量 + 低波 + 量比）</span>
+                            <span class="workbench-section-title"><span class="dot" style="background:#2563eb;"></span>① 最近 M1.0 强股 Top-10（3因子动量 + 低波 + 量比）</span>
                             <button id="forwardLedgerRunBtn" class="button secondary compact" type="button">记录 / 回填今日快照</button>
                         </div>
                         <div id="forwardLedgerMetrics" style="display:flex;flex-wrap:wrap;gap:8px;font-size:12px;color:#475569;">读取中…</div>
@@ -2255,14 +2298,14 @@
 
                     <div id="aiBriefBox" class="workbench-section" style="background:linear-gradient(135deg,#f8fbff 0%,#f5f3ff 100%);border-color:#c7d2fe;">
                         <div class="workbench-section-head">
-                            <span class="workbench-section-title" style="color:#3730a3;"><span class="dot" style="background:#4f46e5;"></span>④ 个股第三方 AI 研判（已停用）</span>
+                            <span class="workbench-section-title" style="color:#3730a3;"><span class="dot" style="background:#4f46e5;"></span>④ DeepSeek-V3 人话研判简报与隐蔽公告排雷</span>
                             <small id="aiBriefStatus" style="color:#4338ca;font-weight:600;">检测大模型状态…</small>
                         </div>
                         <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">
-                            <input id="aiBriefCodeInput" type="text" placeholder="第三方 AI 个股判断已停用" style="flex:1 1 240px;min-width:180px;padding:7px 11px;border:1px solid #c7d2fe;border-radius:9px;font-size:13px;background:#fff;" />
+                            <input id="aiBriefCodeInput" type="text" placeholder="输入6位代码，如 000538（或点击体检卡片上的 AI简报）" style="flex:1 1 240px;min-width:180px;padding:7px 11px;border:1px solid #c7d2fe;border-radius:9px;font-size:13px;background:#fff;" />
                             <button id="aiBriefRunBtn" class="button compact" type="button" style="background:linear-gradient(135deg,#4f46e5,#3730a3);color:#fff;border:none;padding:7px 16px;border-radius:9px;font-weight:600;">生成 AI 简报</button>
-                            <button id="aiBriefRefreshBtn" class="button secondary compact" type="button" style="background:#fff;" title="第三方 AI 判断不进入个股研判">强制刷新</button>
-                            <button id="aiDigestBtn" class="button secondary compact" type="button" style="background:#fff;border-color:#a5b4fc;color:#3730a3;font-weight:600;" title="第三方 AI 个股建议已停用">今日自选日报</button>
+                            <button id="aiBriefRefreshBtn" class="button secondary compact" type="button" style="background:#fff;" title="忽略当日缓存，重新调用 DeepSeek-V3">强制刷新</button>
+                            <button id="aiDigestBtn" class="button secondary compact" type="button" style="background:#fff;border-color:#a5b4fc;color:#3730a3;font-weight:600;" title="扫描全部自选股，生成今日盘后日报">今日自选日报</button>
                         </div>
                         <div id="aiBriefResult"></div>
                         <div id="aiDigestResult"></div>
@@ -2568,16 +2611,6 @@
                                 </label>
                                 <button id="c6DailyForecastRun" class="soft-button" type="button" disabled>生成预览</button>
                             </div>
-                            <div class="c6-daily-forecast-auth">
-                                <label class="c6-daily-forecast-field" for="c6DailyAuthUsername">归档账户
-                                    <input id="c6DailyAuthUsername" autocomplete="username" maxlength="32" placeholder="用户名">
-                                </label>
-                                <label class="c6-daily-forecast-field" for="c6DailyAuthPassword">密码
-                                    <input id="c6DailyAuthPassword" type="password" autocomplete="current-password" maxlength="128" placeholder="密码">
-                                </label>
-                                <button id="c6DailyAuthLogin" class="soft-button" type="button">登录</button>
-                                <button id="c6DailyAuthLogout" class="soft-button" type="button" hidden>退出</button>
-                            </div>
                             <div class="c6-daily-forecast-actions">
                                 <button id="c6DailyForecastLoadModel" class="soft-button" type="button">加载本地 Kronos 研究模型</button>
                                 <button id="c6DailyForecastFormalRun" class="soft-button" type="button" disabled>正式预测并归档</button>
@@ -2586,7 +2619,6 @@
                                 <label class="c6-daily-forecast-field">研判证券交易所<select id="c6DailyReviewExchange"><option value="">请选择</option><option value="SSE">上海</option><option value="SZSE">深圳</option><option value="BSE">北京</option></select></label>
                                 <button id="c6DailyForecastEvaluate" class="soft-button" type="button" disabled>只读评估本账户归档</button>
                             </div>
-                            <p id="c6DailyAuthStatus" class="muted" role="status" aria-live="polite">正式预测需要登录和服务端核验的数据证据。</p>
                             <p id="c6DailyForecastEvaluationStatus" class="muted" role="status" aria-live="polite">评估只读取当前账户归档；成熟度、数据来源和真实效果仍需独立核验。</p>
                             <p id="c6DailyForecastStatus" class="muted">仅对已加载日线生成只读基准值；行情来源、复权口径、日历和预测效果未核验。</p>
                             <ol id="c6DailyForecastResults"></ol>
@@ -2833,7 +2865,7 @@
         }
 
         function escapeHtml(value) {
-            return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+            return String(value ?? '').replace(/<\/?em>/gi, '').replace(/[&<>"']/g, (char) => ({
                 '&': '&amp;',
                 '<': '&lt;',
                 '>': '&gt;',
@@ -2878,11 +2910,20 @@
         }
 
         async function requestJson(url, options = {}) {
+            const headers = new Headers(options.headers || { 'Content-Type': 'application/json' });
+            const path = String(url).split('?')[0];
+            const accountRequest = /^\/api\/(?:quick-review\/(?:start)|batch-analysis\/start|watchlist(?:\/|$)|jobs(?:\/|$)|quick-review-llm(?:\/|$))/.test(path);
+            const token = accountRequest ? window.lumoReviewSessionToken?.() : null;
+            if (accountRequest) {
+                if (token) headers.set('Authorization', 'Bearer ' + token);
+            }
             const response = await fetch(url, {
-                headers: { 'Content-Type': 'application/json' },
-                ...options
+                ...options, headers
             });
             const raw = await response.text();
+            if (accountRequest && token !== window.lumoReviewSessionToken?.()) {
+                throw new Error('账户会话已变更，请重新读取。');
+            }
             let data = {};
             if (raw.trim()) {
                 try {
@@ -3717,51 +3758,151 @@
 
         async function renderThreeDayScenario(rawRecords, source, targetPanel = $('#threeDayScenario'), rangeOverride = null, stockContext = null, klineMetadata = null) {
             const panel = targetPanel;
+            const renderId = (panel._conditionalRenderId || 0) + 1;
+            panel._conditionalRenderId = renderId;
             const scenarioStock = stockContext && typeof stockContext === 'object' ? stockContext : null;
             panel.hidden = false;
             if ($('#klinePeriod').value !== 'daily') {
-                panel.innerHTML = '<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3></div><p>请切换到日线，才能根据日线历史波动估算情景范围。</p>';
+                panel.innerHTML = '<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3></div><p>请切换到日线，才能根据日线历史波动估算情景范围。</p>';
                 return;
             }
             const forecastCode = String(scenarioStock?.code || chartStock?.code || selectedStock?.code || '').trim();
             let forecastKline = klineMetadata && typeof klineMetadata === 'object'
                 ? klineMetadata : (scenarioStock || selectedKline || {});
+            const displayKlineMetadata = forecastKline;
+            const selectedSnapshot = scenarioStock?.daily_forecast
+                && typeof scenarioStock.daily_forecast === 'object' ? scenarioStock.daily_forecast : null;
+            const frozenHorizon = selectedSnapshot?.horizon_results?.find?.(item => item?.horizon_sessions === 1);
+            const frozenInputRef = selectedSnapshot?.input_ref || {};
+            const frozenMarketRef = frozenInputRef.market_input_ref || {};
+            const frozenAnchorDate = String(selectedSnapshot?.anchor?.date || '').slice(0, 10);
+            const frozenTargetDate = String(frozenHorizon?.target_date || '').slice(0, 10);
+            const frozenCutoff = String(frozenMarketRef.observation_cutoff_at || '');
+            const frozenGeneratedAt = Date.parse(selectedSnapshot?.generated_at || '');
+            const frozenCutoffMs = Date.parse(frozenCutoff);
+            const frozenSnapshotValid = Boolean(selectedSnapshot?.origin_mode === 'prospective'
+                && selectedSnapshot?.data_status === 'available'
+                && selectedSnapshot?.forecast_id && selectedSnapshot.code === forecastCode
+                && frozenHorizon?.availability === 'available'
+                && frozenHorizon?.target_resolution === 'confirmed'
+                && /^\d{4}-\d{2}-\d{2}$/.test(frozenAnchorDate)
+                && /^\d{4}-\d{2}-\d{2}$/.test(frozenTargetDate)
+                && frozenTargetDate > frozenAnchorDate
+                && Number.isFinite(frozenGeneratedAt) && Number.isFinite(frozenCutoffMs)
+                && new Date(frozenCutoffMs).toISOString().slice(0, 10) === frozenAnchorDate
+                && frozenCutoffMs <= frozenGeneratedAt
+                && frozenInputRef.price_adjustment === 'qfq'
+                && frozenInputRef.price_adjustment_evidence === 'front_adjusted_as_of_' + frozenAnchorDate
+                && frozenMarketRef.code === forecastCode
+                && frozenMarketRef.trade_date === frozenAnchorDate
+                && frozenMarketRef.data_as_of === frozenAnchorDate
+                && frozenMarketRef.adjustment_mode === 'qfq'
+                && frozenMarketRef.basis_reference_status === 'known'
+                && frozenMarketRef.basis_reference === frozenInputRef.price_adjustment_evidence
+                && Array.isArray(frozenMarketRef.observation_batch_refs)
+                && frozenMarketRef.observation_batch_refs.length > 0);
             const adjustmentOf = (payload) => String(
                 payload?.price_adjustment || payload?.adjustment_method || payload?.adjustment || ''
             ).trim().toLowerCase();
             let previewAdjustment = adjustmentOf(forecastKline);
-            let adjustmentFallbackStatus = 'not_needed';
-            let adjustmentFallbackDetail = '';
-            if (forecastCode && !Object.hasOwn(forecastKline, "forecast_target_session")) {
-                const observedRecords = rawRecords;
-                rawRecords = [];
-                adjustmentFallbackStatus = 'unavailable';
-                try {
-                    const response = await requestJson(`/api/stock-kline/${encodeURIComponent(forecastCode)}?period=daily&limit=500&purpose=three_day_forecast&prefer_adjusted=1`);
-                    const candidate = response?.data || {};
-                    forecastKline = candidate;
-                    adjustmentFallbackDetail = String(candidate.message || '');
-                    if (candidate.available && adjustmentOf(candidate) === 'qfq' && Array.isArray(candidate.records) && candidate.records.length) {
-                        rawRecords = candidate.records;
-                        source = candidate.source || source;
-                        previewAdjustment = adjustmentOf(candidate);
-                        adjustmentFallbackStatus = previewAdjustment === 'qfq'
-                            ? 'available' : 'unknown';
+            // This chart must not repair missing OHLC or replace unknown volume with zero.
+            const strictChartBars = rows => (Array.isArray(rows) ? rows : []).map(b => {
+                if (!b || !/^\d{4}-\d{2}-\d{2}$/.test(String(b.date || '').slice(0, 10))
+                    || !['open','high','low','close'].every(k => typeof b[k] === 'number' && Number.isFinite(b[k]) && b[k] > 0)) return null;
+                if (b.high < Math.max(b.open,b.close) || b.low > Math.min(b.open,b.close)) return null;
+                return {...b, volume:typeof b.volume === 'number' && Number.isFinite(b.volume) && b.volume > 0 ? b.volume : null};
+            }).filter(Boolean);
+            // Older committed forecasts predate market_input_ref. They still
+            // carry the exact normalized model bars and two linked SHA-256
+            // fields. Verify those saved bytes before allowing the frozen
+            // point onto the chart; never rebuild the point from today's K-line.
+            const verifyLegacySnapshot = async snapshot => {
+                const fail = reason => ({ok:false,reason});
+                if (!snapshot || Object.keys(frozenMarketRef).length) return fail('legacy_contract_not_applicable');
+                const model = snapshot.model_input_snapshot;
+                const input = snapshot.input_ref || {};
+                const anchor = String(snapshot.anchor?.date || '').slice(0,10);
+                const horizon = snapshot.horizon_results?.find?.(item => item?.horizon_sessions === 1);
+                const target = String(horizon?.target_date || '').slice(0,10);
+                const contract = snapshot.target_contract || {};
+                const subtle = window.crypto?.subtle;
+                if (!subtle || typeof TextEncoder !== 'function') return fail('browser_sha256_unavailable');
+                const integerKeys = new Set(['horizon_sessions','bar_count','minimum_bars','record_count','horizons_sessions']);
+                const canonical = (value, key='') => {
+                    if (value === null) return 'null';
+                    if (typeof value === 'number') {
+                        if (!Number.isFinite(value)) throw new Error('snapshot_non_finite_number');
+                        if (integerKeys.has(key)) {
+                            if (!Number.isSafeInteger(value)) throw new Error('snapshot_integer_invalid');
+                            return String(value);
+                        }
+                        const abs = Math.abs(value);
+                        if (abs !== 0 && (abs < 1e-4 || abs >= 1e16))
+                            return value.toExponential().replace(/e([+-])(\d+)$/, (_,sign,exp) => 'e'+sign+exp.padStart(2,'0'));
+                        let encoded = JSON.stringify(value);
+                        if (Number.isInteger(value)) encoded += '.0';
+                        return encoded;
                     }
-                } catch (_) {
-                    adjustmentFallbackStatus = 'request_failed';
-                    adjustmentFallbackDetail = '前复权备用行情请求失败。';
-                }
-                if (adjustmentFallbackStatus !== 'available') {
-                    const lastObserved = normalizeKlineRecords(observedRecords)
-                        .map(item => String(item.date || '').slice(0, 10)).filter(Boolean).sort().at(-1);
-                    panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">前复权行情待核验</span></div><p>${escapeHtml(adjustmentFallbackDetail || '前复权行情暂不可用。')}${lastObserved ? ` 已显示行情截至 ${escapeHtml(lastObserved)}。` : ''}</p>`;
-                    return;
-                }
-            }
-            const displayKlineMetadata = forecastKline;
+                    if (typeof value === 'string') return JSON.stringify(value);
+                    if (typeof value === 'boolean') return value ? 'true' : 'false';
+                    if (Array.isArray(value)) return '['+value.map(item => canonical(item,key)).join(',')+']';
+                    if (value && typeof value === 'object') return '{'+Object.keys(value).sort()
+                        .map(name => JSON.stringify(name)+':'+canonical(value[name],name)).join(',')+'}';
+                    throw new Error('snapshot_json_value_invalid');
+                };
+                const sha256 = async value => {
+                    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(canonical(value)));
+                    return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2,'0')).join('');
+                };
+                try {
+                    if (snapshot.schema_version !== 'daily-forecast-v1'
+                        || snapshot.origin_mode !== 'prospective' || snapshot.data_status !== 'available'
+                        || !/^[0-9]{6}$/.test(forecastCode) || snapshot.code !== forecastCode
+                        || !/^dfv1-[0-9a-f]{64}$/.test(snapshot.forecast_id || '')
+                        || snapshot.forecast_id !== 'dfv1-'+snapshot.identity_hash
+                        || !/^\d{4}-\d{2}-\d{2}$/.test(anchor) || !/^\d{4}-\d{2}-\d{2}$/.test(target)
+                        || target <= anchor || snapshot.analysis_as_of !== anchor
+                        || horizon?.availability !== 'available' || horizon?.target_resolution !== 'confirmed'
+                        || contract.target_resolution !== 'confirmed'
+                        || !Array.isArray(contract.target_dates) || contract.target_dates[0] !== target
+                        || input.source == null || !String(input.source).trim()
+                        || input.frequency !== '1d' || input.price_adjustment !== 'qfq'
+                        || input.price_adjustment_evidence !== 'front_adjusted_as_of_'+anchor
+                        || input.analysis_allowed !== true
+                        || input.analysis_scope !== 'current_review' || input.purpose !== 'current_review'
+                        || input.completeness !== 'complete' || input.data_status !== 'available'
+                        || input.data_as_of !== anchor || input.last_bar_at !== anchor
+                        || !/^[0-9a-f]{64}$/.test(input.input_hash || '')) return fail('legacy_snapshot_contract_invalid');
+                    if (!model || model.schema_version !== 'daily-forecast-model-input-v1'
+                        || !Array.isArray(model.records) || !model.records.length
+                        || model.records.length !== Number(input.record_count)
+                        || !/^[0-9a-f]{64}$/.test(model.sha256 || '')
+                        || model.sha256 !== input.model_input_snapshot_sha256) return fail('legacy_model_input_hash_link_missing');
+                    const [modelHash, contentHash] = await Promise.all([
+                        sha256({schema_version:model.schema_version,records:model.records}),
+                        sha256(Object.fromEntries(Object.entries(snapshot).filter(([key]) => key !== 'content_hash'))),
+                    ]);
+                    if (modelHash !== model.sha256) return fail('legacy_model_input_hash_mismatch');
+                    if (!/^[0-9a-f]{64}$/.test(snapshot.content_hash || '') || contentHash !== snapshot.content_hash)
+                        return fail('legacy_snapshot_content_hash_mismatch');
+                    const records = strictChartBars(model.records);
+                    if (records.length !== model.records.length
+                        || records.some((bar,index) => index && bar.date <= records[index-1].date)
+                        || records.at(-1)?.date !== anchor
+                        || Math.abs(records.at(-1).close - Number(snapshot.anchor?.price)) >= 0.005
+                        || Number(horizon.point_price) <= 0 || !Number.isFinite(Number(horizon.point_price)))
+                        return fail('legacy_snapshot_anchor_or_bars_invalid');
+                    const generated = Date.parse(snapshot.generated_at || '');
+                    if (!Number.isFinite(generated) || generated < Date.parse(anchor+'T15:00:00+08:00')
+                        || generated >= Date.parse(target+'T00:00:00+08:00')) return fail('legacy_snapshot_time_invalid');
+                    return {ok:true,records,anchor,target,source:String(input.source),
+                        basis:String(input.price_adjustment_evidence),modelId:snapshot.model_ref?.model_id || ''};
+                } catch (_) { return fail('legacy_snapshot_integrity_check_failed'); }
+            };
+            const legacySnapshotCheck = selectedSnapshot && !frozenSnapshotValid
+                ? await verifyLegacySnapshot(selectedSnapshot) : {ok:false,reason:'not_legacy_snapshot'};
             const range = quickHistoryDateRange(rangeOverride);
-            const allRecords = normalizeKlineRecords(rawRecords)
+            const allRecords = strictChartBars(rawRecords)
                 .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')))
                 .slice(-500);
             const rangeRecords = (range.start || range.end)
@@ -3770,43 +3911,140 @@
                     return (!range.start || date >= range.start) && (!range.end || date <= range.end);
                 })
                 : allRecords;
-            if (!rangeRecords.length) {
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>历史量价回看</h3><span class="pill warn">区间无日线</span></div><p>所选区间：${escapeHtml(range.label)}。当前行情源最多返回最近 500 根日 K，或该区间没有可用记录；请缩短日期范围或确认数据源覆盖。</p>`;
-                return;
-            }
             const actualRecords = (range.start ? rangeRecords : rangeRecords.slice(-3)).slice(0, 3);
-            if (actualRecords.length < 3) {
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>六根有效日线窗口</h3><span class="pill warn">起始行情不足</span></div><p>所选起点 ${escapeHtml(range.label)} 内只找到 ${actualRecords.length} 根有效日线。请扩大日期范围，确保窗口开头至少包含 3 根实际日线；之后 3 根日线才用于历史验证。</p>`;
+            const showActualOnly = (message, records = allRecords, anchor = null, next = null) => {
+                const api = window.LumoConditionalScenarios;
+                const bars = strictChartBars(records);
+                const lastDay = anchor || String(bars.at(-1)?.date || '').slice(0, 10);
+                const chart = api?.closeChart(bars, {
+                    code:forecastCode, source:forecastKline?.source || source,
+                    anchor:lastDay, next:next || '', historical:true,
+                }) || '';
+                panel.innerHTML = chart + '<p class="muted">' + escapeHtml(message) + '</p>';
+            };
+            if ((!rangeRecords.length || actualRecords.length < 3) && !legacySnapshotCheck.ok) {
+                showActualOnly(!rangeRecords.length
+                    ? '所选区间没有有效日线；没有使用其他日期或来源替代。'
+                    : `所选区间仅有 ${actualRecords.length} 根有效日线，照常展示可核验的实际日 K；历史长度不足，不生成条件判断。`,
+                    rangeRecords, actualRecords.at(-1)?.date);
                 return;
             }
-            const anchorDate = String(actualRecords[2].date || '').slice(0, 10);
-            if (!range.start && !range.end && (forecastKline?.data_stale === true
+            let anchorDate = frozenSnapshotValid && !range.start && !range.end
+                ? frozenAnchorDate : legacySnapshotCheck.ok && !range.start && !range.end
+                    ? legacySnapshotCheck.anchor : String(actualRecords[2]?.date || '').slice(0, 10);
+            if (!range.start && !range.end && !frozenSnapshotValid && !legacySnapshotCheck.ok && (selectedSnapshot
+                || forecastKline?.data_stale === true
                 || forecastKline?.range_coverage?.complete === false
                 || !forecastKline?.forecast_target_session
                 || forecastKline?.forecast_target_session !== forecastKline?.next_session_after_data)) {
-                const observed = actualRecords.map(item => `${escapeHtml(item.date)} 收盘 ${escapeHtml(item.close)}`).join('、');
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">待补齐日线</span></div><p>预测目标日 ${escapeHtml(forecastKline?.forecast_target_session || '待确认')}，前复权行情截至 ${escapeHtml(anchorDate)}。</p><p>最近实际日线：${observed}</p>`;
+                const archivedHorizon = selectedSnapshot?.horizon_results?.find?.(item => item?.horizon_sessions === 1);
+                const archiveFact = selectedSnapshot?.forecast_id && Number.isFinite(Number(archivedHorizon?.point_price))
+                    ? `原档案 ${selectedSnapshot.forecast_id} · 锚点 ${selectedSnapshot.anchor?.date || '未知'} `
+                        + `· 目标 ${archivedHorizon?.target_date || '未知'} · 预测收盘 ${formatPrice(archivedHorizon.point_price)} 元；`
+                        + `完整性核验未通过（${legacySnapshotCheck.reason || '缺少旧版输入快照'}），只列档案事实，不画预测点。`
+                    : '所选历史批次没有可验证的冻结预测输入；未用当前行情或其他批次预测替代。';
+                showActualOnly(selectedSnapshot
+                    ? archiveFact
+                    : `行情过期或覆盖未通过核验；仅展示实际日 K 线，不生成次日预测。`,
+                    allRecords, String(actualRecords[2]?.date || '').slice(0, 10));
                 return;
             }
             const persistedSecurityStatus = forecastKline?.security_status || scenarioStock?.security_status || null;
             const statusDate = String(persistedSecurityStatus?.trade_date || '').slice(0, 10);
             if (!range.start && persistedSecurityStatus?.status === 'suspended'
                 && statusDate && statusDate >= anchorDate) {
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">已确认停牌</span></div><p>${escapeHtml(statusDate)} 交易状态由 ${escapeHtml(persistedSecurityStatus.source || '来源未记录')} 确认为停牌。页面行情截至 ${escapeHtml(anchorDate)}，早于停牌状态，因此不使用旧行情外推当前情景。选择历史回看日期可查看停牌前的历史情景。</p>`;
+                showActualOnly(`${statusDate} 交易状态已核实为停牌；不外推预测。`,
+                    allRecords.filter(item => String(item.date).slice(0, 10) <= anchorDate), anchorDate);
                 return;
             }
-            // Only the next three bars in a selected historical range may validate
-            // the frozen forecast. They are kept separate from all model inputs.
-            const futureCandidates = allRecords
-                .filter((item) => String(item.date || '').slice(0, 10) > anchorDate && (!range.end || String(item.date || '').slice(0, 10) <= range.end))
-                .slice(0, 3);
+            // The main plot may show only the exact target-session outcome, never
+            // a run of later candles.
+            const proposedTarget = frozenSnapshotValid && !range.start && !range.end
+                ? frozenTargetDate : legacySnapshotCheck.ok && !range.start && !range.end
+                    ? legacySnapshotCheck.target : (range.start || range.end
+                    ? String(rangeRecords.find(item => String(item.date || '').slice(0, 10) > anchorDate)?.date || '').slice(0, 10)
+                    : String(forecastKline?.forecast_target_session || '').slice(0, 10));
+            const futureCandidates = allRecords.filter(item =>
+                String(item.date || '').slice(0, 10) === proposedTarget
+                && String(item.date || '').slice(0, 10) > anchorDate
+            );
             const selectedPeriodReturnPct = range.start && rangeRecords.length >= 2
                 ? (rangeRecords[rangeRecords.length - 1].close / rangeRecords[0].close - 1) * 100
                 : null;
             // Historical replay is strictly as-of the third actual session. Never use
             // later bars from the selected window to calculate its prediction.
             let modelRecords = allRecords.filter((item) => String(item.date || '').slice(0, 10) <= anchorDate);
-            if (range.start || range.end) {
+            let savedSnapshotContract = null;
+            let frozenInputMatches = !selectedSnapshot || legacySnapshotCheck.ok;
+            if (frozenSnapshotValid && !range.start && !range.end) {
+                try {
+                    const query = new URLSearchParams({
+                        period:'daily', limit:'500', purpose:'historical_research',
+                        as_of:frozenCutoff,
+                    });
+                    const pitResponse = await requestJson('/api/stock-kline/'
+                        + encodeURIComponent(forecastCode) + '?' + query.toString());
+                    const pitKline = pitResponse?.data || {};
+                    const pitContract = pitKline.adjustment_contract || {};
+                    const pitRefs = Array.isArray(pitKline.source_observation_refs)
+                        ? pitKline.source_observation_refs : [];
+                    const sourceKey = value => String(value || '').trim().toLowerCase();
+                    const refKey = (ref) => [
+                        ref?.code || forecastCode, ref?.batch_id,
+                        String(ref?.payload_sha256 || '').toLowerCase(),
+                        sourceKey(ref?.source), Date.parse(ref?.received_at || ''),
+                    ].join('|');
+                    const refSet = rows => [...new Set(rows.map(refKey))].sort().join(';');
+                    const expectedRefs = frozenMarketRef.observation_batch_refs;
+                    const pitRows = strictChartBars(pitKline.records)
+                        .filter(item => String(item.date || '').slice(0, 10) <= frozenAnchorDate);
+                    const recordCount = Number(frozenInputRef.record_count);
+                    const exactRows = Number.isSafeInteger(recordCount) && recordCount > 0
+                        ? pitRows.slice(-recordCount) : [];
+                    const anchorBar = exactRows.at(-1);
+                    const inputBasis = String(frozenInputRef.price_adjustment_evidence || '');
+                    frozenInputMatches = Boolean(pitKline.available
+                        && pitKline.code === forecastCode
+                        && pitKline.data_as_of === frozenAnchorDate
+                        && adjustmentOf(pitKline) === 'qfq'
+                        && pitContract.adjustment_mode === 'qfq'
+                        && pitContract.basis_reference_status === 'known'
+                        && pitContract.basis_reference === inputBasis
+                        && sourceKey(pitKline.source) === sourceKey(frozenMarketRef.source)
+                        && pitKline.coverage_status === 'complete'
+                        && pitKline.missing_session_count === 0
+                        && pitKline.data_received_at
+                        && Date.parse(pitKline.data_received_at) <= frozenCutoffMs
+                        && expectedRefs.length === pitRefs.length
+                        && refSet(expectedRefs) === refSet(pitRefs)
+                        && exactRows.length === recordCount
+                        && exactRows.every((bar, index) =>
+                            !index || String(bar.date).slice(0,10) > String(exactRows[index-1].date).slice(0,10))
+                        && anchorBar && Math.abs(anchorBar.close - Number(selectedSnapshot.anchor.price)) < 0.005);
+                    if (!frozenInputMatches) {
+                        throw new Error('冻结批次的股票、来源、复权基准、接收时点或行情摘要无法与本地 PIT 输入逐项对上。');
+                    }
+                    modelRecords = exactRows;
+                    actualRecords.splice(0, actualRecords.length, ...exactRows.slice(-3));
+                    forecastKline = pitKline;
+                    source = pitKline.source;
+                    anchorDate = frozenAnchorDate;
+                } catch (error) {
+                    if (panel._conditionalRenderId !== renderId) return;
+                    showActualOnly('所选冻结预测无法匹配其原始 PIT 行情：'
+                        + (error.message || '溯源合同不完整。') + '；当前真实日线仅作独立行情显示，不与该批次预测叠加。',
+                        allRecords.slice(-3), String(allRecords.at(-1)?.date || '').slice(0, 10));
+                    return;
+                }
+            } else if (legacySnapshotCheck.ok && !range.start && !range.end) {
+                modelRecords = legacySnapshotCheck.records;
+                actualRecords.splice(0, actualRecords.length, ...modelRecords.slice(-3));
+                savedSnapshotContract = {
+                    source:legacySnapshotCheck.source, adjustment_mode:'qfq',
+                    basis_reference_status:'known', basis_reference:legacySnapshotCheck.basis,
+                };
+                anchorDate = legacySnapshotCheck.anchor;
+            } else if (range.start || range.end) {
                 try {
                     const query = new URLSearchParams({
                         period: 'daily',
@@ -3818,7 +4056,7 @@
                         '/api/stock-kline/' + encodeURIComponent(forecastCode) + '?' + query.toString()
                     );
                     const pitKline = pitResponse?.data || {};
-                    const pitRecords = normalizeKlineRecords(pitKline.records)
+                    const pitRecords = strictChartBars(pitKline.records)
                         .filter((item) => String(item.date || '').slice(0, 10) <= anchorDate);
                     if (!pitKline.available
                         || adjustmentOf(pitKline) !== 'qfq'
@@ -3832,511 +4070,511 @@
                         throw new Error(pitKline.message || '截止时点前没有完整、可追溯的前复权行情批次。');
                     }
                     modelRecords = pitRecords;
+                    if (panel._conditionalRenderId !== renderId) return;
                     forecastKline = pitKline;
                     previewAdjustment = 'qfq';
                     source = pitKline.source || source;
                 } catch (error) {
+                    if (panel._conditionalRenderId !== renderId) return;
                     panel.innerHTML = '<div class="three-day-scenario-head"><h3>历史量价回看</h3><span class="pill warn">PIT行情不可用</span></div><p>未使用较晚收到的行情重建历史预测。' + escapeHtml(error.message || '截止时点前没有通过核验的本地行情批次。') + '</p>';
                     return;
                 }
             }
-            const replayContract = forecastKline?.adjustment_contract || {};
-            const displayContract = displayKlineMetadata?.adjustment_contract || {};
-            const historicalOutcomeComparable = !(range.start || range.end) || (
-                replayContract.adjustment_mode === 'qfq'
+            const replayContract = savedSnapshotContract || forecastKline?.adjustment_contract || {};
+            const sourceIdentity = value => String(value || '').trim().toLowerCase();
+            let outcomeMetadata = displayKlineMetadata;
+            let outcomeCheck = window.LumoConditionalScenarios?.verifyOutcome?.(
+                rawRecords, proposedTarget, forecastCode, displayKlineMetadata, Date.now()
+            ) || {ok:false,reason:'目标日来源引用校验器不可用'};
+            if (!outcomeCheck.ok && /^\d{4}-\d{2}-\d{2}$/.test(proposedTarget)
+                && proposedTarget > anchorDate) {
+                try {
+                    const query = new URLSearchParams({
+                        period:'daily', limit:'1', purpose:'verified_target_outcome',
+                        target_date:proposedTarget,
+                    });
+                    const response = await requestJson('/api/stock-kline/'
+                        + encodeURIComponent(forecastCode) + '?' + query.toString());
+                    const targetPayload = response?.data || {};
+                    const targetRows = Array.isArray(targetPayload.records) ? targetPayload.records : [];
+                    const targetCheck = window.LumoConditionalScenarios?.verifyOutcome?.(
+                        targetRows, proposedTarget, forecastCode, targetPayload, Date.now()
+                    );
+                    if (targetCheck?.ok) {
+                        outcomeMetadata = targetPayload;
+                        outcomeCheck = targetCheck;
+                    } else if (targetPayload.message) {
+                        outcomeCheck = {ok:false,reason:targetPayload.message,bar:null,ref:null};
+                    }
+                } catch (error) {
+                    outcomeCheck = {ok:false,reason:'目标日只读行情接口不可用：'
+                        +(error?.message || '读取失败'),bar:null,ref:null};
+                }
+            }
+            const displayContract = outcomeMetadata?.adjustment_contract || {};
+            const historicalOutcomeComparable = Boolean(proposedTarget
+                && replayContract.adjustment_mode === 'qfq'
                 && displayContract.adjustment_mode === 'qfq'
-                && replayContract.source === displayContract.source
-                && replayContract.basis_reference === displayContract.basis_reference
                 && replayContract.basis_reference_status === 'known'
                 && displayContract.basis_reference_status === 'known'
-            );
-            const actualFutureRecords = historicalOutcomeComparable ? futureCandidates : [];
+                && replayContract.basis_reference === 'front_adjusted_as_of_' + anchorDate
+                && displayContract.basis_reference === replayContract.basis_reference
+                && sourceIdentity(legacySnapshotCheck.ok ? legacySnapshotCheck.source : forecastKline?.source)
+                    === sourceIdentity(outcomeMetadata?.source)
+                && sourceIdentity(replayContract.source || (legacySnapshotCheck.ok ? legacySnapshotCheck.source : forecastKline?.source))
+                    === sourceIdentity(displayContract.source || outcomeMetadata?.source)
+                && String(outcomeMetadata?.data_as_of || '') >= proposedTarget
+                && outcomeMetadata?.data_stale !== true
+                && outcomeCheck.ok);
+            const actualFutureRecords = historicalOutcomeComparable ? [outcomeCheck.bar] : [];
+            const outcomeComparisonReasons = [];
+            if (proposedTarget && outcomeCheck.ok && !historicalOutcomeComparable) {
+                if (sourceIdentity(legacySnapshotCheck.ok ? legacySnapshotCheck.source : forecastKline?.source)
+                    !== sourceIdentity(outcomeMetadata?.source))
+                    outcomeComparisonReasons.push('行情来源不同');
+                if (replayContract.adjustment_mode !== 'qfq' || displayContract.adjustment_mode !== 'qfq'
+                    || replayContract.basis_reference_status !== 'known'
+                    || displayContract.basis_reference_status !== 'known')
+                    outcomeComparisonReasons.push('前复权模式或基准未核验');
+                else if (replayContract.basis_reference !== displayContract.basis_reference
+                    || replayContract.basis_reference !== 'front_adjusted_as_of_' + anchorDate)
+                    outcomeComparisonReasons.push('前复权锚点不同');
+                if (String(outcomeMetadata?.data_as_of || '') < proposedTarget)
+                    outcomeComparisonReasons.push('实际行情未覆盖目标日');
+                if (outcomeMetadata?.data_stale === true)
+                    outcomeComparisonReasons.push('实际行情已过期');
+                if (replayContract.basis_reference !== displayContract.basis_reference)
+                    outcomeComparisonReasons.push('目标日复权基准与冻结预测不同');
+            }
+            if (proposedTarget && !outcomeCheck.ok) outcomeComparisonReasons.push(outcomeCheck.reason);
+            if (legacySnapshotCheck.ok && !range.start && !range.end) {
+                const api = window.LumoConditionalScenarios;
+                const legacyFuture = historicalOutcomeComparable ? futureCandidates : [];
+                const chart = api?.closeChart([...modelRecords.slice(-3), ...legacyFuture], {
+                    snapshot:selectedSnapshot, forecastId:selectedSnapshot.forecast_id,
+                    code:forecastCode, source:legacySnapshotCheck.source,
+                    basisReference:legacySnapshotCheck.basis, historical:true,
+                    anchor:legacySnapshotCheck.anchor, next:legacySnapshotCheck.target,
+                }) || '';
+                const actualChart = outcomeCheck.ok && !historicalOutcomeComparable
+                    ? api?.outcomeChart?.(outcomeCheck,
+                        '与冻结预测口径不同；使用独立价格轴展示，不叠加、不计算误差。') || '' : '';
+                const actualFact = !outcomeCheck.ok
+                    ? '<p class="muted">目标日真实 K 线未通过逐股、逐日及来源批次核验：'
+                        +escapeHtml(outcomeCheck.reason || '来源证据缺失')+'；不绘制事后行情。</p>' : '';
+                const review = scenarioStock?.short_term_data_driven || {};
+                const reviewInput = review.input_data || {};
+                const provenance = scenarioStock?.market_data_provenance || {};
+                const latestObservation = provenance.latest_bar_observation || {};
+                const reviewContext = scenarioStock?.review_context || {};
+                const reviewEvidence = reviewContext.evidence || {};
+                const legacyHeat = reviewContext.short_heat || {};
+                const observationReceivedAt = Date.parse(latestObservation.received_at || '');
+                const forecastGeneratedAt = Date.parse(selectedSnapshot.generated_at || '');
+                const reviewAligned = review.code === forecastCode && reviewInput.verified_contract === true
+                    && reviewInput.data_as_of === legacySnapshotCheck.anchor
+                    && reviewInput.source === legacySnapshotCheck.source
+                    && reviewInput.adjustment_mode === 'qfq'
+                    && reviewInput.basis_reference === legacySnapshotCheck.basis
+                    && Number(reviewInput.bar_count) === legacySnapshotCheck.records.length
+                    && reviewInput.coverage_status === 'complete'
+                    && provenance.source === legacySnapshotCheck.source
+                    && provenance.adjustment_mode === 'qfq'
+                    && provenance.basis_reference_status === 'known'
+                    && provenance.basis_reference === legacySnapshotCheck.basis
+                    && provenance.coverage_status === 'complete'
+                    && Number(provenance.observed_session_count) === legacySnapshotCheck.records.length
+                    && Number(provenance.missing_session_count) === 0
+                    && String(provenance.data_as_of || '').slice(0,10) === legacySnapshotCheck.anchor
+                    && latestObservation.trade_date === legacySnapshotCheck.anchor
+                    && Number.isFinite(observationReceivedAt) && Number.isFinite(forecastGeneratedAt)
+                    && observationReceivedAt <= forecastGeneratedAt
+                    && reviewEvidence.stock_code === forecastCode
+                    && reviewEvidence.as_of === legacySnapshotCheck.anchor
+                    && legacyHeat.available === true && Array.isArray(legacyHeat.fade_evidence)
+                    && Math.abs(Number(latestObservation.close)-Number(selectedSnapshot.anchor.price)) < 0.005;
+                const verifiedWarnings = reviewAligned
+                    ? legacyHeat.fade_evidence.map(item => String(item?.detail || '')).filter(Boolean)
+                    : [];
+                const warningMarkup = verifiedWarnings.length
+                    ? '<ul class="three-day-scenario-basis">'+verifiedWarnings.map(item => '<li>'+escapeHtml(item)+'</li>').join('')+'</ul>'
+                    : '<p class="muted">未找到与该旧预测同股、同锚点、同来源且在预测生成前收到的可核风险线索。</p>';
+                panel.innerHTML = (api?.pairCharts?.(chart,actualChart) || chart + actualChart)
+                    + '<p class="muted">旧版冻结快照已核对内容摘要、模型输入摘要及锚点；原合同没有逐行情批次接收引用。预测点来自原快照 '
+                    + escapeHtml(selectedSnapshot.forecast_id)+'，未按当前数据重算。目标实际只有在来源与复权口径经明确合同或逐日因子链核验为等价时才叠加。</p>'
+                    + actualFact + '<details><summary>该冻结批次的可核风险线索</summary>'+warningMarkup+'</details>';
+                return;
+            }
             const closes = modelRecords.map((item) => item.close).filter((value) => Number.isFinite(value) && value > 0);
             if (closes.length < 21) {
                 const pattern = classifyThreeDayPattern(modelRecords);
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">20日收益历史不足</span></div><div class="three-day-probability-grid"><div class="three-day-probability-card up"><h4>转强条件与支撑位</h4><strong class="three-day-probability-value">样本不足</strong><p>有效日线不足 21 根，暂无法估算筹码与支撑点位。</p></div><div class="three-day-probability-card down"><h4>压力位与风控警戒</h4><strong class="three-day-probability-value">样本不足</strong><p>有效日线不足 21 根，请先补齐完整日线后再研判。</p></div></div><p>至少需要 21 个有效收盘价，才能计算 20 个完整日收益；当前只展示实际行情，不生成预测中线。</p><div class="three-day-scenario-basis"><b>形态研判：</b>${escapeHtml(pattern.label)}。${pattern.evidence.map(escapeHtml).join('；')}</div>`;
+                panel.innerHTML = `<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3><span class="pill warn">20日收益历史不足</span></div><div class="three-day-probability-grid"><div class="three-day-probability-card up"><h4>转强条件与支撑位</h4><strong class="three-day-probability-value">样本不足</strong><p>有效日线不足 21 根，暂无法估算筹码与支撑点位。</p></div><div class="three-day-probability-card down"><h4>压力位与风控警戒</h4><strong class="three-day-probability-value">样本不足</strong><p>有效日线不足 21 根，请先补齐完整日线后再研判。</p></div></div><p>至少需要 21 个有效收盘价，才能计算 20 个完整日收益；当前只展示实际行情，不生成预测中线。</p><div class="three-day-scenario-basis"><b>形态研判：</b>${escapeHtml(pattern.label)}。${pattern.evidence.map(escapeHtml).join('；')}</div>`;
                 return;
             }
-            const adjustmentKnown = previewAdjustment === 'qfq';
-            const previewSource = String(forecastKline?.source || scenarioStock?.source || source || '').trim();
-            const previewDataStale = (forecastKline?.data_stale === true || scenarioStock?.data_stale === true)
-                ? true
-                : (forecastKline?.data_stale === false || scenarioStock?.data_stale === false) ? false : null;
-            const previewReceivedAt = forecastKline?.data_received_at || scenarioStock?.data_received_at || null;
-            const previewProviderLastBar = forecastKline?.provider_last_bar || scenarioStock?.provider_last_bar || null;
-            const previewCacheStatus = forecastKline?.cache_status || scenarioStock?.cache_status || null;
-            const previewCacheSource = forecastKline?.cache_source || scenarioStock?.cache_source || null;
-            const previewProvenanceStatus = forecastKline?.provenance_status || scenarioStock?.provenance_status || 'caller_supplied_unverified';
-            let preview;
-            try {
-                preview = await requestJson('/api/daily-forecast/preview', {
-                    method: 'POST',
-                    body: JSON.stringify({
-                        code: forecastCode,
-                        model: 'B0',
-                        kline_payload: {
-                            period: 'daily',
-                            records: modelRecords,
-                            source: previewSource,
-                            data_received_at: previewReceivedAt,
-                            provider_last_bar: previewProviderLastBar,
-                            cache_status: previewCacheStatus,
-                            cache_source: previewCacheSource,
-                            data_stale: previewDataStale,
-                            provenance_status: previewProvenanceStatus,
-                            price_adjustment: previewAdjustment,
-                        },
-                    }),
-                });
-            } catch (error) {
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">统一预测服务不可用</span></div><p>${escapeHtml(error.message || '日线预测预览失败')}；不在浏览器回退计算另一套中线。</p>`;
+            const api = window.LumoConditionalScenarios;
+            if (!api) {
+                panel.innerHTML = '<p>条件路径展示模块未加载，请刷新页面。</p>';
                 return;
             }
-            const serverForecast = preview?.forecast;
-            const previewStatus = String(preview?.status || 'unknown').trim().toLowerCase();
-            const previewStatusLabel = ({
-                confirmed: '已确认',
-                not_confirmed: '未确认',
-                unavailable: '不可用',
-                unknown: '状态未知',
-            })[previewStatus] || '状态未知';
-            const serverRows = Array.isArray(serverForecast?.horizon_results)
-                ? serverForecast.horizon_results : [];
-            const serverReady = serverRows.length === 3
-                && serverRows.every((row, index) =>
-                    row?.horizon_sessions === index + 1
-                    && typeof row.point_price === 'number' && Number.isFinite(row.point_price) && row.point_price > 0
-                    && typeof row.point_return === 'number' && Number.isFinite(row.point_return));
-            if (!serverReady) {
-                const reasons = Array.isArray(serverForecast?.reason_codes)
-                    ? serverForecast.reason_codes.join('、') : '服务端结果不可用';
-                panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">未生成</span></div><p>统一日线预览未返回完整三日结果（${escapeHtml(reasons)}）；不在浏览器回退计算另一套中线。</p>`;
-                return;
+            const cutoff = frozenSnapshotValid && !range.start && !range.end ? frozenCutoff
+                : range.start || range.end ? anchorDate + 'T23:59:59+08:00'
+                : String(scenarioStock?.market_observation_cutoff_at || new Date().toISOString());
+            const cutoffMs = Date.parse(cutoff);
+            const rawRefs = Array.isArray(forecastKline?.source_observation_refs)
+                ? forecastKline.source_observation_refs : [];
+            const refs = rawRefs.filter(r => !r?.code || r.code === forecastCode)
+                .map(r => ({...r, code:r.code || forecastCode}));
+            const refsIdentityValid = rawRefs.length > 0 && refs.length === rawRefs.length;
+            const refKey = r => [r?.code, r?.batch_id, String(r?.payload_sha256 || '').toLowerCase(),
+                sourceIdentity(r?.source), Date.parse(r?.received_at || '')].join('|');
+            const refSet = a => [...new Set(a.map(refKey))].sort().join(';');
+            const provenance = scenarioStock?.market_data_provenance || {};
+            const stockRefs = Array.isArray(provenance.observation_batch_refs)
+                ? provenance.observation_batch_refs : [];
+            const stockCutoff = Date.parse(scenarioStock?.market_observation_cutoff_at || '');
+            const sameInput = refsIdentityValid && refs.length > 0 && stockRefs.length > 0
+                && forecastKline?.data_as_of === anchorDate && provenance.data_as_of === anchorDate
+                && Number.isFinite(cutoffMs) && stockCutoff === cutoffMs
+                && refs.every(r => r.batch_id && /^[0-9a-f]{64}$/i.test(r.payload_sha256 || '')
+                    && Number.isFinite(Date.parse(r.received_at || '')) && Date.parse(r.received_at) <= cutoffMs)
+                && refSet(refs) === refSet(stockRefs);
+            const heat = scenarioStock?.review_context?.short_heat || {};
+            const review = scenarioStock?.short_term_data_driven || {};
+            const ri = review.input_data || {}, gates = review.redline_gates || {};
+            const gateItems = Array.isArray(gates.items) ? gates.items : [];
+            const reviewRefs = Array.isArray(scenarioStock?.conditional_review_input_refs)
+                ? scenarioStock.conditional_review_input_refs : [];
+            const reviewAligned = sameInput && review.code === forecastCode && ri.verified_contract === true
+                && ri.adjustment_mode === 'qfq' && ri.basis_reference === forecastKline?.adjustment_contract?.basis_reference
+                && ri.data_as_of === anchorDate && ri.adjustment_anchor_date === anchorDate
+                && reviewRefs.length > 0 && refSet(reviewRefs) === refSet(refs);
+            const gateBlock = reviewAligned && gateItems.some(g => g && g.status === 'block' && g.evidence_status === 'verified');
+            const requiredGates = ['short_heat_fade','liquidity_floor','unlock_supply','fundamental_mine'];
+            const gateClear = reviewAligned && gates.blocked === false && gateItems.length === requiredGates.length
+                && requiredGates.every(id => gateItems.filter(g => g && g.id === id).length === 1)
+                && gateItems.every(g => g.evidence_status === 'verified' && g.status === 'pass'
+                    && typeof g.detail === 'string' && g.detail.trim());
+            const contextRisk = scenarioStock?.review_context?.risk;
+            const risk = reviewAligned && (heat.available === true || gateBlock)
+                ? {verified:true, score:typeof contextRisk === 'number' && Number.isFinite(contextRisk) ? contextRisk : null,
+                    fade:heat.available === true && (heat.level === '退潮高风险' || heat.level === '重复高开低走风险'),
+                    clear:heat.available === true && heat.level === '未触发组合'
+                        && heat.block_recommendation === false && Array.isArray(heat.data_quality_warnings)
+                        && heat.data_quality_warnings.length === 0 && gateClear,
+                    hard:gateBlock || (heat.available === true && heat.block_recommendation === true),
+                    warnings:gateItems.filter(g => g && g.evidence_status === 'verified' && g.status === 'warn')
+                        .map(g => g.detail).filter(Boolean)}
+                : null;
+            let rank = null;
+            if (refs.length === 1 && forecastKline?.data_as_of === anchorDate && Number.isFinite(cutoffMs)) {
+                try {
+                    const query = new URLSearchParams({code:forecastCode, day:anchorDate, cutoff:new Date(cutoffMs).toISOString(),
+                        batch_id:refs[0].batch_id || '', sha256:refs[0].payload_sha256 || ''});
+                    rank = await requestJson('/api/stock/chart-rank-evidence?' + query.toString());
+                } catch (_) { /* Missing rank remains unknown. */ }
             }
-            const historyWindowLabels = {available_history: '可见历史', recent_year: '最近一年', recent_20: '最近20根'};
-            const historyWindows = Array.isArray(serverForecast.horizon_window_diagnostics?.windows)
-                ? serverForecast.horizon_window_diagnostics.windows : [];
-            const historyWindowHtml = historyWindows.length
-                ? `<div class="three-day-scenario-basis"><b>历史窗口覆盖：</b>${historyWindows.map((item) => {
-                    const label = historyWindowLabels[item?.name] || item?.name || '未知窗口';
-                    const count = Number.isInteger(item?.bar_count) ? `${item.bar_count} 根` : '数量未知';
-                    const dates = item?.available_from && item?.available_through
-                        ? ` · ${item.available_from} 至 ${item.available_through}` : ' · 日期范围未知';
-                    const winStatusMap = { available: '完整', partial: '部分', unknown: '待核验' };
-                    const winStatus = winStatusMap[String(item?.status || '').toLowerCase()] || String(item?.status || '待核验');
-                    return `${escapeHtml(label)}：${escapeHtml(winStatus)} / ${escapeHtml(count)}${escapeHtml(dates)}`;
-                }).join('；')}。</div>`
-                : '<div class="three-day-scenario-basis"><b>历史窗口覆盖：</b>按当前实有日线窗口统计。</div>';
-            const returns = closes.slice(1).map((close, index) => Math.log(close / closes[index])).filter(Number.isFinite);
-            const forwardThreeDay = [];
-            // Use disjoint three-bar intervals. Align the final interval to
-            // the latest close so the frequency is not inflated by overlap.
-            for (let index = (closes.length - 1) % 3; index + 3 < closes.length; index += 3) {
-                forwardThreeDay.push((closes[index + 3] / closes[index] - 1) * 100);
-            }
-            const threeDayUpCount = forwardThreeDay.filter((value) => value > 0.5).length;
-            const threeDayDownCount = forwardThreeDay.filter((value) => value < -0.5).length;
-            const threeDayFlatCount = forwardThreeDay.length - threeDayUpCount - threeDayDownCount;
-            // Public-source bars are usable for a descriptive historical rate as received.
-            // Unknown corporate-action adjustment remains visible metadata; it no longer
-            // suppresses the rate when the disjoint-window sample is large enough.
-            const threeDayProbabilityReady = forwardThreeDay.length >= 20;
-            const threeDayUpProbability = threeDayProbabilityReady ? threeDayUpCount / forwardThreeDay.length * 100 : null;
-            const threeDayDownProbability = threeDayProbabilityReady ? threeDayDownCount / forwardThreeDay.length * 100 : null;
-            const threeDayFlatProbability = threeDayProbabilityReady ? threeDayFlatCount / forwardThreeDay.length * 100 : null;
-            const recentVolReturns = returns.slice(-20);
-            const avg = (items) => items.length ? items.reduce((sum, item) => sum + item, 0) / items.length : 0;
-            const variance = recentVolReturns.length > 1
-                ? recentVolReturns.reduce((sum, item) => sum + ((item - avg(recentVolReturns)) ** 2), 0) / (recentVolReturns.length - 1)
-                : 0;
-            const closeDailyVol = Math.sqrt(Math.max(variance, 0));
-            const rangeDailyVol = estimateOhlcRangeVol(modelRecords.slice(-20));
-            const latest = closes[closes.length - 1];
-            const hasScenarioBands = serverRows.every((row) =>
-                typeof row.upper_scenario === 'number' && Number.isFinite(row.upper_scenario) && row.upper_scenario > 0
-                && typeof row.lower_scenario === 'number' && Number.isFinite(row.lower_scenario) && row.lower_scenario > 0
-                && row.lower_scenario <= row.point_price && row.point_price <= row.upper_scenario);
-            const mid = [latest, ...serverRows.map((row) => Number(row.point_price))];
-            const upper = hasScenarioBands ? [latest, ...serverRows.map((row) => Number(row.upper_scenario))] : null;
-            const lower = hasScenarioBands ? [latest, ...serverRows.map((row) => Number(row.lower_scenario))] : null;
-            const upPct = hasScenarioBands ? (upper[3] / latest - 1) * 100 : null;
-            const downPct = hasScenarioBands ? (lower[3] / latest - 1) * 100 : null;
-            const recentChange = (closes[closes.length - 1] / closes[Math.max(0, closes.length - 6)] - 1) * 100;
-            const chartRecords = actualRecords;
-            const futureLabels = actualFutureRecords.map((item) => String(item.date || '').slice(0, 10));
-            let targetForecastLookup = { success: false, error: 'daily_forecast_archive_not_loaded' };
+            if (panel._conditionalRenderId !== renderId) return;
+            let archiveLookup = {success:false};
             if (typeof window.lumoC6LoadTargetForecasts === 'function') {
                 try {
-                    targetForecastLookup = await window.lumoC6LoadTargetForecasts(
-                        forecastCode, actualRecords.map((item) => String(item.date || '').slice(0, 10))
-                    );
+                    archiveLookup = await window.lumoC6LoadTargetForecasts(
+                        forecastCode, [...new Set([...actualRecords, ...actualFutureRecords].map(r => String(r.date).slice(0,10))
+                            .concat(range.start || range.end ? [] : [proposedTarget]))].filter(Boolean).slice(0,6));
                 } catch (error) {
-                    targetForecastLookup = { success: false, error: error?.message || 'daily_forecast_archive_unavailable' };
+                    archiveLookup = {success:false, status:'unavailable', error:String(error?.message || error || 'archive_read_failed')};
                 }
             }
-            const historicalForecastByDate = new Map();
-            const currentAdjustmentContract = forecastKline?.adjustment_contract || scenarioStock?.adjustment_contract || {};
-            const currentBasisKnown = previewAdjustment === 'qfq'
-                && currentAdjustmentContract?.adjustment_mode === 'qfq'
-                && currentAdjustmentContract?.basis_reference_status === 'known'
-                && String(currentAdjustmentContract?.basis_reference || '').startsWith('front_adjusted_as_of_');
-            const sourceIdentity = (value) => String(value || '').trim().toLowerCase().split(':')[0];
-            for (const archived of (Array.isArray(targetForecastLookup?.forecasts) ? targetForecastLookup.forecasts : [])) {
-                const targetDate = String(archived?.target_date || '').slice(0, 10);
-                const pointPrice = Number(archived?.point_price);
-                const anchorPrice = Number(archived?.anchor_price);
-                if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDate) || !Number.isFinite(pointPrice) || pointPrice <= 0) continue;
-                const currentAnchor = allRecords.find((item) => String(item.date || '').slice(0, 10) === archived.anchor_date);
-                const sameSource = sourceIdentity(archived.source) === sourceIdentity(previewSource);
-                const comparable = currentBasisKnown && sameSource && currentAnchor
-                    && Number.isFinite(anchorPrice) && anchorPrice > 0 && currentAnchor.close > 0;
-                const rebase = comparable ? currentAnchor.close / anchorPrice : 1;
-                const scale = (value) => {
-                    const number = Number(value);
-                    return Number.isFinite(number) && number > 0 ? number * rebase : null;
-                };
-                historicalForecastByDate.set(targetDate, {
-                    ...archived,
-                    point_price: pointPrice * rebase,
-                    anchor_price: comparable ? currentAnchor.close : archived.anchor_price,
-                    lower_scenario: scale(archived.lower_scenario),
-                    upper_scenario: scale(archived.upper_scenario),
-                    price_comparable: Boolean(comparable),
-                });
+            if (panel._conditionalRenderId !== renderId) return;
+            const archivedRows = (Array.isArray(archiveLookup?.forecasts) ? archiveLookup.forecasts : [])
+                .filter(r => r && Number.isFinite(Number(r.point_price)) && Number(r.point_price) > 0);
+            // Frozen archive comparison remains separate from the conditional illustration.
+            const archiveRows = archivedRows.map(row => {
+                const target = String(row.target_date || '').slice(0,10);
+                const anchor = allRecords.find(b => String(b.date).slice(0,10) === String(row.anchor_date || '').slice(0,10));
+                const observed = actualFutureRecords.find(b => String(b.date).slice(0,10) === target);
+                const contract = forecastKline?.adjustment_contract || {};
+                const comparable = Boolean(selectedSnapshot?.forecast_id
+                    && row.forecast_id === selectedSnapshot.forecast_id
+                    && String(row.anchor_date || '').slice(0, 10) === anchorDate
+                    && target === proposedTarget
+                    && historicalOutcomeComparable && contract.adjustment_mode === 'qfq'
+                    && contract.basis_reference_status === 'known'
+                    && contract.basis_reference === 'front_adjusted_as_of_' + String(row.anchor_date || '').slice(0, 10)
+                    && row.price_adjustment === 'qfq'
+                    && row.price_adjustment_evidence === contract.basis_reference
+                    && sourceIdentity(row.source)
+                    && sourceIdentity(row.source) === sourceIdentity(forecastKline?.source)
+                    && anchor && Number(row.anchor_price) > 0
+                    && Math.abs(anchor.close - Number(row.anchor_price)) < 0.005);
+                const frozen = Number(row.point_price);
+                const delta = comparable && observed ? (observed.close - frozen) : null;
+                const deltaText = delta == null ? '—' : (delta >= 0 ? '+' : '−') + Math.abs(delta).toFixed(2) + ' 元';
+                const archiveStatus = selectedSnapshot?.forecast_id && row.forecast_id !== selectedSnapshot.forecast_id
+                    ? '（其他冻结批次）' : (comparable ? '' : '（本批对账未通过）');
+                const low = Number(row.lower_scenario), high = Number(row.upper_scenario);
+                const rangeText = low > 0 && high >= low
+                    ? formatPrice(low)+' – '+formatPrice(high)+'（'+(comparable ? '冻结情景' : '原批次情景，未叠加')+'）' : '未提供';
+                return '<tr><td>'+escapeHtml(target)+'</td><td>'+formatPrice(frozen)
+                    +archiveStatus+'</td><td>'+(observed && comparable ? formatPrice(observed.close) : '待核')
+                    +'</td><td>'+deltaText+'</td><td>'
+                    +escapeHtml(row.model_id || row.source || '未记录')+' · 锚点 '+escapeHtml(row.anchor_date || '未记录')+'</td><td>'+rangeText+'</td></tr>';
+            }).join('');
+            const archive = '<details class="three-day-scenario-basis"><summary>正式冻结预测与历史对账</summary>'
+                + (archiveRows ? '<div class="six-day-table-wrap"><table class="six-day-table"><thead><tr><th>目标日</th><th>冻结点位</th><th>实际收盘</th><th>实际减预测</th><th>模型 / 锚点</th><th>冻结情景范围</th></tr></thead><tbody>'
+                    + archiveRows + '</tbody></table></div>'
+                    : '<p>'+(archiveLookup?.success ? '无对应冻结预测快照。'
+                        : archiveLookup?.status === 'unauthenticated'
+                            ? 'C6 历史库未登录，冻结预测归档未读取；不使用其他批次代替。'
+                            : '冻结预测归档未读取：'+escapeHtml(archiveLookup?.error || '原因未返回')+'；不使用其他批次代替。')+'</p>')
+                + '<p>事后实际与冻结预测分别保存。条件路径不改写正式预测和准入结果。</p></details>';
+            const contract = forecastKline?.adjustment_contract || {};
+            const chartVerified = contract.adjustment_mode === 'qfq' && contract.basis_reference_status === 'known'
+                && forecastKline?.data_as_of === anchorDate && Number.isFinite(cutoffMs) && refs.length > 0
+                && refs.every(r => r.batch_id && /^[0-9a-f]{64}$/i.test(r.payload_sha256 || '')
+                    && Number.isFinite(Date.parse(r.received_at || '')) && Date.parse(r.received_at) <= cutoffMs);
+            if (!chartVerified) {
+                panel.innerHTML = '<div class="three-day-scenario-head"><h3>盘后条件路径</h3></div>'
+                    + '<p>前复权批次、基准或截止时间未核验，暂不生成条件路径。锚点 '
+                    + escapeHtml(anchorDate) + ' · 收盘 ' + formatPrice(modelRecords.at(-1)?.close) + '。</p>' + archive;
+                return;
             }
-            const sixDays = buildSixDayComparison(actualRecords, mid, upper, lower, futureLabels, historicalForecastByDate);
-            const archiveError = String(targetForecastLookup?.error || '');
-            const historyForecastFallback = targetForecastLookup?.success === true ? '无历史快照'
-                : (/login|auth|token/i.test(archiveError) ? '归档未授权（未登录）' : '归档未读取');
-            const sixDayTable = `<div class="six-day-table-wrap"><table class="six-day-table"><thead><tr><th>交易日</th><th>数据性质</th><th>预测中线</th><th>事后实际收盘</th><th>较该次预测起点</th><th>预测情景 / 实际高低</th></tr></thead><tbody>${sixDays.map((day, index) => {
-                const actualFuture = day.type === 'scenario' ? actualFutureRecords[index - 3] : null;
-                const actualPrice = day.type === 'actual' ? day.close : actualFuture?.close;
-                const actualChange = actualFuture ? (actualFuture.close / latest - 1) * 100
-                    : (day.type === 'actual' && day.forecast?.price_comparable
-                        ? (day.close / day.forecast.anchor_price - 1) * 100 : null);
-                const actualRange = actualFuture ? `${formatPrice(actualFuture.low)} – ${formatPrice(actualFuture.high)}` : (day.type === 'actual' ? `${formatPrice(day.low)} – ${formatPrice(day.high)}` : '—');
-                const scenarioRange = day.low != null && day.high != null
-                    ? `情景 ${formatPrice(day.low)} – ${formatPrice(day.high)}`
-                    : '模型未提供经校准的情景区间';
-                const archivedRange = day.forecast?.lower_scenario != null && day.forecast?.upper_scenario != null
-                    ? `预测情景（${String(day.forecast.interval_method || '').includes('uncalibrated') ? '未校准' : '待核验'}）${formatPrice(day.forecast.lower_scenario)} – ${formatPrice(day.forecast.upper_scenario)}`
-                    : '历史预测未提供可用区间';
-                const actualRowRange = day.forecast
-                    ? `${archivedRange} · 实际 ${actualRange}` : actualRange;
-                const actualRowMid = day.forecast
-                    ? `${formatPrice(day.forecast.point_price)}${day.forecast.price_comparable ? '' : '（口径未对齐）'}`
-                    : historyForecastFallback;
-                const actualRowNature = day.forecast
-                    ? `事后实际 · ${day.forecast.horizon_sessions}日冻结预测（${day.forecast.source || '来源未记录'}）`
-                    : '实际日线';
-                const changeCell = actualChange == null
-                    ? (day.type === 'actual' && day.forecast ? '口径未对齐' : '—')
-                    : formatChange(actualChange);
-                return `<tr data-six-day-type="${day.type}" class="${day.type === 'scenario' ? 'future-row' : ''}"><td>${escapeHtml(day.label)}</td><td>${day.type === 'actual' ? escapeHtml(actualRowNature) : '预测情景'}</td><td>${day.type === 'actual' ? escapeHtml(actualRowMid) : formatPrice(day.close)}</td><td>${actualPrice == null ? '尚无数据' : formatPrice(actualPrice)}</td><td>${changeCell}</td><td>${day.type === 'actual' ? escapeHtml(actualRowRange) : `${scenarioRange}${actualFuture ? ` · 实际 ${actualRange}` : ''}`}</td></tr>`;
-            }).join('')}</tbody></table></div>`;
-            const width = 860, height = 255, left = 62, right = 152, top = 30, bottom = 34;
-            const points = chartRecords.map((item) => item.close);
-            const allValues = [...chartRecords.flatMap((record) => [record.high, record.low]), ...actualFutureRecords.flatMap((record) => [record.high, record.low, record.close]), ...points, ...mid.slice(1), ...(upper || []), ...(lower || [])]
-                .filter((value) => Number.isFinite(value) && value > 0);
-            const minPrice = Math.min(...allValues) * 0.995;
-            const maxPrice = Math.max(...allValues) * 1.005;
-            const xCount = Math.max(1, chartRecords.length - 1 + 3);
-            const x = (index) => left + index / xCount * (width - left - right);
-            const y = (price) => top + (maxPrice - price) / Math.max(maxPrice - minPrice, 0.000001) * (height - top - bottom);
-            // Compute CYQ-style volume-decayed chip profit distribution from up to 120 historical QFQ daily bars
-            const chipBars = modelRecords.slice(-120).filter((bar) =>
-                Number.isFinite(bar?.high) && Number.isFinite(bar?.low) && Number.isFinite(bar?.close)
-                && bar.high > 0 && bar.low > 0 && bar.close > 0
-            );
-            let chipProfitPct = null, chipPeakPrice = null, chipAvgCost = null, chipSvgLayer = '';
-            if (chipBars.length >= 10) {
-                const cMin = Math.min(...chipBars.map((b) => b.low));
-                const cMax = Math.max(...chipBars.map((b) => b.high));
-                const binCount = 60;
-                const span = Math.max(cMax - cMin, 0.01);
-                const stepSize = span / binCount;
-                const bins = new Float64Array(binCount);
-                const vols = chipBars.map((b) => (Number.isFinite(b.volume) && b.volume > 0 ? b.volume : 1));
-                const avgVol = vols.reduce((a, b) => a + b, 0) / Math.max(1, vols.length);
-                for (let idx = 0; idx < chipBars.length; idx += 1) {
-                    const b = chipBars[idx];
-                    const v = vols[idx];
-                    const decay = clamp(v / Math.max(avgVol * 20, 1e-6), 0.015, 0.25);
-                    const keep = 1 - decay;
-                    for (let k = 0; k < binCount; k += 1) bins[k] *= keep;
-                    const loIdx = clamp(Math.floor((b.low - cMin) / stepSize), 0, binCount - 1);
-                    const hiIdx = clamp(Math.floor((b.high - cMin) / stepSize), 0, binCount - 1);
-                    const typical = ((Number.isFinite(b.open) && b.open > 0 ? b.open : b.close) + b.high + b.low + b.close) / 4;
-                    const midIdx = clamp(Math.floor((typical - cMin) / stepSize), loIdx, hiIdx);
-                    if (loIdx === hiIdx) {
-                        bins[loIdx] += v;
-                    } else {
-                        let wSum = 0;
-                        const weights = [];
-                        for (let k = loIdx; k <= hiIdx; k += 1) {
-                            const w = k <= midIdx
-                                ? (k - loIdx + 1) / Math.max(1, midIdx - loIdx + 1)
-                                : (hiIdx - k + 1) / Math.max(1, hiIdx - midIdx + 1);
-                            weights.push(w);
-                            wSum += w;
-                        }
-                        for (let k = loIdx; k <= hiIdx; k += 1) {
-                            bins[k] += v * (weights[k - loIdx] / Math.max(wSum, 1e-9));
-                        }
-                    }
-                }
-                let totalChip = 0, profitChip = 0, weightedSum = 0, maxBinVal = 0, peakIdx = 0;
-                for (let k = 0; k < binCount; k += 1) {
-                    const priceCenter = cMin + (k + 0.5) * stepSize;
-                    const val = bins[k];
-                    totalChip += val;
-                    weightedSum += val * priceCenter;
-                    if (priceCenter <= latest) profitChip += val;
-                    if (val > maxBinVal) { maxBinVal = val; peakIdx = k; }
-                }
-                if (totalChip > 0) {
-                    chipProfitPct = (profitChip / totalChip) * 100;
-                    const chipLossPct = Math.max(0, 100 - chipProfitPct);
-                    chipAvgCost = weightedSum / totalChip;
-                    chipPeakPrice = cMin + (peakIdx + 0.5) * stepSize;
-                    const panelX = width - right + 10;
-                    const panelW = right - 18;
-                    const visibleBins = [];
-                    let visibleMax = 0;
-                    for (let k = 0; k < binCount; k += 1) {
-                        const pCenter = cMin + (k + 0.5) * stepSize;
-                        if (pCenter >= minPrice && pCenter <= maxPrice) {
-                            visibleBins.push({ pCenter, val: bins[k] });
-                            if (bins[k] > visibleMax) visibleMax = bins[k];
-                        }
-                    }
-                    const scaleMax = Math.max(visibleMax, maxBinVal * 0.15, 1e-9);
-                    const barH = Math.max(2.2, Math.min(7, (height - top - bottom) / Math.max(visibleBins.length, 14) - 0.6));
-                    const barsMarkup = visibleBins.map((item) => {
-                        const bw = Math.max(1.5, (item.val / scaleMax) * (panelW - 4));
-                        const by = y(item.pCenter) - barH / 2;
-                        const isProfit = item.pCenter <= latest;
-                        const fill = isProfit ? '#ef4444' : '#16a34a';
-                        const opacity = isProfit ? '0.62' : '0.52';
-                        return `<rect x="${panelX.toFixed(1)}" y="${by.toFixed(1)}" width="${bw.toFixed(1)}" height="${barH.toFixed(1)}" rx="1" fill="${fill}" opacity="${opacity}"><title>筹码价位 ${formatPrice(item.pCenter)}（${isProfit ? '盈利盘' : '亏损/套牢盘'}）</title></rect>`;
-                    }).join('');
-                    const peakLine = (chipPeakPrice >= minPrice && chipPeakPrice <= maxPrice)
-                        ? `<line x1="${left}" y1="${y(chipPeakPrice).toFixed(1)}" x2="${(panelX + panelW).toFixed(1)}" y2="${y(chipPeakPrice).toFixed(1)}" stroke="#d97706" stroke-width="1.2" stroke-dasharray="3 3"/><text x="${(panelX + panelW - 2).toFixed(1)}" y="${Math.max(top + 11, y(chipPeakPrice) - 3).toFixed(1)}" text-anchor="end" font-size="10" font-weight="600" fill="#b45309">主峰 ${formatPrice(chipPeakPrice)}</text>`
-                        : '';
-                    chipSvgLayer = `<g class="chip-profit-distribution" data-chip-profit-pct="${chipProfitPct.toFixed(1)}" data-chip-loss-pct="${chipLossPct.toFixed(1)}" aria-label="右侧筹码盈亏分布图">`
-                        + `<rect x="${(panelX - 4).toFixed(1)}" y="${top}" width="${(panelW + 6).toFixed(1)}" height="${height - top - bottom}" rx="4" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>`
-                        + `<text x="${panelX.toFixed(1)}" y="16" font-size="10" font-weight="600" fill="#334155">盈利 ${chipProfitPct.toFixed(1)}% · 亏损 ${chipLossPct.toFixed(1)}%</text>`
-                        + barsMarkup
-                        + peakLine
-                        + `<text x="${panelX.toFixed(1)}" y="${height - 9}" font-size="9.5" fill="#64748b">红=盈利 绿=亏损 均${formatPrice(chipAvgCost)}</text>`
-                        + `</g>`;
-                }
+            const evidence = rank?.chart_evidence;
+            const chartEvidence = evidence && refs.length === 1 && evidence.code === forecastCode
+                && evidence.day === anchorDate && evidence.batch_id === refs[0].batch_id
+                && String(evidence.payload_sha256).toLowerCase() === String(refs[0].payload_sha256).toLowerCase()
+                ? evidence : null;
+            const result = api.calculate({bars:modelRecords, day:anchorDate, rank, risk, chartEvidence});
+            if (sameInput && Array.isArray(heat.fade_evidence)) {
+                result.warnings = heat.fade_evidence.map(e => String(e?.detail || '')).filter(Boolean);
             }
-            const historyPath = chartRecords.map((item, index) => `${index ? 'L' : 'M'}${x(index).toFixed(1)},${y(item.close).toFixed(1)}`).join(' ');
-            const futureStart = chartRecords.length - 1;
-            const midPath = [0, 1, 2, 3].map((step) => `${step ? 'L' : 'M'}${x(futureStart + step).toFixed(1)},${y(mid[step]).toFixed(1)}`).join(' ');
-            const scenarioLineLabels = hasScenarioBands ? [
-                { text: '上行情景 +1σ', color: '#dc2626', value: upper[3] },
-                { text: '中线情景', color: '#2563eb', value: mid[3] },
-                { text: '下行情景 −1σ', color: '#059669', value: lower[3] },
-            ].map((item) => ({ ...item, pointY: y(item.value), labelY: clamp(y(item.value), top + 12, height - bottom - 4) }))
-                .sort((a, b) => a.pointY - b.pointY) : [];
-            scenarioLineLabels.forEach((item, index) => {
-                if (index > 0) item.labelY = Math.max(item.labelY, scenarioLineLabels[index - 1].labelY + 14);
+            if (reviewAligned) {
+                const warnings = gateItems.filter(g => g && g.evidence_status === 'verified'
+                    && ['block','warn'].includes(g.status)).map(g => String(g.detail || g.label || '')).filter(Boolean);
+                result.warnings = [...(result.warnings || []), ...warnings];
+            }
+            if (chartEvidence?.price_action?.signals) {
+                result.warnings = [...(result.warnings || []), ...chartEvidence.price_action.signals];
+            }
+            panel.innerHTML = api.render(result, modelRecords, actualFutureRecords, anchorDate, archive, {
+                snapshot:scenarioStock?.daily_forecast, forecastId:selectedSnapshot?.forecast_id || null,
+                code:forecastCode, archived:archivedRows,
+                source:forecastKline.source || refs[0]?.source || source,
+                basisReference:forecastKline?.adjustment_contract?.basis_reference || '',
+                historical:Boolean(range.start || range.end),
+                anchor:anchorDate,
+                uncomparedOutcome:outcomeCheck.ok && !historicalOutcomeComparable ? outcomeCheck : null,
+                uncomparedReason:outcomeComparisonReasons.join('、') || '与冻结预测口径不同；不叠加、不计算误差。',
+                next:range.start || range.end ? actualFutureRecords[0]?.date?.slice(0,10) : proposedTarget
             });
-            const labelOverflow = scenarioLineLabels.length
-                ? scenarioLineLabels[scenarioLineLabels.length - 1].labelY - (height - bottom - 4) : 0;
-            if (labelOverflow > 0) scenarioLineLabels.forEach((item) => { item.labelY -= labelOverflow; });
-            const scenarioLineAnnotations = scenarioLineLabels.map((item) => `<g aria-label="${item.text}"><path d="M${(x(futureStart + 3) + 3).toFixed(1)},${item.pointY.toFixed(1)} L${(x(futureStart + 3) + 10).toFixed(1)},${item.labelY.toFixed(1)}" fill="none" stroke="${item.color}" stroke-width="1.2"/><circle cx="${x(futureStart + 3).toFixed(1)}" cy="${item.pointY.toFixed(1)}" r="2.5" fill="${item.color}"/><text x="${(x(futureStart + 3) + 13).toFixed(1)}" y="${(item.labelY + 4).toFixed(1)}" font-size="11" font-weight="600" fill="${item.color}" paint-order="stroke" stroke="#fff" stroke-width="3" stroke-linejoin="round">${item.text}</text></g>`).join('');
-            const upperPath = hasScenarioBands ? [0, 1, 2, 3].map((step) => `${step ? 'L' : 'M'}${x(futureStart + step).toFixed(1)},${y(upper[step]).toFixed(1)}`).join(' ') : '';
-            const lowerPath = hasScenarioBands ? [0, 1, 2, 3].map((step) => `${step ? 'L' : 'M'}${x(futureStart + step).toFixed(1)},${y(lower[step]).toFixed(1)}`).join(' ') : '';
-            const actualFuturePath = actualFutureRecords.length
-                ? [`M${x(futureStart).toFixed(1)},${y(latest).toFixed(1)}`, ...actualFutureRecords.map((record, index) => `L${x(futureStart + index + 1).toFixed(1)},${y(record.close).toFixed(1)}`)].join(' ')
-                : '';
-            const band = hasScenarioBands
-                ? [0, 1, 2, 3].map((step) => `${x(futureStart + step).toFixed(1)},${y(upper[step]).toFixed(1)}`).concat([3, 2, 1, 0].map((step) => `${x(futureStart + step).toFixed(1)},${y(lower[step]).toFixed(1)}`)).join(' ')
-                : '';
-            const latestDate = anchorDate || '日期未知';
-            const pattern = classifyThreeDayPattern(modelRecords);
-            const pathRisk = summarizeDailyPath(modelRecords);
-            const repeatedGapFade = pathRisk.gapFadeCount >= 2;
-            const repeatedWideNeutral = pathRisk.wideNeutralCount >= 2;
-            const pathRiskLabel = repeatedGapFade ? '反复高开低走 · 暂缓推荐'
-                : repeatedWideNeutral ? '高振幅、方向不明 · 不确定性偏高'
-                : pathRisk.gapFadeCount || pathRisk.wideNeutralCount ? '出现盘面风险线索 · 留意'
-                : pathRisk.available ? '未触发重复路径风险' : 'OHLC样本不足';
-            const pathRiskSummary = repeatedGapFade
-                ? '近3日反复出现高开低走，短线承接偏弱；规则层会暂缓进入推荐。该规则是风险筛选，不表示已证明主力出货或未来必跌。'
-                : repeatedWideNeutral
-                    ? '近5日多次出现高振幅但收盘涨跌很小，方向信号不清；已通过高低价波动扩大情景范围，不据此直接判涨或判跌。'
-                    : pathRisk.evidence.length ? pathRisk.evidence.join('；')
-                        : '近3日没有重复高开低走，近5日没有重复高振幅窄涨跌；日线仍不能还原完整盘中先后路径。';
-            const pathRiskHtml = `<div class="three-day-scenario-basis"><b>日内路径风险：</b><strong>${escapeHtml(pathRiskLabel)}</strong><p>${escapeHtml(pathRiskSummary)}</p>${pathRisk.evidence.length ? `<ul style="margin:5px 0 0;padding-left:20px">${pathRisk.evidence.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : ''}</div>`;
-            const forecastChangePct = (mid[3] / latest - 1) * 100;
-            const actualThreeDayChangePct = actualFutureRecords.length === 3
-                ? (actualFutureRecords[2].close / latest - 1) * 100
-                : null;
-            const backtestStatus = !historicalOutcomeComparable
-                ? '历史窗口后续行情存在，但复权来源合同不一致，未计算结果'
-                : actualThreeDayChangePct == null
-                    ? (actualFutureRecords.length ? '历史窗口验证数据不足（' + actualFutureRecords.length + '/3根）' : '尚无后三根实际日线')
-                    : '历史窗口后三根日线' + (actualThreeDayChangePct > 0 ? '达标' : '未达标') + ' · ' + formatChange(actualThreeDayChangePct);
-            const forecastDirection = forecastChangePct > 0.5 ? '偏上' : forecastChangePct < -0.5 ? '偏下' : '方向不明显';
-            const patternConflicts = pattern.conflicts?.length ? `；同时有冲突候选：${pattern.conflicts.map(escapeHtml).join('、')}` : '';
-            const patternEvidence = (pattern.evidence || []).map((item) => `<li>${escapeHtml(item)}</li>`).join('');
-            const evidenceItems = Array.isArray(scenarioStock?.evidence?.items) ? scenarioStock.evidence.items : [];
-            const bullishEvidence = evidenceItems.filter((item) => item.counted && item.direction === 'support');
-            const bearishEvidence = evidenceItems.filter((item) => item.counted && item.direction === 'oppose');
-            const sentimentDirection = bullishEvidence.length === bearishEvidence.length
-                ? null : bullishEvidence.length > bearishEvidence.length ? 'up' : 'down';
-            const priceScenarioDirection = forecastChangePct > 0.5 ? 'up' : forecastChangePct < -0.5 ? 'down' : null;
-            let directionReview = '';
-            if (!sentimentDirection) {
-                directionReview = bullishEvidence.length || bearishEvidence.length
-                    ? `有效偏多与偏空依据数量相同（${bullishEvidence.length}/${bearishEvidence.length}），消息方向交织；不能单凭其中一条消息预测涨跌。${pattern.confirmed ? `量价规则当前${pattern.direction === 'up' ? '偏多' : '偏空'}且达到确认门槛` : '量价规则尚未确认方向'}，价格情景中线${forecastDirection}。`
-                    : `当前没有已计入的偏多或偏空依据，不从资讯缺失推断涨跌；量价规则${pattern.confirmed ? `确认${pattern.direction === 'up' ? '偏多' : '偏空'}线索` : '尚未确认方向'}，价格情景中线${forecastDirection}。`;
-            } else if (!pattern.confirmed) {
-                directionReview = `消息依据暂偏${sentimentDirection === 'up' ? '多' : '空'}（偏多 ${bullishEvidence.length} 条 / 偏空 ${bearishEvidence.length} 条），但量价技术复核未达到确认门槛（${pattern.label}）；综合方向暂不确认，不能据消息面单独判涨跌。`;
-            } else if (sentimentDirection !== pattern.direction) {
-                directionReview = `消息方向暂偏${sentimentDirection === 'up' ? '多' : '空'}，量价规则却确认偏${pattern.direction === 'up' ? '多' : '空'}（${pattern.label}）；两者冲突，综合方向暂不确认。`;
-            } else if (!priceScenarioDirection) {
-                directionReview = `消息与量价规则暂时同向偏${pattern.direction === 'up' ? '多' : '空'}，但价格情景中线方向不明显；仅记录方向一致性，暂不输出明确涨跌方向。`;
-            } else if (priceScenarioDirection !== pattern.direction) {
-                directionReview = `消息与量价规则暂时同向偏${pattern.direction === 'up' ? '多' : '空'}，但价格情景中线${forecastDirection}，第三步复核不一致；综合方向暂不确认。`;
-            } else {
-                directionReview = `消息依据、已确认的量价线索与价格情景中线暂时同向偏${pattern.direction === 'up' ? '多' : '空'}。这是交叉一致性检查，不是经过校准的预测概率或买卖建议。`;
+            if (outcomeComparisonReasons.length) {
+                panel.innerHTML += '<p class="muted">目标日实际 K 线未叠加：'
+                    + escapeHtml([...new Set(outcomeComparisonReasons)].join('、'))
+                    + '；保留冻结点位，并分开展示真实行情。</p>';
             }
-            const directionReviewHtml = `<div class="three-day-scenario-basis"><b>方向复核：消息 → 技术 → 价格情景</b><p>${escapeHtml(directionReview)}</p><span>先归纳已计入的正反消息，再用趋势/关键价位、收盘位置和成交量规则复核；最后与独立的价格情景中线对照。任一步缺少确认或方向冲突，都不把情绪直接转成涨跌结论。</span></div>`;
-            const sourceCountHtml = renderSourceCounts(scenarioStock);
-            const categories = {news:'新闻', announcement:'公告', policy:'政策', performance:'业绩', capital:'资金'};
-            const directionalEvidenceHtml = (items, emptyText) => items.length ? `<ol class="three-day-probability-evidence">${items.map((item) => {
-                const refs = (item.references || [{source:item.source, url:item.url, date:item.date}]).map((ref) => {
-                    let link = '';
-                    try { const url = new URL(String(ref.url || '')); if (['http:', 'https:'].includes(url.protocol)) link = `<a href="${escapeHtml(url.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(ref.source || '原文链接')}</a>`; } catch (_) {}
-                    return link || escapeHtml(ref.source || '来源未提供');
-                }).join(' · ');
-                return `<li><b>标题：</b>${escapeHtml(item.title || '无标题')}${item.original_text ? `<p><b>原文：</b>${escapeHtml(item.original_text)}</p>` : ''}${item.source_excerpt ? `<p><b>来源摘录（未核验为原文）：</b>${escapeHtml(item.source_excerpt)}</p>` : ''}<small>${escapeHtml(categories[item.category] || '资料')} · ${escapeHtml(evidenceDateLabel(item.date))} · ${refs}</small><p><b>总结：</b>${escapeHtml(item.rationale || '暂无文字总结。')} ${item.relation ? `（${escapeHtml(item.relation)}）` : ''}</p></li>`;
-            }).join('')}</ol>` : `<p>${escapeHtml(emptyText)}</p>`;
-            const recentLow3 = Math.min(...chartRecords.map((r) => Number(r.low)).filter(Number.isFinite));
-            const recentHigh3 = Math.max(...chartRecords.map((r) => Number(r.high)).filter(Number.isFinite));
-            let supportPrice = Number.isFinite(recentLow3) ? recentLow3 : latest;
-            let supportSource = '近3日低点';
-            if (chipPeakPrice != null && chipPeakPrice <= latest * 1.005) {
-                supportPrice = chipPeakPrice;
-                supportSource = '下方筹码主峰';
-            } else if (chipAvgCost != null && chipAvgCost <= latest * 1.005) {
-                supportPrice = chipAvgCost;
-                supportSource = '筹码均成本';
+            if (forecastCode) {
+                mountCompositeForecastTrack(panel, forecastCode, anchorDate);
             }
-            let resistancePrice = Number.isFinite(recentHigh3) ? recentHigh3 : latest;
-            let resistanceSource = '近3日高点';
-            if (chipPeakPrice != null && chipPeakPrice > latest * 1.005) {
-                resistancePrice = chipPeakPrice;
-                resistanceSource = '上方套牢主峰';
-            } else if (chipAvgCost != null && chipAvgCost > latest * 1.005) {
-                resistancePrice = chipAvgCost;
-                resistanceSource = '上方均成本';
+        }
+
+        async function mountCompositeForecastTrack(panel, code, anchorDate) {
+            if (!panel || !code || panel.querySelector('.composite-track-box')) return;
+            const box = document.createElement('div');
+            box.className = 'composite-track-box';
+            box.style.cssText = 'margin:0;padding:12px 14px;border:1px solid #bfdbfe;border-radius:10px;background:#f8fbff;';
+            box.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;"><strong style="font-size:14px;color:#0f172a;">综合研判 · 先标注后补线 &amp; 历史连续轨迹</strong><span class="pill">加载中…</span></div>';
+            panel.innerHTML = '';
+            panel.appendChild(box);
+            try {
+                const qs = new URLSearchParams({ code: String(code), days: '15' });
+                if (anchorDate) qs.set('anchor_date', String(anchorDate).slice(0, 10));
+                const resp = await fetch('/api/stock/forecast-track?' + qs.toString());
+                const data = await resp.json();
+                if (!resp.ok || !data || !data.success) {
+                    box.innerHTML = `<div style="font-size:12px;color:#64748b;">综合研判轨迹暂不可用：${escapeHtml(data?.error || '无本地日线')}</div>`;
+                    return;
+                }
+                const td = data.three_day || {};
+                const ht = data.history_track || {};
+                const dirColor = td.direction === '偏强' ? '#dc2626' : (td.direction === '偏弱' ? '#16a34a' : '#2563eb');
+                const filledText = td.filled_days > 0
+                    ? `已补线 ${td.filled_days}/3 日 · 方向命中 ${td.hit_days}/${td.filled_days}`
+                    : '待后续交易日收盘自动补线';
+
+                const render3DaySvg = () => {
+                    const targets = Array.isArray(td.targets) ? td.targets : [];
+                    const prices = [td.anchor_close];
+                    targets.forEach(t => {
+                        if (Number.isFinite(t.target)) prices.push(t.target);
+                        if (Number.isFinite(t.actual_close)) prices.push(t.actual_close);
+                    });
+                    if (Number.isFinite(td.support_price)) prices.push(td.support_price);
+                    if (Number.isFinite(td.resistance_price)) prices.push(td.resistance_price);
+                    const minP = Math.min(...prices) * 0.992;
+                    const maxP = Math.max(...prices) * 1.008;
+                    const span = Math.max(maxP - minP, 0.01);
+                    const W = 680, H = 205, padL = 54, padR = 30, padT = 22, padB = 30;
+                    const plotW = W - padL - padR, plotH = H - padT - padB;
+                    const totalSlots = 1 + targets.length;
+                    const xAt = (i) => padL + (totalSlots <= 1 ? plotW / 2 : (i / (totalSlots - 1)) * plotW);
+                    const yAt = (p) => padT + (1 - (p - minP) / span) * plotH;
+
+                    let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:205px;display:block;background:#fff;border:1px solid #e2e8f0;border-radius:8px;">`;
+                    for (let g = 0; g <= 3; g++) {
+                        const gp = minP + (span * g) / 3;
+                        const gy = yAt(gp).toFixed(1);
+                        svg += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#f1f5f9" stroke-width="1"/>`;
+                        svg += `<text x="${padL - 6}" y="${Number(gy) + 4}" text-anchor="end" font-size="10" fill="#64748b">${gp.toFixed(2)}</text>`;
+                    }
+                    if (Number.isFinite(td.support_price)) {
+                        const sy = yAt(td.support_price).toFixed(1);
+                        svg += `<line x1="${padL}" y1="${sy}" x2="${W - padR}" y2="${sy}" stroke="#16a34a" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
+                        svg += `<text x="${W - padR}" y="${Number(sy) - 3}" text-anchor="end" font-size="10" fill="#15803d">支撑 ${td.support_price.toFixed(2)}</text>`;
+                    }
+                    if (Number.isFinite(td.resistance_price)) {
+                        const ry = yAt(td.resistance_price).toFixed(1);
+                        svg += `<line x1="${padL}" y1="${ry}" x2="${W - padR}" y2="${ry}" stroke="#dc2626" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
+                        svg += `<text x="${W - padR}" y="${Number(ry) + 11}" text-anchor="end" font-size="10" fill="#b91c1c">压力 ${td.resistance_price.toFixed(2)}</text>`;
+                    }
+                    const anchorX = xAt(0);
+                    const anchorY = yAt(td.anchor_close);
+                    svg += `<text x="${anchorX.toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="10" fill="#475569">${escapeHtml((td.anchor_date || '').slice(5))} 基准</text>`;
+                    const predPts = [`${anchorX.toFixed(1)},${anchorY.toFixed(1)}`];
+                    const actPts = [`${anchorX.toFixed(1)},${anchorY.toFixed(1)}`];
+                    let hasActualAfter = false;
+                    targets.forEach((t, idx) => {
+                        const tx = xAt(1 + idx);
+                        const ty = yAt(t.target);
+                        predPts.push(`${tx.toFixed(1)},${ty.toFixed(1)}`);
+                        if (Number.isFinite(t.actual_close)) {
+                            hasActualAfter = true;
+                            actPts.push(`${tx.toFixed(1)},${yAt(t.actual_close).toFixed(1)}`);
+                        }
+                        const lbl = t.actual_date ? t.actual_date.slice(5) : t.label;
+                        svg += `<text x="${tx.toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="10" fill="#1d4ed8">${escapeHtml(lbl)}</text>`;
+                    });
+                    svg += `<polyline points="${predPts.join(' ')}" fill="none" stroke="#2563eb" stroke-width="2.2" stroke-dasharray="5,4"/>`;
+                    if (hasActualAfter) {
+                        svg += `<polyline points="${actPts.join(' ')}" fill="none" stroke="#ea580c" stroke-width="2.4"/>`;
+                    }
+                    svg += `<circle cx="${anchorX.toFixed(1)}" cy="${anchorY.toFixed(1)}" r="4" fill="#ea580c"/>`;
+                    svg += `<text x="${(anchorX + 6).toFixed(1)}" y="${(anchorY - 8).toFixed(1)}" text-anchor="start" font-size="10" font-weight="700" fill="#ea580c">收${td.anchor_close.toFixed(2)}</text>`;
+                    targets.forEach((t, idx) => {
+                        const tx = xAt(1 + idx);
+                        const ty = yAt(t.target);
+                        svg += `<circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="4.5" fill="#fff" stroke="#2563eb" stroke-width="2.2"/>`;
+                        svg += `<text x="${tx.toFixed(1)}" y="${(ty - 9).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#1d4ed8">${t.target.toFixed(2)}</text>`;
+                        if (Number.isFinite(t.actual_close)) {
+                            const ay = yAt(t.actual_close);
+                            const badge = t.hit ? '✓' : '✗';
+                            const bCol = t.hit ? '#16a34a' : '#dc2626';
+                            svg += `<circle cx="${tx.toFixed(1)}" cy="${ay.toFixed(1)}" r="4.5" fill="#ea580c"/>`;
+                            svg += `<text x="${tx.toFixed(1)}" y="${(ay + 15).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${bCol}">实${t.actual_close.toFixed(2)} ${badge}</text>`;
+                        } else {
+                            svg += `<text x="${tx.toFixed(1)}" y="${(ty + 15).toFixed(1)}" text-anchor="middle" font-size="9" fill="#94a3b8">待补线</text>`;
+                        }
+                    });
+                    svg += '</svg>';
+                    return svg;
+                };
+
+                const renderHistorySvg = () => {
+                    const bars = Array.isArray(ht.bars) ? ht.bars : [];
+                    const preds = Array.isArray(ht.predictions) ? ht.predictions : [];
+                    if (!bars.length) return '<p class="muted">暂无多日行情数据。</p>';
+                    const prices = bars.map(b => b.close);
+                    preds.forEach(p => { if (Number.isFinite(p.target_1d)) prices.push(p.target_1d); });
+                    const minP = Math.min(...prices) * 0.992;
+                    const maxP = Math.max(...prices) * 1.008;
+                    const span = Math.max(maxP - minP, 0.01);
+                    const W = 680, H = 205, padL = 54, padR = 24, padT = 20, padB = 30;
+                    const plotW = W - padL - padR, plotH = H - padT - padB;
+                    const xAt = (i) => padL + (bars.length === 1 ? plotW / 2 : (i / (bars.length - 1)) * plotW);
+                    const yAt = (p) => padT + (1 - (p - minP) / span) * plotH;
+                    const dateIdx = Object.fromEntries(bars.map((b, i) => [b.date, i]));
+
+                    let svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:205px;display:block;background:#fff;border:1px solid #e2e8f0;border-radius:8px;">`;
+                    for (let g = 0; g <= 3; g++) {
+                        const gp = minP + (span * g) / 3;
+                        const gy = yAt(gp).toFixed(1);
+                        svg += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#f1f5f9" stroke-width="1"/>`;
+                        svg += `<text x="${padL - 6}" y="${Number(gy) + 4}" text-anchor="end" font-size="10" fill="#64748b">${gp.toFixed(2)}</text>`;
+                    }
+                    const linePts = bars.map((b, i) => `${xAt(i).toFixed(1)},${yAt(b.close).toFixed(1)}`).join(' ');
+                    svg += `<polyline points="${linePts}" fill="none" stroke="#ea580c" stroke-width="2.2"/>`;
+                    const stepLbl = Math.max(1, Math.ceil(bars.length / 6));
+                    bars.forEach((b, i) => {
+                        if (i % stepLbl === 0 || i === bars.length - 1) {
+                            svg += `<text x="${xAt(i).toFixed(1)}" y="${H - 10}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(b.date.slice(5))}</text>`;
+                        }
+                    });
+                    preds.forEach(p => {
+                        const idx = dateIdx[p.anchor_date];
+                        if (idx == null) return;
+                        const x1 = xAt(idx), y1 = yAt(p.anchor_close);
+                        svg += `<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="4" fill="#fff" stroke="#2563eb" stroke-width="2"/>`;
+                        const nextIdx = Math.min(bars.length - 1, idx + 1);
+                        if (nextIdx > idx && Number.isFinite(p.target_1d)) {
+                            const x2 = xAt(nextIdx), y2 = yAt(p.target_1d);
+                            svg += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#2563eb" stroke-dasharray="4,3" stroke-width="2"/>`;
+                            svg += `<circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="3.5" fill="#fff" stroke="#2563eb" stroke-width="1.8"/>`;
+                            if (p.hit !== null && p.hit !== undefined) {
+                                svg += `<text x="${x2.toFixed(1)}" y="${(y2 - 7).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="${p.hit ? '#16a34a' : '#dc2626'}">${p.hit ? '✓' : '✗'}</text>`;
+                            }
+                        }
+                    });
+                    svg += '</svg>';
+                    return svg;
+                };
+
+                const st = ht.stats || {};
+                const hitRateStr = st.hit_rate_pct != null ? `${st.hit_rate_pct}%` : '待收盘验证';
+                const errStr = st.avg_abs_error_pct != null ? `${st.avg_abs_error_pct}%` : '—';
+
+                box.innerHTML = `
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                        <div>
+                            <strong style="font-size:14px;color:#0f172a;">${escapeHtml(data.name || code)}（${escapeHtml(code)}）· 综合研判先标注后补线</strong>
+                            <span class="pill" style="margin-left:6px;color:${dirColor};border-color:${dirColor};background:#fff;">${escapeHtml(td.direction || '震荡')}</span>
+                            <span style="margin-left:6px;font-size:12px;color:#475569;">冻结基准日：${escapeHtml(td.anchor_date || '')} · ${escapeHtml(filledText)}</span>
+                        </div>
+                        <div style="display:flex;gap:6px;">
+                            <button type="button" class="button compact" data-track-tab="3d">三日先标注·后补线</button>
+                            <button type="button" class="button secondary compact" data-track-tab="hist">历史连续轨迹（${st.total_predictions || 0}次）</button>
+                        </div>
+                    </div>
+                    <div data-track-pane="3d">
+                        ${render3DaySvg()}
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;font-size:12px;color:#475569;">
+                            <span>${escapeHtml(td.summary || '')}</span>
+                            <span>图例：<span style="color:#2563eb;font-weight:600;">蓝虚线=预测值</span> · <span style="color:#ea580c;font-weight:600;">橙实线=实际收盘价</span></span>
+                        </div>
+                    </div>
+                    <div data-track-pane="hist" hidden>
+                        <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:6px;font-size:12px;color:#334155;">
+                            <span>展示区间：近 <strong>${ht.days || 15}</strong> 个交易日</span>
+                            <span>已冻结预测：<strong>${st.total_predictions || 0}</strong> 次</span>
+                            <span>已复盘：<strong>${st.evaluated_count || 0}</strong> 次</span>
+                            <span>次日方向命中率：<strong>${hitRateStr}</strong></span>
+                            <span>平均绝对误差：<strong>${errStr}</strong></span>
+                        </div>
+                        ${renderHistorySvg()}
+                        <p style="margin:6px 0 0;font-size:12px;color:#64748b;">橙实线=实际收盘价；蓝虚线=各日冻结预测值，次日收盘后自动标出 ✓ / ✗。</p>
+                    </div>
+                `;
+                box.querySelectorAll('[data-track-tab]').forEach(btn => {
+                    btn.addEventListener('click', () => {
+                        const tab = btn.dataset.trackTab;
+                        box.querySelectorAll('[data-track-tab]').forEach(b => {
+                            b.classList.toggle('secondary', b.dataset.trackTab !== tab);
+                        });
+                        box.querySelectorAll('[data-track-pane]').forEach(p => {
+                            p.hidden = p.dataset.trackPane !== tab;
+                        });
+                    });
+                });
+            } catch (err) {
+                box.innerHTML = `<div style="font-size:12px;color:#64748b;">综合研判轨迹加载失败：${escapeHtml(err?.message || '网络异常')}</div>`;
             }
-            const chipLossPctVal = chipProfitPct != null ? Math.max(0, 100 - chipProfitPct) : null;
-            const chipSupportText = chipProfitPct != null
-                ? `盈利盘 ${chipProfitPct.toFixed(1)}%（均成本 ${formatPrice(chipAvgCost)}），${chipProfitPct >= 60 ? '下方获利承接较稳' : chipProfitPct >= 35 ? '筹码分布居中，支撑力度一般' : '盈利盘偏薄，下方承接偏弱'}。`
-                : '有效日线不足，暂未估算筹码分布。';
-            const chipResistanceText = chipLossPctVal != null
-                ? `上方套牢盘 ${chipLossPctVal.toFixed(1)}%，${chipLossPctVal >= 60 ? '解套抛压沉重，反弹易受阻' : chipLossPctVal >= 35 ? '存在一定解套阻力' : '上方套牢盘较轻，抛压较小'}。`
-                : '暂未估算上方套牢盘占比。';
-            const riskScoreNum = scenarioStock?.risk != null && Number.isFinite(Number(scenarioStock.risk)) ? Number(scenarioStock.risk) : null;
-            const fadeAlert = Boolean(scenarioStock?.short_heat?.fade_blocked || repeatedGapFade);
-            const riskSummaryText = riskScoreNum != null
-                ? `规则风险分 ${riskScoreNum.toFixed(1)}（${riskScoreNum >= 75 ? '高风险警戒' : riskScoreNum >= 60 ? '偏高，注意控仓' : '风险可控'}）${fadeAlert ? ' · 已触发量价/资金退潮拦截' : ' · 未触发资金退潮拦截'}。`
-                : `${fadeAlert ? '已触发反复高开低走/资金退潮警戒。' : '未触发反复高开低走或资金退潮拦截。'}`;
-            const replayNote = '历史方向验证统一走服务端评估接口，不以历史涨跌频率代替当前盘面判断。';
-            const probabilityCards = `<div class="three-day-probability-grid" data-tactical-defense-cards><section class="three-day-probability-card up"><h4>转强条件与支撑位</h4><strong class="three-day-probability-value">支撑 ${formatPrice(supportPrice)} <small style="font-size:12px;font-weight:500;color:#64748b;">（${escapeHtml(supportSource)}）</small></strong><p><b>筹码支撑：</b>${escapeHtml(chipSupportText)}</p><p><b>当前量价：</b>${escapeHtml(pattern.label)}${pattern.action ? ` · ${escapeHtml(pattern.action)}` : ''}。</p><p><b>转强条件：</b>放量站稳 ${formatPrice(resistancePrice)}（${escapeHtml(resistanceSource)}）上方，且不出现高开回落或资金退潮。</p><div data-local-bullish-events>${bullishEvidence.length ? `<p><b>利好催化（${bullishEvidence.length} 条）：</b></p>${directionalEvidenceHtml(bullishEvidence, '')}` : '<p style="color:#64748b;">本次快照无可计入的已核验利好事件。</p>'}</div></section><section class="three-day-probability-card down"><h4>压力位与风控警戒</h4><strong class="three-day-probability-value">压力 ${formatPrice(resistancePrice)} <small style="font-size:12px;font-weight:500;color:#64748b;">（${escapeHtml(resistanceSource)}）</small></strong><p><b>套牢抛压：</b>${escapeHtml(chipResistanceText)}</p><p><b>风控状态：</b>${escapeHtml(riskSummaryText)}</p><p><b>减仓 / 回避红线：</b>有效跌破 ${formatPrice(supportPrice)} 支撑位，或触发资金退潮、规则风险分 ≥ 75 时建议减仓回避。</p><div data-local-bearish-events>${bearishEvidence.length ? `<p><b>利空风险（${bearishEvidence.length} 条）：</b></p>${directionalEvidenceHtml(bearishEvidence, '')}` : '<p style="color:#64748b;">本次快照无可计入的已核验利空或风险事件。</p>'}</div></section></div>`;
-            const quickEvidence = scenarioStock
-                ? [scenarioStock.sentiment, scenarioStock.technical, scenarioStock.reason,
-                    scenarioStock.risk_factors ? `风险线索：${scenarioStock.risk_factors}` : '']
-                    .filter(Boolean).slice(0, 3).map(escapeHtml).join('；')
-                : '';
-            const adjustmentWarningHtml = adjustmentKnown ? '' : `<p class="quick-result-note" style="color:#b45309"><b>行情口径提示：</b>已按行情源返回的数据计算历史频率并展示三日上下行情景；复权方式尚未核验，分红送转等公司行为可能影响跨期比较。该频率是历史统计，不是已验证预测，不进入正式评分或推荐。${adjustmentFallbackStatus !== 'not_needed' ? `备用源状态：${escapeHtml(adjustmentFallbackStatus)}。` : ''}${adjustmentFallbackDetail ? `<br>${escapeHtml(adjustmentFallbackDetail)}` : ''}</p>`;
-            const candidateDiagnostics = preview?.candidate_diagnostics && typeof preview.candidate_diagnostics === 'object'
-                ? preview.candidate_diagnostics : {};
-            const c1Candidates = Array.isArray(candidateDiagnostics.C1_candidates)
-                ? candidateDiagnostics.C1_candidates : [];
-            const candidateModel = candidateDiagnostics.factor_model_score
-                && typeof candidateDiagnostics.factor_model_score === 'object'
-                ? candidateDiagnostics.factor_model_score : {};
-            const c1StatusRaw = String(candidateDiagnostics.status || 'unknown');
-            const c1StatusLabel = c1StatusRaw === 'candidate_only'
-                ? '候选对照已生成'
-                : c1StatusRaw === 'unavailable'
-                    ? '本轮未运行'
-                    : c1StatusRaw;
-            const c1CandidateCards = c1Candidates.length
-                ? c1Candidates.map((candidate) => {
-                    const horizons = Array.isArray(candidate.horizons) ? candidate.horizons : [];
-                    const third = horizons.find((item) => Number(item?.horizon_sessions) === 3) || {};
-                    const status = String(candidate.status || 'unknown');
-                    const display = status === 'available'
-                        && typeof third.point_return === 'number' && Number.isFinite(third.point_return)
-                        ? `${formatChange(Number(third.point_return) * 100)} · ${formatPrice(third.point_price)}`
-                        : `未生成 · ${escapeHtml(third.reason || candidate.reason || status)}`;
-                    const lambdaLabel = typeof candidate.lambda === 'number' && Number.isFinite(candidate.lambda)
-                        ? candidate.lambda.toFixed(2) : 'unknown';
-                    return `<div class="three-day-candidate-item"><strong>${escapeHtml(candidate.variant_id || candidate.method_version || 'C1 候选')} · ${status === 'available' ? '可展示' : '未生成'}</strong><span>T+3：${display}</span><small>λ=${lambdaLabel} · 未校准 · 仅候选比较</small></div>`;
-                }).join('')
-                : `<div class="three-day-candidate-item"><strong>C1 情景候选：${escapeHtml(c1StatusLabel)}</strong><span>本轮未返回候选行</span><small>说明：不影响上方正式三日走势情景</small></div>`;
-            const factorCandidateStatus = candidateModel.status || 'not_configured';
-            const factorCandidateUnconfigured = (
-                !candidateModel.direction
-                && (factorCandidateStatus === 'not_configured'
-                    || factorCandidateStatus === 'not_confirmed'
-                    || factorCandidateStatus === 'unavailable'
-                    || candidateModel.reason === 'candidate_model_not_supplied')
-            );
-            const factorCandidateReason = candidateModel.reason || '当前价格基线采用 B0；研究期 T4 因子模型尚未启用';
-            const factorCandidateDirLabel = ({ up: '看涨', down: '看跌', abstain: '观望/弃权' })[String(candidateModel.direction || '').toLowerCase()] || '';
-            const factorCandidateActive = Boolean(factorCandidateDirLabel);
-            const factorCandidateCardHtml = factorCandidateActive
-                ? `<div class="three-day-candidate-item"><strong>T4 因子模型（已产出）</strong><span>方向：${escapeHtml(factorCandidateDirLabel)}${candidateModel.raw_score != null ? ` · 原始分 ${Number(candidateModel.raw_score).toFixed(4)}` : ''}</span><small>基于 120 股 / 10,543 条 PIT 样本冻结模型实时计算</small></div>`
-                : `<div class="three-day-candidate-item"><strong>T4 因子模型状态</strong><span>当前价格基线采用 B0 零漂移点位</span><small>${escapeHtml(candidateModel.reason || '本轮未触发 T4 因子产出')}</small></div>`;
-            const candidateImpactHtml = `<section class="three-day-candidate-card" aria-label="多情景收缩对照与T4因子模型"><h4>多情景收缩对照与 T4 因子模型（${factorCandidateActive ? '已产出方向' : '情景对照已生成'}）</h4><p>对比不同收缩系数 λ（0.00–1.00）下的 T+3 目标区间，与 T4 因子模型独立对照。</p><div class="three-day-candidate-grid">${c1CandidateCards}${factorCandidateCardHtml}</div></section>`;
-            panel.innerHTML = `
-                <div class="three-day-scenario-head"><div><h3>六根有效日线窗口：前三根实际 ＋ 后三根情景</h3><p>所选阶段：${escapeHtml(range.label)}${selectedPeriodReturnPct == null ? '' : ` · 全区间首尾实际涨跌 ${formatChange(selectedPeriodReturnPct)}（${escapeHtml(String(rangeRecords[0].date).slice(0, 10))} 至 ${escapeHtml(String(rangeRecords[rangeRecords.length - 1].date).slice(0, 10))}）`} · 预测起点（第3根实际日线）：${escapeHtml(latestDate)} · 数据源：${escapeHtml(source)} · 预测只使用起点及之前日 K。历史行优先关联目标日前已冻结的预测快照；无快照或口径不一致时如实标注。历史回看只用之后3根可用日线评分，不保证是固定自然日跨度。</p></div><span class="pill ${actualThreeDayChangePct == null ? 'warn' : actualThreeDayChangePct > 0 ? 'ok' : 'warn'}">${escapeHtml(backtestStatus)} · 预测${forecastDirection} ${formatChange(forecastChangePct)} · 研究状态 ${escapeHtml(previewStatusLabel)}</span></div>
-                ${sourceCountHtml}
-                ${adjustmentWarningHtml}
-                ${candidateImpactHtml}
-                ${directionReviewHtml}
-                ${pathRiskHtml}
-                ${historyWindowHtml}
-                ${probabilityCards}
-                <p class="quick-result-note"><b>历史验证边界：</b>${escapeHtml(replayNote)} 当前未用新闻情绪历史快照参与回测。</p>
-                <div class="three-day-scenario-basis"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;"><b>量价结论：</b><strong>${escapeHtml(pattern.label)}</strong>${pattern.action ? `<span class="pill ${escapeHtml(pattern.actionTone || 'warn')}">${escapeHtml(pattern.action)}</span>` : ''}${pattern.score == null ? '' : `<small>结构匹配度 ${pattern.score}/100</small>`}</div>${patternConflicts}<ul style="margin:5px 0 0;padding-left:20px">${patternEvidence}</ul><small style="display:block;margin-top:6px;color:#64748b;">风控原则：仅在过热叠加量价/资金退潮（多组转弱或连续高开低走）时拦截，不按纯涨幅一刀切；历史冻结结论永久留档对照。</small></div>
-                <svg viewBox="0 0 ${width} ${height}" style="height:255px" role="img" aria-label="近三根实际日线与未来三根有效日线情景，共六根日线" data-history-count="3" data-future-count="3">
-                    <rect x="${x(futureStart).toFixed(1)}" y="${top}" width="${(width - right - x(futureStart)).toFixed(1)}" height="${height - top - bottom}" fill="#eff6ff" opacity=".5"/>
-                    ${[0, 1, 2].map((tick) => { const price = minPrice + (maxPrice - minPrice) * tick / 2; return `<line x1="${left}" y1="${y(price).toFixed(1)}" x2="${width - right}" y2="${y(price).toFixed(1)}" stroke="#e2e8f0"/><text x="${left - 8}" y="${(y(price) + 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#64748b">${formatPrice(price)}</text>`; }).join('')}
-                    <line x1="${left}" y1="${y(latest).toFixed(1)}" x2="${width - right}" y2="${y(latest).toFixed(1)}" stroke="#94a3b8" stroke-dasharray="3 5"/>
-                    <line x1="${x(futureStart).toFixed(1)}" y1="${top}" x2="${x(futureStart).toFixed(1)}" y2="${height - bottom}" stroke="#94a3b8" stroke-dasharray="3 4"/>
-                    <text x="${left}" y="16" font-size="11" fill="#334155">近3日实际</text><text x="${(x(futureStart) + 12).toFixed(1)}" y="16" font-size="11" fill="#2563eb">未来3日情景</text>
-                    ${hasScenarioBands ? `<polygon points="${band}" fill="#dbeafe" opacity=".72"/>` : ''}
-                    <path d="${historyPath}" fill="none" stroke="#334155" stroke-width="2"/>
-                    ${hasScenarioBands ? `<path d="${upperPath}" fill="none" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="5 4"/><path d="${lowerPath}" fill="none" stroke="#059669" stroke-width="1.5" stroke-dasharray="5 4"/>` : ''}
-                    <path d="${midPath}" fill="none" stroke="#2563eb" stroke-width="2" stroke-dasharray="5 4"/>
-                    ${scenarioLineAnnotations}
-                    ${actualFuturePath ? `<path d="${actualFuturePath}" fill="none" stroke="#475569" stroke-width="2.5"/><text x="${(x(futureStart) + 10).toFixed(1)}" y="29" font-size="11" fill="#475569">灰线：事后真实收盘</text>` : ''}
-                    ${chartRecords.map((record, index) => `<line x1="${x(index).toFixed(1)}" y1="${y(record.high).toFixed(1)}" x2="${x(index).toFixed(1)}" y2="${y(record.low).toFixed(1)}" stroke="#64748b" stroke-width="2"/><circle cx="${x(index).toFixed(1)}" cy="${y(record.close).toFixed(1)}" r="4" fill="#334155"><title>${escapeHtml(record.date)} 实际收盘字段 ${formatPrice(record.close)}</title></circle><text x="${x(index).toFixed(1)}" y="${height - 9}" font-size="11" text-anchor="middle" fill="#475569">${escapeHtml(String(record.date).slice(5, 10))}${index === 2 ? ' 最新' : ''}</text>`).join('')}
-                    ${[1, 2, 3].map((step) => `<circle cx="${x(futureStart + step).toFixed(1)}" cy="${y(mid[step]).toFixed(1)}" r="3.5" fill="#2563eb"><title>未来第${step}根有效日线情景中线 ${formatPrice(mid[step])}</title></circle><text x="${x(futureStart + step).toFixed(1)}" y="${height - 9}" font-size="11" text-anchor="${step === 3 ? 'end' : 'middle'}" fill="#2563eb">第${step}根</text>`).join('')}
-                    ${chipSvgLayer}
-                </svg>
-                <p>${String(serverForecast?.model_ref?.model_id || '').toLowerCase().includes('kronos') ? '蓝色虚线为本地 SHA-256 核验的 Kronos-mini 实时推理生成的未来 3 根有效日线预测点位（同日同股可复现，实验参考，效果待前瞻验证）。' : `蓝色虚线为预测起点当日冻结的未来3根有效日线点位基线；${hasScenarioBands ? '红绿虚线为未校准的波动情景。' : 'B0不提供涨跌方向或经校准的情景区间。'}`}灰色实线（仅后续行情已发生时出现）为事后真实收盘，冻结结论绝不事后改写。右侧同轴盈亏分布图基于近 120 根日线量价衰减估算（红柱=现价下方盈利筹码，绿柱=上方亏损/套牢筹码，非逐笔还原）。当前状态：<b>${escapeHtml(previewStatusLabel)}</b>；后续完整3根有效日线累计涨幅 &gt; 0% 记为“达标”。</p>
-                ${sixDayTable}
-                <div class="three-day-scenario-metrics">
-                    <div class="mini-stat"><span>最新收盘参考</span><strong>${formatPrice(latest)}</strong></div>
-                    <div class="mini-stat"><span>${String(serverForecast?.model_ref?.model_id || '').toLowerCase().includes('kronos') ? '第 3 根 Kronos-mini 预测点位' : '第 3 根 B0 点位基线'}</span><strong>${formatPrice(mid[3])} · ${formatChange(forecastChangePct)}</strong></div>
-                    <div class="mini-stat"><span>${serverForecast?.path_distribution ? '10路径分布（非现实概率）' : '方向 / 区间'}</span><strong>${serverForecast?.path_distribution ? `P10 ${formatChange(Number(serverForecast.path_distribution.p10_return) * 100)} · P50 ${formatChange(Number(serverForecast.path_distribution.p50_return) * 100)} · P90 ${formatChange(Number(serverForecast.path_distribution.p90_return) * 100)} · 正路径 ${serverForecast.path_distribution.positive_path_count}/${serverForecast.path_distribution.sample_count}` : (hasScenarioBands ? `${formatPrice(upper[3])} / ${formatPrice(lower[3])}` : (String(serverForecast?.model_ref?.model_id || '').toLowerCase().includes('kronos') ? '实验方向参考 · 无校准区间' : '无方向判断 · 无校准区间'))}</strong></div>
-                    ${chipProfitPct != null ? `<div class="mini-stat"><span>筹码盈亏分布（日线估算）</span><strong>盈利 ${chipProfitPct.toFixed(1)}% · 亏损 ${Math.max(0, 100 - chipProfitPct).toFixed(1)}% · 主峰 ${formatPrice(chipPeakPrice)} · 均成本 ${formatPrice(chipAvgCost)}</strong></div>` : ''}
-                </div>
-                <div class="three-day-scenario-basis"><b>估算依据：</b>${String(serverForecast?.model_ref?.model_id || '').toLowerCase().includes('kronos') ? '中心点由本地 SHA-256 核验的 Kronos-mini 实时推理生成（基于最近 240 根日线 OHLCV，10 次蒙特卡洛采样均值，同日同股可复现）；当前属实验性方向参考，尚未通过前瞻样本外验证，不构成买卖建议。' : '中心点采用服务端 B0 零漂移基线；历史回放显示 B1 趋势漂移在 2025–2026 的大样本点位误差更高。此基线只给出期望点位参考，不判断涨跌，也不提供校准区间；历史对照来自回溯批次，尚未构成前瞻样本外验证。'}当前输入的收盘收益波动 ${(closeDailyVol * 100).toFixed(2)}%${rangeDailyVol == null ? '' : `，OHLC高低价诊断波动 ${(rangeDailyVol * 100).toFixed(2)}%`}仅作背景诊断。${quickEvidence ? `<br><b>本次研判线索：</b>${quickEvidence}（作为背景展示，尚未纳入价格模型权重）` : ''} 历史资讯情绪未进入价格模型输入。</div>
-            `;
-            // No external sentiment request or historical AI cache read is made here.
         }
 
         function clamp(value, min, max) {
@@ -5166,17 +5404,46 @@
         }
 
         function marketScanStatusText(job, scan) {
-            const reportedCount = Number(scan.processed_stock_count);
-            const processed = Number.isFinite(reportedCount) && (reportedCount > 0 || ['finished', 'failed'].includes(scan.phase))
-                ? reportedCount
-                : Number(scan.watchlist_count || job.params?.market_scan?.watchlist_count || 0);
+            const count = (value) => {
+                if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return null;
+                const n = Number(value);
+                return Number.isInteger(n) && n >= 0 ? n : null;
+            };
+            const watchlist = count(scan.watchlist_count ?? job.params?.market_scan?.watchlist_count);
+            const queued = job.status === 'queued' || scan.phase === 'queued';
+            const scored = count(scan.review_accounting?.scored_count) ?? count(scan.processed_stock_count);
+            const scopeText = watchlist === null ? '名单数未核实' : `名单 ${watchlist} 只`;
+            const progressText = queued
+                ? (watchlist === null ? '待处理名单数未核实' : `待处理名单 ${watchlist} 只`)
+                : `${scopeText} · ${scored === null ? '评分完成数未核实' : `评分完成 ${scored} 只`}`;
+            const failureText = job.status === 'failed' || scan.phase === 'failed' ? '；研判任务失败' : '';
+            if (queued) return `任务排队中 · ${progressText}${scan.status !== 'complete' && scan.reason ? ` · ${scan.reason}` : ''}`;
             if (scan.status === 'complete') {
-                return `盘后全市场筛选已完成 · 数据日 ${scan.as_of || '未知'} · 快照 ${scan.main_board_row_count || 0} 只 · 初筛 ${scan.candidate_count || 0} 只 · 本轮实际结果 ${processed} 只`;
+                const a = scan.review_accounting;
+                const inputs = scan.candidate_input_coverage;
+                const inputText = inputs ? ` · 候选前复权 ${inputs.qfq_verified_count}/${inputs.target_count} · 身份 ${inputs.identity_verified_count}/${inputs.target_count} · 双项核验 ${inputs.both_verified_count}/${inputs.target_count}` : '';
+                const inputLabels = {verified: '已核验', unverified: '身份未核验', not_checked: '未检查',
+                    missing_local_qfq_or_calendar: '缺本地前复权或日历', incomplete_or_unverified_qfq: '前复权不完整或未核验',
+                    local_read_error: '本地读取失败'};
+                const gapText = inputs ? [...Object.entries(inputs.qfq_gap_reasons || {}).map(([r, n]) => `前复权${inputLabels[r] || r} ${n}只`),
+                    ...Object.entries(inputs.identity_gap_reasons || {}).map(([r, n]) => `${inputLabels[r] || r} ${n}只`)].join('、') : '';
+                const manifestIssue = scan.candidate_manifest_status && scan.candidate_manifest_status !== 'verified'
+                    ? `；候选清单校验失败（${scan.candidate_manifest_status}），保留原推荐快照` : '';
+                const reasonCounts = a?.unscored_reasons ? Object.entries(a.unscored_reasons).reduce((counts, [, reason]) => {
+                    counts[reason] = (counts[reason] || 0) + 1;
+                    return counts;
+                }, {}) : {};
+                const reasonText = Object.entries(reasonCounts).map(([reason, count]) => `${reason} ${count}只`).join('、');
+                const review = a ? ` · 候选研判完成 ${a.candidate_scored_count ?? '未核实'}/${a.screened_candidate_count ?? '未核实'} 只 · 全批评分 ${scored ?? '未核实'}/${a.requested_count ?? '未核实'} 只 · 候选正式准入 ${a.candidate_qualified_count ?? a.formal_qualified_count ?? '未核实'} 只 · 未评分 ${a.unscored_count ?? '未核实'} 只`
+                    : `${scored === null ? '' : ` · 评分完成 ${scored} 只`} · 研判覆盖尚未核验`;
+                return `盘后快照初筛完成 · 数据日 ${scan.as_of || '未知'} · 主板快照 ${count(scan.main_board_row_count) ?? '未核实'} 只 · 初筛 ${count(scan.candidate_count) ?? '未核实'} 只${inputText}${review}${gapText ? ` · ${gapText}` : ''}${reasonText ? ` · ${reasonText}` : ''}${manifestIssue}`
+                    + (job.status === 'failed' || scan.phase === 'failed' ? '；研判任务失败' : a && !(a.candidate_complete ?? a.complete) ? '；候选研判未完整，保留原推荐快照' : inputs && inputs.both_verified_count < inputs.target_count ? '；候选输入未齐，保留原推荐快照' : '')
+                    + (scan.recommendation_snapshot_replaced === true ? '；本轮推荐快照已更新' : '');
             }
             const reason = scan.reason || scan.reason_code || '盘后全市场快照不可用或不完整';
             if (scan.status === 'coverage_unverified') {
-                const sampleRows = Number(scan.source_row_count || 0);
-                const researchCandidates = Number(scan.research_candidate_count || 0);
+                const sampleRows = count(scan.source_row_count) ?? '未核实';
+                const researchCandidates = count(scan.research_candidate_count) ?? '未核实';
                 const coverageStatus = scan.target_universe_coverage?.status;
                 const coverageLabels = {
                     not_connected: '名单来源未接入',
@@ -5187,9 +5454,9 @@
                     unverified: '名单未核验'
                 };
                 const coverageLabel = coverageLabels[coverageStatus] || '名单未核验';
-                return `行情快照样本已返回 ${sampleRows} 条，目标日沪深主板非 ST ${coverageLabel}；本轮只处理关注名单 ${processed} 只，样本候选 ${researchCandidates} 只仅作研究，不进入或覆盖正式推荐。${reason}`;
+                return `行情快照样本已返回 ${sampleRows} 条，目标日沪深主板非 ST ${coverageLabel}；关注范围 · ${progressText}；样本候选 ${researchCandidates} 只仅作研究，不进入或覆盖正式推荐。${reason}${failureText}`;
             }
-            return `全市场筛选未完成，仅处理名单 ${processed} 只 · ${reason}`;
+            return `全市场筛选未完成 · ${progressText} · ${reason}${failureText}`;
         }
 
         function syncStockPushScanButton(jobs = []) {
@@ -5369,12 +5636,22 @@
 
         function customerReviewReason(raw) {
             const text = String(raw || '').trim()
+                .replace(/<\/?em>/gi, '')
                 .replace(/\bcandidate_model_not_supplied\b/g, '正式候选模型尚未启用')
                 .replace(/\bgate_blocked\b/g, '研判输入门槛未通过')
                 .replace(/\bcompleteness_unknown\b/g, '历史行情完整度未知')
                 .replace(/\bcurrent_review_existing_gates_not_satisfied\b/g, '当前研判前置数据门禁未通过')
                 .replace(/\bdata_as_of_not_provided\b/g, '缺少行情截止日期')
-                .replace(/\bexisting_gap_status:([a-z0-9_]+)\b/g, '存在行情缺口（$1）');
+                .replace(/\bexisting_gap_status:([a-z0-9_]+)\b/g, '存在行情缺口（$1）')
+                .replace(/\bfundamental_mine\b/g, '基本面排雷')
+                .replace(/\bliquidity_floor\b/g, '流动性门槛')
+                .replace(/\bshort_heat_fade\b/g, '短线退潮')
+                .replace(/\bunlock_supply\b/g, '解禁供给')
+                .replace(/\bresearch_only\b/g, '仅研究观察')
+                .replace(/\bnoise_dropped\b/g, '已过滤噪音')
+                .replace(/\bcapital_flow\b/g, '资金流')
+                .replace(/\bsector_state\b/g, '板块状态')
+                .replace(/\bevent_catalyst\b/g, '事件催化');
             if (/qfq|前复权行情|复权基准/i.test(text)) return '前复权行情的来源或基准尚未核验，本次暂不生成结论。';
             if (/TimeoutError|评分超过\s*\d+s|计算超时/i.test(text)) return '本次计算未完成，请稍后重试。';
             if (/短线因子未通过当前筛选/.test(text)) return '当前因子未通过探索性筛选；这不代表已经证明没有预测规律。';
@@ -5479,7 +5756,7 @@
                 <h2>资讯与数据依据：逐条分析及可能的涨跌逻辑</h2><p>本次计入的偏多支持 ${supportCount} 条、偏空依据 ${opposeCount} 条；以下也保留方向不明或未计入的材料，便于复核。</p>${renderStockReportEvidence(stock)}
                 <h2>技术面与量价复核</h2><p class="muted">日线来源：${escapeHtml(klineSource)}${technicalBars.length ? ` · 截止 ${escapeHtml(String(technicalBars.at(-1).date || '').slice(0, 10))} · ${technicalBars.length} 根K线` : ` · ${escapeHtml(klineMessage || '暂无可用数据')}`}</p>${technicalBreakdownHtml}${technicalHtml}
                  <h2>估值与财务指标</h2>${healthHtml}${sentimentProxyHtml}
-                <h2>六日对照：前三日实际 + 后三日情景</h2>${scenarioHtml}
+                <h2>次日预测收盘与实际日 K 线</h2>${scenarioHtml}
                 <section class="caution"><b>阅读边界</b><p>资讯方向和涨跌传导逻辑是项目基于保存材料给出的研判解释，不构成已证实的因果关系；信息可能已被市场提前计价。技术形态、历史频率和三日上下行情景均不是未来收益保证。排序分未经概率校准；缺失数据保持缺失，不代表零或利空。报告生成时间与行情时点可能不同，请讨论前核对原文和最新行情。</p></section>
                 <footer class="meta"><p>Lumo Trade · 仅供研究与讨论，不构成投资建议。</p></footer></main></body></html>`;
             const blob = new Blob([report], { type: 'text/html;charset=utf-8' });
@@ -5904,7 +6181,11 @@
                     : '名称待获取';
                 return `<article class="review-score-summary-item"><strong>${escapeHtml(stockName)}（${escapeHtml(stock.code || '--')}）</strong><span class="review-score-primary">${escapeHtml(shortAction.label || '1-5日研判未生成')}</span><span>${escapeHtml(percentile)} · ${Number(shortPrimary.active_factor_count || 0)} 个有效因子</span><small>${admission.eligible === true ? '正式验证门槛通过' : `研究观察/未达准入：${escapeHtml(reasons)}`}</small></article>`;
               }).join('')}</div>` : '<p>本轮没有生成短线研判记录。</p>';
-              const passedSummary = passedStocks.length
+              const turnoverGate = window.__marketTurnoverGate || null;
+              const gateBlocked = Boolean(turnoverGate && turnoverGate.is_depressed);
+              const passedSummary = gateBlocked
+              ? `<section class="review-passed-summary is-empty" style="padding:10px 14px;border-color:#fca5a5;background:#fef2f2;"><h4 style="margin:0 0 4px;color:#b91c1c;">市场低迷期 · 已强制暂停买入推荐（全市场成交额 ${Number(turnoverGate.turnover_trillion || 0).toFixed(2)} 万亿 &lt; ${Number(turnoverGate.threshold_trillion || 1.5).toFixed(2)} 万亿）</h4><p style="margin:0;color:#7f1d1d;">当前市场量能不足，即使个股符合技术条件也不输出正式买入推荐；下方保留全部 ${stocks.length} 只股票的观察、排雷与「先标注·后补线」走势复盘。</p></section>`
+              : (passedStocks.length
               ? `<section class="review-passed-summary"><h4>本次正式验证逻辑达标 · ${passedStocks.length} 只</h4><p>这些股票已通过当前推荐准入合同、独立验证与硬红线门槛：</p><div>${passedStocks.map((stock) => {
                     const primary = stock.short_term_data_driven?.calibration?.[
                         stock.short_term_data_driven?.calibration?.primary_horizon
@@ -5918,10 +6199,33 @@
                         : '名称待获取';
                     return `<span class="pill ok">${escapeHtml(stockName)}（${escapeHtml(stock.code || '--')}） · ${escapeHtml(stock.short_term_data_driven?.action_summary?.label || '正式验证通过')} · ${escapeHtml(sampleLabel + oosLabel)}</span>`;
                 }).join(' ')}</div></section>`
-                  : `<section class="review-passed-summary is-empty"><h4>本次暂无已验证逻辑通过的正式推荐</h4><p>推荐门槛只决定能否进入正式推荐，不会隐藏输入股票。以下列出本轮全部输入股票；数据或评分未返回时明确标注状态，三日走势仍单独尝试读取。</p>${scoredStockSummary}</section>`;
+                  : `<section class="review-passed-summary is-empty" style="padding:10px 14px;"><h4 style="margin:0 0 4px;">本次暂无已验证逻辑通过的正式推荐（下方直接操作全部 ${stocks.length} 只研判明细）</h4><p style="margin:0;">推荐门槛只决定能否进入正式推荐，不会隐藏输入股票。请直接在下方主表中点击「查看走势」「研判链」「依据」或「报告」查看逐股详情。</p></section>`);
             const sectorRows = Array.isArray(result.market_sector_triage) ? result.market_sector_triage : [];
             const sectorTriageSummary = sectorRows.length ? `<section class="review-passed-summary"><h4>板块温度初筛 · ${sectorRows.filter((item) => item.active).length}/${sectorRows.length} 个板块进入完整研判</h4><p>每个板块先看3–4只流动性/市值/资金活跃度代表股，并结合板块涨跌广度和资金快照。这里只决定是否继续花资源展开板块候选；板块通过不等于其中个股推荐通过。</p><div class="sector-triage-list">${sectorRows.map((item) => `<div class="sector-triage-item"><b>${escapeHtml(item.industry || '未分类')}</b><span class="pill ${item.active ? 'ok' : 'warn'}">${item.active ? '继续深研' : '暂跳过扩展'}</span><small>上涨家数 ${Number(item.positive_breadth_pct || 0).toFixed(1)}% · 平均涨跌 ${item.avg_change_pct == null ? '--' : `${Number(item.avg_change_pct).toFixed(2)}%`} · 代表股达标 ${Number(item.qualified_proxy_count || 0)}/${(item.representatives || []).length} · ${Number(item.candidate_count || 0)} 只候选</small><small>${(item.representatives || []).map((rep) => `${escapeHtml(rep.code)} ${rep.score == null ? '--' : `${Number(rep.score).toFixed(1)}分`}/技术${rep.technical_score == null ? '--' : Number(rep.technical_score).toFixed(1)}`).join(' · ') || '代表股数据不足'}</small></div>`).join('')}</div></section>` : '';
-              host.innerHTML = `<div class="quick-result-heading"><h3>任务已完成 · 展示 ${Number(result.requested_count ?? result.rows ?? 0)} 只 · 风险观察 ${stocks.filter((stock) => stock.short_term_data_driven?.action_summary).length} 只 · 正式验证通过 ${passedStocks.length} 只</h3><span class="pill ok">完成</span></div><p class="quick-result-note">短线模块只负责风险红线、资金流与板块强弱观察，单股因子统计不参与方向和推荐。正式方向基线与 KG P0/T4 研究候选分开显示；候选模型未通过冻结账本和独立验证时，不冒充正式结论。旧综合分不参与排序、截断或准入。点击“研判链”复核输入与证据。</p>${collectionSummary}${scoringSummary}${threeDayLoadingNote}${sectorTriageSummary}${passedSummary}${renderDailyCandidateSlots(0)}${table}<div style="margin-top:12px">${downloads}</div><p class="quick-result-note">历史回放样本与实盘冻结样本分开展示；单股历史分位不是横截面排名、上涨概率或推荐依据。</p>`;
+              host.innerHTML = `<div class="quick-result-heading"><h3>任务已完成 · 展示 ${Number(result.requested_count ?? result.rows ?? 0)} 只 · 风险观察 ${stocks.filter((stock) => stock.short_term_data_driven?.action_summary).length} 只 · 正式验证通过 ${passedStocks.length} 只</h3><span class="pill ok">完成</span></div><p class="quick-result-note">短线模块只负责风险红线、资金流与板块强弱观察，单股因子统计不参与方向和推荐。点击下方表格中任意股票的「查看走势」「研判链」「依据」或「报告」查看详情。</p>${collectionSummary}${scoringSummary}${threeDayLoadingNote}${sectorTriageSummary}${passedSummary}${table}${renderDailyCandidateSlots(0)}<div style="margin-top:12px">${downloads}</div><p class="quick-result-note">历史回放样本与实盘冻结样本分开展示；单股历史分位不是横截面排名、上涨概率或推荐依据。</p>`;
+            const qfqCheck = result.qfq_preflight;
+            if (qfqCheck && typeof qfqCheck === 'object') {
+                const checks = Object.entries(qfqCheck.stocks || {});
+                const reasons = {
+                    missing_or_invalid_target_day_or_cutoff: '目标日或冻结时间无效',
+                    missing_verified_same_day_identity: '当日非 ST 身份证据未核验',
+                    missing_local_qfq_or_calendar: '本地前复权或交易日历缺失',
+                    incomplete_or_unverified_qfq: '前复权窗口不完整或基准未核验',
+                    local_read_error: '本地读取失败'
+                };
+                const blocked = checks.filter(([, item]) => item.status !== 'already_complete');
+                const text = blocked.map(([code, item]) =>
+                    code + '：' + (reasons[item.reason] || item.reason || '未核验')
+                ).join('；');
+                host.insertAdjacentHTML('afterbegin',
+                    '<section class="quick-result-note"><strong>本地前复权预检</strong> · 已核验 ' +
+                    Number(qfqCheck.ready_count || 0) + ' / ' + checks.length +
+                    ' · 目标日 ' + escapeHtml(qfqCheck.trade_date || '未知') +
+                    ' · 页面未触发补采' +
+                    (qfqCheck.status === 'error' ? ' · 预检失败：' + escapeHtml(qfqCheck.reason || '未知') : '') +
+                    (text ? '<details><summary>未核验原因</summary>' + escapeHtml(text) + '</details>' : '') +
+                    '</section>');
+            }
             const bindDailySlotPager = () => {
                 const section = host.querySelector('[data-daily-candidate-slots]');
                 if (!section) return;
@@ -5973,7 +6277,7 @@
                 const valueText = (value) => value == null || value === '' ? '未记录' : String(value);
                 const numberText = (value, digits = 3) => value == null || value === '' || !Number.isFinite(Number(value)) ? '未计算' : Number(value).toFixed(digits);
                 const factorRows = factors.map((factor) => '<tr><td>' + escapeHtml(valueText(factor.label || factor.key)) +
-                    '</td><td>' + escapeHtml(valueText(factor.status)) + '</td><td>' + escapeHtml(numberText(factor.rank_ic, 4)) +
+                    '</td><td>' + escapeHtml(factor.status === 'active' ? '有效' : (factor.status === 'noise_dropped' ? '噪声剔除' : customerReviewReason(valueText(factor.status)))) + '</td><td>' + escapeHtml(numberText(factor.rank_ic, 4)) +
                     '</td><td>' + escapeHtml(numberText(factor.t_stat, 2)) + '</td><td>' + escapeHtml(factor.weight_pct == null ? '未分配' : numberText(factor.weight_pct, 1) + '%') +
                     '</td><td>' + escapeHtml(valueText(factor.sample_n)) + '</td></tr>').join('');
                 const gateRows = gates.map((gate) => '<li><b>' + escapeHtml(valueText(gate.label || gate.name || gate.key)) +
@@ -6119,27 +6423,30 @@
                 row.hidden = !row.hidden;
                 button.textContent = row.hidden ? '查看走势' : '收起走势';
                 if (row.hidden) return;
-                if (panel.dataset.loaded === '1') { row.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); return; }
+                // Re-read local EOD bars when reopened so the original forecast can be compared after close.
                 const scenarioStockContext = { ...stock, code, name: stock.name || code,
                     technical: stock.technical_summary || stock.technical };
                 $('#klinePeriod').value = 'daily';
-                panel.innerHTML = '<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill">正在读取日线</span></div><p>正在加载该股票的日线数据…</p>';
+                panel.innerHTML = '<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3><span class="pill">正在读取日线</span></div><p>正在加载该股票的日线数据…</p>';
                 row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                 button.disabled = true;
                 try {
                     const response = await requestJson(`/api/stock-kline/${encodeURIComponent(code)}?period=daily&limit=500&purpose=three_day_forecast&prefer_adjusted=1`);
                     const kline = response.data || {};
                     if (!kline.available || !(kline.records || []).length) {
-                        panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">暂无行情</span></div><p>${escapeHtml(kline.message || '当前没有可用于估算的日线数据。')}</p>`;
+                        panel.innerHTML = `<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3><span class="pill warn">暂无行情</span></div><p>${escapeHtml(kline.message || '当前没有可用于估算的日线数据。')}</p>`;
                     } else {
                         const savedRange = button.hasAttribute('data-history-start')
                             ? { start: button.dataset.historyStart, end: button.dataset.historyEnd, label: `${button.dataset.historyStart || ''} 至 ${button.dataset.historyEnd || button.dataset.historyStart || ''}` }
                             : null;
                         await renderThreeDayScenario(kline.records, kline.source || '未知', panel, savedRange, scenarioStockContext, kline);
+                        const lastRec = (kline.records || [])[kline.records.length - 1];
+                        const trackAnchor = savedRange?.end || stock?.daily_forecast?.anchor?.date || (lastRec && lastRec.date) || '';
+                        await mountCompositeForecastTrack(panel, code, String(trackAnchor).slice(0, 10));
                         if (!kline.data_stale) panel.dataset.loaded = '1';
                     }
                 } catch (error) {
-                    panel.innerHTML = `<div class="three-day-scenario-head"><h3>未来 3 根有效日线走势情景</h3><span class="pill warn">读取失败</span></div><p>${escapeHtml(error.message || '日线数据读取失败')}</p>`;
+                    panel.innerHTML = `<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3><span class="pill warn">读取失败</span></div><p>${escapeHtml(error.message || '日线数据读取失败')}</p>`;
                 } finally {
                     button.disabled = false;
                 }
@@ -6325,9 +6632,26 @@
 
         function togglePredictionHistory() {
             const panel = $('#predictionHistoryPanel');
+            const btn = $('#predictionHistoryBtn');
             if (!panel) return;
-            if (!panel.hidden) { panel.hidden = true; return; }
+            if (!panel.hidden) {
+                panel.hidden = true;
+                if (btn) {
+                    btn.textContent = '预测历史';
+                    btn.style.background = '';
+                    btn.style.borderColor = '';
+                    btn.style.color = '';
+                }
+                return;
+            }
+            if (btn) {
+                btn.textContent = '收起预测历史';
+                btn.style.background = '#eff6ff';
+                btn.style.borderColor = '#3b82f6';
+                btn.style.color = '#1d4ed8';
+            }
             loadPredictionHistory();
+            requestAnimationFrame(() => panel.scrollIntoView({ behavior: 'smooth', block: 'start' }));
         }
 
         function renderInlineHelp(label, explanation) {
@@ -6729,8 +7053,11 @@
                 const endpoint = quickReviewPending && explicitSingleQuickReview
                     ? '/api/quick-review/start'
                     : '/api/batch-analysis/start';
+                const headers = { 'Content-Type': 'application/json' };
                 const data = await requestJson(endpoint, {
                     method: 'POST',
+                    headers,
+                    redirect: 'error',
                     body: JSON.stringify(payload)
                 });
                 if (quickReviewPending) {
@@ -6745,7 +7072,11 @@
                 if (quickReviewPending) {
                     const host = $('#quickReviewResult');
                     host.hidden = false;
-                    host.innerHTML = `<p>研判任务提交失败：${escapeHtml(error.message)}</p>`;
+                    if (['authorization_required', 'session_invalid_or_expired', 'authorization_header_invalid'].includes(error.message)) {
+                        host.textContent = '请先登录账户，登录过期时请重新登录。';
+                    } else {
+                        host.textContent = '研判任务提交失败：' + error.message;
+                    }
                 }
             } finally {
                 button.disabled = false;
@@ -6818,7 +7149,7 @@
                     ? '本次提交候选研判'
                     : '全市场研判';
             $('#stockPushLastScan').textContent = data.updated_at
-                ? `上一次${scanScopeLabel}：${data.updated_at}`
+                ? `上一次${scanScopeLabel}：${data.updated_at}${data.last_full_market_scan_id ? ` · 最近成功全市场批次 ${data.last_full_market_scan_id}（${data.last_full_market_scan_at || '时间未知'}）` : ''}`
                 : '上一次选股研判：尚无记录';
             $('#stockPushBoardMeta').textContent = data.updated_at
                 ? `本轮扫描 ${data.scanned_count || 0} 只 · 达到正式准入 ${data.qualified_count || 0} 只 · ${showingFallback ? `研究观察 ${displayed.length}/10` : `正式推荐 ${slots.length}/10`}${data.admission_hidden_count ? ` · ${data.admission_hidden_count}条旧候选未达当前门槛，待重评` : ""}`
@@ -6903,6 +7234,67 @@
             }
         }
 
+        let sampleTimer;
+        let watchAutoArchiveLoadSequence = 0;
+        async function loadWatchAutoArchive() {
+            const sequence = ++watchAutoArchiveLoadSequence;
+            const toggle = $('#watchAutoArchive'), status = $('#watchAutoArchiveStatus');
+            toggle.disabled = true;
+            toggle.checked = false;
+            status.textContent = '正在读取本人设置…';
+            try {
+                const data = await requestJson('/api/watchlist/auto-archive');
+                if (sequence !== watchAutoArchiveLoadSequence) return;
+                toggle.checked = data.enabled === true;
+                toggle.disabled = false;
+                status.textContent = !data.global_enabled ? `总开关关闭，当前不会自动归档。本人设置${toggle.checked ? '已启用' : '未启用'}。`
+                    : toggle.checked ? '已启用，盘后核验通过才会归档。' : '未启用，仅手动生成。';
+            } catch (error) {
+                if (sequence !== watchAutoArchiveLoadSequence) return;
+                status.textContent = ['authorization_required', 'session_invalid_or_expired', 'authorization_header_invalid'].includes(error.message)
+                    ? '登录后查看本人设置。' : '读取设置失败 · ' + error.message;
+            }
+        }
+
+        async function saveWatchAutoArchive() {
+            const toggle = $('#watchAutoArchive');
+            toggle.disabled = true;
+            try {
+                await requestJson('/api/watchlist/auto-archive', {method:'POST', body:JSON.stringify({enabled:toggle.checked})});
+            } catch (error) {
+                setToast('保存自动归档设置失败 · ' + error.message, 'error');
+            } finally { await loadWatchAutoArchive(); }
+        }
+
+        async function watchSamples(run) {
+            const btn = $('#generateWatchSamples'), status = $('#watchSampleStatus');
+            clearTimeout(sampleTimer);
+            btn.disabled = true;
+            if (run) status.textContent = '正在核对我的自选和当日已归档样本…';
+            try {
+                const url = '/api/watchlist/samples';
+                const d = run
+                    ? await requestJson(url, {method:'POST', redirect:'error', body:'{}'})
+                    : await requestJson(url);
+                const details = Object.entries({...d.skipped, ...d.reasons}).map(([code, reason]) =>
+                    code + ' ' + ({missing_verified_same_day_identity:'当日身份未核验',
+                        incomplete_or_unverified_qfq:'前复权日线不完整或未核验',
+                        local_read_error:'本地日线读取失败'}[reason] || reason));
+                status.textContent = [d.day + ' · 我的自选 ' + d.total + ' 只',
+                    '单股预测已存 ' + (d.single_forecast_count ?? '未核验'),
+                    '综合批次已完成 ' + (d.composite_count ?? '未核验'), '综合待处理 ' + d.pending.length,
+                    '整池前瞻账本未核验',
+                    '跳过 ' + Object.keys(d.skipped).length, d.message,
+                    d.job_id, details.join('，')].filter(Boolean).join(' · ');
+                if (d.running) sampleTimer = setTimeout(() => watchSamples(false), 10000);
+                if (run && d.job_id) await refreshJobs();
+            } catch (err) {
+                if (['authorization_required', 'session_invalid_or_expired', 'authorization_header_invalid'].includes(err.message)) {
+                    status.textContent = '请先登录账户，登录过期时请重新登录。';
+                } else status.textContent = '自选样本检查失败 · ' + err.message;
+            } finally { btn.disabled = false; }
+        }
+
         async function runStockPushNow() {
             const button = $('#runStockPushNow');
             button.disabled = true;
@@ -6980,6 +7372,21 @@
             });
             loadQuickWatchlist();
             $('#saveStockPushSettings').addEventListener('click', saveStockPushSettings);
+            window.addEventListener('lumo-review-session-changed', () => {
+                activeQuickJobId = null;
+                activeQuickJobSnapshot = null;
+                $('#quickReviewResult').replaceChildren();
+                $('#quickReviewResult').hidden = true;
+                $('#quickWatchlistItems').replaceChildren();
+                $('#watchSampleStatus').textContent = '正在读取本账户样本状态。';
+                loadWatchAutoArchive();
+                loadQuickWatchlist().catch(() => {});
+                refreshJobs().catch(() => {});
+                watchSamples(false);
+            });
+            $('#generateWatchSamples').addEventListener('click', () => watchSamples(true));
+            $('#watchAutoArchive').addEventListener('change', saveWatchAutoArchive);
+            // 本地免登录模式：跳过账户级自动归档接口请求
             $('#runStockPushNow').addEventListener('click', runStockPushNow);
             loadStockPushBoard().catch((error) => { $('#stockPushBoardMeta').textContent = `读取失败：${error.message}`; });
             const advancedTools = document.querySelector('.advanced-tools');
@@ -8524,7 +8931,7 @@
             const total = Number(ledger.total_rows || 0);
             const pending = Number(ledger.pending_rows || 0);
             const filled = Number(ledger.filled_rows || 0);
-            const dt = ledger.latest_signal_date || '暂无';
+            const dt = ledger.latest_m1_signal_date || '暂无';
             const breadth = ledger.market_above_ma20_pct != null ? `（站上MA20 ${ledger.market_above_ma20_pct}%）` : '';
             metaEl.textContent = `最新 ${dt} · 大盘${ledger.market_regime_label || '未知'}${breadth} · 累计 ${days} 日（已到期 ${filled} / 待成熟 ${pending}）`;
 
@@ -8543,7 +8950,7 @@
                 top10El.innerHTML = '<small style="color:#64748b;">尚无前瞻快照，点击右侧「记录 / 回填今日快照」即可生成。</small>';
                 return;
             }
-            top10El.innerHTML = `<small style="color:#475569;font-weight:600;">最新 M1.0 Top10（${dt}，点击填入研判）：</small>` + top10.map((row, idx) => {
+            top10El.innerHTML = `<small style="color:#475569;font-weight:600;">最近 M1.0 Top10（${dt}，${ledger.latest_m1_is_current ? "已完成交易日" : "历史/待核，非今日排名"}，点击查看研判）：</small>` + top10.map((row, idx) => {
                 const code = String(row.code || '').replace(/[^0-9A-Za-z.]/g, '');
                 const name = String(row.name || '').trim();
                 const pct = row.rank_percentile != null ? `${Number(row.rank_percentile).toFixed(0)}%` : '--';
@@ -8618,8 +9025,8 @@
                 const pillCls = it.tone === 'ok' ? 'pill ok' : (it.tone === 'danger' ? 'pill danger' : 'pill warn');
                 const borderCol = it.tone === 'ok' ? '#bbf7d0' : (it.tone === 'danger' ? '#fecaca' : '#fde68a');
                 const bgCol = it.tone === 'ok' ? '#f0fdf4' : (it.tone === 'danger' ? '#fef2f2' : '#fffbeb');
-                const riskTxt = it.risk_score != null ? `风险分 ${it.risk_score}` : '风险分 --';
-                const rankTxt = it.m1_rank_pct != null ? `M1.0 分位 ${it.m1_rank_pct}%` : 'M1.0 未在池内';
+                const riskTxt = it.risk_score != null ? `本地价量风险分 ${it.risk_score}（未冻结完整风控）` : '风险分待核';
+                const rankTxt = it.m1_rank_pct != null ? `M1.0 分位 ${it.m1_rank_pct}% · ${it.m1_rank_date || '日期待核'}` : 'M1.0 目标日排名待核';
                 const closeTxt = it.latest_close != null ? `现价 ${it.latest_close} (${it.as_of || ''})` : '';
                 const reasons = Array.isArray(it.triggers) ? it.triggers.join('；') : '';
                 return `<div style="padding:8px 10px;border:1px solid ${borderCol};border-radius:8px;background:${bgCol};display:grid;gap:4px;font-size:12px;">
@@ -8815,7 +9222,7 @@
                 const regVal = document.getElementById('kpiRegimeValue');
                 const regSub = document.getElementById('kpiRegimeSub');
                 const regDate = document.getElementById('kpiRegimeDate');
-                if (regDate) regDate.textContent = ledger.latest_signal_date || '--';
+                if (regDate) regDate.textContent = (ledger.latest_signal_date || '--') + ' · 历史快照';
                 if (regVal) {
                     regVal.textContent = ledger.market_regime_label || '未知';
                     regVal.style.color = ledger.market_regime === 'bull' ? '#dc2626' : (ledger.market_regime === 'bear' ? '#15803d' : '#1d4ed8');
@@ -8830,7 +9237,7 @@
                 const top1Card = document.getElementById('kpiTop1Card');
                 if (top1 && top1Val) {
                     top1Val.textContent = `${top1.name ? `${top1.name} ` : ''}${top1.code}`;
-                    if (top1Sub) top1Sub.textContent = `M1.0 分位 ${Number(top1.rank_percentile || 0).toFixed(0)}% · 锚点价 ${top1.anchor_close ?? '--'}`;
+                    if (top1Sub) top1Sub.textContent = (ledger.latest_m1_is_current ? "已完成交易日 " : "历史/待核 ") + (ledger.latest_m1_signal_date || "--") + " · " + `M1.0 分位 ${top1.rank_percentile != null ? Number(top1.rank_percentile).toFixed(0) + "%" : "待核"} · 锚点价 ${top1.anchor_close ?? '--'}`;
                     if (top1Card) top1Card.dataset.top1Code = top1.code;
                 } else if (top1Val) {
                     top1Val.textContent = '暂无快照';
@@ -8898,13 +9305,231 @@
         const aiBriefRefreshBtn = document.getElementById('aiBriefRefreshBtn');
         const aiBriefStatus = document.getElementById('aiBriefStatus');
         const aiDigestBtn = document.getElementById('aiDigestBtn');
-        if (aiBriefStatus) aiBriefStatus.textContent = '个股方向与操作判断只由 Lumo 自有逻辑生成；第三方 AI 研判已停用。';
-        [aiBriefCodeInput, aiBriefRunBtn, aiBriefRefreshBtn, aiDigestBtn].forEach((control) => {
-            if (control) { control.disabled = true; control.title = '第三方 AI 判断不进入个股研判'; }
-        });
+        const aiBriefResult = document.getElementById('aiBriefResult');
+        const aiDigestResult = document.getElementById('aiDigestResult');
+
+        async function loadAiBriefStatus() {
+            if (!aiBriefStatus) return;
+            try {
+                const res = await fetch('/api/ai-brief/status');
+                const data = await res.json();
+                aiBriefStatus.textContent = data.configured ? `已接入 ${data.label}` : '未配置大模型 Key';
+            } catch (e) {
+                aiBriefStatus.textContent = '大模型状态读取失败';
+            }
+        }
+
+        function renderAiBrief(brief) {
+            if (!aiBriefResult || !brief) return;
+            const toneMap = { '偏多跟踪': 'pill ok', '中性观望': 'pill warn', '偏空回避': 'pill danger', '高危排雷': 'pill danger' };
+            const cls = toneMap[brief.stance] || 'pill warn';
+            const pts = Array.isArray(brief.three_points) ? brief.three_points : [];
+            const risks = Array.isArray(brief.hidden_risks) ? brief.hidden_risks : [];
+            const cats = Array.isArray(brief.catalysts) ? brief.catalysts : [];
+            aiBriefResult.innerHTML = `<div style="background:#fff;border:1px solid #c7d2fe;border-radius:11px;padding:12px 14px;display:grid;gap:8px;font-size:13px;">
+                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <strong style="font-size:15px;color:#0f172a;">${brief.name} ${brief.code}</strong>
+                        <span class="${cls}" style="font-size:12px;padding:2px 9px;">${brief.stance}</span>
+                        <span style="font-weight:600;color:#1e3a5f;">${brief.one_liner || ''}</span>
+                    </div>
+                    <small style="color:#64748b;">${brief.model || 'deepseek-chat'} · 扫描近90天资讯 ${brief.news_scanned_count || 0} 条${brief.cached ? ' · 当日缓存' : ` · ${brief.usage_tokens || 0} tokens`}</small>
+                </div>
+                <ol style="margin:0;padding-left:20px;color:#334155;line-height:1.65;display:grid;gap:4px;">
+                    ${pts.map((p) => `<li>${p}</li>`).join('')}
+                </ol>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;font-size:12px;">
+                    <div style="padding:8px 10px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#7f1d1d;">
+                        <b>隐蔽风险 / 公告排雷：</b>${risks.length ? risks.join('；') : '近90天已采集资讯中未发现明显隐蔽利空。'}
+                    </div>
+                    <div style="padding:8px 10px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;color:#14532d;">
+                        <b>核心正催化：</b>${cats.length ? cats.join('；') : '近期暂无显著硬催化公告。'}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        async function runAiBrief(codeArg, forceFlag) {
+            const code = String(codeArg || aiBriefCodeInput?.value || '').trim();
+            if (!code) {
+                if (aiBriefStatus) aiBriefStatus.textContent = '请输入 6 位股票代码';
+                return;
+            }
+            if (aiBriefRunBtn) { aiBriefRunBtn.disabled = true; aiBriefRunBtn.textContent = 'DeepSeek 分析中…'; }
+            if (aiBriefRefreshBtn) aiBriefRefreshBtn.disabled = true;
+            try {
+                const res = await fetch('/api/ai-brief/analyze', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ code, force: Boolean(forceFlag) }),
+                });
+                const data = await res.json();
+                if (!data.success) {
+                    if (aiBriefStatus) aiBriefStatus.textContent = data.error || 'AI 简报生成失败';
+                    return;
+                }
+                if (aiBriefStatus) aiBriefStatus.textContent = `已生成 ${data.brief.name}（${data.brief.code}）简报`;
+                renderAiBrief(data.brief);
+            } catch (err) {
+                if (aiBriefStatus) aiBriefStatus.textContent = 'AI 简报请求失败';
+            } finally {
+                if (aiBriefRunBtn) { aiBriefRunBtn.disabled = false; aiBriefRunBtn.textContent = '生成 AI 简报'; }
+                if (aiBriefRefreshBtn) aiBriefRefreshBtn.disabled = false;
+            }
+        }
+
+        function renderAiDigest(d) {
+            if (!aiDigestResult || !d) return;
+            const avoids = Array.isArray(d.avoid_list) ? d.avoid_list : [];
+            const watches = Array.isArray(d.watch_list) ? d.watch_list : [];
+            const plans = Array.isArray(d.action_plan) ? d.action_plan : [];
+            aiDigestResult.innerHTML = `<div style="background:#fff;border:1px solid #a5b4fc;border-radius:11px;padding:12px 14px;display:grid;gap:8px;font-size:12.5px;">
+                <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <span class="pill" style="background:#eef2ff;color:#3730a3;border-color:#c7d2fe;">今日自选盘后日报 · ${d.as_of_date || ''}</span>
+                        <strong style="color:#0f172a;font-size:13.5px;">${d.headline || ''}</strong>
+                    </div>
+                    <small style="color:#64748b;">覆盖自选 ${d.watchlist_total || 0} 只（持有 ${d.hold_count || 0} / 调仓 ${d.rebalance_count || 0}）${d.cached ? ' · 当日缓存' : ` · ${d.usage_tokens || 0} tokens`}</small>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;">
+                    <div style="padding:8px 10px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;">
+                        <b style="color:#991b1b;">重点警惕 / 建议调仓（${avoids.length} 只）：</b>
+                        ${avoids.length ? `<ul style="margin:5px 0 0;padding-left:18px;color:#7f1d1d;">${avoids.map((x) => `<li><b>${x.name || ''} ${x.code || ''}</b>：${x.reason || ''}</li>`).join('')}</ul>` : '<p style="margin:4px 0 0;color:#64748b;">今日自选池无高危调仓标的。</p>'}
+                    </div>
+                    <div style="padding:8px 10px;border-radius:8px;background:#f0fdf4;border:1px solid #bbf7d0;">
+                        <b style="color:#166534;">强势跟踪 / 排名前列（${watches.length} 只）：</b>
+                        ${watches.length ? `<ul style="margin:5px 0 0;padding-left:18px;color:#14532d;">${watches.map((x) => `<li><b>${x.name || ''} ${x.code || ''}</b>：${x.reason || ''}</li>`).join('')}</ul>` : '<p style="margin:4px 0 0;color:#64748b;">暂无 M1.0 排名靠前的跟踪标的。</p>'}
+                    </div>
+                </div>
+                ${plans.length ? `<div style="color:#334155;background:#f8fafc;padding:7px 10px;border-radius:8px;border:1px solid #e2e8f0;"><b>操作建议：</b>${plans.join('；')}</div>` : ''}
+            </div>`;
+        }
+
+        async function runAiDigest(forceFlag) {
+            if (!aiDigestBtn) return;
+            aiDigestBtn.disabled = true;
+            aiDigestBtn.textContent = '生成日报中…';
+            try {
+                const url = forceFlag ? '/api/ai-brief/watchlist-digest/refresh' : '/api/ai-brief/watchlist-digest';
+                const res = await fetch(url, { method: forceFlag ? 'POST' : 'GET' });
+                const data = await res.json();
+                if (!data.success) {
+                    if (aiBriefStatus) aiBriefStatus.textContent = data.error || '自选日报生成失败';
+                    return;
+                }
+                if (aiBriefStatus) aiBriefStatus.textContent = `已更新今日自选日报（覆盖 ${data.digest.watchlist_total} 只自选股）`;
+                renderAiDigest(data.digest);
+            } catch (e) {
+                if (aiBriefStatus) aiBriefStatus.textContent = '自选日报请求失败';
+            } finally {
+                aiDigestBtn.disabled = false;
+                aiDigestBtn.textContent = '今日自选日报';
+            }
+        }
+
+        if (aiBriefRunBtn) aiBriefRunBtn.addEventListener('click', () => runAiBrief(null, false));
+        if (aiBriefRefreshBtn) aiBriefRefreshBtn.addEventListener('click', () => runAiBrief(null, true));
+        if (aiBriefCodeInput) {
+            aiBriefCodeInput.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); runAiBrief(null, false); }
+            });
+        }
+        if (aiDigestBtn) aiDigestBtn.addEventListener('click', () => runAiDigest(false));
+
+        async function loadMarketTurnoverGate() {
+            const bar = document.getElementById('marketTurnoverGateBar');
+            const badge = document.getElementById('turnoverGateBadge');
+            const summary = document.getElementById('turnoverGateSummary');
+            const input = document.getElementById('turnoverGateInput');
+            if (!bar || !badge || !summary) return;
+            try {
+                const resp = await fetch('/api/market/turnover-gate');
+                const data = await resp.json();
+                window.__marketTurnoverGate = data;
+                if (input && Number.isFinite(Number(data.threshold_trillion))) {
+                    input.value = Number(data.threshold_trillion).toFixed(2);
+                }
+                if (data.is_depressed) {
+                    badge.className = 'pill warn';
+                    badge.style.cssText = 'color:#b91c1c;border-color:#fca5a5;background:#fef2f2;';
+                    badge.textContent = `${data.regime} · 暂停买入推荐`;
+                    bar.style.borderColor = '#fca5a5';
+                    bar.style.background = '#fff7f7';
+                } else {
+                    badge.className = 'pill ok';
+                    badge.style.cssText = '';
+                    badge.textContent = `${data.regime} · 放行推荐`;
+                    bar.style.borderColor = '#bbf7d0';
+                    bar.style.background = '#f0fdf4';
+                }
+                summary.textContent = data.summary || '';
+            } catch (e) {
+                badge.className = 'pill warn';
+                badge.textContent = '读取失败';
+                summary.textContent = '成交额闸门暂不可用';
+            }
+        }
+        const turnoverGateSaveBtn = document.getElementById('turnoverGateSaveBtn');
+        if (turnoverGateSaveBtn) {
+            turnoverGateSaveBtn.addEventListener('click', async () => {
+                const input = document.getElementById('turnoverGateInput');
+                const val = parseFloat(input?.value || '1.5');
+                if (!Number.isFinite(val) || val < 0.3 || val > 10) return;
+                turnoverGateSaveBtn.disabled = true;
+                try {
+                    await fetch('/api/market/turnover-gate', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ threshold_trillion: val, enabled: true })
+                    });
+                    await loadMarketTurnoverGate();
+                } finally {
+                    turnoverGateSaveBtn.disabled = false;
+                }
+            });
+        }
+
+        async function loadExternalWindvane() {
+            const bar = document.getElementById('externalWindvaneBar');
+            const badge = document.getElementById('externalWindvaneBadge');
+            const summary = document.getElementById('externalWindvaneSummary');
+            const updated = document.getElementById('externalWindvaneUpdated');
+            if (!bar || !badge || !summary) return;
+            try {
+                const resp = await fetch('/api/market/external-windvane');
+                const data = await resp.json();
+                window.__externalWindvane = data;
+                badge.textContent = data.signal || '外围中性';
+                if (data.level === 'warn') {
+                    badge.className = 'pill warn';
+                    badge.style.cssText = 'color:#b45309;border-color:#fcd34d;background:#fffbeb;';
+                    bar.style.borderColor = '#fcd34d';
+                    bar.style.background = '#fffdf2';
+                } else if (data.level === 'ok') {
+                    badge.className = 'pill ok';
+                    badge.style.cssText = '';
+                    bar.style.borderColor = '#bbf7d0';
+                    bar.style.background = '#f0fdf4';
+                } else {
+                    badge.className = 'pill';
+                    badge.style.cssText = '';
+                    bar.style.borderColor = '#cbd5e1';
+                    bar.style.background = '#f8fafc';
+                }
+                summary.textContent = data.summary || '';
+                if (updated && data.updated_at) updated.textContent = `更新 ${data.updated_at.slice(11, 16)}`;
+            } catch (e) {
+                badge.className = 'pill';
+                badge.textContent = '外围待获取';
+                summary.textContent = '外围风向标暂不可用';
+            }
+        }
 
         loadSummary();
         loadBlacklist();
+        loadAiBriefStatus();
+        loadMarketTurnoverGate();
+        loadExternalWindvane();
     })();
     </script>
 </body>

@@ -4,7 +4,7 @@ Design principles (Lumo Trade v2.0):
 - Single SQLite table `forward_prediction_ledger` (no 5-table warehouse bloat).
 - Strictly append-only & idempotent on `(signal_date, code, model_id, model_version)`:
   re-running on the same day NEVER overwrites an existing forward prediction.
-- Pure verified local QFQ daily bars (`baostock-qfq-reconciled-v1`): zero external
+- Verified local QFQ daily bars (BaoStock or reconciled Tencent): zero external
   network calls, zero dependency on flaky Eastmoney 502 or paid moneyflow APIs.
 - Records predictions BEFORE risk filtering alongside compact risk flags and
   objective market breadth/regime state (`bull` / `neutral` / `bear`).
@@ -15,6 +15,7 @@ Design principles (Lumo Trade v2.0):
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import sqlite3
 from collections import defaultdict
@@ -50,9 +51,13 @@ CREATE TABLE IF NOT EXISTS forward_prediction_ledger (
     input_adjustment_anchor_date TEXT,
     input_payload_sha256 TEXT,
     input_anchor_ref_json TEXT,
+    observation_cutoff_at TEXT,
+    pool_snapshot_id TEXT,
+    pool_member_count INTEGER,
     outcome_batch_id TEXT,
     outcome_received_at TEXT,
     outcome_adjustment_contract_id TEXT,
+    outcome_adjustment_anchor_date TEXT,
     outcome_payload_sha256 TEXT,
     outcome_anchor_ref_json TEXT,
     fill_status TEXT NOT NULL DEFAULT 'pending',
@@ -89,33 +94,77 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
 _SCHEMA_INITIALIZED: set[str] = set()
 
 
+class LedgerSchemaUnavailable(RuntimeError):
+    """An existing ledger needs an explicit, reviewed compatibility migration."""
+
+
+def _sqlite_busy(exc: sqlite3.Error) -> bool:
+    """Only transient SQLite lock/busy errors are eligible for same-batch retry."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    message = str(exc).lower()
+    return any(token in message for token in ("database is locked", "database is busy", "locked", "busy"))
+
+
+_LEDGER_REQUIRED_COLUMNS = {
+    "input_batch_id", "input_received_at", "input_adjustment_contract_id",
+    "input_adjustment_anchor_date", "input_payload_sha256", "input_anchor_ref_json",
+    "outcome_batch_id", "outcome_received_at", "outcome_adjustment_contract_id",
+    "outcome_adjustment_anchor_date", "outcome_payload_sha256", "outcome_anchor_ref_json",
+    "observation_cutoff_at", "pool_snapshot_id", "pool_member_count",
+}
+
+
 def ensure_ledger_schema(db_path: str | Path = DEFAULT_DB_PATH) -> None:
     key = str(Path(db_path).resolve())
-    if key in _SCHEMA_INITIALIZED:
-        return
     conn = _connect(db_path)
     try:
-        conn.executescript(_SCHEMA_SQL)
         existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(forward_prediction_ledger)")}
-        for column, ddl in (
-            ("input_batch_id", "TEXT"),
-            ("input_received_at", "TEXT"),
-            ("input_adjustment_contract_id", "TEXT"),
-            ("input_adjustment_anchor_date", "TEXT"),
-            ("input_payload_sha256", "TEXT"),
-            ("input_anchor_ref_json", "TEXT"),
-            ("outcome_batch_id", "TEXT"),
-            ("outcome_received_at", "TEXT"),
-            ("outcome_adjustment_contract_id", "TEXT"),
-            ("outcome_payload_sha256", "TEXT"),
-            ("outcome_anchor_ref_json", "TEXT"),
-        ):
-            if column not in existing:
-                conn.execute(f"ALTER TABLE forward_prediction_ledger ADD COLUMN {column} {ddl}")
-        conn.commit()
+        if existing:
+            missing = sorted(_LEDGER_REQUIRED_COLUMNS - existing)
+            if missing:
+                raise LedgerSchemaUnavailable("ledger_lineage_schema_unavailable:" + ",".join(missing))
+        else:
+            # Creating a brand-new ledger is allowed on an explicit write path.
+            # Existing databases are never altered implicitly; use the standalone
+            # migration script after its read-only preflight.
+            try:
+                conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA_SQL + "\nCOMMIT;")
+            except Exception:
+                conn.rollback()
+                raise
+            created = {str(row[1]) for row in conn.execute("PRAGMA table_info(forward_prediction_ledger)")}
+            if not _LEDGER_REQUIRED_COLUMNS.issubset(created):
+                raise LedgerSchemaUnavailable("ledger_schema_creation_incomplete")
         _SCHEMA_INITIALIZED.add(key)
     finally:
         conn.close()
+
+
+def _pool_snapshot_digest(signal_date: str, observation_cutoff_at: str, members: list[dict[str, Any]]) -> str:
+    """Digest exact same-cutoff membership and each member's frozen input ref."""
+    cutoff = _aware_utc(observation_cutoff_at)
+    if cutoff is None:
+        raise ValueError("invalid_observation_cutoff")
+    material = {
+        "signal_date": str(signal_date)[:10],
+        "observation_cutoff_at": cutoff.isoformat(),
+        "members": sorted((
+            {
+                "code": str(item.get("code") or ""),
+                "batch_id": str(item.get("input_batch_id") or item.get("batch_id") or ""),
+                "received_at": (_aware_utc(item.get("input_received_at") or item.get("received_at")).isoformat()
+                                if _aware_utc(item.get("input_received_at") or item.get("received_at")) else ""),
+                "adjustment_contract_id": str(item.get("input_adjustment_contract_id") or item.get("adjustment_contract_id") or ""),
+                "adjustment_anchor_date": str(item.get("input_adjustment_anchor_date") or item.get("adjustment_anchor_date") or ""),
+                "payload_sha256": str(item.get("input_payload_sha256") or item.get("payload_sha256") or "").lower(),
+                "anchor_ref": item.get("input_anchor_ref") or item.get("anchor_ref") or {},
+            }
+            for item in members
+        ), key=lambda row: row["code"]),
+    }
+    encoded = json.dumps(material, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _rank(values: list[float]) -> list[float]:
@@ -199,7 +248,12 @@ def _verified_qfq_contract(row: sqlite3.Row) -> tuple[dict[str, Any], str] | Non
             and params.get("volume_unit") == "shares"):
         return contract, anchor
     if (source == "tencent"
-            and contract.get("provider") == "tencent_ifzq_qfqday_range"
+            and (contract.get("provider") == "tencent_ifzq_qfqday_range"
+                 or (contract.get("provider") == "tencent" and contract.get("source") == "tencent"
+                     and version == "tencent-qfq-range-same-day-raw-anchor-v1"
+                     and _valid_sha256(params.get("provider_response_sha256"))
+                     and _valid_sha256(params.get("raw_anchor_payload_sha256"))
+                     and params.get("raw_anchor_batch_id")))
             and version in {
                 "tencent-ifzq-qfqday-range-anchored-v1",
                 "tencent-ifzq-qfqday-range-reconciled-v1",
@@ -218,6 +272,19 @@ def _verified_qfq_contract(row: sqlite3.Row) -> tuple[dict[str, Any], str] | Non
             "tushare": ("tushare_daily_raw", "tushare-daily-raw-v1"),
         }
         turnover_expected = turnover_contracts.get(turnover_source)
+        # The range adapter converts lots to shares and thousands of CNY to CNY.
+        # Its version is distinct from the legacy raw-day contract.
+        if (turnover_source == "tushare" and
+                params.get("raw_turnover_provider_contract_version") == "tushare-pro-daily-range-v1"):
+            received = _aware_utc(params.get("raw_turnover_received_at"))
+            batch_time = _aware_utc(row["received_at"])
+            if (not received or not batch_time or received > batch_time
+                    or params.get("volume_unit") != "shares" or params.get("amount_unit") != "CNY"
+                    or params.get("raw_turnover_endpoint") != "https://api.tushare.pro/daily"
+                    or params.get("raw_turnover_row_count") != row["row_count"]
+                    or not _valid_sha256(params.get("raw_turnover_response_sha256"))):
+                return None
+            turnover_expected = ("tushare_daily_raw", "tushare-pro-daily-range-v1")
         turnover_ok = bool(
             turnover_expected
             and params.get("volume_source") == turnover_expected[0]
@@ -245,26 +312,28 @@ def _raw_anchor_reference(
     explicit_batch = str(params.get("raw_anchor_batch_id") or "").strip()
     explicit_source = str(params.get("raw_anchor_source_id") or "").strip().lower()
     sql = """
-        SELECT b.batch_id,b.source,b.received_at,b.payload_sha256,
-               b.adjustment_contract_json,o.open,o.high,o.low,o.close,o.volume
+        SELECT b.batch_id,b.dataset,b.frequency,b.source,b.received_at,b.payload_sha256,
+               b.row_count,b.observed_start,b.observed_end,b.adjustment_contract_json,
+               o.open,o.high,o.low,o.close,o.volume
         FROM ohlcv_observation_batch b
         JOIN ohlcv_observation_bar o ON o.batch_id=b.batch_id
-        WHERE b.code=? AND b.frequency='1d' AND b.fetch_status='success'
+        WHERE b.code=? AND b.dataset='ohlcv' AND b.frequency='1d' AND b.fetch_status='success'
           AND b.adjustment_contract_status='known'
           AND b.persist_status IN ('persisted','raw_only')
           AND json_extract(b.adjustment_contract_json,'$.adjustment_mode')='raw'
           AND json_extract(b.adjustment_contract_json,'$.basis_reference_status')='known'
           AND json_extract(b.adjustment_contract_json,'$.basis_reference')='unadjusted'
+          AND julianday(b.received_at) <= julianday(?)
           AND substr(o.ts,1,10)=?
     """
-    values: list[Any] = [code, day]
+    values: list[Any] = [code, cutoff.isoformat(), day]
     if explicit_batch:
         sql += " AND b.batch_id=?"
         values.append(explicit_batch)
     elif explicit_source:
         sql += " AND lower(b.source)=?"
         values.append(explicit_source)
-    sql += " ORDER BY b.received_at DESC,b.batch_id DESC LIMIT 20"
+    sql += " ORDER BY julianday(b.received_at) DESC,b.batch_id DESC LIMIT 20"
     rows = conn.execute(sql, values).fetchall()
     from data_store.source_rights_gate import SourceRightsBlocked, require_source_rights
     from data_store.daily_market_data_service import _rights_source
@@ -276,22 +345,65 @@ def _raw_anchor_reference(
         try:
             raw_contract = json.loads(str(row["adjustment_contract_json"] or "{}"))
             source = str(row["source"] or "").lower()
+            row_count = int(row["row_count"])
             require_source_rights(_rights_source(source), "ohlcv", "current_review", frequency="1d")
-        except (TypeError, ValueError, SourceRightsBlocked):
+        except (TypeError, ValueError, OverflowError, SourceRightsBlocked):
             continue
         if not isinstance(raw_contract, dict):
             continue
+        raw_params = raw_contract.get("parameters") if isinstance(raw_contract.get("parameters"), dict) else {}
+        raw_trade_day = str(raw_params.get("trade_date") or "").replace("-", "")[:8]
+        if raw_trade_day and raw_trade_day != day.replace("-", ""):
+            continue
+        if str(row["dataset"]) != "ohlcv" or str(row["frequency"]) != "1d" or row_count < 1:
+            continue
+        # Validate the full immutable raw batch, not just the matching row.
+        # A correctly shaped SHA string is not evidence that current content
+        # still matches the archived digest.
+        raw_rows = conn.execute(
+            """SELECT ts,open,high,low,close,volume,amount
+                 FROM ohlcv_observation_bar WHERE batch_id=? ORDER BY ts""",
+            (row["batch_id"],),
+        ).fetchall()
+        if len(raw_rows) != row_count:
+            continue
+        try:
+            import pandas as pd
+            from data_store.data_coverage_repo import payload_sha256
+            full_frame = pd.DataFrame([
+                {
+                    "timestamps": str(raw["ts"])[:10],
+                    **{key: float(raw[key]) for key in ("open", "high", "low", "close", "volume", "amount")},
+                }
+                for raw in raw_rows
+            ])
+            digest = payload_sha256(full_frame)
+        except (TypeError, ValueError, OverflowError, KeyError):
+            continue
+        if digest != str(row["payload_sha256"] or "").lower():
+            continue
+        raw_first = str(raw_rows[0]["ts"])[:10]
+        raw_last = str(raw_rows[-1]["ts"])[:10]
+        if (str(row["observed_start"] or "")[:10] != raw_first
+                or str(row["observed_end"] or "")[:10] != raw_last):
+            continue
+        qfq_source = str((contract.get("parameters") or {}).get("raw_anchor_source_id") or "").lower()
+        if qfq_source and source != qfq_source:
+            continue
+        anchor_row = next((raw for raw in raw_rows if str(raw["ts"])[:10] == day), None)
+        if anchor_row is None:
+            continue
         try:
             price_matches = all(
-                qfq_bar[field] is not None and row[field] is not None
-                and math.isfinite(float(qfq_bar[field])) and math.isfinite(float(row[field]))
-                and math.isclose(float(qfq_bar[field]), float(row[field]), rel_tol=0, abs_tol=0.001)
+                qfq_bar[field] is not None and anchor_row[field] is not None
+                and math.isfinite(float(qfq_bar[field])) and math.isfinite(float(anchor_row[field]))
+                and math.isclose(float(qfq_bar[field]), float(anchor_row[field]), rel_tol=0, abs_tol=0.001)
                 for field in ("open", "high", "low", "close")
             )
             volume_matches = (
-                qfq_bar["volume"] is not None and row["volume"] is not None
-                and math.isfinite(float(qfq_bar["volume"])) and math.isfinite(float(row["volume"]))
-                and abs(float(qfq_bar["volume"]) - float(row["volume"])) <= 100.01
+                qfq_bar["volume"] is not None and anchor_row["volume"] is not None
+                and math.isfinite(float(qfq_bar["volume"])) and math.isfinite(float(anchor_row["volume"]))
+                and abs(float(qfq_bar["volume"]) - float(anchor_row["volume"])) <= 100.01
             )
         except (TypeError, ValueError, OverflowError):
             continue
@@ -304,6 +416,54 @@ def _raw_anchor_reference(
                 "verification": "same_day_raw_price_anchor_match",
             }
     return None
+
+
+def _stored_input_ref_matches_current_verified_view(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+) -> bool:
+    """Require the exact QFQ/raw-anchor pair originally frozen in the ledger."""
+    generated_at = str(row["generated_at"] or "")
+    code = str(row["code"] or "")
+    signal_day = str(row["signal_date"] or "")[:10]
+    if (not code or not signal_day
+            or str(row["input_adjustment_anchor_date"] or "")[:10] != signal_day
+            or not _valid_sha256(row["input_payload_sha256"])):
+        return False
+    try:
+        anchor_ref = json.loads(str(row["input_anchor_ref_json"] or "{}"))
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(anchor_ref, dict):
+        return False
+    anchor_received = _aware_utc(anchor_ref.get("received_at"))
+    generated = _aware_utc(generated_at)
+    if (not anchor_ref.get("batch_id") or not anchor_ref.get("source")
+            or anchor_ref.get("trade_date") != signal_day
+            or anchor_ref.get("verification") != "same_day_raw_price_anchor_match"
+            or not _valid_sha256(anchor_ref.get("payload_sha256"))
+            or anchor_received is None or generated is None or anchor_received > generated):
+        return False
+
+    series, refs = _load_latest_verified_qfq(
+        conn,
+        min_bars=25,
+        codes_filter={code},
+        observation_cutoff_at=generated_at,
+        max_bar_date=signal_day,
+        return_refs=True,
+    )
+    bars = series.get(code) or []
+    ref = refs.get(code) or {}
+    return bool(
+        bars and bars[-1]["date"] == signal_day
+        and str(ref.get("batch_id") or "") == str(row["input_batch_id"] or "")
+        and str(ref.get("received_at") or "") == str(row["input_received_at"] or "")
+        and str(ref.get("adjustment_contract_id") or "") == str(row["input_adjustment_contract_id"] or "")
+        and str(ref.get("adjustment_anchor_date") or "") == signal_day
+        and str(ref.get("payload_sha256") or "").lower() == str(row["input_payload_sha256"] or "").lower()
+        and (ref.get("anchor_ref") or {}) == anchor_ref
+    )
 
 
 def _load_latest_verified_qfq(
@@ -488,9 +648,27 @@ def record_forward_snapshot(
     *,
     signal_date: str | None = None,
     now_iso: str | None = None,
+    observation_cutoff_at: str | None = None,
+    expected_codes: list[str] | tuple[str, ...] | set[str] | None = None,
+    require_complete_cohort: bool = False,
 ) -> dict[str, Any]:
-    """Compute B0 + M1_3f on the latest common verified date and append idempotently."""
-    ensure_ledger_schema(db_path)
+    """Compute one B0/M1 cohort from a single frozen input cutoff.
+
+    ``expected_codes`` is supplied only by an EOD manifest that passed identity
+    and QFQ coverage checks. In that mode every member must be present; no
+    partial cross-section is written. The observation cutoff may precede the
+    generation time, but is shared by every member and persisted explicitly.
+    """
+    try:
+        ensure_ledger_schema(db_path)
+    except LedgerSchemaUnavailable as exc:
+        return {"ok": False, "reason": "ledger_lineage_schema_unavailable",
+                "detail": str(exc), "inserted": 0}
+    except sqlite3.Error as exc:
+        retryable = _sqlite_busy(exc)
+        return {"ok": False,
+                "reason": "forward_cohort_sqlite_busy" if retryable else "ledger_schema_read_failed",
+                "error_type": type(exc).__name__, "retryable": retryable, "inserted": 0}
     generated_at = now_iso or datetime.now(timezone.utc).isoformat()
     generated_dt = _aware_utc(generated_at)
     if generated_dt is None:
@@ -505,9 +683,45 @@ def record_forward_snapshot(
             "signal_date": requested_signal_day, "generated_local_date": run_day,
             "inserted": 0,
         }
+    generated_local = generated_dt.astimezone(ZoneInfo("Asia/Shanghai"))
+    if generated_local.time().replace(tzinfo=None) < datetime.strptime("15:05", "%H:%M").time():
+        return {"ok": False, "reason": "after_close_cutoff_not_reached",
+                "signal_date": requested_signal_day, "inserted": 0}
+    observation_cutoff = observation_cutoff_at or generated_at
+    observation_dt = _aware_utc(observation_cutoff)
+    if (observation_dt is None or observation_dt > generated_dt
+            or _local_day(observation_cutoff) != requested_signal_day
+            or observation_dt.astimezone(ZoneInfo("Asia/Shanghai")).time().replace(tzinfo=None)
+                < datetime.strptime("15:05", "%H:%M").time()):
+        return {"ok": False, "reason": "invalid_frozen_observation_cutoff",
+                "signal_date": requested_signal_day, "inserted": 0}
+
+    normalized_expected: set[str] | None = None
+    qfq_codes_filter = None
+    if expected_codes is not None:
+        from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+        raw_codes = [normalize_stock_code(code) for code in expected_codes]
+        if (not raw_codes or any(not code or not is_sh_sz_mainboard_code(code) for code in raw_codes)
+                or len(raw_codes) != len(set(raw_codes))):
+            return {"ok": False, "reason": "frozen_pool_invalid_or_duplicate",
+                    "inserted": 0}
+        normalized_expected = set(raw_codes)
+        qfq_codes_filter = set(normalized_expected)
+        qfq_codes_filter.update(
+            code + (".SH" if code.startswith("6") else ".SZ")
+            for code in normalized_expected
+        )
+    if require_complete_cohort and normalized_expected is None:
+        return {"ok": False, "reason": "frozen_pool_required", "inserted": 0}
 
     # Step 1: Read & compute entirely outside write transaction
-    conn = _connect(db_path)
+    try:
+        conn = _connect(db_path)
+    except sqlite3.Error as exc:
+        retryable = _sqlite_busy(exc)
+        return {"ok": False,
+                "reason": "forward_cohort_sqlite_busy" if retryable else "forward_cohort_input_read_failed",
+                "error_type": type(exc).__name__, "retryable": retryable, "inserted": 0}
     try:
         calendar_status = _calendar_open_status(conn, requested_signal_day)
         if calendar_status is not True:
@@ -520,16 +734,48 @@ def record_forward_snapshot(
         series, source_refs = _load_latest_verified_qfq(
             conn,
             min_bars=25,
+            codes_filter=qfq_codes_filter,
             tail_calendar_days=90,
-            observation_cutoff_at=generated_at,
+            observation_cutoff_at=observation_cutoff,
             max_bar_date=requested_signal_day,
             return_refs=True,
         )
+    except sqlite3.Error as exc:
+        retryable = _sqlite_busy(exc)
+        return {"ok": False,
+                "reason": "forward_cohort_sqlite_busy" if retryable else "forward_cohort_input_read_failed",
+                "error_type": type(exc).__name__, "retryable": retryable, "inserted": 0}
     finally:
         conn.close()
 
     if not series:
         return {"ok": False, "reason": "no_verified_qfq_series", "inserted": 0}
+
+    from data_store.stock_universe import normalize_stock_code
+    normalized_series: dict[str, list[dict[str, Any]]] = {}
+    normalized_refs: dict[str, dict[str, Any]] = {}
+    for stored_code, bars in series.items():
+        code = normalize_stock_code(stored_code)
+        if not code or code in normalized_series:
+            return {"ok": False, "reason": "qfq_code_normalization_conflict", "inserted": 0}
+        normalized_series[code] = bars
+        normalized_refs[code] = source_refs.get(stored_code) or {}
+    series, source_refs = normalized_series, normalized_refs
+    if normalized_expected is not None:
+        exact_day_codes = {
+            code for code, bars in series.items()
+            if bars and bars[-1].get("date") == requested_signal_day
+            and str((source_refs.get(code) or {}).get("adjustment_anchor_date") or "")[:10]
+                == requested_signal_day
+        }
+        missing_exact_day = sorted(normalized_expected - exact_day_codes)
+        if missing_exact_day:
+            return {
+                "ok": False, "reason": "frozen_pool_qfq_target_day_missing",
+                "expected_count": len(normalized_expected), "observed_count": len(exact_day_codes),
+                "missing_codes": missing_exact_day,
+                "unexpected_codes": sorted(exact_day_codes - normalized_expected), "inserted": 0,
+            }
 
     # Determine target signal_date (default: latest date with >= 10 stocks)
     signal_date = requested_signal_day
@@ -581,6 +827,16 @@ def record_forward_snapshot(
 
     if len(features) < 5:
         return {"ok": False, "reason": f"insufficient_cross_section:{len(features)}", "inserted": 0}
+    feature_codes = {str(item["code"]) for item in features}
+    if normalized_expected is not None and feature_codes != normalized_expected:
+        return {
+            "ok": False, "reason": "frozen_pool_qfq_feature_coverage_mismatch",
+            "expected_count": len(normalized_expected), "observed_count": len(feature_codes),
+            "missing_codes": sorted(normalized_expected - feature_codes),
+            "unexpected_codes": sorted(feature_codes - normalized_expected), "inserted": 0,
+        }
+    if require_complete_cohort and feature_codes != normalized_expected:
+        return {"ok": False, "reason": "frozen_pool_cohort_incomplete", "inserted": 0}
 
     market_regime, breadth_pct = _assess_pool_market_regime(features)
     n_f = len(features)
@@ -598,6 +854,19 @@ def record_forward_snapshot(
 
     ordered_codes = {f["code"] for f in sorted(features, key=lambda x: x["m1_3f_score"], reverse=True)[:10]}
 
+    pool_snapshot_id = _pool_snapshot_digest(signal_date, observation_cutoff, [
+        {
+            "code": f["code"],
+            "batch_id": f["source_ref"].get("batch_id"),
+            "received_at": f["source_ref"].get("received_at"),
+            "adjustment_contract_id": f["source_ref"].get("adjustment_contract_id"),
+            "adjustment_anchor_date": f["source_ref"].get("adjustment_anchor_date"),
+            "payload_sha256": f["source_ref"].get("payload_sha256"),
+            "anchor_ref": f["source_ref"].get("anchor_ref") or {},
+        }
+        for f in features
+    ])
+
     rows_to_insert: list[tuple[Any, ...]] = []
     for f in features:
         rf_json = json.dumps(f["risk_flags"], ensure_ascii=False, separators=(",", ":"))
@@ -610,6 +879,7 @@ def record_forward_snapshot(
             f["source_ref"].get("adjustment_contract_id"), f["source_ref"].get("adjustment_anchor_date"),
             f["source_ref"].get("payload_sha256"),
             json.dumps(f["source_ref"].get("anchor_ref") or {}, sort_keys=True, separators=(",", ":")),
+            observation_cutoff, pool_snapshot_id, n_f,
         ))
         # 2) M1_3f row
         rows_to_insert.append((
@@ -621,26 +891,74 @@ def record_forward_snapshot(
             f["source_ref"].get("adjustment_contract_id"), f["source_ref"].get("adjustment_anchor_date"),
             f["source_ref"].get("payload_sha256"),
             json.dumps(f["source_ref"].get("anchor_ref") or {}, sort_keys=True, separators=(",", ":")),
+            observation_cutoff, pool_snapshot_id, n_f,
         ))
 
-    # Step 2: Single short write transaction (INSERT OR IGNORE -> append-only idempotent)
+    # Step 2: An all-or-nothing cohort transaction. A partial or different
+    # same-day cohort is a conflict; it is never completed with INSERT OR IGNORE.
     conn = _connect(db_path)
     try:
-        before = conn.total_changes
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            """SELECT signal_date,code,model_id,model_version,generated_at,anchor_close,
+                      raw_score,rank_percentile,top10_flag,market_regime,market_above_ma20_pct,
+                      risk_flags_json,input_batch_id,input_received_at,input_adjustment_contract_id,
+                      input_adjustment_anchor_date,input_payload_sha256,input_anchor_ref_json,
+                      observation_cutoff_at,pool_snapshot_id,pool_member_count
+               FROM forward_prediction_ledger
+               WHERE signal_date=? AND model_version IN (?,?) AND model_id IN (?,?)""",
+            (signal_date, B0_MODEL_VERSION, M1_MODEL_VERSION, B0_MODEL_ID, M1_MODEL_ID),
+        ).fetchall()
+        columns = (
+            "signal_date", "code", "model_id", "model_version", "generated_at", "anchor_close",
+            "raw_score", "rank_percentile", "top10_flag", "market_regime", "market_above_ma20_pct",
+            "risk_flags_json", "input_batch_id", "input_received_at", "input_adjustment_contract_id",
+            "input_adjustment_anchor_date", "input_payload_sha256", "input_anchor_ref_json",
+            "observation_cutoff_at", "pool_snapshot_id", "pool_member_count",
+        )
+        if existing:
+            desired = {(row[1], row[2], row[3]): row for row in rows_to_insert}
+            found = {(str(row["code"]), str(row["model_id"]), str(row["model_version"])): row
+                     for row in existing}
+            compare_columns = tuple(column for column in columns if column != "generated_at")
+            existing_generated = {_aware_utc(row["generated_at"]) for row in existing}
+            exact = (set(found) == set(desired) and len(existing_generated) == 1
+                     and None not in existing_generated and all(
+                tuple(found[key][column] for column in compare_columns)
+                == tuple(desired[key][columns.index(column)] for column in compare_columns)
+                for key in desired
+            ))
+            if exact:
+                conn.rollback()
+                return {"ok": True, "signal_date": signal_date, "stock_count": n_f,
+                        "pool_snapshot_id": pool_snapshot_id, "pool_member_count": n_f,
+                        "market_regime": market_regime, "market_above_ma20_pct": breadth_pct,
+                        "attempted": len(rows_to_insert), "inserted": 0, "idempotent": True,
+                        "existing_generated_at": next(iter(existing_generated)).isoformat()}
+            conn.rollback()
+            return {"ok": False, "reason": "existing_forward_cohort_conflict",
+                    "signal_date": signal_date, "inserted": 0}
         conn.executemany(
             """
-            INSERT OR IGNORE INTO forward_prediction_ledger (
+            INSERT INTO forward_prediction_ledger (
                 signal_date, code, model_id, model_version, generated_at,
                 anchor_close, raw_score, rank_percentile, top10_flag,
                 market_regime, market_above_ma20_pct, risk_flags_json,
                 input_batch_id, input_received_at, input_adjustment_contract_id,
-                input_adjustment_anchor_date, input_payload_sha256, input_anchor_ref_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                input_adjustment_anchor_date, input_payload_sha256, input_anchor_ref_json,
+                observation_cutoff_at, pool_snapshot_id, pool_member_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows_to_insert,
         )
         conn.commit()
-        inserted = conn.total_changes - before
+        inserted = len(rows_to_insert)
+    except sqlite3.Error as exc:
+        conn.rollback()
+        transient_busy = _sqlite_busy(exc)
+        return {"ok": False,
+                "reason": "forward_cohort_sqlite_busy" if transient_busy else "forward_cohort_atomic_write_failed",
+                "error_type": type(exc).__name__, "retryable": transient_busy, "inserted": 0}
     finally:
         conn.close()
 
@@ -648,6 +966,9 @@ def record_forward_snapshot(
         "ok": True,
         "signal_date": signal_date,
         "stock_count": n_f,
+        "pool_snapshot_id": pool_snapshot_id,
+        "pool_member_count": n_f,
+        "observation_cutoff_at": observation_cutoff,
         "market_regime": market_regime,
         "market_above_ma20_pct": breadth_pct,
         "attempted": len(rows_to_insert),
@@ -661,7 +982,11 @@ def backfill_matured_outcomes(
     now_iso: str | None = None,
 ) -> dict[str, Any]:
     """Backfill Y1/Y2/Y3_25bps/Y3_40bps/MAE/MFE/pool_excess for matured pending rows."""
-    ensure_ledger_schema(db_path)
+    try:
+        ensure_ledger_schema(db_path)
+    except LedgerSchemaUnavailable as exc:
+        return {"ok": False, "reason": "ledger_lineage_schema_unavailable",
+                "detail": str(exc), "checked": 0, "matured": 0}
     matured_at = now_iso or datetime.now(timezone.utc).isoformat()
     matured_dt = _aware_utc(matured_at)
     matured_day = _local_day(matured_at)
@@ -674,7 +999,8 @@ def backfill_matured_outcomes(
             """
             SELECT id, signal_date, code, model_id, anchor_close,
                    generated_at, input_batch_id, input_received_at,
-                   input_payload_sha256
+                   input_adjustment_contract_id, input_adjustment_anchor_date,
+                   input_payload_sha256, input_anchor_ref_json
             FROM forward_prediction_ledger
             WHERE fill_status = 'pending'
             ORDER BY signal_date, code
@@ -684,13 +1010,27 @@ def backfill_matured_outcomes(
             return {"ok": True, "checked": 0, "matured": 0}
         eligible_pending = []
         unverified_input = 0
+        verified_view_cache: dict[tuple[str, ...], bool] = {}
         for row in pending:
             generated = _aware_utc(row["generated_at"])
             received = _aware_utc(row["input_received_at"])
             if (not row["input_batch_id"] or not row["input_payload_sha256"]
+                    or not row["input_adjustment_contract_id"]
+                    or str(row["input_adjustment_anchor_date"] or "")[:10] != str(row["signal_date"] or "")[:10]
                     or generated is None or received is None
                     or received > generated or generated >= matured_dt
+                    or _local_day(row["generated_at"]) != str(row["signal_date"] or "")[:10]
                     or str(row["signal_date"]) > matured_day):
+                unverified_input += 1
+                continue
+            cache_key = (
+                str(row["code"]), str(row["generated_at"]), str(row["input_batch_id"]),
+                str(row["input_adjustment_contract_id"]), str(row["input_payload_sha256"]),
+                str(row["input_anchor_ref_json"] or ""),
+            )
+            if cache_key not in verified_view_cache:
+                verified_view_cache[cache_key] = _stored_input_ref_matches_current_verified_view(conn, row)
+            if not verified_view_cache[cache_key]:
                 unverified_input += 1
                 continue
             eligible_pending.append(row)
@@ -740,7 +1080,10 @@ def backfill_matured_outcomes(
                 "skipped_zero_vol", entry_bar["date"], None, None, None, 0,
                 None, None, None, None, None, None, matured_at,
                 outcome_ref.get("batch_id"), outcome_ref.get("received_at"),
-                outcome_ref.get("payload_sha256"), row["id"],
+                outcome_ref.get("adjustment_contract_id"), outcome_ref.get("adjustment_anchor_date"),
+                outcome_ref.get("payload_sha256"),
+                json.dumps(outcome_ref.get("anchor_ref") or {}, sort_keys=True, separators=(",", ":")),
+                row["id"],
             ))
             continue
 
@@ -751,7 +1094,10 @@ def backfill_matured_outcomes(
                 "skipped_limit_up", entry_bar["date"], None, None, None, 0,
                 None, None, None, None, None, None, matured_at,
                 outcome_ref.get("batch_id"), outcome_ref.get("received_at"),
-                outcome_ref.get("payload_sha256"), row["id"],
+                outcome_ref.get("adjustment_contract_id"), outcome_ref.get("adjustment_anchor_date"),
+                outcome_ref.get("payload_sha256"),
+                json.dumps(outcome_ref.get("anchor_ref") or {}, sort_keys=True, separators=(",", ":")),
+                row["id"],
             ))
             continue
 
@@ -788,7 +1134,10 @@ def backfill_matured_outcomes(
             "filled", entry_bar["date"], round(entry_p, 4), exit_bar["date"], round(exit_p, 4),
             delay, y1, y2, y3_25, y3_40, mae, mfe, matured_at,
             outcome_ref.get("batch_id"), outcome_ref.get("received_at"),
-            outcome_ref.get("payload_sha256"), row["id"],
+            outcome_ref.get("adjustment_contract_id"), outcome_ref.get("adjustment_anchor_date"),
+            outcome_ref.get("payload_sha256"),
+            json.dumps(outcome_ref.get("anchor_ref") or {}, sort_keys=True, separators=(",", ":")),
+            row["id"],
         ))
 
     if not updates:
@@ -806,7 +1155,9 @@ def backfill_matured_outcomes(
             SET fill_status = ?, entry_date = ?, entry_price = ?, exit_date = ?, exit_price = ?,
                 exit_delay_days = ?, y1_close_3d = ?, y2_gross = ?, y3_25bps = ?, y3_40bps = ?,
                 mae_3d = ?, mfe_3d = ?, matured_at = ?, outcome_batch_id = ?,
-                outcome_received_at = ?, outcome_payload_sha256 = ?
+                outcome_received_at = ?, outcome_adjustment_contract_id = ?,
+                outcome_adjustment_anchor_date = ?, outcome_payload_sha256 = ?,
+                outcome_anchor_ref_json = ?
             WHERE id = ? AND fill_status = 'pending'
             """,
             updates,
@@ -847,9 +1198,20 @@ def backfill_matured_outcomes(
 
 def get_ledger_summary(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
     """Read-only summary of the forward shadow ledger for UI & diagnostics."""
-    ensure_ledger_schema(db_path)
-    conn = _connect(db_path)
+    db_file = Path(db_path).resolve()
+    if not db_file.is_file():
+        return {"status": "unavailable", "reason": "ledger_not_initialized"}
+    conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
     try:
+        existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(forward_prediction_ledger)")}
+        if not existing:
+            return {"status": "unavailable", "reason": "ledger_not_initialized"}
+        missing = sorted(_LEDGER_REQUIRED_COLUMNS - existing)
+        if missing:
+            return {"status": "unavailable", "reason": "ledger_lineage_schema_unavailable",
+                    "missing_columns": missing}
         overview = conn.execute(
             """
             SELECT
@@ -863,6 +1225,11 @@ def get_ledger_summary(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
         ).fetchone()
 
         latest_date = overview["latest_signal_date"] if overview else None
+        latest_m1_date = conn.execute(
+            "SELECT MAX(signal_date) FROM forward_prediction_ledger WHERE model_id=? AND model_version=?",
+            (M1_MODEL_ID, M1_MODEL_VERSION)).fetchone()[0]
+        from data_store.official_calendar import latest_completed_session
+        completed_session = latest_completed_session()
         latest_regime = "unknown"
         latest_breadth = None
         latest_top10: list[dict[str, Any]] = []
@@ -887,11 +1254,11 @@ def get_ledger_summary(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
                 """
                 SELECT code, anchor_close, raw_score, rank_percentile, fill_status, y2_gross, y3_25bps, mae_3d
                 FROM forward_prediction_ledger
-                WHERE signal_date = ? AND model_id = ? AND top10_flag = 1
+                WHERE signal_date = ? AND model_id = ? AND model_version = ? AND top10_flag = 1
                 ORDER BY raw_score DESC
                 LIMIT 10
                 """,
-                (latest_date, M1_MODEL_ID),
+                (latest_m1_date, M1_MODEL_ID, M1_MODEL_VERSION),
             ).fetchall()
             name_map = resolve_stock_names([str(r["code"]) for r in top_rows], db_path=db_path)
             latest_top10 = [
@@ -955,6 +1322,9 @@ def get_ledger_summary(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
         "pending_rows": int(overview["pending_rows"] or 0) if overview else 0,
         "filled_rows": int(overview["filled_rows"] or 0) if overview else 0,
         "latest_signal_date": latest_date,
+        "latest_m1_signal_date": latest_m1_date,
+        "completed_session": completed_session,
+        "latest_m1_is_current": bool(latest_m1_date and latest_m1_date == completed_session),
         "market_regime": latest_regime,
         "market_regime_label": regime_label_map.get(latest_regime, "未知"),
         "market_above_ma20_pct": latest_breadth,
@@ -1006,6 +1376,159 @@ def _compute_rsi14_simple(closes: list[float]) -> float:
     return 100.0 - 100.0 / (1.0 + ag / al)
 
 
+def _recorded_risk_features(value):
+    """Validate the three recorded features without claiming a frozen risk review.
+
+    The cohort digest binds price references, not these values. They are
+    diagnostics only and cannot establish risk clearance or invalidate a rank.
+    """
+    try:
+        obj = json.loads(value) if isinstance(value, str) and value else None
+    except (ValueError, TypeError):
+        return {"status": "invalid", "values": {}, "invalid_fields": ["risk_flags_json"]}
+    if obj is None:
+        return {"status": "missing", "values": {}, "invalid_fields": []}
+    if not isinstance(obj, dict):
+        return {"status": "invalid", "values": {}, "invalid_fields": ["risk_flags_json"]}
+    values, invalid, missing = {}, [], []
+    for key in ("chg_3d_pct", "vol_20d_pct", "liquidity_ok"):
+        item = obj.get(key)
+        if item is None:
+            missing.append(key)
+        elif key == "liquidity_ok":
+            if type(item) is bool:
+                values[key] = item
+            else:
+                invalid.append(key)
+        elif (type(item) in (int, float) and math.isfinite(item)
+              and (key != "vol_20d_pct" or item >= 0)):
+            values[key] = item
+        else:
+            invalid.append(key)
+    return {"status": "invalid" if invalid else "partial" if missing else "recorded_only",
+            "values": values, "invalid_fields": invalid, "missing_fields": missing}
+
+
+def read_verified_m1_cohort(conn: sqlite3.Connection, day: str, cutoff: str):
+    """Read the entire same-day cohort once. Price-to-row matching is caller-specific."""
+    from datetime import time
+    cut = _aware_utc(cutoff)
+    if not cut:
+        return {}, "invalid_cutoff"
+    try:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(forward_prediction_ledger)")}
+        required = {"code", "signal_date", "model_id", "model_version", "generated_at",
+                    "anchor_close", "raw_score", "rank_percentile", "input_batch_id",
+                    "input_received_at", "input_adjustment_contract_id",
+                    "input_adjustment_anchor_date", "input_payload_sha256", "input_anchor_ref_json",
+                    "observation_cutoff_at", "pool_snapshot_id", "pool_member_count"}
+        if not required <= columns:
+            return {}, "ledger_lineage_schema_unavailable"
+        risk_column = "risk_flags_json" if "risk_flags_json" in columns else "NULL AS risk_flags_json"
+        rows = conn.execute(f"""SELECT code,signal_date,generated_at,anchor_close,raw_score,rank_percentile,
+            input_batch_id,input_received_at,input_adjustment_contract_id,
+            input_adjustment_anchor_date,input_payload_sha256,input_anchor_ref_json,{risk_column},
+            observation_cutoff_at,pool_snapshot_id,pool_member_count FROM forward_prediction_ledger
+            WHERE model_id=? AND model_version=? AND signal_date=?""",
+            (M1_MODEL_ID, M1_MODEL_VERSION, day)).fetchall()
+        if len(rows) < 5 or len({r["code"] for r in rows}) != len(rows):
+            return {}, "cohort_unverified"
+        generated = _aware_utc(rows[0]["generated_at"])
+        observation_cutoffs = {_aware_utc(r["observation_cutoff_at"]) for r in rows}
+        pool_ids = {str(r["pool_snapshot_id"] or "") for r in rows}
+        member_counts = {r["pool_member_count"] for r in rows}
+        observation_cutoff = next(iter(observation_cutoffs)) if len(observation_cutoffs) == 1 else None
+        if (not generated or generated > cut or _local_day(rows[0]["generated_at"]) != day
+                or generated.astimezone(ZoneInfo("Asia/Shanghai")).time().replace(tzinfo=None) < time(15, 5)
+                or any(_aware_utc(r["generated_at"]) != generated for r in rows)
+                or observation_cutoff is None or observation_cutoff > generated
+                or _local_day(rows[0]["observation_cutoff_at"]) != day
+                or observation_cutoff.astimezone(ZoneInfo("Asia/Shanghai")).time().replace(tzinfo=None) < time(15, 5)
+                or len(pool_ids) != 1 or not next(iter(pool_ids))
+                or member_counts != {len(rows)}):
+            return {}, "cohort_generation_unverified"
+        digest_members = []
+        for r in rows:
+            received = _aware_utc(r["input_received_at"])
+            digest = str(r["input_payload_sha256"] or "")
+            if (not received or received > generated or not r["input_batch_id"]
+                    or received > observation_cutoff
+                    or not r["input_adjustment_contract_id"] or len(digest) != 64
+                    or any(c not in "0123456789abcdefABCDEF" for c in digest)
+                    or r["input_adjustment_anchor_date"] != day
+                    or not all(isinstance(r[k], (int, float)) and math.isfinite(r[k])
+                               for k in ("raw_score", "rank_percentile", "anchor_close"))):
+                return {}, "cohort_lineage_incomplete"
+            try:
+                anchor_ref = json.loads(str(r["input_anchor_ref_json"] or "{}"))
+            except (TypeError, ValueError):
+                return {}, "cohort_anchor_evidence_invalid"
+            if not isinstance(anchor_ref, dict):
+                return {}, "cohort_anchor_evidence_invalid"
+            anchor_received = _aware_utc(anchor_ref.get("received_at"))
+            if (not anchor_ref.get("batch_id") or not anchor_ref.get("source")
+                    or anchor_ref.get("trade_date") != day
+                    or anchor_ref.get("verification") != "same_day_raw_price_anchor_match"
+                    or not _valid_sha256(anchor_ref.get("payload_sha256"))
+                    or not anchor_received or anchor_received > observation_cutoff):
+                return {}, "cohort_anchor_evidence_invalid"
+            digest_members.append({
+                "code": str(r["code"]), "batch_id": str(r["input_batch_id"]),
+                "received_at": str(r["input_received_at"]),
+                "adjustment_contract_id": str(r["input_adjustment_contract_id"]),
+                "adjustment_anchor_date": str(r["input_adjustment_anchor_date"]),
+                "payload_sha256": str(r["input_payload_sha256"]), "anchor_ref": anchor_ref,
+            })
+        if _pool_snapshot_digest(day, rows[0]["observation_cutoff_at"], digest_members) != next(iter(pool_ids)):
+            return {}, "cohort_pool_digest_mismatch"
+        ranks = _rank([r["raw_score"] for r in rows])
+        if any(abs(r["rank_percentile"] - round(100 * (rank - .5) / len(rows), 2)) > .00001
+               for r, rank in zip(rows, ranks)):
+            return {}, "cohort_percentile_mismatch"
+        return {str(r["code"]): {**dict(r), "recorded_risk_features":
+                _recorded_risk_features(r["risk_flags_json"])} for r in rows}, None
+    except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError):
+        return {}, "local_rank_read_failed"
+
+
+def m1_row_matches_price(row, ref, close, day):
+    if not row or not ref:
+        return False
+    try:
+        return (bool(ref.get("batch_id")) and bool(ref.get("adjustment_contract_id"))
+            and _aware_utc(row["input_received_at"]) == _aware_utc(ref.get("received_at"))
+            and row["input_batch_id"] == ref["batch_id"]
+            and row["input_adjustment_contract_id"] == ref["adjustment_contract_id"]
+            and row["input_adjustment_anchor_date"] == day
+            and str(row["input_payload_sha256"]).lower() == str(ref.get("payload_sha256") or "").lower()
+            and json.loads(str(row["input_anchor_ref_json"] or "{}")) == ref.get("anchor_ref")
+            and bool(ref.get("anchor_ref"))
+            and type(close) in (int, float) and math.isfinite(close) and close > 0
+            and abs(row["anchor_close"] - close) <= .0051)
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def _holding_risk_evidence(mine, heat):
+    """Check evidence needed for a holding decision, independently of rank."""
+    metrics = mine.get("metrics") if isinstance(mine.get("metrics"), dict) else {}
+    pb = metrics.get("pb")
+    checks = {
+        "short_heat": heat.get("available") is True,
+        "liquidity": metrics.get("liquidity_evidence_status") == "available"
+            and type(metrics.get("avg_amount_20d_wan")) in (int, float)
+            and math.isfinite(metrics["avg_amount_20d_wan"]),
+        "financial": metrics.get("financial_evidence_status") == "available"
+            and type(pb) in (int, float) and math.isfinite(pb),
+        "news": metrics.get("news_evidence_status") == "available",
+        "unlock": metrics.get("unlock_supply_status") == "available"
+            and bool(metrics.get("unlock_window_scope")),
+    }
+    missing = [key for key, valid in checks.items() if not valid]
+    return {"status": "partial" if missing else "available", "missing": missing,
+            "scope": "holding_local_checks_not_frozen_risk_score"}
+
+
 def evaluate_holding_rebalance(
     raw_codes: Any,
     db_path: str | Path = DEFAULT_DB_PATH,
@@ -1022,10 +1545,9 @@ def evaluate_holding_rebalance(
     from analysis.chip_distribution import compute_chip_distribution
     from analysis.factors.daily_structure import compute_daily_structure_factors
     from analysis.price_action_assessment import assess_daily_price_action
-    from analysis.short_heat_assessment import assess_short_heat
+    from analysis.risk_opportunity_engine import momentum_chase_risk
     import pandas as pd
 
-    ensure_ledger_schema(db_path)
     codes = _normalize_code_list(raw_codes)
     if not codes:
         return {
@@ -1037,7 +1559,9 @@ def evaluate_holding_rebalance(
             "missing_count": 0,
         }
 
-    conn = _connect(db_path)
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
     try:
         cutoff_at = observation_cutoff_at or datetime.now(timezone.utc).isoformat()
         cutoff_dt = _aware_utc(cutoff_at)
@@ -1047,15 +1571,16 @@ def evaluate_holding_rebalance(
                 "items": [], "hold_count": 0, "rebalance_count": 0,
                 "missing_count": len(codes),
             }
+        from data_store.official_calendar import latest_completed_session
+        target_day = str(as_of_date)[:10] if as_of_date else latest_completed_session(moment=cutoff_dt)
+        if not target_day:
+            return {"ok": False, "reason": "official_completed_session_unknown", "items": [],
+                    "hold_count": 0, "rebalance_count": 0, "missing_count": len(codes)}
         series, source_refs = _load_latest_verified_qfq(
             conn, min_bars=25, codes_filter=set(codes),
-            observation_cutoff_at=cutoff_at, max_bar_date=as_of_date,
+            observation_cutoff_at=cutoff_at, max_bar_date=target_day,
             return_refs=True,
         )
-        target_day = str(as_of_date)[:10] if as_of_date else None
-        if not target_day:
-            latest_days = [bars[-1]["date"] for bars in series.values() if bars]
-            target_day = min(latest_days) if latest_days else None
         if target_day:
             series = {
                 code: [bar for bar in bars if bar["date"] <= target_day]
@@ -1067,28 +1592,13 @@ def evaluate_holding_rebalance(
             }
         # Rank evidence is meaningful only for the same version and target-day
         # cohort. Never reuse a later or per-stock latest percentile.
-        latest_ranks: dict[str, dict[str, Any]] = {}
-        placeholders = ",".join("?" for _ in codes)
-        rank_rows = []
-        if target_day:
-            rank_rows = conn.execute(
-                f"""
-                SELECT code, signal_date, raw_score, rank_percentile, generated_at
-                FROM forward_prediction_ledger
-                WHERE model_id = ? AND model_version = ? AND signal_date = ?
-                  AND code IN ({placeholders})
-                """,
-                [M1_MODEL_ID, M1_MODEL_VERSION, target_day, *codes],
-            ).fetchall()
-        for r in rank_rows:
-            rank_generated = _aware_utc(r["generated_at"])
-            if rank_generated is None or rank_generated > cutoff_dt:
-                continue
-            latest_ranks[str(r["code"])] = {
-                "signal_date": str(r["signal_date"]),
-                "raw_score": r["raw_score"],
-                "rank_percentile": float(r["rank_percentile"]) if r["rank_percentile"] is not None else None,
-            }
+        cohort, rank_reason = read_verified_m1_cohort(conn, target_day, cutoff_at)
+        latest_ranks = {}
+        for code in codes:
+            row = cohort.get(code)
+            bars = series.get(code) or []
+            if row and bars and m1_row_matches_price(row, source_refs.get(code), bars[-1]["close"], target_day):
+                latest_ranks[code] = row
     finally:
         conn.close()
 
@@ -1123,15 +1633,17 @@ def evaluate_holding_rebalance(
         chg_5d = (c / closes[-6] - 1.0) * 100.0
         rsi = _compute_rsi14_simple(closes)
         streak = 0
-        for k in range(len(closes) - 1, 0, -1):
+        for k in range(len(closes) - 1, max(0, len(closes) - 10), -1):
             if closes[k] > closes[k - 1]:
                 streak += 1
             else:
                 break
-        chase = (
-            (40 if chg_3d >= 12 else 20 if chg_3d >= 7 else 0)
-            + (30 if chg_5d >= 15 else 15 if chg_5d >= 10 else 0)
-            + (25 if rsi >= 75 else 0)
+        year_closes = [b["close"] for b in bars[-250:]]
+        year_high, year_low = max(year_closes), min(year_closes)
+        position = (c - year_low) / (year_high - year_low + 1e-6)
+        change_20d = (c / closes[-21] - 1.0) * 100.0
+        chase, _ = momentum_chase_risk(
+            position, chg_5d, change_20d, streak, (year_high - c) / year_high * 100.0
         )
         pa = assess_daily_price_action(pd.DataFrame(sl[-20:]))
         pa_latest = (pa.get("latest") or {}) if isinstance(pa, dict) else {}
@@ -1139,12 +1651,15 @@ def evaluate_holding_rebalance(
         svals = (struct.get("values") or {}) if isinstance(struct, dict) else {}
         cyq = compute_chip_distribution(sl[-125:])
         chg_1d = (c / closes[-2] - 1.0) * 100.0 if len(closes) >= 2 and closes[-2] > 0 else None
-        shared_heat = assess_short_heat({
-            "price_changes": {"change_1d": chg_1d, "change_3d": chg_3d},
+        from analysis.review_context import build_review_context
+        context = build_review_context({
+            "review_evidence": {},
             "details": {
+                "price_changes": {"change_1d": chg_1d, "change_3d": chg_3d},
                 "momentum": {
                     "change_5d": chg_5d,
                     "consecutive_up_days": streak,
+                    "chase_risk_score": chase,
                     "close_strength": pa_latest.get("close_position"),
                     "upper_shadow_ratio": pa_latest.get("upper_shadow_ratio"),
                     "price_action": pa,
@@ -1157,33 +1672,12 @@ def evaluate_holding_rebalance(
                 "chip_distribution": cyq,
             },
         })
-        struct_fade = (
-            svals.get("resistance_low_vol_stall") is True
-            or svals.get("top_structure_state") in ("left_passivation", "structure_confirmed")
-        )
-        chip_fade = bool(cyq.get("available") and cyq.get("distribution_fade_risk"))
+        shared_heat = context["short_heat"]
         fade_blocked = bool(shared_heat.get("block_recommendation"))
-        pa_adj = float(shared_heat.get("price_action_risk_adjustment") or 0.0)
-
-        risk = 30.0
-        if rsi >= 80:
-            risk += 30.0
-        elif rsi >= 70:
-            risk += 15.0
-        if chase >= 80:
-            risk += 20.0
-        elif chase >= 50:
-            risk += 10.0
-        if chg_3d >= 20:
-            risk += 15.0
-        elif chg_3d >= 12:
-            risk += 8.0
-        if streak >= 2:
-            risk += 10.0
-        if fade_blocked:
-            risk += 18.0
-        risk += min(15.0, pa_adj + (5.0 if struct_fade else 0.0) + (8.0 if chip_fade else 0.0))
-        risk = round(max(0.0, min(100.0, risk)), 1)
+        # Use the same price/heat risk rules as the main review. Ordinary
+        # rising closes are not verified limit-up closes. No missing
+        # quantitative or limit-up inputs are replaced with zero.
+        risk = context["risk"]
 
         rank_info = latest_ranks.get(code) or {}
         m1_rank = rank_info.get("rank_percentile")
@@ -1200,13 +1694,14 @@ def evaluate_holding_rebalance(
             code, bars=mine_bars, name=stock_name, db_path=db_path,
             as_of_date=target_day, observation_cutoff_at=cutoff_at,
         )
+        risk_evidence = _holding_risk_evidence(mine, shared_heat)
 
         triggers: list[str] = []
         if mine["blocked"]:
             triggers.extend(mine["blocked_reasons"])
         if fade_blocked:
             triggers.append("触发退潮高风险")
-        if risk >= 75.0:
+        if risk is not None and risk >= 75.0:
             triggers.append(f"规则风险分 {risk:.0f} >= 75")
         if m1_rank is not None and m1_rank < 50.0:
             triggers.append(f"M1.0 分位 {m1_rank:.1f}% < 50%")
@@ -1215,6 +1710,16 @@ def evaluate_holding_rebalance(
             action = "rebalance"
             action_label = "建议调出（排雷拦截）"
             tone = "danger"
+        elif risk_evidence["missing"] or risk is None:
+            action = "missing_data"
+            action_label = "风险证据待核"
+            tone = "warn"
+            triggers.append("关键风险依据待核，仅观察：" + ", ".join(risk_evidence["missing"]))
+        elif m1_rank is None:
+            action = "missing_data"
+            action_label = "排名待核"
+            tone = "warn"
+            triggers.append("缺少目标日同批 M1 排名，暂不形成持有判断：" + (rank_reason or "rank_input_mismatch_or_missing"))
         elif triggers:
             action = "rebalance"
             action_label = "建议调仓"
@@ -1233,6 +1738,9 @@ def evaluate_holding_rebalance(
             "as_of": as_of,
             "latest_close": round(c, 2),
             "risk_score": risk,
+            "risk_evidence": risk_evidence,
+            "risk_score_scope": "local_price_heat_recalculation_not_frozen_full_risk",
+            "risk_factors": context["risk_factors"],
             "fade_blocked": fade_blocked,
             "short_heat_level": shared_heat.get("level"),
             "short_heat_rule": "short-heat-assessment-v1",
@@ -1242,7 +1750,7 @@ def evaluate_holding_rebalance(
             "mine_blocked": mine["blocked"],
             "mine_severity": mine["severity"],
             "mine_reasons": mine["reasons"],
-            "triggers": triggers if triggers else (
+            "triggers": list(dict.fromkeys(triggers + mine["warning_reasons"])) if triggers else (
                 mine["warning_reasons"] if mine["warning_reasons"]
                 else ["未触发排雷、退潮、高风险(>=75)或排名掉队(<50%)，可继续持有"]
             ),

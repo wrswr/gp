@@ -315,9 +315,10 @@ class AsyncDataCollector:
             if not data:
                 return None
             required_fields = ["financial_indicators"]
-            if validate_data_quality(
+            valid, _reason = validate_data_quality(
                 data, required_fields=required_fields, min_rows=0, data_type="基础数据"
-            ):
+            )
+            if valid:
                 return data
             return None
         except Exception as e:
@@ -331,12 +332,13 @@ class AsyncDataCollector:
             data = collector.get_comprehensive_news(verbose=False) or {}
             if not data:
                 return None
-            if validate_data_quality(
+            valid, _reason = validate_data_quality(
                 data,
                 required_fields=["announcements", "news"],
                 min_rows=0,
                 data_type="新闻情感数据",
-            ):
+            )
+            if valid:
                 return data
             return None
         except Exception as e:

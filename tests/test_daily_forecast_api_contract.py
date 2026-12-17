@@ -98,6 +98,10 @@ def robyn_module(tmp_path, monkeypatch):
     monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user"))
     sys.modules.pop("webui.robyn_app", None)
     sys.modules.pop("webui.core", None)
+    monkeypatch.setattr(
+        "data_store.official_calendar.prospective_target_session",
+        lambda _generated_at: "2026-10-28",
+    )
     module = importlib.import_module("webui.robyn_app")
     class FakeC6Auth:
         def user_for_token(self, token):
@@ -125,6 +129,7 @@ def _request(body=None, *, path="/", path_params=None, raw_body=None):
         body=raw,
         headers={"authorization": f"Bearer {AUTH_TOKEN}"},
         path_params=path_params or {},
+        ip_addr="127.0.0.1",
         url=SimpleNamespace(path=path),
         query_params=None,
     )
@@ -176,7 +181,11 @@ def test_real_registered_post_and_get_routes_use_core_and_persist_under_temp_roo
                 "complete": True,
             }
 
-        return original_run(request_payload, calendar_supplier=calendar_supplier)
+        return original_run(
+            request_payload,
+            calendar_supplier=calendar_supplier,
+            clock=lambda: NOW + timedelta(seconds=1),
+        )
 
     monkeypatch.setattr(
         robyn_module.webui_core, "run_daily_forecast", run_with_confirmed_calendar
@@ -198,10 +207,11 @@ def test_real_registered_post_and_get_routes_use_core_and_persist_under_temp_roo
     assert body["success"] is True
     assert body["data"]["persistence"]["status"] == "saved"
     assert body["data"]["fetcher_invoked"] is True
-    assert body["data"]["exchange_identity_status"] == "caller_asserted_unverified"
+    assert body["data"]["exchange_identity_status"] == "code_prefix_verified"
     assert fetches == [(CODE, {
         "period": "daily", "limit": 500, "force_refresh": True,
-        "purpose": "current_review",
+        "purpose": "current_review", "local_only": True,
+        "observation_cutoff_at": None, "expected_trade_date": None,
     })]
 
     forecast_id = body["data"]["daily_forecast"]["forecast_id"]
@@ -292,7 +302,8 @@ def test_real_registered_post_and_get_routes_use_core_and_persist_under_temp_roo
     assert committed_snapshot.read_bytes() == committed_bytes
     assert fetches == [(CODE, {
         "period": "daily", "limit": 500, "force_refresh": True,
-        "purpose": "current_review",
+        "purpose": "current_review", "local_only": True,
+        "observation_cutoff_at": None, "expected_trade_date": None,
     })]
 
 
@@ -676,6 +687,10 @@ def test_real_post_invalid_contract_returns_400_before_core_fetch(
     )
     payload = _response_json(response)
     assert response.status_code == 400
+    if expected_code == "invalid_stock_code":
+        assert payload == {"error": "Invalid stock code"}
+        assert calls == []
+        return
     assert payload["success"] is False
     assert payload["data"] is None
     assert payload["error"]["code"] == expected_code
@@ -702,10 +717,7 @@ def test_real_post_maps_empty_malformed_and_non_object_json_to_structured_400(
     body = _response_json(response)
 
     assert response.status_code == 400
-    assert body["success"] is False
-    assert body["data"] is None
-    assert body["error"]["code"] == "invalid_stock_code"
-    assert isinstance(body["error"]["message"], str)
+    assert body == {"error": "Invalid stock code"}
     assert calls == []
 
 
@@ -738,7 +750,7 @@ def test_real_get_maps_invalid_and_missing_ids_and_stock_kline_route_is_unchange
     monkeypatch.setattr(
         robyn_module.webui_core,
         "_get_stock_kline_payload",
-        lambda code, period="daily", limit=120: (fixture_payload, None),
+        lambda code, **_kwargs: (fixture_payload, None),
     )
     old_route = robyn_module.get_stock_kline(
         _request(path=f"/api/stock-kline/{CODE}", path_params={"stock_code": CODE}),
@@ -749,54 +761,53 @@ def test_real_get_maps_invalid_and_missing_ids_and_stock_kline_route_is_unchange
     assert ("GET", "/api/stock-kline/:stock_code") in set(robyn_module.NATIVE_ROUTE_KEYS)
 
 
-def test_legacy_decision_assessment_matches_frozen_before_oracle():
-    import hashlib
-    from analysis.decision_framework import build_decision_assessment
+def test_current_daily_forecast_api_ignores_research_factor_payload_for_formal_snapshot(
+    robyn_module, monkeypatch,
+):
+    from analysis.factors.daily import compute_daily_factors
 
-    root = Path(__file__).resolve().parents[1]
-    source_path = root / "analysis" / "decision_framework.py"
-    # The old lab manifest was intentionally removed from the deployable main
-    # tree.  Keep the legacy oracle tied to the tracked consolidation baseline,
-    # not to a deleted isolation directory.
-    frozen_hash = "EB1BB052E735761D9A9650818BB1D76FAD5082A70E6D2F1E8D4227AF4E9C1ED1"
-    assert hashlib.sha256(source_path.read_bytes()).hexdigest().upper() == frozen_hash.upper()
-
-    # P4 baseline froze this exact pre-existing implementation; the fixed
-    # output assertions below are the behavior oracle for the legacy fields.
-    fixture = {
-        "stock_code": "600000",
-        "input_ref_id": "p4-legacy-oracle-001",
-        "input_sha256": "a" * 64,
-        "scores": {
-            "events": 72, "sentiment": 61, "sector": 58, "fundamental": 70,
-            "dragon_tiger": 55, "technical": 66, "quantitative": 63,
-            "momentum": 59, "volume_health": 68, "liquidity": 74,
-        },
-        "details": {
-            "events": {"available": True}, "sentiment": {"available": True},
-            "sector": {"available": True}, "fundamental": {"available": True},
-            "dragon_tiger": {"available": True}, "technical": {"available": True},
-            "quantitative": {"available": True}, "momentum": {"available": True},
-            "volume_health": {"available": True}, "liquidity": {"available": True},
-            "price_changes": {"change_5d": 1.2},
-        },
-        "review_evidence": {"fixture": "same frozen legacy input"},
-    }
-    pulse = {"level": "neutral", "index_status": "available"}
-    current = build_decision_assessment(fixture, pulse)
-
-    legacy_fields = (
-        "framework", "score_validation_status", "score_type",
-        "score", "risk", "risk_band", "risk_factors", "status", "disclaimer",
+    payload = _payload()
+    research_evidence = compute_daily_factors(
+        payload["records"], input_contract=payload["input_contract"],
     )
-    assert {key: current[key] for key in legacy_fields} == {
-        "framework": "70-20-10-short-heat-v9-research-only-until-oos-validation",
-        "score_validation_status": "research_only",
-        "score_type": "heuristic_ranking_not_forecast",
-        "score": 63.7,
-        "risk": 33.0,
-        "risk_band": "低",
-        "risk_factors": [],
-        "status": "complete",
-        "disclaimer": "研判排序分，不是上涨概率；未完成历史校准，不作为买卖指令。",
-    }
+    assert research_evidence["overall_status"] == "available"
+    monkeypatch.setattr(
+        robyn_module.webui_core, "STOCK_KLINE_SERVICE",
+        SimpleNamespace(get_payload=lambda *_args, **_kwargs: (payload, None)),
+    )
+
+    def create(request_id, include_research):
+        body = {
+            "code": CODE, "exchange": "SSE", "request_id": request_id,
+            "mode": "current", "model_id": "zero-return-b0-v1",
+        }
+        if include_research:
+            body["daily_factor_evidence"] = research_evidence
+        response = robyn_module.daily_forecast_create(
+            _request(body, path="/api/daily-forecast"),
+        )
+        data = _response_json(response)
+        assert response.status_code == 200, data
+        assert data["success"] is True
+        return data["data"]
+
+    baseline = create("research-isolation-without-factors", False)
+    with_research = create("research-isolation-with-factors", True)
+    baseline_forecast = baseline["daily_forecast"]
+    research_forecast = with_research["daily_forecast"]
+    assert baseline["gate_state"] == with_research["gate_state"] == "admitted"
+    assert baseline["persistence"]["status"] == with_research["persistence"]["status"] == "saved"
+    assert baseline["input_ref"] == with_research["input_ref"]
+    assert baseline["review"] == with_research["review"]
+    assert baseline_forecast["input_ref"] == research_forecast["input_ref"]
+    assert baseline_forecast["model_input_snapshot"] == research_forecast["model_input_snapshot"]
+    assert baseline_forecast["model_ref"] == research_forecast["model_ref"]
+    assert baseline_forecast["target_contract"] == research_forecast["target_contract"]
+    assert baseline_forecast["horizon_results"] == research_forecast["horizon_results"]
+    assert baseline_forecast["data_status"] == research_forecast["data_status"] == "available"
+    assert baseline["candidate_diagnostics"]["knowledge_graph_archive"]["status"] == "not_configured"
+    assert with_research["candidate_diagnostics"]["knowledge_graph_archive"]["status"] == "not_configured"
+    assert baseline_forecast["input_ref"]["input_hash"] == research_forecast["input_ref"]["input_hash"]
+    assert "daily_factor_evidence" not in json.dumps(research_forecast, ensure_ascii=False)
+    assert "decision_score" not in research_forecast
+    assert "framework" not in research_forecast

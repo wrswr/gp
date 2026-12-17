@@ -173,7 +173,6 @@ def _tushare_daily_market_day(trade_date):
 
         import hashlib
         import requests
-        received_at = datetime.now(ZoneInfo('UTC')).isoformat()
         payload = {
             'api_name': 'daily', 'token': token,
             'params': {'trade_date': day},
@@ -184,6 +183,7 @@ def _tushare_daily_market_day(trade_date):
                 response = session.post('https://api.tushare.pro', json=payload, timeout=(3, 10))
                 response.raise_for_status()
                 result = response.json()
+                received_at = datetime.now(ZoneInfo('UTC')).isoformat()
         except Exception as exc:
             return pd.DataFrame(), 'request_error', {'error_type': type(exc).__name__}
         if str(result.get('code')) != '0':

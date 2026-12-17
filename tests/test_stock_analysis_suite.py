@@ -1349,6 +1349,15 @@ def test_local_key_indicators_fill_fundamentals_with_pit_provenance(monkeypatch)
         ),
     )
 
+    from data_store.sqlite_atomic import execute_statements
+    from data_store.schema import _MIGRATIONS
+    from data_store.financial_report_pit_repo import append_financial_observation
+    execute_statements(conn, next(sql for version, sql in _MIGRATIONS if version == 51))
+    digest = append_financial_observation(conn, code="600460", statement_type="key_indicators",
+        report_date="2026-09-30", source="eastmoney_f10_zyzb", contract_version="fixture-v1",
+        source_url="https://data.eastmoney.com/bbsj/600460.html",
+        published_at="2026-10-31T10:00:00+08:00", received_at="2026-12-04T22:08:34+00:00",
+        payload={"roe": 4.38, "revenue_yoy": 12.61, "net_profit_yoy": 52.91})
     @contextmanager
     def _readonly_conn():
         yield conn
@@ -1356,7 +1365,7 @@ def test_local_key_indicators_fill_fundamentals_with_pit_provenance(monkeypatch)
     monkeypatch.setattr(connection, "readonly_conn", _readonly_conn)
     out = {"fundamental": {"pe": 54.01, "pb": 3.11}}
     module.StockAnalysisSuite._augment_fundamental_from_local(
-        "600460", out, as_of_date="2026-12-04",
+        "600460", out, as_of_date="2026-12-04", received_at_cutoff="2026-12-05T08:00:00+08:00",
     )
 
     fundamental = out["fundamental"]
@@ -1365,8 +1374,8 @@ def test_local_key_indicators_fill_fundamentals_with_pit_provenance(monkeypatch)
     assert fundamental["net_profit_yoy"] == 52.91
     assert fundamental["report_period"] == "2026-09-30"
     assert fundamental["field_provenance"]["net_profit_yoy"]["source"] == "eastmoney_f10_zyzb"
-    assert fundamental["field_provenance"]["net_profit_yoy"]["evidence_id"] == "financial_statement:1"
-    assert fundamental["evidence_ids"] == ["financial_statement:1"]
+    assert fundamental["field_provenance"]["net_profit_yoy"]["evidence_id"] == f"financial_report_observation:{digest}"
+    assert fundamental["evidence_ids"] == [f"financial_report_observation:{digest}"]
     assert fundamental["source_ids"] == ["eastmoney_f10_zyzb"]
     assert "pe_industry_rank" not in fundamental
 

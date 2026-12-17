@@ -23,7 +23,8 @@ import android.widget.TextView
 
 class MainActivity : Activity() {
     private companion object {
-        const val DEFAULT_SERVER_URL = "http://h4d6d9fa.natappfree.cc/"
+        const val DEFAULT_SERVER_URL = ""
+        const val LEGACY_DEFAULT_SERVER_URL = "http://h4d6d9fa.natappfree.cc/"
     }
 
     private lateinit var root: LinearLayout
@@ -86,7 +87,11 @@ class MainActivity : Activity() {
         }
 
         val saved = preferences.getString("base_url", DEFAULT_SERVER_URL).orEmpty()
-        if (saved.isNotBlank()) {
+        val migratedLegacyDefault = saved.trimEnd('/').equals(
+            LEGACY_DEFAULT_SERVER_URL.trimEnd('/'), ignoreCase = true
+        )
+        if (migratedLegacyDefault) preferences.edit().remove("base_url").apply()
+        if (saved.isNotBlank() && !migratedLegacyDefault) {
             connect(saved)
         } else {
             showConnectionForm("")
@@ -103,11 +108,11 @@ class MainActivity : Activity() {
         }
         panel.addView(text("Lumo Trade", 26, Color.rgb(23, 32, 51), true))
         panel.addView(text("连接运行在电脑上的研判服务", 16, Color.rgb(82, 96, 116), false), marginTop(8))
-        panel.addView(text("填写电脑局域网地址，或使用已配置的公网隧道地址。", 14, Color.rgb(100, 116, 139), false), marginTop(20))
+        panel.addView(text("手动填写服务器地址。公网访问请使用 HTTPS；HTTP 仅用于可信局域网测试。", 14, Color.rgb(100, 116, 139), false), marginTop(20))
 
         addressInput = EditText(this).apply {
             isSingleLine = true
-            hint = "服务器地址，例如 http://h4d6d9fa.natappfree.cc/"
+            hint = "服务器地址，例如 https://example.com 或 192.168.1.20:7070"
             setText(initial)
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
             setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -115,7 +120,7 @@ class MainActivity : Activity() {
         }
         panel.addView(addressInput, marginTop(18))
 
-        statusText = text("默认连接已配置的 Lumo Trade 服务地址", 13, Color.rgb(100, 116, 139), false)
+        statusText = text("首次连接需手动填写；公网服务建议配置 HTTPS", 13, Color.rgb(100, 116, 139), false)
         panel.addView(statusText, marginTop(10))
         connectButton = Button(this).apply {
             text = "连接服务器"

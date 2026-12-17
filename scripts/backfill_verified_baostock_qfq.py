@@ -47,51 +47,23 @@ def pending_codes(day: str) -> list[str]:
     return [str(row["code"]) for row in rows if is_sh_sz_mainboard_code(row["code"])]
 
 
-def _collect_with_identity_fallback(code: str, day: str, listing_date: str | None) -> dict:
-    result = _collect_stock(code, day, listing_date=listing_date)
-    if result.get("status") not in {
-        "request_error", "qfq_source_unavailable", "missing_or_conflicting_raw_anchor",
-        "unexpected_adjustment", "empty",
-    }:
-        return result
-
-    # Only after the primary QFQ fetch fails, make one serial raw-day request
-    # to establish exact-day traded/non-ST identity. That evidence unlocks the
-    # existing Eastmoney/TuShare QFQ fallback path without guessing ST status.
-    from data_store.reserve_daily_sources import fetch_reserve_daily
-
-    raw_frame, meta = fetch_reserve_daily(
-        "baostock", code, day, day, purpose="current_review",
-    )
-    trade_day = str(day).replace("-", "")[:8]
-    trade_key = f"{trade_day[:4]}-{trade_day[4:6]}-{trade_day[6:8]}"
-    st_by_date = meta.get("st_by_date") or {}
-    trade_statuses = meta.get("trading_statuses") or {}
-    is_st = st_by_date.get(trade_key, st_by_date.get(trade_day))
-    trade_status = trade_statuses.get(trade_key, trade_statuses.get(trade_day))
-    if (meta.get("status") != "returned" or raw_frame is None or len(raw_frame) != 1
-            or str(is_st) != "0" or str(trade_status) != "1"):
-        return {**result, "identity_fallback_status": meta.get("status") or "identity_unverified"}
-
-    identity_reference = {
-        "ts_code": code, "is_st": "0", "trade_status": "1",
-        "identity_as_of": trade_day, "source": "baostock",
-        "source_id": "baostock", "dataset": "security_identity",
-        "identity_basis": "same_day_daily_bar_isST_and_tradestatus",
-    }
-    retried = _collect_stock(
-        code, day, identity_reference=identity_reference, listing_date=listing_date,
-    )
-    return {
-        **retried,
-        "primary_attempt_status": result.get("status"),
-        "identity_fallback_status": "verified_same_day_non_st",
-    }
+def _collect_with_identity_fallback(code: str, day: str, listing_date: str | None,
+                                    identity_reference=None, observation_cutoff_at=None) -> dict:
+    # A raw quote fetched now cannot prove identity at an earlier cutoff.
+    from data_store.review_qfq_fallback import _same_day_non_st_identity
+    if not _same_day_non_st_identity(code, day, identity_reference, observation_cutoff_at):
+        return {"status": "blocked", "reason": "missing_or_invalid_frozen_identity"}
+    return _collect_stock(code, day, verified_non_st=True, identity_reference=identity_reference,
+                          listing_date=listing_date, identity_cutoff=observation_cutoff_at)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trade-date", required=True, type=date.fromisoformat)
+    parser.add_argument("--identity-evidence", required=True, type=Path,
+                        help="Existing verified identity evidence JSON keyed by stock code")
+    parser.add_argument("--cutoff-at", required=True,
+                        help="Actual timezone-aware observation cutoff for this evidence")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument(
@@ -99,6 +71,15 @@ def main() -> int:
         help="optional comma-separated stock codes; when set, backfill only these codes",
     )
     args = parser.parse_args()
+    from data_store.daily_market_data_service import _aware_datetime
+    if _aware_datetime(args.cutoff_at) is None:
+        parser.error("--cutoff-at must be timezone-aware")
+    try:
+        identities = json.loads(args.identity_evidence.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        parser.error(f"cannot read identity evidence: {type(exc).__name__}")
+    if not isinstance(identities, dict):
+        parser.error("--identity-evidence must be a code-keyed object")
     # BaoStock's published access rules prohibit concurrent connections.
     # This adapter launches one provider worker per request, so enforce the
     # single-connection contract before reading the database or making requests.
@@ -115,28 +96,7 @@ def main() -> int:
                      + ",".join(invalid_codes))
     codes = list(dict.fromkeys(explicit_codes)) if explicit_codes else pending_codes(day)
     listing_dates = {}
-    if explicit_codes:
-        # The requested portfolio consists of already-listed mainboard stocks;
-        # avoid a full-universe metadata request for a targeted repair.
-        listing_metadata_status = "not_requested_for_explicit_codes"
-    else:
-        listing_metadata_status = "unavailable"
-        try:
-            # BaoStock stock-basic is a one-request, single-session lookup. Its
-            # IPO date lets the history validator distinguish unlisted sessions.
-            from scripts.backtest_intraday_universe_year import _fetch_universe
-
-            universe = _fetch_universe()
-            listing_dates = {
-                str(item.get("code") or "").split(".", 1)[-1]: str(item.get("ipo_date") or "")
-                for item in universe
-                if item.get("code") and item.get("ipo_date")
-            }
-            listing_metadata_status = "ready" if listing_dates else "empty"
-            if listing_dates:
-                codes = [code for code in codes if code in listing_dates]
-        except Exception as exc:
-            listing_metadata_status = f"error:{type(exc).__name__}"
+    listing_metadata_status = "not_requested_use_verified_local_calendar"
     if args.limit > 0:
         codes = codes[:args.limit]
     started = time.monotonic()
@@ -144,7 +104,8 @@ def main() -> int:
     status_counts = {}
     with ThreadPoolExecutor(max_workers=1) as pool:
         futures = {
-            pool.submit(_collect_with_identity_fallback, code, day, listing_dates.get(code)): code
+            pool.submit(_collect_with_identity_fallback, code, day, listing_dates.get(code),
+                        identities.get(code), args.cutoff_at): code
             for code in codes
         }
         for index, future in enumerate(as_completed(futures), start=1):

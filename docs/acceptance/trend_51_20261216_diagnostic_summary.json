@@ -1,0 +1,20 @@
+{
+  "generated_at_utc": "2026-12-15T14:20:51.941423+00:00",
+  "target_session": "2026-12-16",
+  "roster_count": 51,
+  "counts": {
+    "('仅旧B1公式诊断', '偏上')": 24,
+    "('仅旧B1公式诊断', '偏下')": 24,
+    "('陈旧', '')": 3
+  },
+  "stale_codes": [
+    "601375",
+    "000155",
+    "600699"
+  ],
+  "formal_predictions_written": 0,
+  "mode": "read_only_local_diagnostic",
+  "csv_sha256": "a4e2415cd86c967a9f1601df9528d5eb18dcaa9b886a7dabe1874335ca5606eb",
+  "note": "B1 is a legacy uncalibrated drift formula, not a formal prediction; frozen cohort identity not verified. No external requests or production writes.",
+  "display_names_from": "webui_jobs 10249af1edac (display only, not identity evidence)"
+}

@@ -541,7 +541,8 @@ class OpportunityScorer:
                                      news_data: Optional[Dict] = None,
                                      allow_market_fetch: bool = True,
                                      market_observation_cutoff_at: Optional[str] = None,
-                                     market_observation_trade_date: Optional[str] = None) -> Dict:
+                                     market_observation_trade_date: Optional[str] = None,
+                                     local_snapshot_only: bool = False) -> Dict:
         """
         计算综合评分
 
@@ -570,6 +571,8 @@ class OpportunityScorer:
             }
         """
         logger.info(f"开始计算 {stock_code} 的综合评分...")
+        if local_snapshot_only:
+            allow_market_fetch = False
 
         # 初始化结果
         result = {
@@ -705,6 +708,19 @@ class OpportunityScorer:
 
             # 8. 基本面评分 (10%)
             # v4.1.1 修复：确保在流动性评分前获取完整基本面数据
+            if local_snapshot_only and not market_observation_cutoff_at:
+                fundamental_data = {}
+            elif market_observation_cutoff_at:
+                # Pre-collected live fundamentals have no frozen receipt contract.
+                # Re-read only local, timestamp-verified observations for this cohort.
+                collector = FundamentalDataCollector(
+                    stock_code, minimal_api_mode=True,
+                    valuation_received_at_cutoff=market_observation_cutoff_at,
+                    valuation_trade_date=market_observation_trade_date,
+                )
+                fundamental_data = collector.get_comprehensive_data()
+            if fundamental_data is None and local_snapshot_only:
+                fundamental_data = {}
             if fundamental_data is None:
                 try:
                     collector = FundamentalDataCollector(stock_code)
@@ -734,7 +750,10 @@ class OpportunityScorer:
 
             # ========== v4.1 流动性前置优化 ==========
             # 1. 【v4.1调整】流动性评分 (8%) - 前置计算，确保一票否决可用
-            liquidity_score, liquidity_details = self._score_liquidity(stock_code, historical_data, fundamental_data)
+            liquidity_score, liquidity_details = self._score_liquidity(
+                stock_code, historical_data, fundamental_data,
+                **({'received_at_cutoff': market_observation_cutoff_at} if market_observation_cutoff_at else {}),
+            )
             liquidity_score, liquidity_details = _set_optional_feature_result(result, 'liquidity', liquidity_score, liquidity_details)
 
             # 2. 量化模型评分 (18%)
@@ -783,15 +802,19 @@ class OpportunityScorer:
             )
             sentiment_future = None
             sentiment_started_at = None
-            if max_sentiment_weight <= 0.01:
+            if local_snapshot_only or max_sentiment_weight <= 0.01:
                 sentiment_score = None
                 sentiment_details = {
-                    'skipped': True, 'available': False, 'status': 'not_required',
-                    'reason': f'情绪权重过小({max_sentiment_weight:.3f})，本轮不评分',
+                    'skipped': True, 'available': False,
+                    'status': 'unavailable' if local_snapshot_only else 'not_required',
+                    'reason': ('本地冻结模式缺少已核验情绪代理输入' if local_snapshot_only
+                               else f'情绪权重过小({max_sentiment_weight:.3f})，本轮不评分'),
                     'scoring_method': 'v4.2_skip_low_weight'
                 }
                 result['factor_status']['sentiment'] = {
-                    'available': None, 'status': 'not_required', 'error': None,
+                    'available': False if local_snapshot_only else None,
+                    'status': 'unavailable' if local_snapshot_only else 'not_required',
+                    'error': '缺少已核验的本地情绪输入' if local_snapshot_only else None,
                 }
                 logger.debug(f"{stock_code} 情绪分析已跳过（权重={max_sentiment_weight:.3f}）")
             else:
@@ -807,29 +830,39 @@ class OpportunityScorer:
                 if isinstance(market_provenance, dict) else ''
             )
             sector_future, sector_started_at = _submit_optional_feature(
-                lambda: self._score_sector_sentiment(stock_code, as_of=sector_as_of)
+                lambda: self._score_sector_sentiment(stock_code, as_of=sector_as_of,
+                                                     local_only=local_snapshot_only)
             )
 
             event_review_day = (
-                str((market_provenance or {}).get('data_as_of') or '')[:10]
-                if isinstance(market_provenance, dict) else None
+                str(
+                    market_observation_trade_date
+                    or ((market_provenance or {}).get('data_as_of')
+                        if isinstance(market_provenance, dict) else '')
+                    or ''
+                )[:10] or None
             )
             if news_data is None:
                 events_future, events_started_at = _submit_optional_feature(
                     lambda: self._score_events(
-                        stock_code, global_hot_news=global_hot_news, review_day=event_review_day)
+                        stock_code, global_hot_news=global_hot_news, review_day=event_review_day,
+                        received_at_cutoff=market_observation_cutoff_at)
                 )
             else:
                 events_future, events_started_at = _submit_optional_feature(
                     lambda: self._score_events(
                         stock_code, global_hot_news=global_hot_news, news_data=news_data,
-                        review_day=event_review_day)
+                        review_day=event_review_day,
+                        received_at_cutoff=market_observation_cutoff_at)
                 )
 
             dragon_review_day = str((market_provenance or {}).get('data_as_of') or '')[:10] or None
-            dragon_future, dragon_started_at = _submit_optional_feature(
-                lambda: self._score_dragon_tiger(stock_code, {}, review_day=dragon_review_day)
-            )
+            if local_snapshot_only:
+                dragon_future, dragon_started_at = None, None
+            else:
+                dragon_future, dragon_started_at = _submit_optional_feature(
+                    lambda: self._score_dragon_tiger(stock_code, {}, review_day=dragon_review_day)
+                )
 
             if sentiment_future is not None:
                 sentiment_score, sentiment_details = _resolve_optional_feature(
@@ -850,8 +883,12 @@ class OpportunityScorer:
             events_score, events_details = _set_optional_feature_result(
                 result, 'events', events_score, events_details)
 
-            dragon_tiger_score, dragon_tiger_details = _resolve_optional_feature(
-                '龙虎榜', dragon_future, dragon_started_at, 40.0)
+            if local_snapshot_only:
+                dragon_tiger_score, dragon_tiger_details = None, {
+                    'available': False, 'status': 'unavailable', 'error': '缺少冻结龙虎榜证据'}
+            else:
+                dragon_tiger_score, dragon_tiger_details = _resolve_optional_feature(
+                    '龙虎榜', dragon_future, dragon_started_at, 40.0)
             dragon_tiger_score, dragon_tiger_details = _set_optional_feature_result(
                 result, 'dragon_tiger', dragon_tiger_score, dragon_tiger_details)
 
@@ -1241,7 +1278,9 @@ class OpportunityScorer:
                 result['confidence_tier'] = 'C'
                 result['confidence_label'] = '观望'
 
-            if self.advanced_analyzer is not None and historical_data is not None:
+            if local_snapshot_only:
+                result['advanced_analysis_status'] = 'unavailable_in_local_snapshot_mode'
+            if not local_snapshot_only and self.advanced_analyzer is not None and historical_data is not None:
                 try:
                     advanced_result = self.advanced_analyzer.full_analysis(
                         stock_code=stock_code,
@@ -1518,6 +1557,51 @@ class OpportunityScorer:
                            (time.monotonic() - local_read_started) * 1000)
 
         if not allow_fetch:
+            if normalized is not None and len(normalized) >= 60:
+                try:
+                    import sqlite3
+                    db_p = Path("/data/user/data/lumo_data.sqlite")
+                    if not db_p.exists():
+                        db_p = Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"
+                    if db_p.exists() and latest_local and latest_local < end_date:
+                        with sqlite3.connect(str(db_p), timeout=5.0) as _conn:
+                            _rows = _conn.execute(
+                                "SELECT trade_date, open, high, low, close, vol, amount FROM market_daily "
+                                "WHERE (ts_code = ? OR ts_code LIKE ?) AND trade_date > ? AND trade_date <= ? "
+                                "ORDER BY trade_date ASC",
+                                (code, f"{code}.%", latest_local, end_date),
+                            ).fetchall()
+                        if _rows:
+                            last_close = float(normalized["close"].iloc[-1])
+                            appended = []
+                            for r in _rows:
+                                c_val = float(r[4] or 0)
+                                if c_val > 0 and last_close > 0 and abs(c_val / last_close - 1.0) <= 0.22:
+                                    ts_dt = pd.to_datetime(str(r[0]), format="%Y%m%d", errors="coerce")
+                                    if pd.notna(ts_dt):
+                                        appended.append({
+                                            "timestamps": ts_dt,
+                                            "open": float(r[1]),
+                                            "high": float(r[2]),
+                                            "low": float(r[3]),
+                                            "close": c_val,
+                                            "volume": float(r[5] or 0.0),
+                                            "amount": float(r[6] or 0.0),
+                                        })
+                                        last_close = c_val
+                            if appended:
+                                normalized = pd.concat([normalized, pd.DataFrame(appended)], ignore_index=True)
+                                metadata = dict(metadata or {})
+                                metadata["data_stale"] = False
+                                metadata["qfq_tail_backfilled_from_market_daily"] = True
+                                normalized.attrs["market_data"] = metadata
+                                logger.info(
+                                    "%s: backfilled %d tail bar(s) from market_daily (%s -> %s)",
+                                    code, len(appended), latest_local, end_date,
+                                )
+                                return normalized
+                except Exception as _bf_exc:
+                    logger.warning("%s: market_daily tail backfill skipped: %s", code, _bf_exc)
             raise DailyRangeUnavailableError(
                 f"{code}: {local_reason}；本轮按盘后本地快照策略运行，未触发页面在线采集"
             )
@@ -3088,50 +3172,11 @@ class OpportunityScorer:
 
             # ========== 8. [v4.5] 追高风险综合评估 ==========
             # 综合考虑：位置+涨幅+连涨天数，给出追高风险等级
-            chase_risk_score = 0
-            chase_risk_factors = []
-            
-            # 位置风险
-            if position_pct > 0.85:
-                chase_risk_score += 40
-                chase_risk_factors.append('接近年内最高点')
-            elif position_pct > 0.70:
-                chase_risk_score += 25
-                chase_risk_factors.append('处于高位区间')
-            elif position_pct > 0.50:
-                chase_risk_score += 10
-                chase_risk_factors.append('处于中高位')
-            
-            # 短期涨幅风险
-            if change_5d > 20:
-                chase_risk_score += 35
-                chase_risk_factors.append(f'5日涨幅{change_5d:.1f}%过大')
-            elif change_5d > 10:
-                chase_risk_score += 20
-                chase_risk_factors.append(f'5日涨幅{change_5d:.1f}%偏高')
-            
-            # 中期涨幅风险
-            if change_20d > 40:
-                chase_risk_score += 30
-                chase_risk_factors.append(f'20日涨幅{change_20d:.1f}%过大')
-            elif change_20d > 25:
-                chase_risk_score += 15
-                chase_risk_factors.append(f'20日涨幅{change_20d:.1f}%偏高')
-            
-            # 连涨天数风险
-            if consecutive_up >= 5:
-                chase_risk_score += 20
-                chase_risk_factors.append(f'连涨{consecutive_up}天')
-            elif consecutive_up >= 3:
-                chase_risk_score += 10
-            
-            # 距离高点风险
-            if distance_from_high < 5:
-                chase_risk_score += 25
-                chase_risk_factors.append('距高点<5%')
-            elif distance_from_high < 10:
-                chase_risk_score += 10
-            
+            from analysis.risk_opportunity_engine import momentum_chase_risk
+            chase_risk_score, chase_risk_factors = momentum_chase_risk(
+                position_pct, change_5d, change_20d, consecutive_up, distance_from_high
+            )
+
             # 追高风险等级判定（分数压缩到0-100，避免过激表述）
             chase_risk_level = 'low'
             chase_risk_score = max(0, min(100, chase_risk_score))
@@ -3658,7 +3703,8 @@ class OpportunityScorer:
 
     def _score_liquidity(self, stock_code: str,
                          historical_data: Optional[pd.DataFrame],
-                         fundamental_data: Optional[Dict] = None) -> Tuple[float, Dict]:
+                         fundamental_data: Optional[Dict] = None,
+                         received_at_cutoff: Optional[str] = None) -> Tuple[float, Dict]:
         """
         流动性评分 (0-100分) - v4.0 新增
 
@@ -3686,6 +3732,8 @@ class OpportunityScorer:
 
             has_amount_data = False
             has_turnover_data = False
+            amount_valid_count = 0
+            turnover_valid_count = 0
             bars_as_of = None
             amount_source = None
             turnover_source = None
@@ -3702,6 +3750,7 @@ class OpportunityScorer:
                     amount = pd.to_numeric(historical_data['amount'], errors='coerce').replace([np.inf, -np.inf], np.nan)
                     recent_amount = amount.iloc[-20:]
                     valid_amount = recent_amount.dropna()
+                    amount_valid_count = int(len(valid_amount))
                     if len(valid_amount) == 20:
                         # Zero turnover with positive volume indicates an
                         # upstream missing/normalization value, not a real
@@ -3736,10 +3785,11 @@ class OpportunityScorer:
                     else:
                         data_quality_warnings.append(f'成交额有效日线不足20根（{len(valid_amount)}/20），不显示均值')
 
-                if 'turnover_rate' in historical_data.columns and len(historical_data) >= 20:
+                if received_at_cutoff is None and 'turnover_rate' in historical_data.columns and len(historical_data) >= 20:
                     turnover = pd.to_numeric(historical_data['turnover_rate'], errors='coerce').replace([np.inf, -np.inf], np.nan)
                     recent_turnover = turnover.iloc[-20:]
                     valid_turnover = recent_turnover.dropna()
+                    turnover_valid_count = int(len(valid_turnover))
                     if len(valid_turnover) == 20 and bool((valid_turnover > 0).any()):
                         avg_turnover_20d = float(valid_turnover.mean())
                         has_turnover_data = True
@@ -3768,12 +3818,20 @@ class OpportunityScorer:
                             t_res = get_historical_turnover_rate(
                                 stock_code, recent_dates[0], recent_dates[-1],
                                 allow_fetch=False, required_dates=recent_dates,
+                                **({'received_at_cutoff': received_at_cutoff} if received_at_cutoff else {}),
                             )
                             by_date = t_res.get('by_date') or {}
+                            if received_at_cutoff:
+                                from data_store.turnover_history_repo import turnover_observation_error
+                                from data_store.turnover_history_adapter import CONTRACT_VERSION
+                                by_date = {r['trade_date']: r['turnover_rate'] for r in t_res.get('rows', [])
+                                           if not turnover_observation_error(r, stock_code, r.get('trade_date'),
+                                                                            CONTRACT_VERSION, cutoff=received_at_cutoff)}
                             matched_turns = [
                                 float(by_date[d]) for d in recent_dates
                                 if d in by_date and _is_finite_number(by_date[d]) and float(by_date[d]) > 0
                             ]
+                            turnover_valid_count = int(len(matched_turns))
                             if len(matched_turns) == 20:
                                 avg_turnover_20d = float(sum(matched_turns) / 20.0)
                                 has_turnover_data = True
@@ -3910,6 +3968,11 @@ class OpportunityScorer:
                     'missing_inputs': [name for name, present in (
                         ('20日成交额', has_amount_data), ('20日换手率', has_turnover_data)
                     ) if not present],
+                    'amount_evidence_status': 'verified' if has_amount_data else 'missing',
+                    'turnover_evidence_status': 'verified' if has_turnover_data else 'missing',
+                    'amount_observation_count': amount_valid_count,
+                    'turnover_observation_count': turnover_valid_count,
+                    'required_observation_count': 20,
                 }
                 return None, details
             else:
@@ -3933,6 +3996,14 @@ class OpportunityScorer:
                     'amount_data_as_of': bars_as_of if has_amount_data else None,
                     'turnover_data_as_of': turnover_as_of,
                     'data_quality_warnings': data_quality_warnings,
+                    'amount_evidence_status': 'verified' if has_amount_data else 'missing',
+                    'turnover_evidence_status': 'verified' if has_turnover_data else 'missing',
+                    'amount_observation_count': amount_valid_count,
+                    'turnover_observation_count': turnover_valid_count,
+                    'required_observation_count': 20,
+                    'missing_inputs': [name for name, present in (
+                        ('20日成交额', has_amount_data), ('20日换手率', has_turnover_data)
+                    ) if not present],
                     'circulation_market_cap_semantics': '交易规模/价格敏感性背景；不是方向信号',
                     'market_cap_rule_status': 'research_only_heuristic',
                     'scoring_caveat': '当前流通市值阈值仍含旧启发式加减分，未验证为稳定规律；不得单独解释为看涨。',
@@ -4248,7 +4319,8 @@ class OpportunityScorer:
             logger.error(f"股民情绪评分失败: {e}")
             return None, {'available': False, 'status': 'unavailable', 'error': str(e)}
 
-    def _score_sector_sentiment(self, stock_code: str, *, as_of: Optional[str] = None) -> Tuple[float, Dict]:
+    def _score_sector_sentiment(self, stock_code: str, *, as_of: Optional[str] = None,
+                                local_only: bool = False) -> Tuple[float, Dict]:
         """
         板块情绪评分 (0-100分)
 
@@ -4318,7 +4390,7 @@ class OpportunityScorer:
             except Exception as exc:  # noqa: BLE001 - preserve the existing provider fallback
                 logger.debug("本地可追溯行业指标不可用 %s: %s", stock_code, exc)
 
-            if is_historical_anchor:
+            if is_historical_anchor or local_only:
                 return None, {
                     'available': False,
                     'status': 'unavailable',
@@ -4385,8 +4457,8 @@ class OpportunityScorer:
             if external_data:
                 # 检查是否为嵌套结构 (get_comprehensive_data返回的格式)
                 if 'financial_indicators' in external_data:
-                    indicators = external_data.get('financial_indicators', {})
-                    reports = external_data.get('financial_reports', {})
+                    indicators = external_data.get('financial_indicators') or {}
+                    reports = external_data.get('financial_reports') or {}
                 else:
                     # 使用外部传入的数据（快速模式/扁平结构）
                     indicators = {
@@ -4525,6 +4597,7 @@ class OpportunityScorer:
     def _score_events(
         self, stock_code: str, global_hot_news: Optional[list] = None,
         news_data: Optional[Dict] = None, *, review_day: Optional[str] = None,
+        received_at_cutoff: Optional[str] = None,
     ) -> Tuple[float, Dict]:
         """
         消息面评分 (0-100分)
@@ -4535,28 +4608,73 @@ class OpportunityScorer:
         - 综合事件评级
         """
         try:
-            # Prefer the unified, source-preserving adapter snapshot when it is
-            # available. The legacy prefetch can contain undated/current-day
-            # items and does not carry the same issuer/PDF lineage. Filter the
-            # canonical snapshot at the exact completed-bar cutoff before it
-            # enters EventAnalyzer, so a later publication cannot leak backward.
+            # Historical/review scoring must use a receipt-time version snapshot.
+            # A date-only publication filter cannot prevent later body/proof
+            # enrichment from leaking into an earlier review.
             canonical_snapshot = None
+            pit_snapshot_required = bool(review_day or received_at_cutoff)
+            pit_snapshot_error = None
             try:
-                from datetime import date, datetime
+                from datetime import date, datetime, timezone
                 from urllib.parse import urlsplit
                 from data_store import stock_related_news_repo
 
-                cutoff = None
                 if review_day:
                     cutoff = datetime.strptime(str(review_day)[:10], '%Y-%m-%d').date()
+                elif received_at_cutoff:
+                    from zoneinfo import ZoneInfo
+                    cutoff_instant = datetime.fromisoformat(
+                        str(received_at_cutoff).replace('Z', '+00:00')
+                    )
+                    if cutoff_instant.tzinfo is None or cutoff_instant.utcoffset() is None:
+                        raise ValueError('news receipt cutoff must be timezone-aware')
+                    cutoff = cutoff_instant.astimezone(ZoneInfo('Asia/Shanghai')).date()
                 else:
                     cutoff = datetime.now().date()
-                stored = stock_related_news_repo.latest_for_code(str(stock_code)) or {}
                 canonical = {
                     'announcements': [], 'news': [], 'research_reports': [],
                     'hot_topics': [], 'as_of': cutoff.isoformat(),
                     'source_adapter': 'public_news',
                 }
+                if pit_snapshot_required and not received_at_cutoff:
+                    pit_snapshot_error = '缺少新闻版本接收截止时间'
+                    stored = {'items': []}
+                elif pit_snapshot_required:
+                    stored = stock_related_news_repo.latest_for_code(
+                        str(stock_code), received_at_cutoff=received_at_cutoff
+                    ) or {}
+                    canonical['receipt_cutoff_at'] = received_at_cutoff
+                    canonical['pit_status'] = stored.get('pit_status')
+                else:
+                    stored = stock_related_news_repo.latest_for_code(str(stock_code)) or {}
+                pit_exclusions = {
+                    'same_day_publication_time_unknown': 0,
+                    'published_after_freeze': 0,
+                    'published_after_receipt': 0,
+                    'publication_time_unreported': 0,
+                    'sentiment_unverified': 0,
+                }
+                cutoff_instant = None
+                if pit_snapshot_required and received_at_cutoff:
+                    cutoff_instant = datetime.fromisoformat(
+                        str(received_at_cutoff or '').replace('Z', '+00:00')
+                    )
+                    if cutoff_instant.tzinfo is None or cutoff_instant.utcoffset() is None:
+                        raise ValueError('news receipt cutoff must be timezone-aware')
+                    cutoff_instant = cutoff_instant.astimezone(timezone.utc)
+                def _known_publication_instant(*values):
+                    for value in values:
+                        raw = str(value or '').strip()
+                        if not raw:
+                            continue
+                        try:
+                            parsed = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if parsed.tzinfo is None or parsed.utcoffset() is None:
+                            continue
+                        return parsed.astimezone(timezone.utc)
+                    return None
                 for row in stored.get('items') or []:
                     if not isinstance(row, dict) or str(row.get('code') or '') != str(stock_code):
                         continue
@@ -4577,6 +4695,34 @@ class OpportunityScorer:
                         meta = json.loads(row.get('source_metadata_json') or '{}')
                     except (TypeError, ValueError):
                         meta = {}
+                    source_meta = meta.get('metadata') if isinstance(meta.get('metadata'), dict) else {}
+                    publication_status = str(
+                        meta.get('published_at_status') or 'missing'
+                    ).strip().lower()
+                    if pit_snapshot_required and publication_status != 'reported':
+                        pit_exclusions['publication_time_unreported'] += 1
+                        continue
+                    raw_publication_time = source_meta.get('raw_publication_time')
+                    publication_instant = _known_publication_instant(
+                        raw_publication_time, row.get('published_at')
+                    )
+                    publication_available_at = _known_publication_instant(row.get('available_at'))
+                    if pit_snapshot_required and published == cutoff:
+                        if publication_instant is None:
+                            pit_exclusions['same_day_publication_time_unknown'] += 1
+                            continue
+                        if publication_instant > cutoff_instant:
+                            pit_exclusions['published_after_freeze'] += 1
+                            continue
+                    if pit_snapshot_required and publication_instant and publication_available_at:
+                        if publication_instant > publication_available_at:
+                            pit_exclusions['published_after_receipt'] += 1
+                            continue
+                    # Preserve the news facts, but do not turn provider labels,
+                    # titles, or prose keywords into a stock-direction score.
+                    # A structured fact-to-direction rule has not been admitted.
+                    sentiment_value = None
+                    pit_exclusions['sentiment_unverified'] += 1
                     event_type = str(meta.get('event_type') or '').strip()
                     category = str(meta.get('event_category') or '').strip()
                     max_age = 220 if category == 'performance' else 45
@@ -4592,7 +4738,8 @@ class OpportunityScorer:
                         'url': url,
                         'summary': str(row.get('source_excerpt') or ''),
                         'source_excerpt_kind': str(row.get('source_excerpt_kind') or ''),
-                        'sentiment': str(row.get('sentiment') or '中性'),
+                        'sentiment': sentiment_value,
+                        'sentiment_provenance': 'direction_not_inferred_from_prose',
                         'record_kind': 'announcement' if event_type == 'announcement' else event_type,
                         'code': str(stock_code),
                         'tier': 'direct',
@@ -4606,19 +4753,63 @@ class OpportunityScorer:
                         canonical['news'].append(item)
                 canonical_count = sum(len(canonical[key]) for key in (
                     'announcements', 'news', 'research_reports', 'hot_topics'))
-                if canonical_count:
+                if canonical_count or pit_snapshot_required:
+                    canonical['excluded_by_pit'] = pit_exclusions
                     canonical_snapshot = canonical
                     news_data = canonical_snapshot
             except Exception as snapshot_error:  # noqa: BLE001 — keep legacy adapter fallback
                 logger.debug('读取统一资讯适配器快照失败 %s: %s', stock_code, snapshot_error)
+                if pit_snapshot_required:
+                    pit_snapshot_error = '截止前新闻版本读取失败'
+                    canonical_snapshot = {
+                        'announcements': [], 'news': [], 'research_reports': [],
+                        'hot_topics': [], 'as_of': str(review_day)[:10],
+                        'source_adapter': 'public_news', 'pit_status': 'unavailable',
+                    }
+                    news_data = canonical_snapshot
 
+            if pit_snapshot_required and not any(
+                canonical_snapshot.get(key) for key in
+                ('announcements', 'news', 'research_reports', 'hot_topics')
+            ):
+                pit_status = (canonical_snapshot or {}).get('pit_status')
+                reason_by_status = {
+                    'blocked_version_archive_missing': '新闻版本归档不可用',
+                    'blocked_invalid_version_archive': '新闻版本完整性校验失败',
+                    'partial_integrity_failure': '新闻版本归档存在完整性错误',
+                    'blocked_ambiguous_event_versions': '同一公告存在同截止冲突版本',
+                    'partial_ambiguous_event_versions': '部分公告存在同截止冲突版本',
+                    'blocked_invalid_cutoff': '新闻版本接收截止无效',
+                }
+                excluded_by_pit = (canonical_snapshot or {}).get('excluded_by_pit', {})
+                excluded_count = sum(
+                    int(value or 0) for value in excluded_by_pit.values()
+                    if isinstance(value, (int, float))
+                ) if isinstance(excluded_by_pit, dict) else 0
+                reason = pit_snapshot_error or reason_by_status.get(pit_status)
+                if reason is None:
+                    reason = (
+                        '有新闻输入，但均未通过发布时间、接收时点或情绪字段核验'
+                        if excluded_count else '无截止前已收到的新闻版本'
+                    )
+                return None, {
+                    'available': False, 'status': 'unavailable',
+                    'error': reason, 'news_evidence': news_data or {},
+                    'news_input_as_of': (canonical_snapshot or {}).get('as_of'),
+                    'news_receipt_cutoff_at': received_at_cutoff,
+                    'news_version_pit_status': pit_status,
+                    'news_excluded_by_pit': excluded_by_pit,
+                }
             if news_data is None:
                 news_collector = NewsSentimentCollector(stock_code)
                 news_data = news_collector.get_comprehensive_news(verbose=False)
             if not news_data:
                 return None, {'available': False, 'status': 'unavailable', 'error': '本批次新闻预采集未取得数据', 'news_evidence': {}}
 
-            analyzer = EventAnalyzer(stock_code, news_data=news_data, as_of=review_day)
+            analyzer = EventAnalyzer(
+                stock_code, news_data=news_data, as_of=review_day,
+                directional_evidence_policy='verified_structured_only',
+            )
             event_data = analyzer.get_comprehensive_analysis(verbose=False)
 
             if not event_data:
@@ -4628,6 +4819,29 @@ class OpportunityScorer:
             comprehensive_score = summary.get('comprehensive_score')
             if not _is_finite_number(comprehensive_score):
                 return None, {'available': False, 'status': 'unavailable', 'error': '事件分析无有效综合分'}
+
+            if not (
+                int(summary.get('total_positive_events') or 0)
+                or int(summary.get('total_negative_events') or 0)
+            ):
+                input_record_count = sum(
+                    len(news_data.get(key) or [])
+                    for key in ('announcements', 'news', 'research_reports', 'hot_topics')
+                    if isinstance(news_data.get(key), list)
+                ) if isinstance(news_data, dict) else 0
+                return None, {
+                    'available': False,
+                    'status': 'direction_unavailable',
+                    'error': '公告资讯仅作事实展示；没有已准入的结构化方向证据，不生成事件方向分',
+                    'event_evidence': event_data,
+                    'news_evidence': news_data,
+                    'news_input_record_count': input_record_count,
+                    'news_input_source': (canonical_snapshot or {}).get('source_adapter'),
+                    'news_input_as_of': (canonical_snapshot or {}).get('as_of'),
+                    'news_receipt_cutoff_at': received_at_cutoff,
+                    'news_version_pit_status': (canonical_snapshot or {}).get('pit_status'),
+                    'news_excluded_by_pit': (canonical_snapshot or {}).get('excluded_by_pit', {}),
+                }
 
             # 将(-∞, +∞)的综合分数压缩到(0,100)区间的直观映射
             # 经验：+20以上为强利好，-20以下为强利空，线性映射到0-100
@@ -4649,6 +4863,9 @@ class OpportunityScorer:
             if canonical_snapshot is not None:
                 details['news_input_source'] = canonical_snapshot['source_adapter']
                 details['news_input_as_of'] = canonical_snapshot['as_of']
+                details['news_receipt_cutoff_at'] = canonical_snapshot.get('receipt_cutoff_at')
+                details['news_version_pit_status'] = canonical_snapshot.get('pit_status')
+                details['news_excluded_by_pit'] = canonical_snapshot.get('excluded_by_pit', {})
                 details['news_input_record_count'] = sum(len(canonical_snapshot[key]) for key in (
                     'announcements', 'news', 'research_reports', 'hot_topics'))
             positive_count = int(summary.get('total_positive_events') or 0)
@@ -4691,7 +4908,7 @@ class OpportunityScorer:
 
             # 🔥 接入全市场热门新闻TOPN并为强关联股票加分
             try:
-                if global_hot_news:
+                if global_hot_news and not pit_snapshot_required:
                     analyzer_for_relation = EventAnalyzer(stock_code, news_data=news_data)
                     related = []
                     bonus = 0.0

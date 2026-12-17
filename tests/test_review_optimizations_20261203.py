@@ -274,8 +274,8 @@ def test_legacy_partial_score_cannot_promote_without_kg_candidate():
     assert result["checks"]["kg_candidate_model"] is False
 
 
-def test_prospective_target_session_treats_intraday_as_pre_open_until_close():
-    """Intraday (before 15:00) must predict today as T+1 (same as pre-open); post-close advances to next session."""
+def test_prospective_target_session_advances_only_after_eod_cutoff():
+    """Target session advances after the shared 15:05 EOD completion cutoff."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
     from data_store.official_calendar import prospective_target_session
@@ -285,12 +285,14 @@ def test_prospective_target_session_treats_intraday_as_pre_open_until_close():
     pre_open = datetime(2026, 12, 4, 9, 0, tzinfo=sh)
     intraday = datetime(2026, 12, 4, 12, 38, tzinfo=sh)
     just_before_close = datetime(2026, 12, 4, 14, 59, tzinfo=sh)
-    after_close = datetime(2026, 12, 4, 15, 0, tzinfo=sh)
+    before_eod_cutoff = datetime(2026, 12, 4, 15, 4, 59, tzinfo=sh)
+    after_eod_cutoff = datetime(2026, 12, 4, 15, 5, tzinfo=sh)
 
     assert prospective_target_session(pre_open) == "2026-12-04"
     assert prospective_target_session(intraday) == "2026-12-04"
     assert prospective_target_session(just_before_close) == "2026-12-04"
-    assert prospective_target_session(after_close) == "2026-12-07"
+    assert prospective_target_session(before_eod_cutoff) == "2026-12-04"
+    assert prospective_target_session(after_eod_cutoff) == "2026-12-07"
 
 
 def test_b2_asym_damps_upside_surges_and_shrinks_downside_drift():
@@ -341,3 +343,13 @@ def test_net_tradable_return_deducts_cost_and_flags_limit_locks():
     limit_down = compute_net_tradable_return(-8.0, entry_day_change_pct=0.5, exit_day_change_pct=-10.0)
     assert limit_down["tradable"] is False
     assert limit_down["exit_limit_blocked"] is True
+
+def test_prospective_target_waits_until_shared_1505_completion_cutoff():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from data_store.official_calendar import prospective_target_session
+
+    sh = ZoneInfo("Asia/Shanghai")
+    assert prospective_target_session(datetime(2026, 12, 4, 15, 0, tzinfo=sh)) == "2026-12-04"
+    assert prospective_target_session(datetime(2026, 12, 4, 15, 4, 59, tzinfo=sh)) == "2026-12-04"
+    assert prospective_target_session(datetime(2026, 12, 4, 15, 5, tzinfo=sh)) == "2026-12-07"

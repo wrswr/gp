@@ -423,7 +423,7 @@ def screen(conditions: Optional[Dict[str, Any]] = None,
             "code": code,
             "name": name,
             "price": _num(r.get("price") or r.get("close")),
-            "change_pct": _num(r.get("change_pct") or r.get("pct_change")),
+            "change_pct": _num(r.get("change_pct") if r.get("change_pct") is not None else r.get("pct_change")),
             "turnover": _num(r.get("turnover_rate") or r.get("turnover")),
             "industry": str(r.get("industry") or ""),
         }

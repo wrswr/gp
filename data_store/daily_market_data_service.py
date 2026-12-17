@@ -390,7 +390,8 @@ def _local_from_connection(code, start, end, purpose, conn, required_adjustment_
                     and params.get('raw_anchor_price_match') is True
                     and params.get('raw_anchor_trade_date') == anchor
                     and params.get('frequency') == '1d')
-        if c.get('source') == 'tencent' and c.get('provider') == 'tencent_ifzq_qfqday_range':
+        if (c.get('source') == 'tencent'
+                and c.get('provider') in {'tencent_ifzq_qfqday_range', 'tencent'}):
             anchor = params.get('adjustment_anchor_date')
             turnover_digest = str(params.get('raw_turnover_payload_sha256') or '').lower()
             provider_digest = str(params.get('provider_response_sha256') or '').lower()
@@ -572,10 +573,28 @@ def _local_from_connection(code, start, end, purpose, conn, required_adjustment_
             if coverage < minimum_coverage:
                 continue
             refs = candidate[['batch_id','payload_sha256','received_at']].drop_duplicates().to_dict('records')
+            # Preserve the exact immutable observation which supplied each
+            # selected daily bar. Aggregate batch references alone cannot prove
+            # that a particular target-day candle came from a given batch.
+            observation_ref_by_trade_date = {}
+            for row in variants.to_dict(orient='records'):
+                stamp = pd.to_datetime(row.get('timestamps'), errors='coerce')
+                if pd.isna(stamp):
+                    continue
+                trade_date = stamp.date().isoformat()
+                observation_ref_by_trade_date[trade_date] = {
+                    'code': code,
+                    'source': str(candidate_contract.get('source') or ''),
+                    'trade_date': trade_date,
+                    'batch_id': str(row.get('batch_id') or ''),
+                    'payload_sha256': str(row.get('payload_sha256') or ''),
+                    'received_at': str(row.get('received_at') or ''),
+                }
             is_verified_raw = known_raw(candidate_contract)
             is_verified_qfq = known_qfq(candidate_contract)
             candidate_contract['_cache_storage'] = 'immutable_observation'
             candidate_contract['_observation_batches'] = refs
+            candidate_contract['_observation_ref_by_trade_date'] = observation_ref_by_trade_date
             last_bar = candidate.iloc[-1]
             candidate_contract['_latest_bar_observation'] = {
                 'trade_date': str(last_bar['timestamps'])[:10],
@@ -657,6 +676,128 @@ def _local_from_connection(code, start, end, purpose, conn, required_adjustment_
         if candidate is not None:
             frame, contract, _coverage = candidate
     return frame, expected, contract, status_coverage
+
+
+def get_verified_qfq_target_observation(code, target_date, *, verification_at=None):
+    """Read one exact, already-persisted target-session QFQ bar without fetching.
+
+    This is a display-only reader. It never merges sources or fills a missing
+    row, and returns the exact immutable batch reference selected by the local
+    observation service.
+    """
+    import re
+    raw_code = str(code or '').strip().split('.')[0]
+    normalized = raw_code.zfill(6)
+    if not re.fullmatch(r'\d{6}', normalized):
+        return {'available': False, 'code': raw_code, 'records': [],
+                'reason': 'invalid_stock_code', 'message': '股票代码无效。'}
+    try:
+        target = datetime.strptime(str(target_date or ''), '%Y-%m-%d').date()
+    except (TypeError, ValueError, OverflowError):
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'invalid_target_date', 'message': '目标交易日格式无效。'}
+    day = target.isoformat()
+    cutoff = _aware_datetime(verification_at) if verification_at is not None else datetime.now(ZoneInfo('Asia/Shanghai'))
+    if cutoff is None:
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'invalid_verification_time', 'message': '核验时点缺少有效时区。'}
+    cutoff = cutoff.astimezone(ZoneInfo('Asia/Shanghai'))
+    ready_after = datetime.combine(target, datetime.min.time(), tzinfo=ZoneInfo('Asia/Shanghai')).replace(
+        hour=15, minute=5,
+    )
+    if cutoff < ready_after:
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'target_session_not_ready', 'message': '目标日尚未到盘后行情核验时点。'}
+
+    try:
+        local = _local(
+            normalized, day, day, 'current_review', 'qfq', as_of=day,
+            observation_cutoff_at=cutoff.isoformat(),
+        )
+    except Exception as exc:  # noqa: BLE001 — keep a precise read-only failure at the API boundary
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'local_observation_read_failed',
+                'message': f'目标日本地观测读取失败：{type(exc).__name__}。'}
+    if local is None:
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'no_verified_local_qfq_observation',
+                'message': '本地没有截止核验时点前可用的已核验前复权目标日观测。'}
+    frame, expected, contract, _status = local
+    expected_days = [str(value).replace('-', '')[:8] for value in (expected or [])]
+    if day.replace('-', '') not in expected_days:
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'target_session_not_verified_open',
+                'message': '官方交易日历未确认目标日为应有开市日。'}
+    if frame is None or len(frame) != 1:
+        count = 0 if frame is None else int(len(frame))
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'target_bar_missing_or_ambiguous',
+                'message': f'目标日有效行情数量为 {count}，缺失或存在重复冲突。'}
+
+    contract = contract if isinstance(contract, dict) else {}
+    params = contract.get('parameters') if isinstance(contract.get('parameters'), dict) else {}
+    anchor = str(params.get('adjustment_anchor_date') or '').strip()[:10]
+    basis = str(contract.get('basis_reference') or '')
+    if (contract.get('adjustment_mode') != 'qfq'
+            or contract.get('basis_reference_status') != 'known'
+            or contract.get('_basis_trust') != 'verified_qfq_contract'
+            or anchor != day
+            or params.get('included_completed_session') != day
+            or basis != f'front_adjusted_as_of_{day}'):
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'target_qfq_contract_unverified',
+                'message': '目标日行情的前复权基准或来源合同未核验。'}
+
+    refs_by_day = contract.get('_observation_ref_by_trade_date')
+    ref = refs_by_day.get(day) if isinstance(refs_by_day, dict) else None
+    source = str(contract.get('source') or '').strip().lower()
+    if (not isinstance(ref, dict) or ref.get('code') != normalized
+            or ref.get('trade_date') != day
+            or str(ref.get('source') or '').strip().lower() != source
+            or not ref.get('batch_id')
+            or not re.fullmatch(r'[0-9a-f]{64}', str(ref.get('payload_sha256') or '').lower())):
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'target_observation_reference_missing',
+                'message': '目标日行情缺少同股、同日、同来源批次的精确摘要引用。'}
+    received = _aware_datetime(ref.get('received_at'))
+    if received is None or received > cutoff or received < ready_after:
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'target_observation_receipt_out_of_window',
+                'message': '目标日行情接收时点不在收盘后至当前核验时点之间。'}
+
+    row = frame.iloc[0]
+    try:
+        values = {key: float(row[key]) for key in ('open', 'high', 'low', 'close')}
+        if (not all(math.isfinite(value) and value > 0 for value in values.values())
+                or values['high'] < max(values['open'], values['close'])
+                or values['low'] > min(values['open'], values['close'])):
+            raise ValueError('invalid_ohlc')
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {'available': False, 'code': normalized, 'records': [],
+                'reason': 'target_ohlc_invalid', 'message': '目标日 OHLC 字段缺失或关系不合法。'}
+
+    record = {'date': day, **values}
+    for key in ('volume', 'amount'):
+        try:
+            value = float(row[key])
+            record[key] = value if math.isfinite(value) and value >= 0 else None
+        except (KeyError, TypeError, ValueError, OverflowError):
+            record[key] = None
+    public_ref = {key: ref.get(key) for key in (
+        'code', 'source', 'trade_date', 'batch_id', 'payload_sha256', 'received_at',
+    )}
+    public_contract = {key: value for key, value in contract.items() if not str(key).startswith('_')}
+    return {
+        'available': True, 'code': normalized, 'period': 'daily',
+        'purpose': 'verified_target_outcome', 'source': source,
+        'source_observation_refs': [public_ref],
+        'source_observation_ref_by_trade_date': {day: public_ref},
+        'data_received_at': str(ref['received_at']), 'data_as_of': day,
+        'data_stale': False, 'price_adjustment': 'qfq',
+        'price_adjustment_evidence': basis, 'adjustment_contract': public_contract,
+        'target_observation_status': 'verified', 'verification_at': cutoff.isoformat(),
+        'records': [record], 'message': '已从本地不可变观测读取并核验目标日行情。',
+    }
 
 
 def _validated_local_frame(frame, start, end):

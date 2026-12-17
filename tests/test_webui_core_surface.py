@@ -44,7 +44,7 @@ EXPECTED_FUNCTIONS = {
     "_module_health",
     "_get_job_snapshot",
     "_run_pattern_refresh_job",
-    "_run_opportunity_job",
+    "start_command_center_recompute",
     "_run_batch_analysis_job",
     "_model_runtime_context",
     "_set_loaded_model",
@@ -304,7 +304,8 @@ def test_stock_push_keeps_unverified_market_sample_out_of_recommendation_scan(
         {"code": f"{index:06d}", "name": f"Stock {index}", "trade_date": "20261211"}
         for index in range(2999)
     ] + [{"code": "600000", "name": "浦发银行", "trade_date": "20261211"}]
-    monkeypatch.setattr(core, "_market_cloud_payload", lambda **_kwargs: {
+    import data_store.local_market_scan as local_scan
+    monkeypatch.setattr(local_scan, "read_local_market_scan_snapshot", lambda *_args, **_kwargs: {
         "stocks": market_rows, "trade_date": "20261211", "source": "fixture-eod",
         "error": None, "row_validation": {"unique_rows": 3000},
         "universe_coverage": None,
@@ -338,8 +339,74 @@ def test_stock_push_keeps_unverified_market_sample_out_of_recommendation_scan(
     assert params["stock_codes"] == ["600460"]
 
 
+@pytest.mark.parametrize('manual,active_manual', [(True, False), (False, True)])
+def test_stock_push_does_not_relabel_other_scan_as_own(clean_webui_env, monkeypatch, manual, active_manual):
+    core = importlib.import_module('webui.core')
+    active = {'id': 'other-job', 'type': 'stock_push_scan', 'status': 'running',
+              'params': {'manual_scan': active_manual}}
+    monkeypatch.setattr(core.JOB_SERVICE, 'list_recent', lambda _: [active])
+    monkeypatch.setattr(core.JOB_SERVICE, 'start', lambda *a: pytest.fail('must not start another job'))
+    result = core.start_stock_push_scan(manual=manual)
+    assert not result['success'] and result['already_running']
+    assert result['job']['id'] == 'other-job'
+
+
+def test_review_result_projection_accepts_frozen_cutoff(clean_webui_env):
+    core = importlib.import_module('webui.core')
+    assert core._stocks_from_result_df(
+        None, identity_evidence_by_code={}, market_observation_cutoff_at='2026-12-15T16:00:00+08:00',
+    ) == ([], 0)
+
+
+def test_verified_empty_market_screen_finishes_without_scoring(clean_webui_env, monkeypatch):
+    core = importlib.import_module('webui.core')
+    updates, pushes = [], []
+    monkeypatch.setattr(core, '_update_job', lambda job_id, **fields: updates.append((job_id, fields)))
+    monkeypatch.setattr(core.STOCK_PUSH_SERVICE, 'promote_assessed',
+                        lambda rows, **kw: pushes.append((rows, kw)) or {'enabled': True})
+    params = {'manual_scan': True, 'market_screen_codes': [],
+              'market_scan': {'status': 'complete', 'candidate_count': 0,
+                              'local_snapshot_id': 'synthetic-snapshot',
+                              'local_roster_snapshot_id': 'synthetic-roster',
+                              'local_identity_snapshot_id': 'synthetic-identity',
+                              'observation_cutoff_at': '2026-12-15T16:00:00+08:00'}}
+    core._run_empty_market_scan_job('empty', params)
+    assert updates[-1][1]['status'] == 'finished'
+    assert updates[-1][1]['result']['market_scan']['recommendation_snapshot_replaced']
+    assert pushes[0][0] == [] and pushes[0][1]['replace_snapshot']
+    core._run_empty_market_scan_job('bad', {**params, 'market_scan': {'status': 'incomplete'}})
+    assert updates[-1][1]['status'] == 'failed' and len(pushes) == 1
+    core._run_empty_market_scan_job('legacy', {**params, 'market_scan': {
+        'status': 'complete', 'candidate_count': 0}})
+    assert updates[-1][1]['status'] == 'failed' and len(pushes) == 1
+
+
+def test_simultaneous_manual_and_scheduled_preparation_do_not_mix(clean_webui_env, monkeypatch):
+    import threading
+    core = importlib.import_module('webui.core')
+    entered, release = threading.Event(), threading.Event()
+    results = []
+
+    def prepare(*, manual):
+        entered.set()
+        assert release.wait(5)
+        return {'success': True, 'manual': manual}
+
+    monkeypatch.setattr(core, '_start_stock_push_scan', prepare)
+    worker = threading.Thread(target=lambda: results.append(core.start_stock_push_scan(manual=False)))
+    worker.start()
+    try:
+        assert entered.wait(5)
+        second = core.start_stock_push_scan(manual=True)
+        assert not second['success'] and second['already_running']
+    finally:
+        release.set()
+        worker.join(5)
+    assert results == [{'success': True, 'manual': False}]
+
+
 def test_desktop_html_has_panel_tab():
-    """多空评审团 Tab 的按钮 / pane / 渲染函数都已接线。"""
+    """本地面板使用实际加载的静态资源渲染。"""
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[1]
@@ -347,32 +414,31 @@ def test_desktop_html_has_panel_tab():
     assert 'data-suite-tab="panel"' in html
     assert 'data-suite-pane="panel"' in html
     assert 'id="suitePanePanel"' in html
-    assert "function renderSuitePanel" in html
-    # 接入两处 dispatch + paneIdMap
-    assert html.count('renderSuitePanel(payload)') >= 2
-    assert 'panel: "suitePanePanel"' in html
+    assert '/static/lumo_desktop_app.js' in html
+    _run_desktop_panel_behavior("panel")
 
 
 def test_desktop_html_has_panel_overlay_wiring():
-    """LLM 覆盖层的渲染函数 / 升档按钮 / 端点调用都已接线。"""
-    from pathlib import Path
-    repo_root = Path(__file__).resolve().parents[1]
-    html = (repo_root / "webui" / "templates" / "desktop.html").read_text(encoding="utf-8")
-    assert "function renderPanelOverlay" in html
-    assert "function triggerPanelOverlay" in html
-    assert "/panel-overlay" in html
-    assert "analysis_overlay" in html
+    """第三方覆盖层保持停用。"""
+    _run_desktop_panel_behavior("overlay")
 
 
 def test_desktop_html_has_quality_gate_wiring():
-    """P0-B：质量门红条 + 黄旗渲染分支已接线。"""
+    """缺失的本地指标标为不可用，覆盖层不得恢复。"""
+    _run_desktop_panel_behavior("quality")
+
+
+def _run_desktop_panel_behavior(case):
+    import shutil
+    import subprocess
     from pathlib import Path
-    repo_root = Path(__file__).resolve().parents[1]
-    html = (repo_root / "webui" / "templates" / "desktop.html").read_text(encoding="utf-8")
-    assert "bbp-overlay-redbar" in html          # 红条
-    assert "ov.quality" in html                  # 读 quality 字段
-    assert "未通过质量门" in html                  # 红条文案
-    assert "bbp-overlay-flag" in html            # 黄旗
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required for desktop rendering behavior tests")
+    script = Path(__file__).with_name("desktop_panel_boundary.cjs")
+    result = subprocess.run([node, str(script), case], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr or result.stdout
 
 
 def test_desktop_html_has_market_cloud_sidebar_menu():

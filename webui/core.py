@@ -302,6 +302,8 @@ def _get_job_snapshot(job_id=None):
         result = job["result"]
         if not isinstance(result.get("stocks"), list):
             return job
+        from webui.services.stock_review_presentation import review_display_copy
+        result = review_display_copy(result)
         if config is None:
             config = STOCK_PUSH_SERVICE.config()
         review_mode = trusted_review_mode_for_job(
@@ -749,10 +751,18 @@ def _get_historical_qfq_kline_payload(stock_code, as_of, limit=500):
             **{field: _safe_float(row.get(field), None) for field in ("open", "high", "low", "close", "volume", "amount")},
         })
     safe_limit = safe_int(limit, 500, minimum=30, maximum=500) or 500
+    public_refs = [
+        {**ref, "code": code, "source": str(contract.get("source") or "unknown")}
+        for ref in refs if isinstance(ref, dict)
+    ]
     return {
         "code": code, "period": "daily", "purpose": "historical_research",
         "source": str(contract.get("source") or "unknown"),
-        "source_observation_refs": refs,
+        "source_observation_refs": public_refs,
+        "source_observation_ref_by_trade_date": (
+            contract.get("_observation_ref_by_trade_date")
+            if isinstance(contract.get("_observation_ref_by_trade_date"), dict) else {}
+        ),
         "data_received_at": max(receipt_times).isoformat() if receipt_times else None,
         "data_as_of": cutoff_date, "data_stale": False,
         "price_adjustment": "qfq", "price_adjustment_evidence": basis,
@@ -769,8 +779,13 @@ def _get_historical_qfq_kline_payload(stock_code, as_of, limit=500):
 def _get_stock_kline_payload(
     stock_code, period="daily", limit=120, *, force_refresh=False,
     purpose=None, prefer_adjusted=False, enforce_research_universe=False, as_of=None,
+    target_date=None,
 ):
     """Keep the Robyn route contract wired to the shared K-line service."""
+    if purpose == "verified_target_outcome":
+        from data_store.market_data_service import get_verified_qfq_target_observation
+
+        return get_verified_qfq_target_observation(stock_code, target_date), None
     if enforce_research_universe:
         from data_store.stock_universe import require_current_stock_universe
 
@@ -887,10 +902,12 @@ def command_center_overview(date=None, quotes_only=False):
 
 
 def start_command_center_recompute():
-    """复用机会挖掘后台 job(全市场重扫)刷新大屏数据,返回 job 快照。"""
-    params = {"source": "multi", "limit": 100, "workers": 10, "stock_codes": []}
-    job = JOB_SERVICE.start("opportunity_discovery", params, _run_opportunity_job)
-    return {"success": True, "job_id": job["id"], "job": _get_job_snapshot(job["id"])}
+    """旧机会挖掘执行器已下线，完整本地盘后快照接通前不可重扫。"""
+    return {
+        "success": False, "status": "unavailable",
+        "reason": "local_post_close_discovery_executor_unavailable",
+        "error": "本地盘后全市场执行器尚未接通，无法重新计算机会榜单。",
+    }
 
 
 # 形态指纹是隔日快照；给命中结果叠加自选同款实时报价（东财 ulist.np→腾讯回退），形态页可见当日最新价。
@@ -1534,7 +1551,21 @@ def _build_market_sector_triage_plan(market_rows, candidate_codes, *, max_sector
     return plans[:max(1, int(max_sectors))]
 
 
+_stock_push_start_lock = threading.Lock()
+
+
 def start_stock_push_scan(*, manual: bool = True) -> dict:
+    """Serialize source screening and job creation within this process."""
+    if not _stock_push_start_lock.acquire(blocking=False):
+        return {'success': False, 'already_running': True,
+                'error': '另一批筛股正在准备，本次任务未启动。'}
+    try:
+        return _start_stock_push_scan(manual=manual)
+    finally:
+        _stock_push_start_lock.release()
+
+
+def _start_stock_push_scan(*, manual: bool = True) -> dict:
     """Review Shanghai/Shenzhen watchlist first, then screen the full SH/SZ market."""
     active = next((job for job in JOB_SERVICE.list_recent(50)
                    if job.get("type") == "stock_push_scan"
@@ -1548,6 +1579,11 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
                 "manual_blocked_by_scheduled": True,
                 "job": active,
                 "error": f"自选定时研判任务 {active.get('id')} 正在运行；本次手动全市场筛股未启动。",
+            }
+        if not manual and active_manual:
+            return {
+                'success': False, 'already_running': True, 'job': active,
+                'error': f"手动任务 {active.get('id')} 正在运行；本次定时任务未启动。",
             }
         return {"success": True, "already_running": True, "job": active}
 
@@ -1602,7 +1638,17 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
         else:
             market_trade_date = completed_session
             market_scan['as_of'] = completed_session
-            cloud = _market_cloud_payload(limit=6000, force_refresh=True, trade_date=completed_session)
+            from data_store.local_market_scan import read_local_market_scan_snapshot
+            requested_cutoff = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            cloud = read_local_market_scan_snapshot(completed_session, requested_cutoff)
+            market_scan['observation_cutoff_at'] = cloud.get('observation_cutoff_at') or requested_cutoff
+            market_scan['local_snapshot_id'] = cloud.get('snapshot_id')
+            market_scan['local_roster_snapshot_id'] = cloud.get('roster_snapshot_id')
+            market_scan['local_identity_snapshot_id'] = cloud.get('identity_snapshot_id')
+            market_scan['quote_snapshot_status'] = cloud.get('quote_status')
+            roster_state = cloud.get('universe_coverage') or {}
+            market_scan['local_roster_status'] = roster_state.get('status')
+            market_scan['local_roster_reason'] = roster_state.get('reason_code')
             raw_rows = [row for row in (cloud.get('stocks') or []) if isinstance(row, dict)]
             market_source = str(cloud.get('source') or '')
             market_scan['source'] = market_source or None
@@ -1611,13 +1657,15 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
             market_scan['row_validation'] = row_validation
             observed_dates = {
                 _normalize_market_cloud_trade_date(row.get('trade_date'))
-                for row in raw_rows if row.get('trade_date')
+                for row in raw_rows
             }
             source_error = str(cloud.get('error') or '').strip()
             if not raw_rows:
                 market_scan.update({
                     'reason_code': source_error or 'market_source_returned_no_rows',
-                    'reason': f'{completed_session} 的盘后全市场日线源没有返回可用记录。',
+                    'reason': (f'{completed_session} 的本地冻结行情不可用，原因 {source_error or "无记录"}；'
+                               f'独立名单状态 {roster_state.get("status") or "未知"}，'
+                               f'原因 {roster_state.get("reason_code") or "未核验"}。'),
                 })
             elif observed_dates != {re.sub(r'\D', '', completed_session)}:
                 market_scan.update({
@@ -1631,7 +1679,7 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
                 # verifiable target-date main-board non-ST roster.
                 from webui.services.market_intelligence import MARKET_CLOUD_MINIMUM_ROWS
 
-                if int(row_validation.get('unique_rows') or len(raw_rows)) < min(6000, MARKET_CLOUD_MINIMUM_ROWS):
+                if int(row_validation.get('unique_rows') or 0) < min(6000, MARKET_CLOUD_MINIMUM_ROWS):
                     market_scan.update({
                         'status': 'incomplete',
                         'source_minimum_status': 'below_minimum',
@@ -1658,23 +1706,14 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
                     screened = stock_screener_service.screen(
                         {"market": {"boards": ["main"],
                                     "exclude_st": True, "exclude_limit_up": True},
-                         "sort": "main_net_wan", "limit": 0},
+                         "sort": "change_pct", "limit": 0},
                         market_rows_fn=lambda: sh_sz_rows,
+                        flow_window_fn=lambda _days: [], radar_rows_fn=lambda: [],
                     )
-                    market_screen_universe_count = int(screened.get("base_count") or len(sh_sz_rows))
-                    cloud_flow_by_code = {
-                        _sh_sz_code(row.get("code")): _safe_float(row.get("main_net_inflow"), None)
-                        for row in sh_sz_rows if _sh_sz_code(row.get("code"))
-                    }
+                    market_screen_universe_count = int(
+                        screened['base_count'] if screened.get('base_count') is not None else len(sh_sz_rows)
+                    )
                     screened_rows = list(screened.get("stocks") or [])
-                    screened_rows.sort(
-                        key=lambda item: (
-                            cloud_flow_by_code.get(_sh_sz_code(item.get("code")))
-                            if cloud_flow_by_code.get(_sh_sz_code(item.get("code"))) is not None
-                            else _safe_float(item.get("main_net_wan"), -1e30)
-                        ),
-                        reverse=True,
-                    )
                     research_screen_codes = list(dict.fromkeys(
                         _sh_sz_code(item.get("code"), item.get("name")) for item in screened_rows
                         if _sh_sz_code(item.get("code"), item.get("name"))
@@ -1693,7 +1732,8 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
                             'candidate_count': len(research_screen_codes),
                         })
                         market_screen_codes = research_screen_codes
-                        market_sector_plan = _build_market_sector_triage_plan(sh_sz_rows, market_screen_codes)
+                        # Sector/flow evidence has a separate contract; raw quotes do not certify it.
+                        market_sector_plan = []
                         existing = set(codes)
                         for candidate_code in market_screen_codes:
                             if len(codes) >= 10:
@@ -1738,6 +1778,14 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
         })
     market_scan['watchlist_count'] = watchlist_code_count
     if not codes:
+        if market_scan.get('status') == 'complete' and not market_screen_codes:
+            params = {
+                'manual_scan': bool(manual), 'scan_scope': 'full_market',
+                'market_scan': market_scan, 'market_screen_codes': [],
+                'stock_codes': [], 'market_expansion_codes': [],
+            }
+            job = JOB_SERVICE.start('stock_push_scan', params, _run_empty_market_scan_job)
+            return {'success': True, 'already_running': False, 'job': JOB_SERVICE.get(job['id'])}
         return {
             "success": False,
             "error": "自选名单为空，且没有可用的完整盘后全市场快照；全市场筛选未完成。",
@@ -1785,6 +1833,7 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
     }
     params["market_screen_count"] = market_screen_universe_count
     params["market_candidate_count"] = len(market_screen_codes)
+    params["market_screen_codes"] = market_screen_codes
     params["market_research_candidate_count"] = int(market_scan.get('research_candidate_count') or 0)
     params["market_sector_plan"] = market_sector_plan
     params["market_source"] = market_source
@@ -1793,6 +1842,41 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
     params["market_scan"] = market_scan
     job = JOB_SERVICE.start("stock_push_scan", params, _run_batch_analysis_job)
     return {"success": True, "already_running": False, "job": JOB_SERVICE.get(job["id"])}
+
+
+def _run_empty_market_scan_job(job_id, params):
+    """Finish a verified screen with no candidates without starting a scoring batch."""
+    from webui.services.market_scan_accounting import (
+        account_market_review, candidate_manifest_status, market_input_coverage, may_publish_market_scan,
+    )
+
+    scan = dict(params.get('market_scan') or {})
+    accounting = account_market_review([], params.get('market_screen_codes') or [], [], [])
+    inputs = market_input_coverage([], {'stocks': {}})
+    if not (scan.get('status') == 'complete' and scan.get('candidate_count') == 0
+            and scan.get('local_snapshot_id') and scan.get('local_roster_snapshot_id')
+            and scan.get('local_identity_snapshot_id') and scan.get('observation_cutoff_at')
+            and params.get('market_screen_codes') == []
+            and may_publish_market_scan(scan, accounting, candidate_codes=params.get('market_screen_codes'),
+                                       input_coverage=inputs)):
+        _update_job(job_id, status='failed', error='空候选批次缺少完整初筛证据。',
+                    finished_at=datetime.datetime.now().isoformat())
+        return
+    try:
+        pushed = STOCK_PUSH_SERVICE.promote_assessed(
+            [], batch_id=str(job_id), force=bool(params.get('manual_scan')),
+            scanned_count=0, replace_snapshot=True, scan_scope='full_market', review_mode='batch',
+        )
+        scan.update(phase='finished', processed_stock_count=0, review_accounting=accounting,
+                    candidate_input_coverage=inputs, review_status='complete',
+                    recommendation_snapshot_replaced=bool(pushed.get('enabled')))
+        _update_job(job_id, status='finished', finished_at=datetime.datetime.now().isoformat(),
+                    progress={'kind': 'stock_push_scan', **scan},
+                    result={'market_scan': scan, 'rows': 0, 'stocks': [], 'passed_count': 0})
+    except Exception as exc:
+        _update_job(job_id, status='failed', error=str(exc),
+                    finished_at=datetime.datetime.now().isoformat(),
+                    progress={'kind': 'stock_push_scan', **scan, 'phase': 'failed'})
 
 
 def start_existing_page_candidate_refresh() -> dict:
@@ -2740,12 +2824,18 @@ def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
         "verified_contract": True,
         "coverage_status": "complete", "missing_session_count": 0,
         "data_as_of": last_date, "bar_count": len(records),
+        "observation_batch_refs": [
+            {"code": code, "source": source, "batch_id": str(ref.get("batch_id") or ""),
+             "payload_sha256": str(ref.get("payload_sha256") or ""), "received_at": ref.get("received_at")}
+            for ref in (contract.get("_observation_batches") or []) if isinstance(ref, dict)
+        ],
     }
     return records, source, status
 
 
 def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=None,
-                           stock_names=None, market_pulse=None, review_mode="unknown"):
+                           stock_names=None, market_pulse=None, review_mode="unknown",
+                           identity_evidence_by_code=None, market_observation_cutoff_at=None):
     """附加研判结果；全量处理候选，旧评分和展示上限不截断复核池。"""
     if result_df is None or getattr(result_df, 'empty', True) or '股票代码' not in result_df.columns:
         return [], 0
@@ -2755,6 +2845,9 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
     details = details if isinstance(details, dict) else {}
     stock_names = stock_names if isinstance(stock_names, dict) else {}
     market_pulse = market_pulse if isinstance(market_pulse, dict) else {}
+    identity_evidence_by_code = (
+        identity_evidence_by_code if isinstance(identity_evidence_by_code, dict) else {}
+    )
     failed_market_data = {
         str(error.get('stock_code') or ''): error['market_data_provenance']
         for error in (details.get('scoring_errors') or [])
@@ -2946,6 +3039,8 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
         share_data_as_of = clean_text(srow.get('股本数据日期'))
         stocks.append({
             'code': code,
+            'identity_evidence': identity_evidence_by_code.get(code),
+            'market_observation_cutoff_at': market_observation_cutoff_at,
             'candidate_diagnostics': daily_review.get('candidate_diagnostics'),
             'market_data_provenance': failed_market_data.get(code) or score_detail.get('market_data_provenance'),
             'batch_candidate_attempt': daily_review.get('batch_candidate_attempt'),
@@ -3056,6 +3151,12 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
                 'liquidity_data_source': clean_text(liquidity_detail.get('data_source')),
                 'liquidity_data_as_of': clean_text(liquidity_detail.get('data_as_of')),
                 'liquidity_data_status': clean_text(liquidity_detail.get('data_status')) or 'unknown',
+                'liquidity_amount_evidence_status': clean_text(liquidity_detail.get('amount_evidence_status')) or 'missing',
+                'liquidity_turnover_evidence_status': clean_text(liquidity_detail.get('turnover_evidence_status')) or 'missing',
+                'liquidity_amount_observation_count': liquidity_detail.get('amount_observation_count'),
+                'liquidity_turnover_observation_count': liquidity_detail.get('turnover_observation_count'),
+                'liquidity_required_observation_count': liquidity_detail.get('required_observation_count'),
+                'liquidity_missing_inputs': liquidity_detail.get('missing_inputs') or [],
                 'liquidity_data_quality_warnings': liquidity_detail.get('data_quality_warnings') or [],
                 'liquidity_scoring_note': clean_text(liquidity_detail.get('scoring_caveat')),
                 'valuation_rule_status': clean_text(fundamental_detail.get('valuation_rule_status')) or 'research_only_heuristic',
@@ -3122,6 +3223,7 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
             if _regime_code not in ('risk_on', 'neutral', 'caution', 'risk_off'):
                 _regime_code = 'unknown'
             _st_score_data = {**(score_detail if isinstance(score_detail, dict) else {}), 'sector_context': stocks[-1].get('sector_context') or {}}
+            stocks[-1]['conditional_review_input_refs'] = _st_history_status.get('observation_batch_refs') or []
             from analysis.short_heat_assessment import assess_short_heat
             _st_short_heat = assess_short_heat(_st_score_data)
             # Keep the visible heat card and the hard-redline gate on the same
@@ -3257,13 +3359,11 @@ def _sync_review_rows_from_final_result_df(review_rows, result_df, details=None)
     return review_rows
 
 
-def _build_batch_review_processor(processor_class, params, job_id):
+def _build_batch_review_processor(processor_class, params, job_id, *, cutoff_at=None, trade_date=None):
     """Build a scoring worker that cannot switch market sources mid-run.
 
-    Any permitted adapter refresh is performed by the explicit preflight above.
-    BatchProcessor freezes the observation receipt cutoff after its collection
-    phase; scoring then consumes only traceable local observations available by
-    that cutoff. Missing or invalid QFQ remains unavailable.
+    Scoring consumes local observations available at the shared cutoff.
+    Missing or invalid QFQ remains unavailable.
     """
     return processor_class(
         max_concurrent=params['max_concurrent'],
@@ -3272,7 +3372,56 @@ def _build_batch_review_processor(processor_class, params, job_id):
         enable_progress_bar=False,
         allow_market_fetch=False,
         scoring_run_id=str(job_id),
+        market_observation_cutoff_at=cutoff_at,
+        market_observation_trade_date=trade_date,
+        local_snapshot_only=True,
     )
+
+
+def _collect_target_day_identity_evidence(codes, target_day):
+    """Acquire dated identity evidence before the batch scoring freeze.
+
+    Historical replay deliberately does not call this helper. The shared
+    adapter owns provider rights, source order, and transport; this wrapper
+    only projects its response into the admission contract.
+    """
+    from webui.services.stock_push_service import normalize_security_identity_batch
+
+    normalized = list(dict.fromkeys(
+        "".join(char for char in str(code or "") if char.isdigit())
+        for code in codes or []
+    ))
+    normalized = [code for code in normalized if len(code) == 6]
+    if not target_day or not normalized:
+        return {}, {
+            "status": "unavailable", "adapter_status": "not_attempted",
+            "target_day": target_day, "requested_count": len(normalized),
+            "evidence_count": 0, "missing_count": len(normalized),
+            "missing_codes": normalized, "reason": "target_day_or_codes_unavailable",
+        }
+    try:
+        from data_store.market_data_service import acquire_dataset
+
+        batch = acquire_dataset(
+            "security_identity",
+            {"ts_codes": normalized, "trade_date": target_day,
+             "st_list_only": True, "allow_exact_quote_date": True},
+            strategy="fill_missing_codes",
+        )
+        evidence, summary = normalize_security_identity_batch(
+            batch, requested_codes=normalized, target_day=target_day,
+        )
+        summary["providers"] = batch.get("providers") if isinstance(batch, dict) else []
+        summary["source_order"] = batch.get("source_order") if isinstance(batch, dict) else []
+        summary["strategy"] = batch.get("strategy") if isinstance(batch, dict) else None
+        return evidence, summary
+    except Exception as exc:  # noqa: BLE001 — identity gaps block admission, not the whole review
+        return {}, {
+            "status": "unavailable", "adapter_status": "error",
+            "target_day": target_day, "requested_count": len(normalized),
+            "evidence_count": 0, "missing_count": len(normalized),
+            "missing_codes": normalized, "error_type": type(exc).__name__,
+        }
 
 
 def _batch_market_input_refs(details):
@@ -3345,9 +3494,12 @@ def _run_batch_analysis_job(job_id, params):
                 f"初筛候选 {market_scan.get('candidate_count', 0)} 只。",
             )
         else:
-            watchlist_count = int(market_scan.get('watchlist_count') or len(params.get('stock_codes') or []))
+            watchlist_count = market_scan.get('watchlist_count')
+            scope_text = (f'待处理名单 {watchlist_count} 只'
+                          if type(watchlist_count) is int and watchlist_count >= 0
+                          else '待处理名单数未核实')
             reason = str(market_scan.get('reason') or '盘后全市场快照不可用或不完整。')
-            _append_job_log(job_id, f"全市场筛选未完成，仅处理名单 {watchlist_count} 只；原因：{reason}")
+            _append_job_log(job_id, f"全市场筛选未完成，{scope_text}；原因：{reason}")
     from data_store.stock_universe import current_stock_universe_rejection
     submitted_codes = list(params.get('stock_codes') or [])
     expansion_codes = [str(code).strip() for code in params.get('market_expansion_codes') or [] if str(code).strip()]
@@ -3365,18 +3517,11 @@ def _run_batch_analysis_job(job_id, params):
 
     all_codes = list(dict.fromkeys([str(code).strip() for code in submitted_codes + expansion_codes if str(code).strip()]))
     in_board_codes = [code for code in all_codes if not current_stock_universe_rejection(code)]
-    names_missing = [code for code in in_board_codes if not _usable_security_name(code, stock_names.get(code))]
-    quote_names = {}
-    try:
-        for offset in range(0, len(names_missing), 100):
-            quote_names.update(WATCHLIST_SERVICE.quotes(names_missing[offset:offset + 100]) or {})
-    except Exception as exc:  # noqa: BLE001 — unresolved identity must never enter screening
-        logger.warning('批量研判前无法核验证券简称: %s', exc)
-    for code in names_missing:
-        quote = quote_names.get(code) or {}
-        name = quote.get('name') if isinstance(quote, dict) else ''
-        if _usable_security_name(code, name):
-            stock_names[code] = str(name).strip()
+    # Names are display labels only. The frozen identity evidence below
+    # establishes eligibility; never fetch a live quote to resolve a label.
+    for code in in_board_codes:
+        if not _usable_security_name(code, stock_names.get(code)):
+            stock_names.pop(code, None)
 
     rejected_codes = list(params.get('excluded_stock_codes') or [])
     preflight_exclusion_reasons = {
@@ -3387,14 +3532,10 @@ def _run_batch_analysis_job(job_id, params):
     unverified_reasons = {}
     for code in in_board_codes:
         name = stock_names.get(code, '')
-        if not _usable_security_name(code, name):
-            unverified_codes.append(code)
-            unverified_reasons[code] = 'security_name_unverified'
-        else:
-            rejection = current_stock_universe_rejection(code, name)
-            if rejection:
-                rejected_codes.append(code)
-                preflight_exclusion_reasons[code] = rejection
+        rejection = current_stock_universe_rejection(code, name)
+        if rejection:
+            rejected_codes.append(code)
+            preflight_exclusion_reasons[code] = rejection
     for code in all_codes:
         rejection = current_stock_universe_rejection(code)
         if rejection:
@@ -3428,10 +3569,78 @@ def _run_batch_analysis_job(job_id, params):
             error=error,
         )
         return
+    history_day = params.get('history_start') or params.get('history_end')
+    historical_review = bool(history_day or params.get('pit_mode'))
+    review_as_of = None
+    identity_evidence_by_code = {}
+    identity_acquisition_summary = {
+        'status': 'not_attempted', 'adapter_status': 'not_attempted',
+        'reason': 'historical_review' if historical_review else 'scoring_skipped' if params.get('skip_scoring') else None,
+        'requested_count': len(params.get('stock_codes') or []), 'evidence_count': 0,
+    }
+    identity_requested_codes = []
+    if not historical_review:
+        try:
+            from zoneinfo import ZoneInfo
+            from data_store.official_calendar import latest_completed_session
+
+            review_as_of = (market_scan.get('as_of') if market_scan else None) or latest_completed_session(
+                datetime.datetime.now(ZoneInfo('Asia/Shanghai'))
+            )
+        except Exception as exc:  # noqa: BLE001 — absent calendar blocks identity certification
+            logger.warning('无法确定身份快照目标交易日: %s', type(exc).__name__)
+        if params.get('skip_scoring'):
+            identity_acquisition_summary['target_day'] = review_as_of
+        else:
+            identity_requested_codes = list(dict.fromkeys([
+                *(params.get('stock_codes') or []),
+                *(params.get('market_expansion_codes') or []),
+            ]))
+            from data_store.frozen_review_identity import read_frozen_review_identity
+            from webui.services.stock_push_service import normalize_security_identity_batch
+            plan = params.get('_eod_review') or {}
+            identity_read = read_frozen_review_identity(
+                review_as_of, plan.get('cutoff') or market_scan.get('observation_cutoff_at')
+                or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            if plan and (plan['day'] != str(review_as_of).replace('-', '')
+                         or identity_read.get('snapshot_id') != plan['snapshot']
+                         or identity_read.get('cutoff_at') != plan.get('cutoff')
+                         or not job_record.get('scope_id')
+                         or plan.get('scope_id') != job_record.get('scope_id')
+                         or identity_read.get('snapshot_status') != 'ready'
+                         or identity_read.get('status') != 'ready'):
+                raise ValueError('eod_review_snapshot_mismatch')
+            if (market_scan.get('status') == 'complete'
+                    and identity_read.get('snapshot_id') != market_scan.get('local_identity_snapshot_id')):
+                identity_read = {'status': 'unavailable', 'rows': [], 'reason': 'roster_identity_snapshot_mismatch'}
+            identity_evidence_by_code, identity_acquisition_summary = normalize_security_identity_batch(
+                {"status": "partial" if identity_read.get("status") == "ready" else "unavailable",
+                 "records": identity_read.get("rows") or []},
+                requested_codes=identity_requested_codes, target_day=review_as_of,
+            )
+            identity_acquisition_summary.update(
+                local_snapshot_id=identity_read.get('snapshot_id'),
+                local_snapshot_cutoff_at=identity_read.get('cutoff_at'),
+                local_snapshot_status=identity_read.get('snapshot_status'),
+                reason=identity_read.get('reason'),
+                adapter_status='not_requested_local_snapshot_only',
+            )
+            _append_job_log(
+                job_id,
+                '目标日证券身份本地冻结读取：'
+                f"目标日 {review_as_of or '未知'}，"
+                f"已核验非 ST {identity_acquisition_summary.get('verified_non_st_count', 0)} / "
+                f"{identity_acquisition_summary.get('requested_count', 0)}，"
+                f"缺失 {identity_acquisition_summary.get('missing_count', 0)}，"
+                f"冲突 {identity_acquisition_summary.get('conflict_count', 0)}；"
+                '缺失项保持未核验，不用交易状态或名称缓存代替。',
+            )
     market_pulse = {}
     sector_triage = []
     assessments = {}
     admission_by_code = {}
+    review_rows, passed_count = [], 0
     if params.get('update_recommendations'):
         if market_scan.get('status') == 'complete':
             _append_job_log(
@@ -3443,32 +3652,62 @@ def _run_batch_analysis_job(job_id, params):
         import asyncio
         from analysis.batch_processor import BatchProcessor
 
-        allow_on_demand_market_fetch = (
-            not bool(params.get('pit_mode'))
-            and not bool(params.get('history_end'))
-            and not bool(params.get('market_expansion_codes'))
-        )
-        if allow_on_demand_market_fetch and params.get('stock_codes'):
+        current_review = not historical_review
+        review_cutoff = (
+            market_scan.get('observation_cutoff_at')
+            or identity_acquisition_summary.get('local_snapshot_cutoff_at')
+            or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        ) if current_review else None
+        qfq_preflight = None
+        if current_review and params.get('stock_codes'):
             try:
-                from data_store.review_qfq_fallback import ensure_verified_qfq_for_review
-
-                ensure_verified_qfq_for_review(
-                    params['stock_codes'],
-                    progress_callback=lambda message: _append_job_log(job_id, message),
+                from data_store.review_qfq_fallback import preflight_verified_qfq_for_review
+                qfq_preflight = preflight_verified_qfq_for_review(
+                    [*(params.get('stock_codes') or []), *(params.get('market_expansion_codes') or [])],
+                    review_as_of, identity_by_code=identity_evidence_by_code,
+                    observation_cutoff_at=review_cutoff,
                 )
-            except Exception as exc:  # noqa: BLE001 — let scoring/review surface any remaining gap
-                logger.warning("按需补齐前复权日线失败: %s", exc)
-                _append_job_log(job_id, f"按需补齐前复权日线异常（将回退常规链路）：{type(exc).__name__}: {exc}")
-        processor = _build_batch_review_processor(BatchProcessor, params, job_id)
+                _append_job_log(job_id, f"本地前复权预检：已核验 {qfq_preflight['ready_count']}，"
+                                f"阻断 {qfq_preflight['blocked_count']}；不触发行情补采。")
+            except Exception as exc:  # noqa: BLE001
+                qfq_preflight = {'status': 'error', 'reason': type(exc).__name__, 'stocks': {}}
+                _append_job_log(job_id, f"本地前复权预检失败：{type(exc).__name__}；评分仍须独立核验。")
+        eod_blocked = {}
+        if params.get('_eod_review'):
+            if set((qfq_preflight or {}).get('stocks', {})) != set(params['_eod_review']['codes']):
+                raise ValueError('eod_review_preflight_incomplete')
+            eod_blocked = {code: row.get('reason') or '本地核验未通过'
+                           for code, row in qfq_preflight['stocks'].items()
+                           if row.get('status') != 'already_complete'}
+            if len(eod_blocked) == len(params['_eod_review']['codes']):
+                _update_job(job_id, status='finished', finished_at=datetime.datetime.now().isoformat(),
+                            result={'stocks': [], 'sample_receipts': {
+                                code: {'reason': reason} for code, reason in eod_blocked.items()}})
+                return
+        processor = _build_batch_review_processor(BatchProcessor, params, job_id,
+                                                  cutoff_at=review_cutoff, trade_date=review_as_of if current_review else None)
         processor.set_progress_callback(lambda message: _append_job_log(job_id, message))
 
-        processor_requested_codes = list(params['stock_codes'])
+        processor_requested_codes = [code for code in params['stock_codes'] if code not in eod_blocked]
         result_df, details, stats = asyncio.run(processor.process_batch(
             processor_requested_codes,
             data_types=params['data_types'],
             filter_strategy=params['filter_strategy'],
             skip_scoring=params['skip_scoring'],
         ))
+        if not isinstance(details, dict):
+            details = {}
+        identity_freeze_at = getattr(processor, 'market_observation_cutoff_at', None)
+        from webui.services.stock_push_service import summarize_identity_evidence_cutoff
+        identity_acquisition_summary.update(summarize_identity_evidence_cutoff(
+            identity_evidence_by_code,
+            expected_as_of=identity_acquisition_summary.get('target_day') or '',
+            cutoff_at=identity_freeze_at,
+        ))
+        details['security_identity_snapshot'] = identity_acquisition_summary
+        details['identity_evidence_by_code'] = identity_evidence_by_code
+        if qfq_preflight is not None:
+            details['qfq_preflight'] = qfq_preflight
 
         postprocess_excluded_codes = []
         postprocess_exclusion_reasons = {}
@@ -3523,32 +3762,9 @@ def _run_batch_analysis_job(job_id, params):
         if result_df is not None and not result_df.empty and not params['skip_scoring']:
             from analysis.review_context import build_review_context
 
-            history_day = params.get('history_start') or params.get('history_end')
-            historical_review = bool(history_day or params.get('pit_mode'))
             market_pulse = {"level": "unknown"}
-            review_as_of = None
             if not historical_review:
                 try:
-                    # Use the completed session after the close-data grace period.
-                    from zoneinfo import ZoneInfo
-                    from data_store.connection import readonly_conn
-
-                    shanghai_now = datetime.datetime.now(ZoneInfo('Asia/Shanghai'))
-                    eligible_day = shanghai_now.date()
-                    if shanghai_now.time() < datetime.time(15, 5):
-                        eligible_day -= datetime.timedelta(days=1)
-                    eligible_key = eligible_day.strftime('%Y%m%d')
-                    with readonly_conn() as conn:
-                        row = (conn.execute(
-                            'SELECT cal_date FROM trade_calendar '
-                            'WHERE is_open=1 AND cal_date<=? ORDER BY cal_date DESC LIMIT 1',
-                            (eligible_key,),
-                        ).fetchone() if conn is not None else None)
-                    review_as_of = str(row[0]) if row else None
-                    if review_as_of and len(review_as_of) == 8:
-                        review_as_of = (
-                            f'{review_as_of[:4]}-{review_as_of[4:6]}-{review_as_of[6:8]}'
-                        )
                     if not review_as_of:
                         raise RuntimeError('本地交易日历没有可用的最近完整交易日')
                     market_pulse = dict(MARKET_PULSE_SERVICE.payload(as_of=review_as_of))
@@ -3626,6 +3842,7 @@ def _run_batch_analysis_job(job_id, params):
                     scoring_run_id=f"{job_id}-exp-{offset // batch_size + 1}",
                     market_observation_cutoff_at=getattr(processor, 'market_observation_cutoff_at', None),
                     market_observation_trade_date=getattr(processor, 'market_observation_trade_date', None),
+                    local_snapshot_only=True,
                 )
                 expansion_processor.set_progress_callback(
                     lambda message: _append_job_log(job_id, message)
@@ -3667,7 +3884,7 @@ def _run_batch_analysis_job(job_id, params):
             _append_job_log(
                 job_id,
                 f"全市场候选研判结束：初筛候选 {params.get('market_candidate_count', 0)} 只，"
-                f"完整研判 {len(result_df) if result_df is not None else 0} 只。",
+                f"返回结果行 {len(result_df) if result_df is not None else 0} 条，评分与准入另行核对。",
             )
         # Freeze every requested unit before serial diagnostics. Recommendation
         # filters and display limits never determine this denominator.
@@ -3722,6 +3939,8 @@ def _run_batch_analysis_job(job_id, params):
                 stock_names=params.get('stock_names'),
                 market_pulse=market_pulse,
                 review_mode=review_mode,
+                identity_evidence_by_code=identity_evidence_by_code,
+                market_observation_cutoff_at=getattr(processor, 'market_observation_cutoff_at', None),
             )
             review_by_code = {
                 str(stock.get('code') or ''): stock for stock in review_rows
@@ -3811,16 +4030,45 @@ def _run_batch_analysis_job(job_id, params):
                 },
             )
 
+        from webui.services.market_scan_accounting import (
+            account_market_review, candidate_manifest_status, market_input_coverage, may_publish_market_scan,
+        )
+        scan_accounting = account_market_review(
+            all_codes,
+            params.get('market_screen_codes') or [],
+            result_df.to_dict('records') if result_df is not None else [],
+            [row['code'] for row in review_rows if (row.get('admission') or {}).get('eligible') is True],
+        )
+        scan_inputs = market_input_coverage(params.get('market_screen_codes') or [], qfq_preflight
+        ) if 'market_screen_codes' in params else None
         # Use the same provenance-checked short-term payload shown on the page
         # for recommendation admission. Candidate rows without that result must
         # never be passed as if they had completed the review.
-        if params.get('update_recommendations'):
+        publish_scan = may_publish_market_scan(
+            market_scan, scan_accounting, candidate_codes=params.get('market_screen_codes'),
+            input_coverage=scan_inputs,
+        )
+        if params.get('scan_scope') == 'full_market' and not market_scan:
+            publish_scan = False
+        if market_scan.get('status') == 'complete' and not (
+            market_scan.get('local_snapshot_id') and market_scan.get('local_roster_snapshot_id')
+            and market_scan.get('observation_cutoff_at')
+            and market_scan.get('local_identity_snapshot_id')
+            and identity_acquisition_summary.get('local_snapshot_id') == market_scan.get('local_identity_snapshot_id')
+        ):
+            publish_scan = False
+        if params.get('update_recommendations') and publish_scan:
             try:
+                push_rows = review_rows
+                if market_scan.get('status') == 'complete':
+                    screened_set = set(params.get('market_screen_codes') or [])
+                    push_rows = [row for row in review_rows if row.get('code') in screened_set]
                 push_result = STOCK_PUSH_SERVICE.promote_assessed(
-                    review_rows, batch_id=str(job_id), force=bool(params.get("manual_scan")),
-                    scanned_count=len(result_df) if result_df is not None else 0,
-                    replace_snapshot=bool(params.get("market_expansion_codes")),
-                    fallback_candidates=(review_rows if params.get("market_expansion_codes") else None),
+                    push_rows, batch_id=str(job_id), force=bool(params.get("manual_scan")),
+                    scanned_count=(scan_accounting['candidate_scored_count'] if market_scan.get('status') == 'complete'
+                                   else scan_accounting['scored_count']),
+                    replace_snapshot=params.get('scan_scope') == 'full_market',
+                    fallback_candidates=(push_rows if params.get("market_expansion_codes") else None),
                     scan_scope=str(params.get('scan_scope') or (
                         'full_market' if params.get('market_expansion_codes') else 'submitted_batch'
                     )),
@@ -3920,7 +4168,7 @@ def _run_batch_analysis_job(job_id, params):
             ))
         result = {
             'rows': int(len(result_df)) if result_df is not None else 0,
-            'requested_count': int(len(result_df)) if result_df is not None else 0,
+            'requested_count': len(all_codes),
             'reviewed_count': sum(bool((stock.get('short_term_data_driven') or {}).get('action_summary')) for stock in review_rows),
             'auto_load_three_day': (
                 bool(review_rows)
@@ -3943,14 +4191,29 @@ def _run_batch_analysis_job(job_id, params):
                 'counts': daily_reviews['counts'],
             } if daily_reviews else None,
             'daily_review_error': details.get('daily_review_error'),
+            'qfq_preflight': details.get('qfq_preflight'),
         }
         if market_scan:
             market_scan_result = dict(market_scan)
-            market_scan_result['processed_stock_count'] = len(execution_codes)
+            market_scan_result['processed_stock_count'] = scan_accounting['scored_count']
+            market_scan_result['review_accounting'] = scan_accounting
+            market_scan_result['candidate_input_coverage'] = scan_inputs
+            market_scan_result['candidate_manifest_status'] = candidate_manifest_status(
+                market_scan, params.get('market_screen_codes'),
+            )
+            market_scan_result['review_status'] = ('complete' if scan_accounting['candidate_complete']
+                else 'partial_or_failed')
+            market_scan_result['recommendation_snapshot_replaced'] = bool(
+                params.get('scan_scope') == 'full_market' and market_scan.get('status') == 'complete'
+                and publish_scan and locals().get('push_result', {}).get('enabled'))
             market_scan_result['phase'] = 'analysis_finished'
             result['market_scan'] = market_scan_result
             scan_progress.update(market_scan_result)
             _update_job(job_id, progress=scan_progress)
+        if params.get('_eod_review'):
+            from webui.services.eod_portfolio_review import receipts
+            result['sample_receipts'] = receipts(params['_eod_review']['codes'], daily_review_map)
+            result['sample_receipts'].update({code: {'reason': reason} for code, reason in eod_blocked.items()})
         if params.get('save_prediction_history'):
             snapshot = {
                 'rows': result['rows'],
@@ -4732,7 +4995,9 @@ def open_external_url(url):
 
 def get_server_config():
     """Return WebUI host, port, and debug mode from environment."""
-    host = os.environ.get('KRONOS_HOST', '0.0.0.0')
+    # Native runs stay local unless an operator explicitly opts into a
+    # reachable interface. Docker Compose sets 0.0.0.0 inside its container.
+    host = os.environ.get('KRONOS_HOST', '127.0.0.1')
     port = int(os.environ.get('KRONOS_PORT', '7070'))
     desktop_mode = desktop_mode_enabled()
     debug_env = os.environ.get('FLASK_DEBUG')
@@ -5071,3 +5336,8 @@ def get_daily_forecast(
         calendar_supplier=calendar_supplier,
         factor_calculator=factor_calculator,
     ).get_forecast(forecast_id)
+
+
+def stock_financial_statements(code, force_refresh=False):
+    from webui.services.financial_statements_service import stock_financial_statements as read
+    return read(code, force_refresh=force_refresh)

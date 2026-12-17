@@ -12,7 +12,7 @@ from typing import Any
 
 from data_store.stock_universe import current_stock_universe_rejection, normalize_stock_code
 from data_store.source_rights_gate import SourceRightsBlocked, require_source_rights
-from data_store.turnover_history_repo import read_turnover_series, upsert_turnover_rows
+from data_store.turnover_history_repo import read_turnover_series, turnover_observation_error, upsert_turnover_rows
 
 CONTRACT_VERSION = "baostock-daily-turnover-v1"
 
@@ -110,7 +110,6 @@ def fetch_baostock_turnover_history_batch(
         return {"status": "unavailable", "source": "baostock", "unit": "pct",
                 "contract_version": CONTRACT_VERSION, "rows": [], "per_stock": per_stock}
 
-    received_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
     login_res = bs.login()
     if getattr(login_res, "error_code", "1") != "0":
         reason = f"baostock_login_failed:{getattr(login_res, 'error_msg', '')}"
@@ -139,14 +138,17 @@ def fetch_baostock_turnover_history_batch(
                         skipped_invalid += 1
                         continue
                     day, raw_turn, trade_status, is_st = rec[0], rec[1], rec[2], rec[3]
-                    if str(trade_status).strip() != "1":
-                        skipped_suspended += 1
-                        continue
-                    if str(is_st).strip() not in {"0", ""}:
-                        skipped_invalid += 1
-                        continue
                     day_iso = str(day or "").strip()[:10]
                     if len(day_iso) != 10 or day_iso < start_iso or day_iso > end_iso:
+                        skipped_invalid += 1
+                        continue
+                    if str(trade_status).strip() == "0":
+                        skipped_suspended += 1
+                        continue
+                    if str(trade_status).strip() != "1":
+                        skipped_invalid += 1
+                        continue
+                    if str(is_st).strip() not in {"0", ""}:
                         skipped_invalid += 1
                         continue
                     try:
@@ -160,9 +162,15 @@ def fetch_baostock_turnover_history_batch(
                     rows.append({
                         "code": code, "trade_date": day_iso,
                         "turnover_rate": round(turn_val, 6), "source": "baostock",
-                        "unit": "pct", "as_of": day_iso, "received_at": received_at,
+                        "unit": "pct", "as_of": day_iso,
                         "contract_version": CONTRACT_VERSION,
                     })
+                if getattr(rs, "error_code", "1") != "0":
+                    raise RuntimeError(f"baostock_query_failed:{getattr(rs, 'error_msg', '')}")
+                # A response is available only after its entire cursor has been read.
+                received_at = datetime.now(timezone.utc).isoformat()
+                for row in rows:
+                    row["received_at"] = received_at
                 per_stock[code] = {
                     "status": "ready" if rows else "empty", "code": code,
                     "source": "baostock", "unit": "pct",
@@ -188,7 +196,7 @@ def fetch_baostock_turnover_history_batch(
         else "unavailable"
     )
     return {"status": status, "source": "baostock", "unit": "pct",
-            "contract_version": CONTRACT_VERSION, "received_at": received_at,
+            "contract_version": CONTRACT_VERSION,
             "rows": all_rows, "per_stock": per_stock}
 
 
@@ -200,6 +208,7 @@ def get_historical_turnover_rate(
     allow_fetch: bool = False,
     purpose: str = "current_review",
     required_dates: list[str] | None = None,
+    received_at_cutoff: str | None = None,
 ) -> dict[str, Any]:
     """Read a PIT turnover series and fill only missing requested sessions.
 
@@ -258,11 +267,16 @@ def get_historical_turnover_rate(
     # window on one source instead of silently mixing other vendors' turnover
     # definitions with BaoStock values when filling a gap.
     local_rows = read_turnover_series(
-        norm_code, start_iso, end_iso, source="baostock"
+        norm_code, start_iso, end_iso, source="baostock",
+        **({"received_at_cutoff": received_at_cutoff} if received_at_cutoff is not None else {}),
     )
+    if received_at_cutoff is not None:
+        local_rows = [row for row in local_rows if not turnover_observation_error(
+            row, norm_code, row.get("trade_date"), CONTRACT_VERSION, cutoff=received_at_cutoff)]
     existing_dates = {str(row.get("trade_date") or "")[:10] for row in local_rows}
     missing_dates = sorted(expected - existing_dates) if expected is not None else None
-    should_fetch = bool(allow_fetch and (missing_dates if missing_dates is not None else True))
+    should_fetch = bool(allow_fetch and received_at_cutoff is None
+                        and (missing_dates if missing_dates is not None else True))
     fetched: dict[str, Any] = {"status": "not_requested", "rows": []}
     if should_fetch:
         fetched = fetch_baostock_turnover_history(

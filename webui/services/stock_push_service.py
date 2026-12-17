@@ -22,6 +22,7 @@ EVIDENCE_POLICY_V2 = "recommendation-no-positive-count-shadow-v2"
 ADMISSION_CONTEXT_SCHEMA = "stock-push-admission-context-v1"
 ADMISSION_POLICY_VERSION = "kg-p0-t4-cross-sectional-admission-v2"
 SINGLE_REVIEW_ENTRYPOINT = "quick-review-single-v1"
+from data_store.security_identity_adapter import IDENTITY_SOURCE_CONTRACTS
 
 
 def trusted_review_mode_for_job(job_type: object, params: object, job_id: object = None) -> str:
@@ -91,6 +92,222 @@ def _iso_day(value: object) -> str:
         return datetime.strptime(digits, "%Y%m%d").date().isoformat()
     except ValueError:
         return ""
+
+
+def _parse_is_st_flag(value: object) -> bool | None:
+    """Parse only explicit provider flag representations; None means unknown."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return value == 1
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"0", "false"}:
+            return False
+        if normalized in {"1", "true"}:
+            return True
+    return None
+
+
+def _parse_identity_security_code(value: object) -> tuple[str | None, str | None, bool]:
+    """Return canonical six-digit code, inferred/declared exchange and validity."""
+    text = str(value or "").strip().upper()
+    if not text:
+        return None, None, False
+    exchange = None
+    if text.startswith(("SH", "SZ")):
+        exchange, text = text[:2], text[2:]
+    if text.endswith((".SH", ".SZ")):
+        suffix = text[-2:]
+        if exchange is not None and exchange != suffix:
+            return None, None, False
+        exchange = suffix
+        text = text[:-3]
+    if not text.isdigit() or len(text) != 6:
+        return None, exchange, False
+    inferred = "SH" if text[0] in "69" else "SZ" if text[0] in "023" else None
+    if inferred is None:
+        return text, exchange, False
+    if exchange is not None and exchange != inferred:
+        return text, exchange, False
+    return text, inferred, True
+
+
+def _identity_exchange_matches(row: dict, expected_exchange: str) -> bool:
+    aliases = {
+        "SH": "SH", "SSE": "SH", "XSHG": "SH", "SHANGHAI": "SH",
+        "SZ": "SZ", "SZSE": "SZ", "XSHE": "SZ", "SHENZHEN": "SZ",
+    }
+    declared = []
+    for key in ("exchange", "exchange_id"):
+        value = row.get(key)
+        if value in (None, "") or not str(value).strip():
+            continue
+        normalized = aliases.get(str(value).strip().upper())
+        if normalized is None:
+            return False
+        declared.append(normalized)
+    return all(value == expected_exchange for value in declared) and len(set(declared)) <= 1
+
+
+def normalize_security_identity_batch(
+    batch: object, *, requested_codes: list[str], target_day: str,
+) -> tuple[dict[str, dict], dict]:
+    """Project shared-adapter records into auditable admission evidence.
+
+    This is a pure conversion step: it never calls a provider or persists data.
+    Duplicate, malformed, wrong-day, source-less, or hash-less records remain
+    unavailable so downstream admission can fail closed.
+    """
+    requested = set()
+    for requested_value in requested_codes or []:
+        code, _exchange, valid = _parse_identity_security_code(requested_value)
+        if valid and code and _in_sh_sz_universe(code):
+            requested.add(code)
+    target = _iso_day(target_day)
+    raw_batch = batch if isinstance(batch, dict) else {}
+    records = raw_batch.get("records") if isinstance(raw_batch.get("records"), list) else []
+    batch_status = str(raw_batch.get("status") or "unavailable").strip().lower()
+    if batch_status not in {"ready", "partial"}:
+        return {}, {
+            "status": "unavailable",
+            "adapter_status": batch_status,
+            "target_day": target or None,
+            "requested_count": len(requested),
+            "adapter_returned_record_count": len(records),
+            "contract_valid_record_count": 0,
+            "rejected_record_count": len(records),
+            "verified_non_st_count": 0,
+            "verified_st_count": 0,
+            "missing_count": len(requested),
+            "missing_codes": sorted(requested),
+            "conflict_count": 0,
+            "conflict_codes": [],
+            "invalid_record_count": len(records),
+        }
+
+    code_aliases = ("ts_code", "code", "security_code", "stock_code")
+    grouped: dict[str, list[tuple[int, dict]]] = {}
+    invalid_record_indexes: set[int] = set()
+    forced_conflicts: set[str] = set()
+    for index, row in enumerate(records):
+        if not isinstance(row, dict):
+            invalid_record_indexes.add(index)
+            continue
+        parsed_aliases = []
+        malformed_alias = False
+        for key in code_aliases:
+            value = row.get(key)
+            if value in (None, "") or not str(value).strip():
+                continue
+            code, exchange, valid = _parse_identity_security_code(value)
+            if code is None:
+                malformed_alias = True
+                continue
+            parsed_aliases.append((code, exchange, valid))
+            malformed_alias = malformed_alias or not valid
+        if not parsed_aliases:
+            invalid_record_indexes.add(index)
+            continue
+        row_codes = {code for code, _exchange, _valid in parsed_aliases}
+        requested_row_codes = row_codes & requested
+        if not requested_row_codes:
+            invalid_record_indexes.add(index)
+            continue
+        exact_target_day = _iso_day(row.get("identity_as_of")) == target
+        if not exact_target_day:
+            # An observation for another day is invalid for this request, but it
+            # does not create a same-day code alias conflict.
+            invalid_record_indexes.add(index)
+            continue
+        for code in requested_row_codes:
+            grouped.setdefault(code, []).append((index, row))
+
+        exchanges = {exchange for _code, exchange, _valid in parsed_aliases}
+        aliases_consistent = len(row_codes) == 1 and len(exchanges) == 1 and not malformed_alias
+        exchange_consistent = (
+            len(exchanges) == 1
+            and _identity_exchange_matches(row, next(iter(exchanges)))
+        )
+        if not (aliases_consistent and exchange_consistent):
+            # A row that names multiple requested securities, mismatches its
+            # exchange, or carries a wrong date invalidates every implicated
+            # code; dictionary grouping must never hide the mismatch.
+            forced_conflicts.update(requested_row_codes)
+            invalid_record_indexes.add(index)
+
+    conflicts = sorted(
+        code for code, rows in grouped.items()
+        if len(rows) != 1 or code in forced_conflicts
+    )
+    evidence: dict[str, dict] = {}
+    for code, rows in grouped.items():
+        if len(rows) != 1 or code in forced_conflicts:
+            continue
+        row_index, row = rows[0]
+        flag = _parse_is_st_flag(row.get("is_st"))
+        source = str(row.get("source_id") or row.get("source") or "").strip()
+        contract = str(row.get("source_contract_id") or "").strip()
+        digest = row.get("response_sha256") or row.get("evidence_sha256")
+        received_at = row.get("received_at")
+        expected_status = "verified_st" if flag is True else "verified_non_st" if flag is False else None
+        declared_statuses = [
+            str(row.get(key)).strip().lower()
+            for key in ("identity_status", "status")
+            if row.get(key) not in (None, "") and str(row.get(key)).strip()
+        ]
+        status_consistent = (
+            expected_status is not None
+            and all(value == expected_status for value in declared_statuses)
+        )
+        exchange = "SH" if code[0] in "69" else "SZ"
+        if (flag is None or contract not in IDENTITY_SOURCE_CONTRACTS.get(source, set())
+                or not _valid_sha256(digest) or not received_at or not status_consistent):
+            invalid_record_indexes.add(row_index)
+            continue
+        evidence[code] = {
+            "ts_code": f"{code}.{exchange}",
+            "code": code,
+            "identity_as_of": target,
+            "identity_status": expected_status,
+            "is_st": row.get("is_st"),
+            "identity_basis": row.get("identity_basis"),
+            "status_source": source,
+            "status_contract_id": contract,
+            "status_available_at": received_at,
+            "status_evidence_sha256": str(digest).strip().lower(),
+        }
+    missing = sorted(requested - set(evidence) - set(conflicts))
+    verified_non_st = sum(row.get("identity_status") == "verified_non_st" for row in evidence.values())
+    verified_st = sum(row.get("identity_status") == "verified_st" for row in evidence.values())
+    rejected_record_indexes = set(invalid_record_indexes)
+    for code in conflicts:
+        rejected_record_indexes.update(index for index, _row in grouped[code])
+    if not evidence:
+        result_status = "unavailable"
+    elif batch_status == "partial":
+        result_status = "partial"
+    elif not missing and not conflicts and not invalid_record_indexes:
+        result_status = "ready"
+    else:
+        result_status = "partial"
+    return evidence, {
+        "status": result_status,
+        "adapter_status": batch_status,
+        "target_day": target or None,
+        "requested_count": len(requested),
+        "adapter_returned_record_count": len(records),
+        "evidence_count": len(evidence),
+        "contract_valid_record_count": len(evidence),
+        "rejected_record_count": len(rejected_record_indexes),
+        "verified_non_st_count": verified_non_st,
+        "verified_st_count": verified_st,
+        "missing_count": len(missing),
+        "missing_codes": missing,
+        "conflict_count": len(conflicts),
+        "conflict_codes": conflicts,
+        "invalid_record_count": len(invalid_record_indexes),
+    }
 
 
 def _rank_cohort_digest(pool_id: str, as_of_date: str, model_snapshot_id: str,
@@ -167,13 +384,48 @@ def _identity_evidence_valid(evidence: object, *, stock_code: str,
     """Require source-backed, target-day non-ST identity available by freeze."""
     if not isinstance(evidence, dict):
         return False, "缺少目标日主板非 ST 身份证据"
-    code = "".join(char for char in str(evidence.get("ts_code") or evidence.get("code") or "") if char.isdigit())
+    code_values = [
+        "".join(char for char in str(evidence.get(key) or "") if char.isdigit())
+        for key in ("ts_code", "code") if evidence.get(key) not in (None, "")
+    ]
+    if len(set(code_values)) > 1:
+        return False, "目标日证券身份代码字段冲突"
+    code = code_values[0] if code_values else ""
     identity_day = _iso_day(evidence.get("identity_as_of"))
-    status = str(evidence.get("identity_status") or evidence.get("status") or "").strip().lower()
-    is_st = str(evidence.get("is_st") or "").strip().lower()
-    source = str(evidence.get("status_source") or evidence.get("source_id") or "").strip()
-    contract_id = str(evidence.get("status_contract_id") or evidence.get("source_contract_id") or "").strip()
-    received_raw = evidence.get("status_available_at") or evidence.get("received_at")
+    status_values = {
+        str(evidence.get(key)).strip().lower()
+        for key in ("identity_status", "status")
+        if evidence.get(key) not in (None, "") and str(evidence.get(key)).strip()
+    }
+    if len(status_values) > 1:
+        return False, "目标日证券身份状态字段冲突"
+    status = next(iter(status_values), "")
+
+    # Truthiness and `value or ""` would silently turn False/0 into missing.
+    is_st = _parse_is_st_flag(evidence.get("is_st"))
+
+    source_values = {
+        str(evidence.get(key)).strip()
+        for key in ("status_source", "source_id")
+        if evidence.get(key) not in (None, "") and str(evidence.get(key)).strip()
+    }
+    contract_values = {
+        str(evidence.get(key)).strip()
+        for key in ("status_contract_id", "source_contract_id")
+        if evidence.get(key) not in (None, "") and str(evidence.get(key)).strip()
+    }
+    if len(source_values) > 1 or len(contract_values) > 1:
+        return False, "目标日证券身份来源字段冲突"
+    source = next(iter(source_values), "")
+    contract_id = next(iter(contract_values), "")
+    received_values = {
+        str(evidence.get(key)).strip()
+        for key in ("status_available_at", "received_at")
+        if evidence.get(key) not in (None, "") and str(evidence.get(key)).strip()
+    }
+    if len(received_values) > 1:
+        return False, "目标日证券身份接收时间字段冲突"
+    received_raw = next(iter(received_values), None)
     try:
         received = datetime.fromisoformat(str(received_raw).replace("Z", "+00:00"))
         cutoff = datetime.fromisoformat(str(cutoff_at).replace("Z", "+00:00"))
@@ -182,13 +434,42 @@ def _identity_evidence_valid(evidence: object, *, stock_code: str,
         time_valid = False
     if code != stock_code or not _in_sh_sz_universe(code):
         return False, "目标日证券身份代码不匹配或不属于沪深主板"
-    if identity_day != _iso_day(expected_as_of) or status != "verified_non_st" or is_st not in {"0", "false"}:
+    if identity_day != _iso_day(expected_as_of) or status != "verified_non_st" or is_st is not False:
         return False, "目标日非 ST 身份状态未核验或日期不匹配"
-    if not source or not contract_id or not _valid_sha256(evidence.get("status_evidence_sha256") or evidence.get("evidence_sha256")):
+    if (contract_id not in IDENTITY_SOURCE_CONTRACTS.get(source, set())
+            or not _valid_sha256(evidence.get("status_evidence_sha256") or evidence.get("evidence_sha256"))):
         return False, "目标日证券身份缺来源合同或证据摘要"
     if not time_valid:
         return False, "目标日证券身份接收时间缺失、无时区或晚于冻结截止"
     return True, None
+
+
+def summarize_identity_evidence_cutoff(
+    evidence_by_code: object, *, expected_as_of: str, cutoff_at: object,
+) -> dict:
+    """Count per-code non-ST proofs that pass the exact batch freeze cutoff."""
+    records = evidence_by_code if isinstance(evidence_by_code, dict) else {}
+    accepted = []
+    rejected = {}
+    for raw_code, evidence in records.items():
+        code = "".join(char for char in str(raw_code or "") if char.isdigit())
+        valid, reason = _identity_evidence_valid(
+            evidence, stock_code=code,
+            expected_as_of=expected_as_of, cutoff_at=cutoff_at,
+        )
+        if valid:
+            accepted.append(code)
+        else:
+            rejected[code] = reason or "identity_evidence_not_accepted"
+    accepted = sorted(set(accepted))
+    return {
+        "market_observation_cutoff_at": cutoff_at,
+        "cutoff_checked_record_count": len(records),
+        "accepted_record_count": len(accepted),
+        "accepted_codes": accepted,
+        "cutoff_rejected_count": len(rejected),
+        "cutoff_rejected_by_code": rejected,
+    }
 
 
 def _normalize_fallback_review(item: dict) -> dict:
@@ -629,6 +910,8 @@ class StockPushService:
                                        if qualified_count == 0 else []),
                     "pending": pending,
                     "updated_at": state.get("last_scan_at"),
+                    "last_full_market_scan_at": state.get("last_full_market_scan_at"),
+                    "last_full_market_scan_id": state.get("last_full_market_scan_id"),
                     "scan_scope": state.get("last_scan_scope") or "full_market",
                     "scanned_count": int(state.get("last_scan_count") or 0),
                     "filter_pass_count": int(state.get("last_filter_pass_count") or 0),
@@ -816,6 +1099,10 @@ class StockPushService:
                      "evidence_rule_version": EVIDENCE_VERSION,
                      "pending": pending[:20],
                      "last_scan_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+                     "last_full_market_scan_at": (now.strftime("%Y-%m-%d %H:%M:%S") if replace_snapshot
+                                                   else state.get("last_full_market_scan_at")),
+                     "last_full_market_scan_id": (str(batch_id) if replace_snapshot
+                                                   else state.get("last_full_market_scan_id")),
                      "last_scan_scope": str(scan_scope or (
                          "full_market" if replace_snapshot else "submitted_batch"
                      )),

@@ -1,0 +1,12 @@
+const fs=require("node:fs"), vm=require("node:vm"), assert=require("node:assert/strict");
+const src=fs.readFileSync("webui/static/lumo_desktop_app.js","utf8");
+const a=src.indexOf("async function renderSuiteFinancials"), b=src.indexOf("function renderSuitePatternBacktest",a);
+assert(a>=0&&b>a);
+let requests=[], response={statements:{balance:[],income:[],cashflow:[]},cached:false};
+const el={dataset:{},innerHTML:"",querySelector:()=>({addEventListener(){}})};
+const ctx={document:{getElementById:()=>el},state:{currentStockCode:"600460"},html:x=>String(x).replaceAll("&","&amp;").replaceAll("<","&lt;"),financialTableHtml:(label,rows)=>label+JSON.stringify(rows),fetchJson:async (url,opts)=>{requests.push([url,opts]);return response}};
+vm.createContext(ctx); vm.runInContext(src.slice(a,b),ctx);
+(async()=>{await ctx.renderSuiteFinancials();assert.equal(requests[0][0],"/api/stock/financial-statements?code=600460");assert.equal(requests[0][1],undefined);assert.match(el.innerHTML,/data-fin-refresh/);
+response={statements:{balance:[{items:{fixture:1}}],income:[],cashflow:[]},source:"akshare",cached:true,as_of:"2026-09-30",refresh:{status:"partial",tables:{balance:{status:"available"},income:{status:"not_received"}}}};
+await ctx.renderSuiteFinancials(true);assert.equal(requests[1][0],"/api/stock/financial-statements/refresh?code=600460");assert.equal(requests[1][1].method,"POST");assert.match(el.innerHTML,/未取得/);assert.match(el.innerHTML,/fixture/);
+})().catch(e=>{console.error(e);process.exitCode=1});

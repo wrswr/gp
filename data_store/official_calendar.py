@@ -76,18 +76,17 @@ def latest_completed_session(moment=None, *, close_cutoff=time(15, 5)):
 def prospective_target_session(moment, *, after_date=None):
     """First session that has not closed at the request time in Shanghai.
 
-    Pre-open and intraday (before 15:00 Asia/Shanghai) on a trading day are
-    treated identically: today's session has not closed yet, so the anchor is
-    the latest completed prior session and the first predicted session is
-    today. Only after 15:00 Asia/Shanghai (market close) does the target
-    advance to the next trading session after today.
+    Pre-open and intraday (before the 15:05 Asia/Shanghai completion cutoff) on
+    a trading day use today's session as the target. The target advances only
+    after the same 15:05 cutoff used by EOD collection and completed-session
+    readers.
     """
     from datetime import time
     from zoneinfo import ZoneInfo
 
     local = moment.astimezone(ZoneInfo("Asia/Shanghai"))
     start = (date.fromisoformat(after_date) + timedelta(days=1) if after_date
-             else local.date() + timedelta(days=int(local.time() >= time(15, 0))))
+             else local.date() + timedelta(days=int(local.time() >= time(15, 5))))
     for offset in range(21):
         day = (start + timedelta(days=offset)).isoformat()
         rows, _ = calendar_rows(day, day)
@@ -96,6 +95,53 @@ def prospective_target_session(moment, *, after_date=None):
         if rows[0][1]:
             return day
     return None
+
+
+def calendar_coverage_health(moment=None, *, warning_days=90, critical_days=30):
+    """Describe reviewed local calendar coverage; never infer unpublished dates."""
+    shanghai = ZoneInfo("Asia/Shanghai")
+    current = moment if moment is not None else datetime.now(shanghai)
+    if current.tzinfo is None or current.utcoffset() is None:
+        raise ValueError("moment must be timezone-aware")
+    local_day = current.astimezone(shanghai).date()
+    stat = SCHEDULE.stat()
+    data = _load_schedule_cached(str(SCHEDULE.resolve()), stat.st_mtime_ns, stat.st_size)
+    years = data.get("years") if isinstance(data, dict) else None
+    years = years if isinstance(years, dict) else {}
+    supported = sorted(int(year) for year in years if str(year).isdigit())
+    current_year = str(local_day.year)
+    if current_year not in years:
+        return {
+            "status": "unsupported_current_year",
+            "alert": "calendar_source_unknown",
+            "as_of": local_day.isoformat(),
+            "supported_years": supported,
+            "calendar_version": data.get("version"),
+            "source_url": (years.get(str(max(supported)), {}) or {}).get("url") if supported else None,
+            "days_to_coverage_end": None,
+            "next_year_status": "unknown_not_published_or_reviewed",
+        }
+    # Coverage is the end of the contiguous reviewed-year range. A later
+    # reviewed year extends coverage; a gap must stop the range rather than
+    # silently jumping over an unsupported year.
+    coverage_year = local_day.year
+    while str(coverage_year + 1) in years:
+        coverage_year += 1
+    coverage_end = date(coverage_year, 12, 31)
+    days_left = (coverage_end - local_day).days
+    alert = "critical_30d" if days_left <= critical_days else "warning_90d" if days_left <= warning_days else "none"
+    next_year = str(local_day.year + 1)
+    return {
+        "status": "covered_current_year",
+        "alert": alert,
+        "as_of": local_day.isoformat(),
+        "supported_years": supported,
+        "calendar_version": data.get("version"),
+        "source_url": (years.get(current_year) or {}).get("url"),
+        "coverage_through": coverage_end.isoformat(),
+        "days_to_coverage_end": days_left,
+        "next_year_status": "reviewed" if next_year in years else "unknown_not_published_or_reviewed",
+    }
 
 
 def ensure_official_calendar(start, end):

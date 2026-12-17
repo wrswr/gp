@@ -97,13 +97,28 @@ def _decision_code_to_ts_code(value: object) -> str:
     return f"{digits}.{exchange}" if exchange else ""
 
 def resolve_expected_roster(trade_date: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Use the explicit saved roster; an empty list means the worker waits.
+    """Use the saved collection roster, optionally extended by live watchlist members.
 
     EOD collection no longer reads the retired scoring snapshot tables. The
     roster is user-selected through the collection control or written by a
     scheduled caller that owns the stock selection contract.
     """
     manual = read_expected_roster()
+    # Expand acquisition only. Sample generation reads the live watchlist independently.
+    include = os.getenv("EOD_INCLUDE_WATCHLIST", "").lower() in {"1", "true", "yes"}
+    added = 0
+    if include:
+        from webui.services.watchlist_service import WatchlistService
+        watch = WatchlistService(_base_dir() / "config" / "watchlist.json").list_items()
+        existing = {_decision_code_to_ts_code((r.get("ts_code") or r.get("code") or r.get("symbol"))
+                    if isinstance(r, dict) else r) for r in manual}
+        for item in watch:
+            ts = _decision_code_to_ts_code(item["code"])
+            if ts and ts not in existing and not current_stock_universe_rejection(ts, item.get("name")):
+                manual.append({"ts_code": ts, "status": "active", "source": "watchlist",
+                               "collection_priority": "user_portfolio"})
+                existing.add(ts)
+                added += 1
     if manual:
         submitted = [dict(row) if isinstance(row, dict) else {"ts_code": str(row)} for row in manual]
         rows = [row for row in submitted if not current_stock_universe_rejection(
@@ -111,7 +126,8 @@ def resolve_expected_roster(trade_date: str) -> tuple[list[dict[str, Any]], dict
         )]
         return rows, {
             "status": "ready" if rows else "empty_after_universe_filter",
-            "source": "manual_roster",
+            "source": "manual_roster+watchlist" if added else "manual_roster",
+            "watchlist_added": added,
             "member_count": len(rows),
             "excluded_out_of_scope_count": len(submitted) - len(rows),
         }

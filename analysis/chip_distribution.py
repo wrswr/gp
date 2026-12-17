@@ -48,7 +48,8 @@ def _extract_bar(raw: Mapping[str, Any]) -> tuple[float, float, float, float, fl
 def _compute_single_window(
     bars: Sequence[tuple[float, float, float, float, float]],
     bin_count: int = 60,
-) -> dict[str, float] | None:
+    include_profile: bool = False,
+) -> dict[str, Any] | None:
     """Mass-conserving causal CYQ: P_t(p) = (1 - d_t) * P_{t-1}(p) + d_t * Q_t(p), sum(P_t) = 1."""
     if len(bars) < 10:
         return None
@@ -125,7 +126,7 @@ def _compute_single_window(
     peak_price = c_min + (peak_idx + 0.5) * step
     avg_cost = weighted_sum / total
     profit_ratio = profit / total
-    return {
+    result = {
         "latest_close": latest_close,
         "profit_ratio": profit_ratio,
         "loss_ratio": max(0.0, 1.0 - profit_ratio),
@@ -134,6 +135,10 @@ def _compute_single_window(
         "peak_deviation": (latest_close - peak_price) / max(peak_price, 1e-6),
         "overhead_10pct_ratio": overhead_10 / total,
     }
+    if include_profile:
+        result["profile"] = [{"price": c_min + (k + 0.5) * step, "weight": v / total}
+                             for k, v in enumerate(bins)]
+    return result
 
 
 def compute_chip_distribution(
@@ -141,6 +146,7 @@ def compute_chip_distribution(
     *,
     window: int = 120,
     bin_count: int = 60,
+    include_profile: bool = False,
 ) -> dict[str, Any]:
     """Compute causal CYQ chip distribution features from daily OHLCV records."""
     parsed = [bar for item in (records or []) if isinstance(item, Mapping) for bar in (_extract_bar(item),) if bar is not None]
@@ -148,7 +154,7 @@ def compute_chip_distribution(
         return {"available": False, "reason": "insufficient_bars"}
 
     recent = parsed[-window:]
-    cur = _compute_single_window(recent, bin_count=bin_count)
+    cur = _compute_single_window(recent, bin_count=bin_count, include_profile=include_profile)
     if cur is None:
         return {"available": False, "reason": "degenerate_distribution"}
 
@@ -181,7 +187,7 @@ def compute_chip_distribution(
     else:
         regime = "筹码分布均衡"
 
-    return {
+    result = {
         "available": True,
         "bar_count": len(recent),
         "latest_close": round(cur["latest_close"], 4),
@@ -196,3 +202,6 @@ def compute_chip_distribution(
         "regime": regime,
         "basis": "基于近120根日线OHLCV量价衰减估算，非逐笔成交还原",
     }
+    if include_profile:
+        result["profile"] = cur["profile"]
+    return result

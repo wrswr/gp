@@ -151,6 +151,7 @@ class BatchProcessor:
         scoring_run_id: Optional[str] = None,
         market_observation_cutoff_at: Optional[str] = None,
         market_observation_trade_date: Optional[str] = None,
+        local_snapshot_only: bool = False,
     ):
         """
         初始化批处理管理器
@@ -166,10 +167,11 @@ class BatchProcessor:
         self.collection_timeout = collection_timeout
         self.scoring_timeout = scoring_timeout
         self.enable_progress_bar = enable_progress_bar
-        self.allow_market_fetch = bool(allow_market_fetch)
+        self.allow_market_fetch = bool(allow_market_fetch) and not local_snapshot_only
         self.scoring_run_id = str(scoring_run_id or "").strip() or None
         self.frozen_market_observation_cutoff_at = market_observation_cutoff_at
         self.frozen_market_observation_trade_date = market_observation_trade_date
+        self.local_snapshot_only = bool(local_snapshot_only)
 
         self.stats = ProcessingStats()
         self.progress_callback: Optional[Callable] = None
@@ -236,9 +238,15 @@ class BatchProcessor:
 
         # 阶段1：数据采集
         self._log("\n【阶段1】数据采集中...")
-        collected_data, collection_failed = await self._collect_data_phase(
-            stock_codes, data_types
-        )
+        if self.local_snapshot_only:
+            # Scoring reads the frozen local repositories. The legacy collectors
+            # can call providers and cannot prove their results at this cutoff.
+            collected_data, collection_failed = {}, []
+            self._log("本批仅使用本地冻结输入，跳过在线预采集。")
+        else:
+            collected_data, collection_failed = await self._collect_data_phase(
+                stock_codes, data_types
+            )
 
         self.stats.collection_success = len(collected_data)
         self._collected_for_scoring = collected_data
@@ -314,7 +322,8 @@ class BatchProcessor:
         requested_codes = {str(code).strip() for code in stock_codes if str(code).strip()}
         no_data_codes = requested_codes - {str(code).strip() for code in collected_data}
         self.stats.failed_stocks = len(
-            no_data_codes | {str(code).strip() for code in scoring_errors}
+            (set() if self.local_snapshot_only else no_data_codes)
+            | {str(code).strip() for code in scoring_errors}
         )
         self.stats.end_time = datetime.now()
         self.stats.calculate_elapsed()
@@ -496,6 +505,7 @@ class BatchProcessor:
             scoring_run_id=self.scoring_run_id,
             market_observation_cutoff_at=getattr(self, "market_observation_cutoff_at", None),
             market_observation_trade_date=getattr(self, "market_observation_trade_date", None),
+            local_snapshot_only=self.local_snapshot_only,
         )
         scorer.collected_data = {
             code: {'comprehensive': {}} for code in stock_codes
@@ -590,7 +600,13 @@ class BatchProcessor:
             # read-only enrichment: scoring does not start another network fetch.
             try:
                 from data_store import stock_related_news_repo
-                relation_snapshot = stock_related_news_repo.latest_for_code(str(stock_code)) or {}
+                news_cutoff = getattr(self, "market_observation_cutoff_at", None)
+                if news_cutoff:
+                    relation_snapshot = stock_related_news_repo.latest_for_code(
+                        str(stock_code), received_at_cutoff=news_cutoff
+                    ) or {}
+                else:
+                    relation_snapshot = stock_related_news_repo.latest_for_code(str(stock_code)) or {}
                 if relation_snapshot.get('items'):
                     stock_collected['related_news_snapshot'] = relation_snapshot
             except Exception:  # noqa: BLE001 — optional context must not break scoring
@@ -626,6 +642,7 @@ class BatchProcessor:
                     turnover_result = get_historical_turnover_rate(
                         str(stock_code), turnover_day, turnover_day,
                         allow_fetch=False, required_dates=[turnover_day],
+                        received_at_cutoff=getattr(self, "market_observation_cutoff_at", None),
                     )
                     exact_turnover = next((item for item in turnover_result.get("rows", [])
                                            if item.get("trade_date") == turnover_day

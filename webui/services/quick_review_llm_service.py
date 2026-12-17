@@ -379,7 +379,8 @@ class QuickReviewLLMService:
             if force_refresh and existing:
                 digest = hashlib.sha256(f"{digest}\n{now.isoformat(timespec='microseconds')}".encode("utf-8")).hexdigest()[:24]
             job = {"job_id": digest, "status": "running", "started_at": now.isoformat(timespec="seconds"),
-                   "updated_at": now, "model": model_name, "facts": facts, "result": None, "error": None}
+                   "updated_at": now, "model": model_name, "facts": facts,
+                   "_facts_sha256": QuickReviewLLMService._facts_digest(facts), "result": None, "error": None}
             self._jobs[digest] = job
         threading.Thread(target=self._run, args=(digest, prompt, facts, model_name),
                          name=f"quick-review-llm-{code}", daemon=True).start()
@@ -404,7 +405,8 @@ class QuickReviewLLMService:
             )
             if not ok:
                 raise RuntimeError(_text(raw, 500) or "模型调用失败")
-            claims, error = _validate_output(_parse_json(raw), facts)
+            selection = _parse_json(raw)
+            claims, error = _validate_output(selection, facts)
             if error:
                 raise RuntimeError(error)
             result = {"claims": claims, "facts": facts, "model": model_name,
@@ -412,18 +414,59 @@ class QuickReviewLLMService:
                       "token_usage": tokens}
             status, failure = "ready", None
         except Exception as exc:  # noqa: BLE001
-            failure = _text(exc, 500) or "模型研判失败"
+            # Provider errors can contain free text. Keep it out of the review UI.
+            failure = "事实整理失败或未通过模板校验，已使用本地模板。"
+            selection = None
             result, status = self._local_fallback(facts, reason=failure), "ready"
         with self._lock:
             job = self._jobs.get(job_id)
             if job:
                 job.update({"status": status, "result": result, "error": failure,
+                            "_validated_selection": selection,
                             "updated_at": datetime.now()})
 
     @staticmethod
+    def _facts_digest(facts: list[dict]) -> str:
+        return hashlib.sha256(json.dumps(facts, ensure_ascii=False, sort_keys=True,
+                                         separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    @staticmethod
     def _public(job: dict) -> dict:
-        return {key: job.get(key) for key in ("success", "job_id", "status", "started_at", "model", "result", "error")
-                if key in job} | {"success": job.get("status") != "failed"}
+        public = {key: job.get(key) for key in ("job_id", "status", "started_at", "model", "result", "error")
+                  if key in job} | {"success": job.get("status") != "failed"}
+        model = job.get("model")
+        public["model"] = model if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,128}", model) else None
+        if job.get("status") != "ready":
+            public["result"] = None
+            public["error"] = "事实整理尚未完成或失败。" if job.get("error") else None
+        else:
+            # Never replay cached free-text claims. Re-render only a validated
+            # selection against the original local facts, including on cache hits.
+            facts = job.get("facts") if isinstance(job.get("facts"), list) else []
+            if not job.get("_facts_sha256") or job["_facts_sha256"] != QuickReviewLLMService._facts_digest(facts):
+                public["result"] = {"claims": [], "facts": [], "fallback": True,
+                                    "fallback_reason": "缓存缺少可核验的事实快照，请重新整理。"}
+                public["error"] = "事实快照未通过校验。"
+                return public
+            claims, error = _validate_output(job.get("_validated_selection"), facts)
+            if error:
+                public["result"] = QuickReviewLLMService._local_fallback(
+                    facts, reason="缓存缺少可核验的事实模板选择，已使用本地模板。")
+                public["error"] = "事实模板选择未通过校验。"
+            else:
+                result = job.get("result") if isinstance(job.get("result"), dict) else {}
+                generated_at = result.get("generated_at")
+                try:
+                    generated_at = datetime.fromisoformat(generated_at).isoformat() if isinstance(generated_at, str) else None
+                except ValueError:
+                    generated_at = None
+                tokens = result.get("token_usage")
+                public["result"] = {"claims": claims, "facts": facts,
+                                    "model": public["model"],
+                                    "generated_at": generated_at,
+                                    "token_usage": tokens if type(tokens) is int and tokens >= 0 else None}
+                public["error"] = None
+        return public
 
     def get(self, job_id: str) -> dict:
         with self._lock:

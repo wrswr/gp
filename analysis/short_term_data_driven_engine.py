@@ -561,29 +561,60 @@ def build_short_term_data_driven_review(
         if health_indicators.get("avg_amount_20d_wan") is not None
         else health_indicators.get("average_amount_20d_wan")
     )
-    if avg_amount_wan is not None and avg_amount_wan < 5000.0:
+    liquidity_status = str(health_indicators.get("liquidity_data_status") or "unknown").strip().lower()
+    amount_evidence = str(health_indicators.get("liquidity_amount_evidence_status") or "missing").strip().lower()
+    turnover_evidence = str(health_indicators.get("liquidity_turnover_evidence_status") or "missing").strip().lower()
+    amount_count = _nonnegative_count(health_indicators.get("liquidity_amount_observation_count"))
+    turnover_count = _nonnegative_count(health_indicators.get("liquidity_turnover_observation_count"))
+    # This rule is defined on a fixed 20-session window. A caller cannot
+    # lower the evidence contract by passing a smaller required count.
+    required_count = 20
+    liquidity_missing = health_indicators.get("liquidity_missing_inputs")
+    liquidity_missing = [str(item) for item in liquidity_missing if str(item).strip()] if isinstance(liquidity_missing, list) else []
+    amount_verified = amount_evidence == "verified"
+    liquidity_complete = (
+        liquidity_status == "available"
+        and amount_verified
+        and turnover_evidence == "verified"
+        and amount_count == required_count
+        and turnover_count == required_count
+    )
+    amount_window_complete = amount_verified and amount_count == required_count
+    if amount_window_complete and avg_amount_wan is not None and avg_amount_wan < 5000.0:
         gates.append({
             "id": "liquidity_floor",
             "label": "短线流动性红线",
             "status": "block",
             "evidence_status": "verified",
-            "detail": f"20日均成交额 {avg_amount_wan:.0f} 万元 < 5,000 万元，短线进出冲击风险高。",
+            "detail": f"已核验20日均成交额 {avg_amount_wan:.0f} 万元 < 5,000 万元，短线进出冲击风险高。",
         })
-    elif avg_amount_wan is not None:
+    elif liquidity_complete and avg_amount_wan is not None:
         gates.append({
             "id": "liquidity_floor",
             "label": "短线流动性红线",
             "status": "pass",
             "evidence_status": "verified",
-            "detail": f"20日均成交额 {avg_amount_wan / 1e4:.2f} 亿元，满足短线流动性底线。",
+            "detail": f"20日均成交额 {avg_amount_wan / 1e4:.2f} 亿元且成交额、换手率均有完整 {required_count}/{required_count} 日证据，满足短线流动性底线。",
         })
     else:
+        amount_note = (
+            f"成交额均值 {avg_amount_wan / 1e4:.2f} 亿元已达金额底线"
+            if amount_window_complete and avg_amount_wan is not None
+            else "20日均成交额未完整核验"
+        )
+        incomplete_components = []
+        if amount_count != required_count or amount_evidence != "verified":
+            incomplete_components.append(f"成交额 {amount_count}/{required_count} 日")
+        if turnover_count != required_count or turnover_evidence != "verified":
+            incomplete_components.append(f"换手率 {turnover_count}/{required_count} 日")
+        turnover_note = "、".join(incomplete_components) or "组件状态未核验"
+        missing_note = f"；缺项：{'、'.join(liquidity_missing)}" if liquidity_missing else ""
         gates.append({
             "id": "liquidity_floor",
             "label": "短线流动性红线",
             "status": "warn",
             "evidence_status": "missing",
-            "detail": "20日均成交额未记录，需人工复核盘口流动性。",
+            "detail": f"{amount_note}，但流动性完整证据不足（{turnover_note}），保持待核验，不视为通过{missing_note}。",
         })
 
     unlock_upcoming = _nonnegative_count(unlock_supply.get("upcoming_count")) if isinstance(unlock_supply, dict) else None

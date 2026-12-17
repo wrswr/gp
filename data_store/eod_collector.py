@@ -18,6 +18,7 @@ from data_store.eod_snapshot import (
     canonical_json,
     _iso_utc,
     sha256_json,
+    resolve_identity_evidence,
     validate_expected_roster,
     write_immutable_manifest,
 )
@@ -77,10 +78,12 @@ def collect_eod_snapshot(
     用于逐股票请求时保留请求分母和失败代码；普通 iterable 继续兼容。
     """
     fetched = fetch_daily(anchor_date)
-    actual_finished_at = datetime.now(timezone.utc)
     fetch_meta: Mapping[str, Any] = fetched if isinstance(fetched, Mapping) and "rows" in fetched else {}
     row_source = fetch_meta.get("rows", []) if fetch_meta else fetched
     rows = _rows_to_json(row_source)
+    # A provider may return a lazy iterable. The response is not fully
+    # received until it has been consumed, including conversion of every row.
+    actual_finished_at = datetime.now(timezone.utc)
     target_day = str(anchor_date or "").replace("-", "")[:8]
     try:
         from zoneinfo import ZoneInfo
@@ -90,8 +93,12 @@ def collect_eod_snapshot(
     # A caller must explicitly opt into freezing today's newly collected batch
     # at acquisition completion. All replays and ad-hoc callers keep their
     # explicit PIT cutoff, even when the target date is today.
-    if freeze_at_fetch_completion and target_day != today_shanghai:
-        raise ValueError("fetch_completion_freeze_only_current_session")
+    if freeze_at_fetch_completion:
+        from zoneinfo import ZoneInfo
+        completed_local = actual_finished_at.astimezone(ZoneInfo("Asia/Shanghai"))
+        if (target_day != today_shanghai or completed_local.strftime("%Y%m%d") != target_day
+                or (completed_local.hour, completed_local.minute) < (15, 5)):
+            raise ValueError("fetch_completion_freeze_only_current_completed_session")
     effective_cutoff_at = actual_finished_at if freeze_at_fetch_completion else batch_cutoff_at
     request_count = int(fetch_meta.get("request_count", 1))
     if request_count < 0:
@@ -108,6 +115,10 @@ def collect_eod_snapshot(
     effective_required_fields_status = str(
         fetch_meta.get("required_fields_status") or required_fields_status
     )
+    cutoff_utc = datetime.fromisoformat(_iso_utc(effective_cutoff_at).replace("Z", "+00:00"))
+    received_after_cutoff = actual_finished_at > cutoff_utc
+    if received_after_cutoff:
+        effective_required_fields_status = "unavailable"
     field_coverage = fetch_meta.get("field_coverage") or {}
     # When a permitted alternate source supplies the batch, record the actual
     # selected source and per-row adjustment basis. Never inherit a configured
@@ -117,15 +128,37 @@ def collect_eod_snapshot(
     adjustment_version = str(fetch_meta.get("adjustment_version") or adjustment_version)
     final_error_code = ";".join([item for item in [fetch_error, *request_errors] if item])
     source_details = fetch_meta.get("source_details") or {}
-    identity_evidence = request_params.get("st_checks") or request_params.get("security_identity_checks")
-    if not identity_evidence and isinstance(source_details, Mapping):
-        identity_evidence = source_details.get("security_identity_checks") or []
+    # Keep each adapter location verbatim in the immutable request record so
+    # replay can detect disagreement instead of hiding it behind ``or``.
+    # These are the exact supplied payload rows; no receipt/hash/contract is
+    # synthesized and malformed rows are intentionally not filtered out.
+    if isinstance(source_details, Mapping) and "security_identity_checks" in source_details:
+        request_params.setdefault(
+            "source_details_security_identity_checks",
+            source_details.get("security_identity_checks"),
+        )
+    if "st_checks" not in request_params:
+        if "security_identity_checks" in request_params:
+            request_params["st_checks"] = request_params.get("security_identity_checks")
+        elif isinstance(source_details, Mapping) and "security_identity_checks" in source_details:
+            request_params["st_checks"] = source_details.get("security_identity_checks")
+        else:
+            request_params["st_checks"] = []
+    request_params.setdefault("security_identity_checks", request_params.get("st_checks"))
+    identity_resolution = resolve_identity_evidence(request_params, source_details)
+    request_params["identity_evidence_origin"] = (
+        "request_params_and_source_details" if identity_resolution["source_count"] > 1
+        else "request_params" if identity_resolution["source_count"] else "missing"
+    )
     coverage = validate_expected_roster(
         expected_roster,
         rows,
         anchor_date=anchor_date,
         batch_cutoff_at=effective_cutoff_at,
-        identity_evidence=identity_evidence or [],
+        identity_evidence=identity_resolution["rows"],
+        identity_evidence_conflict_codes=identity_resolution["conflict_codes"],
+        identity_evidence_malformed_sources=identity_resolution["malformed_sources"],
+        identity_evidence_malformed_rows=identity_resolution["malformed_rows"],
     )
     calendar_sha256, calendar_version = _calendar_fingerprint(coverage["anchor_date"])
     response_sha256 = sha256_json(rows)
@@ -162,8 +195,13 @@ def collect_eod_snapshot(
         required_fields_status=effective_required_fields_status,
         field_coverage=field_coverage,
         raw_paths=[],
-        failures=[item for item in [fetch_error, *request_errors] if item],
+        failures=[item for item in [
+            fetch_error, *request_errors,
+            "response_received_after_explicit_cutoff" if received_after_cutoff else "",
+        ] if item],
     )
+    manifest["response_received_at"] = _iso_utc(actual_finished_at)
+    manifest["response_cutoff_status"] = "after_cutoff" if received_after_cutoff else "on_time"
     manifest["calendar_version"] = calendar_version
     raw_path = Path(output_root) / str(coverage["anchor_date"]) / str(manifest["snapshot_id"]) / "raw" / "daily.json"
     raw_path.parent.mkdir(parents=True, exist_ok=True)
@@ -175,7 +213,10 @@ def collect_eod_snapshot(
     request_record["raw_path"] = str(raw_path)
     manifest["raw_paths"] = [str(raw_path)]
     persistence: dict[str, Any] = {"status": "not_requested", "written_rows": 0}
-    if persist_daily is not None:
+    if received_after_cutoff:
+        persistence = {"status": "blocked_after_cutoff", "written_rows": 0,
+                       "reason": "response_received_after_explicit_cutoff"}
+    elif persist_daily is not None:
         try:
             persistence = dict(persist_daily(rows, manifest) or {})
         except Exception as exc:  # noqa: BLE001 — the immutable snapshot survives cache-write failures

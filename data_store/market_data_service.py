@@ -22,6 +22,7 @@ def get_daily(
     as_of: str | None = None,
     required_adjustment_mode: str | None = None,
     allow_partial: bool = False,
+    observation_cutoff_at: str | None = None,
 ):
     """Read canonical daily bars locally first, filling only through shared routing."""
     from data_store.daily_market_data_service import get_daily as _get_daily
@@ -36,7 +37,15 @@ def get_daily(
         as_of=as_of,
         required_adjustment_mode=required_adjustment_mode,
         allow_partial=allow_partial,
+        observation_cutoff_at=observation_cutoff_at,
     )
+
+
+def get_verified_qfq_target_observation(code: str, target_date: str, *, verification_at=None):
+    """Read one exact local QFQ target-day bar and its immutable reference."""
+    from data_store.daily_market_data_service import get_verified_qfq_target_observation as _get
+
+    return _get(code, target_date, verification_at=verification_at)
 
 
 def fetch_source_daily(code: str, start: str, end: str, **kwargs: Any):
@@ -166,7 +175,7 @@ def supplement_kline_amount(records, code: str, *, purpose: str, cutoff_at: str)
         # amount supplement into hundreds of identical SQLite reads on long charts.
         # `_local` returns the best single-contract partial frame, which is enough
         # because each row is still checked against the exact displayed OHLCV below.
-        local = _local(code, first_day, last_day, purpose)
+        local = _local(code, first_day, last_day, purpose, observation_cutoff_at=cutoff.isoformat())
         if local is not None:
             candidate_frame, _expected, contract = local
             candidate_meta = {
@@ -337,117 +346,23 @@ def latest_market_daily_date() -> str:
 
 
 def ensure_verified_qfq_for_review(
-    code: str,
-    *,
-    anchor_date: str | None = None,
+    code: str, *, anchor_date: str | None = None, identity_reference: dict | None = None,
+    observation_cutoff_at: str | None = None,
 ) -> dict[str, Any]:
-    """Ensure verified QFQ daily bars exist locally through the unified adapter layer.
-
-    Checks local immutable verified QFQ observations first. If missing or stale
-    for the latest completed exchange session, acquires and reconciles a
-    same-day raw anchor + verified QFQ history via the shared EOD/QFQ adapters.
-    """
-    import datetime as dt
-    from zoneinfo import ZoneInfo
-    from data_store.official_calendar import calendar_rows
+    """Explicit QFQ collection facade; never synthesize identity or a cutoff."""
     from data_store.stock_universe import current_stock_universe_rejection, normalize_stock_code
+    from data_store.review_qfq_fallback import ensure_verified_qfq_for_review as ensure
 
     norm_code = normalize_stock_code(code)
     if not norm_code or current_stock_universe_rejection(norm_code):
         return {"status": "rejected", "code": str(code), "reason": "outside_current_stock_universe"}
-
-    tz_sh = ZoneInfo("Asia/Shanghai")
-    now = dt.datetime.now(tz_sh)
-    if anchor_date:
-        anchor_iso = str(anchor_date)[:10]
-    else:
-        end_iso = now.date().isoformat()
-        start_iso = (now.date() - dt.timedelta(days=20)).isoformat()
-        rows, _ = calendar_rows(start_iso, end_iso)
-        open_days = [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d, is_open in rows if is_open == 1]
-        if not open_days:
-            return {"status": "unavailable", "code": norm_code, "reason": "calendar_unavailable"}
-        if open_days[-1] == end_iso and (now.hour, now.minute) < (15, 5):
-            open_days = open_days[:-1]
-        if not open_days:
-            return {"status": "unavailable", "code": norm_code, "reason": "no_completed_session"}
-        anchor_iso = open_days[-1]
-
-    window_start = (dt.date.fromisoformat(anchor_iso) - dt.timedelta(days=730)).isoformat()
-    try:
-        frame, meta = get_daily(
-            norm_code,
-            window_start,
-            anchor_iso,
-            purpose="current_review",
-            allow_fetch=False,
-            required_adjustment_mode="qfq",
-            allow_partial=True,
-        )
-        raw_contract = meta.get("adjustment_contract") if isinstance(meta, dict) else None
-        basis_ref = str((raw_contract or {}).get("basis_reference") or "")
-        if (
-            frame is not None
-            and not frame.empty
-            and isinstance(raw_contract, dict)
-            and raw_contract.get("adjustment_mode") == "qfq"
-            and raw_contract.get("basis_reference_status") == "known"
-            and basis_ref.startswith("front_adjusted_as_of_")
-            and meta.get("data_stale") is False
-            and str(meta.get("data_as_of") or "")[:10] == anchor_iso
-        ):
-            return {
-                "status": "already_ready",
-                "code": norm_code,
-                "anchor_date": anchor_iso,
-                "rows": len(frame),
-                "source": raw_contract.get("source") or meta.get("source"),
-            }
-    except Exception:
-        pass
-
-    exchange = "SH" if norm_code.startswith("6") else "SZ"
-    ts_code = f"{norm_code}.{exchange}"
-    day_compact = anchor_iso.replace("-", "")
-    roster = [{
-        "ts_code": ts_code,
-        "status": "active",
-        "status_available_at": now.astimezone(dt.timezone.utc).isoformat(),
-        "status_source": "on_demand_review_adapter",
-    }]
-    eod_batch = collect_eod_batch(day_compact, roster, source_order=["eastmoney", "sina"])
-    checks = ((eod_batch.get("params") or {}).get("st_checks") or []) if isinstance(eod_batch, dict) else []
-    identity_ref = next(
-        (
-            item for item in checks
-            if isinstance(item, dict)
-            and normalize_stock_code(item.get("ts_code")) == norm_code
-            and item.get("status") == "verified_non_st"
-            and item.get("is_st") == "0"
-        ),
-        None,
-    )
-    if identity_ref is None:
-        return {
-            "status": "unavailable",
-            "code": norm_code,
-            "anchor_date": anchor_iso,
-            "reason": "same_day_non_st_identity_unverified",
-        }
-
-    from data_store.review_qfq_fallback import _collect_stock
-    qfq_res = _collect_stock(
-        norm_code,
-        anchor_iso,
-        verified_non_st=True,
-        identity_reference=identity_ref,
-    )
-    return {
-        "status": qfq_res.get("status", "unknown") if isinstance(qfq_res, dict) else "unknown",
-        "code": norm_code,
-        "anchor_date": anchor_iso,
-        "detail": qfq_res,
-    }
+    if not anchor_date:
+        return {"status": "blocked", "code": norm_code, "reason": "missing_target_day"}
+    result = ensure([norm_code], anchor_date, identity_by_code={norm_code: identity_reference},
+                    observation_cutoff_at=observation_cutoff_at)
+    detail = result["stocks"].get(norm_code) or {"status": "blocked", "reason": "invalid_code"}
+    return {"status": detail.get("status", "unknown"), "code": norm_code,
+            "anchor_date": anchor_date, "detail": detail, "reason": detail.get("reason")}
 
 
 def get_historical_turnover_rate(
@@ -458,13 +373,14 @@ def get_historical_turnover_rate(
     allow_fetch: bool = False,
     purpose: str = 'current_review',
     required_dates: list[str] | None = None,
+    received_at_cutoff: str | None = None,
 ) -> dict[str, Any]:
     """Read PIT-bounded historical daily turnover_rate (%) through the unified adapter boundary."""
     from data_store.turnover_history_adapter import get_historical_turnover_rate as _get_turnover
 
     return _get_turnover(
         code, start_date, end_date, allow_fetch=allow_fetch, purpose=purpose,
-        required_dates=required_dates,
+        required_dates=required_dates, received_at_cutoff=received_at_cutoff,
     )
 
 

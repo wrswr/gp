@@ -6,6 +6,24 @@ from zoneinfo import ZoneInfo
 import pytest
 
 
+@pytest.mark.parametrize("endpoint", [
+    "/api/opportunity-discovery/start", "/api/command-center/recompute",
+])
+def test_retired_discovery_routes_fail_closed(robyn_module, monkeypatch, endpoint):
+    from robyn.testing import TestClient
+    import webui.core as core
+
+    calls = []
+    monkeypatch.setattr(core.JOB_SERVICE, "start", lambda *a, **kw: calls.append(a))
+    with TestClient(robyn_module.app) as client:
+        response = client.post(endpoint, json_data={})
+    assert response.status_code == 410
+    body = response.json()
+    assert body["success"] is False and body["status"] == "unavailable"
+    assert body["reason"] == "local_post_close_discovery_executor_unavailable"
+    assert body["error"] and not calls
+
+
 @pytest.fixture()
 def robyn_module(tmp_path, monkeypatch):
     monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path))
@@ -15,6 +33,105 @@ def robyn_module(tmp_path, monkeypatch):
     yield module
     sys.modules.pop("webui.robyn_app", None)
     sys.modules.pop("webui.core", None)
+
+
+def test_customer_review_session_isolates_accounts(robyn_module, tmp_path, monkeypatch):
+    from robyn.testing import TestClient
+    from webui.services.user_context import user_scope
+
+    monkeypatch.setenv('KRONOS_OFFLINE_TEST_MODE', '1')
+    auth = robyn_module._c6_auth_service()
+    first, _ = auth.register('customer_one', 'fixture-password-one')
+    auth.register('customer_two', 'fixture-password-two')
+    core = robyn_module.webui_core
+    def queue_without_worker(kind, params, _worker):
+        return core.JOB_SERVICE.create(kind, params)
+    monkeypatch.setattr(core.JOB_SERVICE, 'start', queue_without_worker)
+    with user_scope(first['id'], base_root=tmp_path):
+        job = robyn_module.webui_core.JOB_SERVICE.create('batch_analysis', {'stock_codes': ['600460']})
+    with TestClient(robyn_module.app) as client:
+        for path in ('/api/watchlist/samples', '/api/jobs'):
+            assert client.get(path).status_code == 401
+        assert client.post('/api/quick-review/start', json_data={}).status_code == 401
+        assert client.post('/api/batch-analysis/start', json_data={}).status_code == 401
+        def login(name, password):
+            response = client.post('/api/c6/auth/login', json_data={'username': name, 'password': password})
+            assert response.status_code == 200
+            return {'Authorization': 'Bearer ' + response.json()['access_token']}
+        one = login('customer_one', 'fixture-password-one')
+        two = login('customer_two', 'fixture-password-two')
+        assert client.post('/api/watchlist/add', json_data={'code': '600460'}, headers=one).status_code == 200
+        for endpoint, codes in (('/api/quick-review/start', ['600460']),
+                                ('/api/batch-analysis/start', ['600460', '600576'])):
+            response = client.post(endpoint, json_data={
+                'stock_codes': codes, 'data_types': ['comprehensive'], 'max_concurrent': 2,
+                'filter_strategy': 'balanced', 'skip_scoring': False,
+            }, headers=one)
+            assert response.status_code == 200, response.text
+            queued_id = response.json()['job']['id']
+            assert client.get('/api/jobs/' + queued_id, headers=two).status_code == 404
+        assert client.get('/api/jobs/' + job['id'], headers=one).status_code == 200
+        assert client.get('/api/jobs/' + job['id'], headers=two).status_code == 404
+        assert client.post('/api/c6/auth/logout', headers=one).status_code == 200
+        assert client.get('/api/jobs', headers=one).status_code == 401
+        assert client.get('/api/jobs', headers=two).status_code == 200
+
+
+def test_eod_job_preflights_once(robyn_module, monkeypatch):
+    core = robyn_module.webui_core
+    cutoff = '2026-12-16T17:00:00+08:00'
+    snapshot = 'a' * 64
+    monkeypatch.setattr('data_store.official_calendar.latest_completed_session', lambda *a: '2026-12-16')
+    monkeypatch.setattr('data_store.frozen_review_identity.read_frozen_review_identity',
+                        lambda *a: dict(status='ready', snapshot_status='ready', snapshot_id=snapshot,
+                                        cutoff_at=cutoff, rows=[]))
+    calls = []
+    def preflight(codes, day, **kwargs):
+        calls.append((codes, day, kwargs['observation_cutoff_at']))
+        return dict(status='unavailable', ready_count=0, blocked_count=len(codes),
+                    stocks={c: dict(status='blocked', reason='missing') for c in codes})
+    monkeypatch.setattr('data_store.review_qfq_fallback.preflight_verified_qfq_for_review', preflight)
+    params = dict(stock_codes=['600460', '600576'], data_types=['comprehensive'],
+                  filter_strategy='balanced', skip_scoring=False,
+                  _eod_review=dict(codes=['600460', '600576'], day='20261216', snapshot=snapshot,
+                                   cutoff=cutoff, scope_id='anonymous'))
+    job = core.JOB_SERVICE.create('batch_analysis', params)
+    core._run_batch_analysis_job(job['id'], params)
+    assert len(calls) == 1 and calls[0][1:] == ('2026-12-16', cutoff)
+    saved_job = core.JOB_SERVICE.get(job['id'])
+    assert saved_job['status'] == 'finished', saved_job.get('error')
+    result = saved_job['result']['sample_receipts']
+    assert result == {'600460': {'reason': 'missing'}, '600576': {'reason': 'missing'}}
+
+
+def test_watchlist_auto_archive_is_personal(robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    from data_store.eod_control_state import write_control
+    monkeypatch.setenv('KRONOS_OFFLINE_TEST_MODE', '1')
+    monkeypatch.setenv('LUMO_EOD_PORTFOLIO_REVIEW', '1')
+    monkeypatch.setenv('EOD_CONTROL_STATE_PATH', str(tmp_path / 'control.json'))
+    write_control(True)
+    auth = robyn_module._c6_auth_service()
+    auth.register('archive_one', 'fixture-password-one')
+    auth.register('archive_two', 'fixture-password-two')
+    with TestClient(robyn_module.app) as client:
+        def login(name, password):
+            response = client.post('/api/c6/auth/login', json_data={'username': name, 'password': password})
+            return {'Authorization': 'Bearer ' + response.json()['access_token']}
+        one = login('archive_one', 'fixture-password-one')
+        two = login('archive_two', 'fixture-password-two')
+        endpoint = '/api/watchlist/auto-archive'
+        assert client.get(endpoint).status_code == 401
+        assert client.post(endpoint, json_data={'enabled': True}).status_code == 401
+        assert client.get(endpoint, headers=one).json()['enabled'] is False
+        assert client.post(endpoint, json_data={'enabled': 'true'}, headers=one).status_code == 400
+        assert client.post(endpoint, json_data={'enabled': True, 'user_id': 'legacy'}, headers=two).status_code == 200
+        assert client.get(endpoint, headers=one).json()['enabled'] is False
+        assert client.get(endpoint, headers=two).json()['enabled'] is True
+        assert client.post(endpoint, json_data={'enabled': False}, headers=two).status_code == 200
+        assert client.get(endpoint, headers=two).json()['enabled'] is False
+        client.post('/api/c6/auth/logout', headers=two)
+        assert client.post(endpoint, json_data={'enabled': True}, headers=two).status_code == 401
 
 
 def test_robyn_route_manifest_contains_native_routes(robyn_module):
@@ -63,6 +180,43 @@ def test_robyn_route_manifest_contains_native_routes(robyn_module):
     assert manifest == native_manifest
 
 
+def test_forward_ledger_manual_endpoint_uses_shared_frozen_writer_and_maturity_gate(robyn_module, monkeypatch, tmp_path):
+    from data_store import eod_control_state
+    from scripts import eod_collector_scheduler
+    from analysis import forward_ledger
+    from robyn.testing import TestClient
+
+    calls = []
+    frozen_detail = {
+        "eod_status": "ready", "trade_date": "2026-12-14",
+        "manifest": {"anchor_date": "20261214", "batch_cutoff_at": "2026-12-14T16:40:00+08:00"},
+        "request_record": {"params": {"trade_date": "20261214", "st_checks": []}},
+        "target_roster": [{"ts_code": "600460"}],
+        "qfq_coverage": {"status": "complete", "frozen_cutoff_at": "2026-12-14T16:40:00+08:00"},
+    }
+    monkeypatch.setattr(eod_control_state, "read_worker_status", lambda: {
+        "last_result": "ready", "last_attempt_trade_date": "20261214",
+        "last_result_detail": frozen_detail,
+    })
+    monkeypatch.setattr(eod_collector_scheduler, "record_forward_ledger_from_eod_result",
+                        lambda result, db_path=None: calls.append(("cohort", result, db_path)) or {"ok": False, "reason": "blocked_intraday"})
+    monkeypatch.setattr(eod_collector_scheduler, "run_forward_ledger_maturity",
+                        lambda db_path=None: calls.append(("maturity", db_path)) or {
+                            "ok": False, "reason": "after_close_cutoff_not_reached",
+                        })
+    monkeypatch.setattr(forward_ledger, "get_ledger_summary", lambda _db: {"status": "read_only"})
+    monkeypatch.setenv("LUMO_DB_PATH", str(tmp_path / "isolated.sqlite"))
+
+    with TestClient(robyn_module.app) as client:
+        response = client.post("/api/forward-ledger/run")
+    assert response.status_code == 200
+    assert [call[0] for call in calls] == ["cohort", "maturity"]
+    assert calls[0][1]["manifest"] is frozen_detail["manifest"]
+    assert calls[0][1]["qfq_coverage"] is frozen_detail["qfq_coverage"]
+    assert calls[0][2] == str(tmp_path / "isolated.sqlite")
+    assert calls[1][1] == str(tmp_path / "isolated.sqlite")
+
+
 
 def test_source_access_and_daily_source_preferences_are_wired_to_dev_ui(robyn_module):
     from robyn.testing import TestClient
@@ -98,20 +252,20 @@ def test_source_access_and_daily_source_preferences_are_wired_to_dev_ui(robyn_mo
     assert initial.json()["provider_credentials_verified"] is False
     assert settings.status_code == 200
     assert settings.headers.get("Cache-Control") == "no-store"
-    assert settings.json()["data_sources"]["daily_ohlcv_priority"] == ["eastmoney", "sina", "baostock", "tushare"]
+    assert settings.json()["data_sources"]["daily_ohlcv_priority"] == ["tencent", "eastmoney", "sina", "baostock", "tushare"]
     assert invalid.status_code == 400
     assert saved.status_code == 200
     assert saved.json()["source_access"]["purposes"] == ["historical_research"]
     assert saved.json()["source_access"]["provider_credentials_verified"] is False
     assert priority.status_code == 200
-    assert priority.json()["settings"]["data_sources"]["daily_ohlcv_priority"] == ["baostock", "sina", "eastmoney", "tushare"]
+    assert priority.json()["settings"]["data_sources"]["daily_ohlcv_priority"] == ["baostock", "sina", "eastmoney", "tushare", "tencent"]
     assert status.status_code == 200
     assert b"sourceAccessForm" in page.content
     assert b"dataSourcePriorityForm" in page.content
     assert b"lumo_source_access_settings.js" in page.content
     assert report_page.status_code == 200
-    assert b'W0' in report_page.content
-    assert b'lumo_implementation_status.js' in report_page.content
+    assert "\u5386\u53f2\u62a5\u544a".encode("utf-8") in report_page.content
+    assert b'W0' not in report_page.content
     assert status_asset.status_code == 200
     assert b'implementationStatusBody' in status_asset.content
 
@@ -302,14 +456,15 @@ def test_screener_query_persists_complete_matches_before_display_limit(
             for index in range(3000)
         ],
     }
-    monkeypatch.setattr(webui_core, "_market_cloud_payload", lambda **_kwargs: {
+    import data_store.local_market_scan as local_scan
+    monkeypatch.setattr(local_scan, "read_local_market_scan_snapshot", lambda *_args, **_kwargs: {
         "stocks": market_rows, "trade_date": "20261103", "source": "fixture-eod",
         "error": None, "row_validation": {"unique_rows": 3000},
         "universe_coverage": universe_coverage,
     })
 
     def fake_screen(conditions, **kwargs):
-        assert conditions == {"market": {"exclude_st": True}, "limit": 10}
+        assert conditions == {"market": {"exclude_st": True}, "limit": 10, "sort": "change_pct"}
         assert kwargs["include_full_matches_for_snapshot"] is True
         matched = [{"code": f"{index:06d}", "name": f"Stock {index}"} for index in range(42)]
         members = ([{"symbol": row["code"], "disposition": "included", "row": row}
@@ -388,7 +543,8 @@ def test_screener_does_not_persist_candidates_without_dated_target_roster(
         {"code": f"{index:06d}", "name": f"Stock {index}", "trade_date": "20261103"}
         for index in range(3000)
     ]
-    monkeypatch.setattr(webui_core, "_market_cloud_payload", lambda **_kwargs: {
+    import data_store.local_market_scan as local_scan
+    monkeypatch.setattr(local_scan, "read_local_market_scan_snapshot", lambda *_args, **_kwargs: {
         "stocks": market_rows, "trade_date": "20261103", "source": "fixture-eod",
         "error": None, "row_validation": {"unique_rows": 3000},
     })
@@ -770,6 +926,40 @@ def test_robyn_native_template_static_and_path_params(robyn_module):
     assert bad_context_response.json() == {"error": "Invalid stock code"}
     assert missing_job_response.status_code == 404
     assert missing_job_response.json() == {"error": "Job not found"}
+
+
+def test_verified_target_outcome_route_uses_read_only_target_day_service(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    calls = []
+    payload = {
+        "available": True, "code": "601375", "purpose": "verified_target_outcome",
+        "records": [{"date": "2026-12-15", "open": 3.57, "high": 3.61,
+                     "low": 3.56, "close": 3.59}],
+        "source_observation_refs": [{
+            "code": "601375", "source": "tencent", "trade_date": "2026-12-15",
+            "batch_id": "target-batch", "payload_sha256": "a" * 64,
+            "received_at": "2026-12-15T16:40:25+08:00",
+        }],
+    }
+
+    def fake_get_payload(code, **kwargs):
+        calls.append((code, kwargs))
+        return payload, None
+
+    monkeypatch.setattr(robyn_module.webui_core, "_get_stock_kline_payload", fake_get_payload)
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/stock-kline/601375", query_params={
+            "purpose": "verified_target_outcome", "target_date": "2026-12-15",
+        })
+
+    assert response.status_code == 200
+    assert response.json()["data"]["source_observation_refs"][0]["batch_id"] == "target-batch"
+    assert calls == [("601375", {
+        "period": "daily", "limit": 120, "enforce_research_universe": False,
+        "as_of": None, "purpose": "verified_target_outcome",
+        "target_date": "2026-12-15", "prefer_adjusted": False,
+    })]
 
 
 def test_robyn_native_query_params(robyn_module, monkeypatch):
@@ -1206,6 +1396,17 @@ def test_robyn_stock_analysis_suite_ai_post_invalid_code(robyn_module, monkeypat
     assert "invalid" in body["error"]
 
 
+_PIT_PORTFOLIO_51_CODES = (
+    "601800", "002466", "601012", "600703", "000650", "000538", "000591", "601865",
+    "600292", "600744", "003035", "600171", "600438", "601375", "600963", "601066",
+    "000812", "600199", "600793", "002647", "600655", "000158", "002584", "002177",
+    "000792", "000155", "002475", "600031", "002176", "600418", "600839", "600460",
+    "600121", "002312", "600105", "002865", "002185", "603803", "002263", "600310",
+    "601669", "600699", "601838", "600559", "600576", "002891", "605277", "600596",
+    "002163", "601600", "600360",
+)
+
+
 def test_robyn_stock_ai_get_and_panel_overlay_routes_are_blocked_before_quote(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
@@ -1217,13 +1418,15 @@ def test_robyn_stock_ai_get_and_panel_overlay_routes_are_blocked_before_quote(ro
     monkeypatch.setattr(robyn_module.webui_core, "_online_quote_for_analysis",
                         lambda _code: (_ for _ in ()).throw(AssertionError("quote must not be requested")))
     with TestClient(robyn_module.app) as client:
-        get_response = client.get("/api/stock-analysis-suite/000001/ai")
+        get_responses = [client.get(f"/api/stock-analysis-suite/{code}/ai")
+                         for code in _PIT_PORTFOLIO_51_CODES]
         overlay_response = client.post(
-            "/api/stock-analysis-suite/000001/panel-overlay",
+            "/api/stock-analysis-suite/600460/panel-overlay",
             json_data={"tier": "deep"},
         )
 
-    for response in (get_response, overlay_response):
+    assert len(_PIT_PORTFOLIO_51_CODES) == 51
+    for response in (*get_responses, overlay_response):
         assert response.status_code == 410
         body = response.json()
         assert body["success"] is False
@@ -1231,22 +1434,54 @@ def test_robyn_stock_ai_get_and_panel_overlay_routes_are_blocked_before_quote(ro
         assert body["reason"] == "third_party_ai_judgment_disabled"
 
 
-def test_robyn_ai_brief_routes_are_blocked_before_vendor_or_cache_use(robyn_module, monkeypatch):
+def test_robyn_ai_brief_routes_are_blocked_before_vendor_or_cache_use(robyn_module, monkeypatch, tmp_path):
     from robyn.testing import TestClient
+    import sqlite3 as _sqlite3
+    from types import SimpleNamespace
+    from analysis import ai_brief_service
+    import json as _json
+    import urllib.request as _urllib_request
 
     class _Watchlist:
         def list_items(self):
-            return [{"code": "600460"}]
+            return [{"code": code} for code in _PIT_PORTFOLIO_51_CODES]
 
+    cache_path = tmp_path / "ai-brief-cache-fixture.sqlite"
+    cache = _sqlite3.connect(cache_path)
+    try:
+        cache.executescript(ai_brief_service._CACHE_SCHEMA_SQL)
+        cache.execute("INSERT INTO ai_brief_cache VALUES(?,?,?,?,?)",
+                      ("600460", "2026-12-14", "fixture", _json.dumps({"marker": "CACHED_600460"}), "2026-12-14T10:00:00+08:00"))
+        cache.execute("INSERT INTO ai_news_events_cache VALUES(?,?,?,?,?)",
+                      ("600576", "2026-12-14", "fixture", _json.dumps({"marker": "CACHED_600576"}), "2026-12-14T10:00:00+08:00"))
+        cache.execute("INSERT INTO ai_daily_digest_cache VALUES(?,?,?,?)",
+                      ("2026-12-14", "fixture", _json.dumps({"marker": "CACHED_DIGEST"}), "2026-12-14T10:00:00+08:00"))
+        cache.commit()
+    finally:
+        cache.close()
+    monkeypatch.setenv("LUMO_DB_PATH", str(cache_path))
+    monkeypatch.setattr(ai_brief_service, "sqlite3", SimpleNamespace(
+        connect=lambda *_args, **_kwargs: pytest.fail("disabled path must not read or write AI caches"),
+    ))
+    monkeypatch.setattr(_urllib_request, "urlopen",
+                        lambda *_args, **_kwargs: pytest.fail("disabled path must not call AI provider"))
     monkeypatch.setattr(robyn_module.webui_core, "WATCHLIST_SERVICE", _Watchlist())
     with TestClient(robyn_module.app) as client:
-        responses = [
-            client.post("/api/ai-brief/analyze", json_data={"code": "600460"}),
-            client.post("/api/ai-brief/news-events", json_data={"code": "600460"}),
+        responses = []
+        for code in _PIT_PORTFOLIO_51_CODES:
+            responses.extend([
+                client.post("/api/ai-brief/analyze", json_data={"code": code}),
+                client.post("/api/ai-brief/news-events", json_data={"code": code}),
+            ])
+        responses.extend([
             client.get("/api/ai-brief/watchlist-digest"),
             client.post("/api/ai-brief/watchlist-digest/refresh", json_data={}),
-        ]
+        ])
+        home = client.get("/")
 
+    assert len(_PIT_PORTFOLIO_51_CODES) == 51
+    assert b"/api/ai-brief/news-events" not in home.content
+    assert b"/api/ai-brief/analyze" not in home.content
     for response in responses:
         assert response.status_code == 410
         body = response.json()
@@ -1283,36 +1518,29 @@ def test_diagnostics_data_sources_returns_summary(robyn_module, tmp_path, monkey
         connection.reset_for_testing()
 
 
-def test_panel_overlay_endpoint_returns_overlay(robyn_module, monkeypatch):
-    """POST /…/panel-overlay 返回 {success, overlay, merged_panel}。service 层 stub（经 robyn_module.webui_core）。"""
+def test_panel_overlay_endpoint_is_disabled_without_triggering_external_judgment(robyn_module, monkeypatch):
+    """The retired overlay endpoint must not trigger or return third-party judgment."""
     from robyn.testing import TestClient
 
-    fake = {
-        "success": True,
-        "overlay": {"reviewed": True, "tier": "deep", "data_status": "fresh",
-                    "great_divide_override": {"punchline": "多头占优"}, "risks": ["x"],
-                    "panel_insights": {}, "buy_zones": {"value": [], "growth": [],
-                    "technical": [], "youzi": []}, "narrative_override": None,
-                    "last_updated": "2026-05-30T14:00:00", "reason": None},
-        "merged_panel": {"great_divide": {"punchline": "多头占优"}},
-    }
     monkeypatch.setattr(robyn_module.webui_core.STOCK_SUITE_SERVICE, "trigger_panel_overlay",
-                        lambda code, tier="deep", force_refresh=False: fake)
+                        lambda *args, **kwargs: pytest.fail("disabled endpoint must not invoke overlay service"))
     monkeypatch.setattr(
         robyn_module.webui_core,
         "_online_quote_for_analysis",
-        lambda _code: ({"price": 1.0, "quote_date": "2026-10-23"}, None),
+        lambda *_args, **_kwargs: pytest.fail("disabled endpoint must not fetch a quote"),
     )
 
     with TestClient(robyn_module.app) as client:
         resp = client.post("/api/stock-analysis-suite/000001/panel-overlay",
                            json_data={"tier": "deep"})
 
-    assert resp.status_code == 200
+    assert resp.status_code == 410
     body = resp.json()
-    assert body["success"] is True
-    assert body["overlay"]["reviewed"] is True
-    assert body["merged_panel"]["great_divide"]["punchline"] == "多头占优"
+    assert body["success"] is False
+    assert body["status"] == "disabled"
+    assert body["reason"] == "third_party_ai_judgment_disabled"
+    assert body["overlay"] is None
+    assert body["merged_panel"] is None
 
 
 def test_panel_overlay_endpoint_bad_code_returns_400(robyn_module, monkeypatch):
@@ -1398,4 +1626,4 @@ def test_default_startup_preserves_background_services(robyn_module, monkeypatch
 
     next(iter(robyn_module.app.event_handlers.values())).handler()
 
-    assert calls == ["reconcile", "market", "pattern", "paper", "stock_push", "quant_radar", "sector"]
+    assert calls == ["reconcile", "stock_push", "market", "pattern", "paper", "quant_radar", "sector"]

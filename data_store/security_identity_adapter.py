@@ -643,3 +643,9 @@ class TushareSecurityIdentityAdapter:
                       "endpoint": "https://api.tushare.pro/stock_st",
                       "classification_basis": "dated_st_list_complement"},
         )
+IDENTITY_SOURCE_CONTRACTS = {
+    "eastmoney": {"eastmoney-quote-security-identity-v1", "eastmoney-efinance-quote-identity-v1"},
+    "sina": {"sina-exact-date-quote-identity-v1"},
+    "tencent": {"tencent-exact-date-quote-identity-v1"},
+    "tushare": {"tushare-pro-stock-basic-identity-v1", "tushare-pro-stock-st-dated-v1"},
+}

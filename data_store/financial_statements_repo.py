@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from data_store.connection import get_conn
+from data_store.sqlite_atomic import atomic_savepoint
 
 STATEMENT_TYPES = ("balance", "income", "cashflow")
 
@@ -44,21 +45,38 @@ def save_statements(
         ))
     if not payload:
         return 0
-    conn.executemany(
-        """
-        INSERT INTO financial_statement(
-          code, ts_code, statement_type, report_date, period, source, currency, items_json, created_at)
-        VALUES(?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(code, statement_type, report_date) DO UPDATE SET
-          ts_code=excluded.ts_code,
-          period=excluded.period,
-          source=excluded.source,
-          currency=excluded.currency,
-          items_json=excluded.items_json,
-          created_at=excluded.created_at
-        """,
-        payload,
-    )
+    # Optional PIT evidence must be supplied by the actual source adapter at
+    # receipt time. Legacy cache writes do not invent publication/receipt clocks.
+    from data_store.financial_report_pit_repo import append_financial_observation
+    with atomic_savepoint(conn):
+        conn.executemany(
+            """
+            INSERT INTO financial_statement(
+              code, ts_code, statement_type, report_date, period, source, currency, items_json, created_at)
+            VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(code, statement_type, report_date) DO UPDATE SET
+              ts_code=excluded.ts_code,
+              period=excluded.period,
+              source=excluded.source,
+              currency=excluded.currency,
+              items_json=excluded.items_json,
+              created_at=excluded.created_at
+            """,
+            payload,
+        )
+        for row in rows:
+            evidence = row.get("pit_evidence")
+            if evidence is None:
+                continue
+            if not isinstance(evidence, dict):
+                raise ValueError("invalid financial PIT evidence")
+            append_financial_observation(
+                conn, code=code, statement_type=statement_type,
+                report_date=row.get("report_date"), source=source,
+                contract_version=evidence.get("contract_version"),
+                source_url=evidence.get("source_url"), published_at=evidence.get("published_at"),
+                received_at=evidence.get("received_at"), payload=row.get("items"),
+            )
     return len(payload)
 
 

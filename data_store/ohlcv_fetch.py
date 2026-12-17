@@ -28,6 +28,8 @@ import hashlib
 import logging
 import math
 import os
+import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -75,6 +77,72 @@ _DAILY_VOLUME_LOT_ALIASES = {"成交量(手)", "成交量（手）", "vol(手)",
 _DAILY_AMOUNT_10K_ALIASES = {"成交额(万元)", "成交额（万元）", "成交金额(万元)", "成交金额（万元）"}
 DEFAULT_TOTAL_DEADLINE_SECONDS = 120.0
 _MAX_PROVIDER_REQUEST_SECONDS = 15.0
+_TUSHARE_COOLDOWN_LOCK = threading.Lock()
+_TUSHARE_COOLDOWNS: dict[str, tuple[float, int]] = {}
+
+
+def _tushare_rate_limit_window_seconds(message: object) -> int | None:
+    """Return an explicit provider quota window; generic errors are not limits."""
+    text = str(message or "").strip().lower()
+    explicit_rate_limit = any(marker in text for marker in (
+        "频率超限", "频次超限", "访问频率", "访问频次", "访问过于频繁",
+        "rate limit", "rate_limit", "too many requests", "http 429", "status 429",
+    ))
+    if not explicit_rate_limit:
+        return None
+    windows = []
+    if re.search(r"(?:每小时|/小时|每\s*hour|per\s*hour|hourly)", text):
+        windows.append(3600)
+    if re.search(r"(?:每分钟|/分钟|每\s*minute|per\s*minute|minute)", text):
+        windows.append(60)
+    return max(windows) if windows else 60
+
+
+def _tushare_cooldown_observation(endpoint: str) -> dict | None:
+    now = time.monotonic()
+    with _TUSHARE_COOLDOWN_LOCK:
+        state = _TUSHARE_COOLDOWNS.get(endpoint)
+        if not state:
+            return None
+        until, window = state
+        remaining = until - now
+        if remaining <= 0:
+            _TUSHARE_COOLDOWNS.pop(endpoint, None)
+            return None
+    return {
+        "provider_failure_class": "rate_limited_cooldown",
+        "provider_endpoint": endpoint,
+        "provider_quota_window_seconds": window,
+        "provider_retry_after_seconds": max(1, int(math.ceil(remaining))),
+    }
+
+
+def _record_tushare_rate_limit(endpoint: str, message: object) -> dict | None:
+    window = _tushare_rate_limit_window_seconds(message)
+    if window is None:
+        return None
+    now = time.monotonic()
+    with _TUSHARE_COOLDOWN_LOCK:
+        until, existing_window = _TUSHARE_COOLDOWNS.get(endpoint, (0.0, 0))
+        # A later, shorter quota message must not shorten an active hourly hold.
+        effective_until = max(until, now + window)
+        effective_window = max(existing_window if until > now else 0, window)
+        _TUSHARE_COOLDOWNS[endpoint] = (effective_until, effective_window)
+        remaining = effective_until - now
+    return {
+        "provider_failure_class": "rate_limited",
+        "provider_endpoint": endpoint,
+        "provider_quota_window_seconds": effective_window,
+        "provider_retry_after_seconds": max(1, int(math.ceil(remaining))),
+        "provider_error_message_class": f"tushare_{endpoint}_quota_exceeded",
+    }
+
+
+def _empty_tushare_frame(observation: dict | None = None) -> pd.DataFrame:
+    frame = pd.DataFrame(columns=_CANON)
+    if observation:
+        frame.attrs["provider_observation"] = dict(observation)
+    return frame
 
 
 def _utc_now() -> str:
@@ -352,6 +420,7 @@ def fetch_daily_sina(
     start_iso = _to_iso_date(start)
     end_iso = _to_iso_date(end)
     rows = []
+    rejected_required_ohlc = 0
 
     def optional_number(item: dict, key: str):
         value = item.get(key)
@@ -377,20 +446,24 @@ def fetch_daily_sina(
             o, h, lo, c = (float(item.get("open")), float(item.get("high")),
                            float(item.get("low")), float(item.get("close")))
         except (TypeError, ValueError):
+            rejected_required_ohlc += 1
             continue
-        if o <= 0 or c <= 0:
+        if (not all(math.isfinite(value) and value > 0 for value in (o, h, lo, c))
+                or lo > min(o, c) or h < max(o, c)):
+            rejected_required_ohlc += 1
             continue
         rows.append({
             "timestamps": f"{iso_day} 00:00:00",
             "open": o,
-            "high": h if h > 0 else max(o, c),
-            "low": lo if lo > 0 else min(o, c),
+            "high": h,
+            "low": lo,
             "close": c,
             # Sina's daily volume is already shares. Missing optional fields
             # stay NULL instead of becoming a fabricated zero.
             "volume": optional_number(item, "volume"),
             "amount": optional_number(item, "amount"),
         })
+    observation["rejected_rows_missing_or_invalid_required_ohlc"] = rejected_required_ohlc
     if not rows:
         empty = pd.DataFrame(columns=_CANON)
         empty.attrs['provider_observation'] = observation
@@ -590,6 +663,14 @@ def fetch_daily_tushare(
     require_source_rights(
         "tushare_pro", "ohlcv", purpose, frequency="1d",
     )
+    for endpoint in ("adj_factor", "daily"):
+        cooldown = _tushare_cooldown_observation(endpoint)
+        if cooldown:
+            logger.info(
+                "tushare request skipped during shared cooldown endpoint=%s retry_after_seconds=%s",
+                endpoint, cooldown["provider_retry_after_seconds"],
+            )
+            return _empty_tushare_frame(cooldown)
     try:
         import tushare as ts  # type: ignore
 
@@ -604,28 +685,145 @@ def fetch_daily_tushare(
             # outer source chain owns retry/fallback decisions.
             from tushare.pro.client import DataApi
             pro = DataApi(token, timeout=_bounded_timeout(deadline_at, _MAX_PROVIDER_REQUEST_SECONDS))
-            retry_count = 1
-        c = str(code).strip().zfill(6)
-        ts_code = f"{c}.SH" if c[0] in "56789" else f"{c}.SZ"
-        df = ts.pro_bar(ts_code=ts_code, api=pro, start_date=start, end_date=end,
-                        freq="D", adj="qfq", asset="E", retry_count=retry_count)
-        if df is None or df.empty:
-            return pd.DataFrame(columns=_CANON)
-        # Integer YYYYMMDD values must be parsed as calendar dates by the shared
-        # adapter, not as epoch nanoseconds.
+        ts_code = str(code).strip().zfill(6)
+        ts_code = f"{ts_code}.SH" if ts_code[0] in "56789" else f"{ts_code}.SZ"
+        start_day = _to_iso_date(start).replace("-", "")
+        end_day = _to_iso_date(end).replace("-", "")
+
+        def request_frame(endpoint: str, **params) -> pd.DataFrame | None:
+            try:
+                return getattr(pro, endpoint)(**params)
+            except Exception as exc:  # noqa: BLE001 — preserve provider quota classification
+                observation = _record_tushare_rate_limit(endpoint, exc)
+                if observation is None:
+                    observation = {
+                        "provider_failure_class": "provider_error",
+                        "provider_endpoint": endpoint,
+                        "provider_error_type": type(exc).__name__,
+                        "provider_error_digest": hashlib.sha256(
+                            str(exc).encode("utf-8", "replace")
+                        ).hexdigest(),
+                    }
+                logger.warning(
+                    "tushare daily fetch failed code=%s endpoint=%s failure_class=%s retry_after_seconds=%s error_type=%s",
+                    str(code).strip().zfill(6), endpoint,
+                    observation.get("provider_failure_class"),
+                    observation.get("provider_retry_after_seconds"),
+                    type(exc).__name__,
+                )
+                return _empty_tushare_frame(observation)
+
+        daily = request_frame(
+            "daily", ts_code=ts_code, start_date=start_day, end_date=end_day,
+        )
+        if daily is None or daily.empty:
+            observation = dict(getattr(daily, "attrs", {}).get("provider_observation") or {})
+            if not observation:
+                observation = {
+                    "provider_failure_class": "empty_response",
+                    "provider_endpoint": "daily",
+                }
+            return _empty_tushare_frame(observation)
+
+        factors = request_frame(
+            "adj_factor", ts_code=ts_code, start_date=start_day, end_date=end_day,
+        )
+        if factors is None or factors.empty:
+            observation = dict(getattr(factors, "attrs", {}).get("provider_observation") or {})
+            if not observation:
+                observation = {
+                    "provider_failure_class": "empty_response",
+                    "provider_endpoint": "adj_factor",
+                    "provider_error_message_class": "tushare_adjustment_factor_rows_missing",
+                }
+            return _empty_tushare_frame(observation)
+
+        daily = daily.copy()
+        factors = factors.copy()
+        if not {"trade_date", "open", "high", "low", "close", "vol", "amount"}.issubset(daily.columns):
+            return _empty_tushare_frame({
+                "provider_failure_class": "invalid_payload",
+                "provider_endpoint": "daily",
+                "provider_error_message_class": "tushare_daily_required_fields_missing",
+            })
+        if not {"trade_date", "adj_factor"}.issubset(factors.columns):
+            return _empty_tushare_frame({
+                "provider_failure_class": "invalid_payload",
+                "provider_endpoint": "adj_factor",
+                "provider_error_message_class": "tushare_adjustment_factor_fields_missing",
+            })
+        daily["trade_date"] = daily["trade_date"].astype(str).str.replace("-", "", regex=False)
+        factors["trade_date"] = factors["trade_date"].astype(str).str.replace("-", "", regex=False)
+        daily = daily.loc[daily["trade_date"].between(start_day, end_day)].copy()
+        factors["adj_factor"] = pd.to_numeric(factors["adj_factor"], errors="coerce")
+        factors = factors.loc[
+            factors["trade_date"].between(start_day, end_day)
+            & factors["adj_factor"].map(lambda value: math.isfinite(float(value)) if pd.notna(value) else False)
+            & (factors["adj_factor"] > 0)
+        ].copy()
+        factor_duplicates = factors.groupby("trade_date")["adj_factor"].nunique(dropna=True)
+        if (factor_duplicates > 1).any():
+            return _empty_tushare_frame({
+                "provider_failure_class": "conflicting_adjustment_factors",
+                "provider_endpoint": "adj_factor",
+                "provider_conflict_date_count": int((factor_duplicates > 1).sum()),
+            })
+        factors = factors.drop_duplicates("trade_date", keep="last")
+        if daily.empty:
+            return _empty_tushare_frame({
+                "provider_failure_class": "empty_response",
+                "provider_endpoint": "daily",
+            })
+        daily_days = set(daily["trade_date"])
+        factor_by_day = factors.set_index("trade_date")["adj_factor"]
+        missing_factor_days = sorted(daily_days - set(factor_by_day.index))
+        if missing_factor_days:
+            return _empty_tushare_frame({
+                "provider_failure_class": "adjustment_factor_coverage_incomplete",
+                "provider_endpoint": "adj_factor",
+                "provider_missing_factor_day_count": len(missing_factor_days),
+                "provider_missing_factor_day_examples": missing_factor_days[:5],
+            })
+        anchor_day = max(daily_days)
+        anchor_factor = float(factor_by_day.loc[anchor_day])
+        if not math.isfinite(anchor_factor) or anchor_factor <= 0:
+            return _empty_tushare_frame({
+                "provider_failure_class": "invalid_adjustment_factor",
+                "provider_endpoint": "adj_factor",
+            })
+        daily = daily.sort_values("trade_date").reset_index(drop=True)
+        daily_factor = daily["trade_date"].map(factor_by_day).astype(float)
+        ratio = daily_factor / anchor_factor
+        for field in ("open", "high", "low", "close"):
+            daily[field] = pd.to_numeric(daily[field], errors="coerce") * ratio
         normalized = _canonicalize_daily_frame(
-            df.rename(columns={"trade_date": "timestamps", "vol": "volume"}),
+            daily.rename(columns={"trade_date": "timestamps", "vol": "volume"}),
             source="tushare",
         )
-        # Tushare's official daily contract defines vol in lots and amount
-        # in thousand CNY; the repository contract is shares and CNY.
         if not normalized.empty:
+            # Tushare daily.vol is lots and daily.amount is thousand CNY.
             normalized["volume"] = normalized["volume"] * 100.0
             normalized["amount"] = normalized["amount"] * 1000.0
+        normalized.attrs["provider_observation"] = {
+            "provider_contract_version": "tushare-pro-daily-adj-factor-qfq-v1",
+            "provider_endpoint": "tushare.pro_bar(daily+adj_factor)",
+            "provider_endpoints": ["daily", "adj_factor"],
+            "provider_adjustment_anchor_date": anchor_day,
+            "provider_adjustment_factor_row_count": int(len(factors)),
+        }
         return normalized
     except Exception as exc:  # noqa: BLE001
-        logger.warning("tushare fallback failed for %s: %s", code, exc)
-        return pd.DataFrame(columns=_CANON)
+        observation = {
+            "provider_failure_class": "provider_error",
+            "provider_endpoint": "client_setup",
+            "provider_error_type": type(exc).__name__,
+            "provider_error_digest": hashlib.sha256(
+                str(exc).encode("utf-8", "replace")
+            ).hexdigest(),
+        }
+        logger.warning("tushare daily fetch failed code=%s endpoint=client_setup error_type=%s",
+                       str(code).strip().zfill(6), type(exc).__name__)
+        return _empty_tushare_frame(observation)
 
 
 def _baostock_symbol(code: str) -> str | None:
@@ -1060,7 +1258,17 @@ def _fetch_daily_with_provenance(
                                     "row_count": int(len(df))})
             continue
         if df.empty:
-            source_attempts.append({"source": source, "status": "empty_or_invalid", "row_count": 0,
+            failure_class = observation.get("provider_failure_class")
+            status = {
+                "rate_limited": "rate_limited",
+                "rate_limited_cooldown": "rate_limited_cooldown",
+                "provider_error": "provider_error",
+                "invalid_payload": "invalid_payload",
+                "conflicting_adjustment_factors": "conflicting_adjustment_factors",
+                "adjustment_factor_coverage_incomplete": "adjustment_factor_coverage_incomplete",
+                "invalid_adjustment_factor": "invalid_adjustment_factor",
+            }.get(failure_class, "empty_or_invalid")
+            source_attempts.append({"source": source, "status": status, "row_count": 0,
                                    **observation})
             continue
         df = df.sort_values("timestamps").reset_index(drop=True)

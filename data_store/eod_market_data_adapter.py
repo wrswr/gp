@@ -189,10 +189,21 @@ def fetch_eod_daily_batch(
         except Exception as exc:
             identity_batch = {"status": "error", "records": [],
                               "error": f"{type(exc).__name__}: {exc}", "providers": []}
-    identity_by_code = {
-        str(row.get("ts_code") or "").strip().upper(): row
-        for row in identity_batch.get("records", []) if isinstance(row, dict)
-    }
+    identity_by_code: dict[str, list[dict[str, Any]]] = {}
+    identity_records = identity_batch.get("records", [])
+    malformed_identity_records = []
+    if not isinstance(identity_records, (list, tuple)):
+        malformed_identity_records.append({"raw_identity_records": identity_records})
+        identity_records = []
+    for row in identity_records:
+        if not isinstance(row, dict):
+            malformed_identity_records.append(row)
+            continue
+        identity_code = str(row.get("ts_code") or "").strip().upper()
+        if identity_code:
+            identity_by_code.setdefault(identity_code, []).append(row)
+        else:
+            malformed_identity_records.append(row)
     blocked_codes = set()
     st_check_records = []
     day_iso = day if '-' in day else f'{day[:4]}-{day[4:6]}-{day[6:8]}'
@@ -220,7 +231,46 @@ def fetch_eod_daily_batch(
         # carrying the exact code/date, source contract, response digest and
         # actual receipt time can certify the status used by this batch.
         name = terminal_names.get(digits, '')
-        identity = identity_by_code.get(code) or {}
+        identity_candidates = identity_by_code.get(code) or []
+        identity = identity_candidates[0] if identity_candidates else {}
+        identity_conflict = False
+        if len(identity_candidates) > 1:
+            # A code must have one unambiguous dated identity record for this
+            # frozen batch. Do not let dict/last-row-wins semantics erase a
+            # duplicate or a contradictory ST flag, even if one row looks valid.
+            identity_conflict = True
+            signatures = []
+            for candidate in identity_candidates:
+                flag = candidate.get("is_st")
+                received = str(candidate.get("received_at") or "").strip()
+                digest = str(candidate.get("response_sha256") or "").strip().lower()
+                signature = (
+                    str(candidate.get("ts_code") or "").strip().upper(),
+                    str(flag).strip() if isinstance(flag, str) else "<invalid-type>",
+                    str(candidate.get("identity_as_of") or "").replace("-", ""),
+                    str(candidate.get("source_id") or "").strip().lower(),
+                    str(candidate.get("source_contract_id") or "").strip(),
+                    received,
+                    digest,
+                )
+                valid = (
+                    signature[0] == code and signature[1] in {"0", "1"}
+                    and signature[2] == day.replace("-", "")
+                    and bool(signature[3] and signature[4] and received)
+                    and len(digest) == 64 and all(ch in "0123456789abcdef" for ch in digest)
+                )
+                signatures.append(signature if valid else ("<invalid>", *signature))
+            identity_conflict_reason = (
+                "conflicting_identity_records" if len(set(signatures)) > 1
+                else "duplicate_identity_records"
+            )
+            identity = {}
+        elif malformed_identity_records:
+            identity_conflict = True
+            identity_conflict_reason = "malformed_identity_records"
+            identity = {}
+        else:
+            identity_conflict_reason = ""
         identity_as_of = str(identity.get('identity_as_of') or '').replace('-', '')
         identity_flag = str(identity.get('is_st') or '').strip()
         identity_source = str(identity.get('source_id') or '').strip()
@@ -230,7 +280,8 @@ def fetch_eod_daily_batch(
         if (identity_as_of == day.replace('-', '') and identity_flag in {'0', '1'}):
             name = str(identity.get('name') or '').strip()
         identity_evidence_present = bool(
-            identity.get('ts_code') == code
+            not identity_conflict
+            and identity.get('ts_code') == code
             and identity_source
             and identity_contract_id
             and identity_as_of == day.replace('-', '')
@@ -243,7 +294,7 @@ def fetch_eod_daily_batch(
             st = identity_flag
         else:
             st = None
-        if st is None and dated_st_budget:
+        if st is None and dated_st_budget and not identity_conflict:
             dated_st_budget -= 1
             frame, status_meta = fetch_reserve_daily('baostock', digits, day_iso, day_iso)
             dated_st_checks[code] = (frame, status_meta)
@@ -269,7 +320,16 @@ def fetch_eod_daily_batch(
             'source_contract_id': identity_contract_id or None,
             'received_at': identity_received_at or None,
             'response_sha256': identity_response_sha256 or None,
-            'reason': None if identity_evidence_present else 'dated_identity_evidence_missing_or_incomplete',
+            'reason': (
+                identity_conflict_reason or 'identity_evidence_conflict'
+                if identity_conflict else None
+                if identity_evidence_present else 'dated_identity_evidence_missing_or_incomplete'
+            ),
+            'evidence_conflict': identity_conflict,
+            'conflicting_evidence': (
+                [*identity_candidates, *malformed_identity_records]
+                if identity_conflict else []
+            ),
         }
         st_check_records.append(st_check)
         if st != '0':
@@ -479,6 +539,8 @@ def fetch_eod_daily_batch(
                     'provider_received_at':meta['received_at']})
     params['reserve_attempts']=reserve_log
     params['st_checks'] = st_check_records
+    if malformed_identity_records:
+        params['identity_batch_malformed_records'] = malformed_identity_records
     params['security_identity_batch'] = {
         'status': identity_batch.get('status'),
         'providers': identity_batch.get('providers') or [],
@@ -489,6 +551,7 @@ def fetch_eod_daily_batch(
         ],
         'metadata': identity_batch.get('metadata') or {},
         'error': identity_batch.get('error'),
+        'malformed_record_count': len(malformed_identity_records),
         'verified_non_st': sum(1 for row in st_check_records if row.get('status') == 'verified_non_st'),
         'excluded_st': sum(1 for row in st_check_records if row.get('status') == 'excluded_st'),
         'unknown': sum(1 for row in st_check_records if row.get('status') == 'unknown'),
@@ -569,6 +632,7 @@ def fetch_eod_daily_batch(
             "circuit_open_sources": source_circuit_open,
             "security_identity": params["security_identity_batch"],
             "security_identity_checks": st_check_records,
+            "security_identity_malformed_records": malformed_identity_records,
         },
         "excluded_out_of_scope_count": excluded_roster_count,
     }

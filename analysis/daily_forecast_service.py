@@ -923,6 +923,11 @@ class DailyForecastService:
                     calendar_ref=calendar_ref,
                 )
                 unavailable["forecast_target_session"] = requested_target
+                # This diagnostic is part of the immutable API snapshot. The
+                # unavailable helper has already hashed its base payload, so
+                # recompute the digest after adding the field.
+                unavailable.pop("content_hash", None)
+                unavailable["content_hash"] = _sha256(unavailable)
                 return unavailable
         target_dates = targets or [None, None, None]
         if context["origin_mode"] == "retrospective_reconstruction":

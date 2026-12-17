@@ -214,8 +214,9 @@ class JobStore:
             scope_params = [] if row["scope_id"] is None else [row["scope_id"], row["scope_id"]]
             existing_rows = conn.execute(
                 "SELECT * FROM webui_jobs WHERE type = ?" + scope_clause
+                + (" AND json_extract(params_json, '$.eod_review_key') = ?" if key_name == "eod_review_key" else "")
                 + " ORDER BY created_at DESC",
-                [row["type"], *scope_params],
+                [row["type"], *scope_params] + ([key_value] if key_name == "eod_review_key" else []),
             ).fetchall()
             for existing_row in existing_rows:
                 existing = self._row_to_job(existing_row)
@@ -393,6 +394,19 @@ class JobStore:
                 params,
             ).fetchone()
         return self._row_to_job(row) if row else None
+
+    def watchlist_batches(self, day, scope):
+        # Never deserialize multi-MB review reports when checking a day's receipts.
+        with self._read_connection() as conn:
+            rows = conn.execute("""
+                SELECT id, status, params_json, error,
+                       json_extract(result_json, '$.sample_receipts') AS receipts
+                FROM webui_jobs WHERE type='batch_analysis' AND scope_id=?
+                AND json_extract(params_json, '$._eod_review.day')=?
+                ORDER BY created_at, id""", (scope, day)).fetchall()
+        return [dict(id=r['id'], status=r['status'], error=r['error'],
+                     plan=json.loads(r['params_json'])['_eod_review'],
+                     receipts=json.loads(r['receipts'] or '{}')) for r in rows]
 
     def list_recent(self, limit: int = 20, *, scope_id: str | None = None) -> list[dict[str, Any]]:
         where = ""

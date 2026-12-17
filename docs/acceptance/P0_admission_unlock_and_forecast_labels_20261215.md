@@ -77,4 +77,32 @@ node tests/test_c6_daily_forecast_ui.cjs
 - `tests/test_unlock_schedule_repo.py`
 - `tests/test_mine_sweeper.py`
 - `tests/test_eod_scheduler_persistence.py`
+
+## PIT 冻结行情与前瞻账本补充（12/15）
+
+### 修复内容
+
+- `analysis/forward_ledger.py` 的 QFQ 读取只选择一个完整的来源/锚点批次，不再把同日多批拼起来。`raw_only` 不再被枚举值直接挡掉，也不因“已入观察库”自动放行；必须通过 QFQ 合同、接收截止、完整行数、重算后的整批 SHA-256、来源权限，以及同日未复权 OHLC/成交量锚点核对。原价锚点同样核验 `dataset/frequency`、全批次行数/日期范围和实际内容摘要。
+- 原价锚候选在查询阶段按 SQLite 时区时间函数先限于冻结截止，再排序取候选；超过 20 条截止后的迟到记录不会挤掉冻结时点已可见的有效记录。锚点批次内容被改而摘要不变时，校验拒绝该批。
+- 前瞻账本记录输入批次、接收时间、合同、锚点、摘要和原价锚引用；到期回填只在重新按生成时点得到完全相同的冻结输入后才计算标签。缺这些引用的旧 pending 项保持 pending 并计入 `skipped_unverifiable_input`；回填结果另存其来源批次、合同、锚点、摘要及原价锚引用。
+- `analysis/mine_sweeper.py` 改为复用同一 QFQ 批次验证器，先选批次、再取最近 20 根，解决先 `LIMIT 60` 再跨批去重导致窗口被截短的问题。PIT 调用忽略调用方自行拼造的行情字典，始终从本地已核验观察批次读取。缺失/非有限成交量或成交额不会再被 `or 0` 填成看似有效的数据；不足 20 根或成交额不完整时，明确把流动性证据标为 unavailable 并跳过 20 日结论。
+- 持仓复核只接受与实际 QFQ 来源批次、同目标日、同模型版本一致且在截止前生成/接收的排名，避免沿用另一批次或晚到的排名。
+
+### 验收结果
+
+- 隔离回归：`tests/test_forward_ledger.py` 与 `tests/test_mine_sweeper.py` **11 passed**；四个目标文件 `py_compile` 通过，`git diff --check` 通过。用例覆盖：合法 `raw_only`、同日多版本只选一个批次、25 条截止后原价观测不改变早期锚点、跨锚日不生成预测、缺成交量、缺成交额、原价内容与摘要不符、旧账本缺输入引用时不回填，以及持仓 rank 与 QFQ 视图一致性。
+- 对实际主库仅以 SQLite `mode=ro` 检查，截止为 `2026-12-14T15:00:00+00:00`：600460 通过同一验证器，Baostock QFQ 批次 `775c7e87-05ba-4502-b4af-e52b2a7c1684`，锚定 `2026-12-14`，484 根（2024-12-16 至 2026-12-14），同日 Tushare 原价锚批次 `ea728c91-2241-490b-aa15-c497d2f7eabe`；600576 通过，Tencent QFQ 批次 `4c7e4aab-f122-4aa4-ac55-d62b70bcbcdc`，同样锚定 12/14、484 根，同日 Tushare 原价锚批次 `047a019f-5a65-41de-8505-31a24a33ac04`。两只股票的排雷读取均返回 20 根、日期 2026-11-17 至 2026-12-14，且每只只使用一个 QFQ 批次、成交量和成交额均有值。
+- 上述两只股票的 `raw_only` 观察批次是“通过合同与原价锚复核后可读”，不代表已合并 canonical `ohlcv`，也不改变生产准入。
+
+### 未执行项与边界
+
+- 没有对真实主库运行 `record_forward_snapshot`、`backfill_matured_outcomes` 或 `evaluate_stock_mines` 写路径；没有改动真实账本或行情表。真实批次只验证了读取，不等同于线上页面验收或全 51 股验收。
+- 没有重启、部署、发起数据采集或调用外部 AI。EOD 定时任务、正式服务的实际运行代码版本及当前生产任务是否接到本次工作区改动，仍未验证。
+
+### 本次 PIT 改动文件
+
+- `analysis/forward_ledger.py`
+- `analysis/mine_sweeper.py`
+- `tests/test_forward_ledger.py`
+- `tests/test_mine_sweeper.py`
 - `tests/test_c6_daily_forecast_ui.cjs`

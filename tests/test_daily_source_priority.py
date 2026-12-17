@@ -239,10 +239,10 @@ def test_sina_missing_amount_stays_unknown_instead_of_becoming_zero(monkeypatch)
     monkeypatch.setattr(
         ohlcv_fetch,
         "_http_get_sina_json",
-        lambda *_args, **_kwargs: [{
+        lambda *_args, **_kwargs: ([{
             "day": "2026-10-23", "open": "9.69", "high": "9.73",
             "low": "9.52", "close": "9.53", "volume": "75592632",
-        }],
+        }], {"status": "returned", "provider_contract_version": "test"}),
     )
 
     normalized = ohlcv_fetch.fetch_daily_sina("600000", "20261023", "20261023")
@@ -258,21 +258,129 @@ def test_tushare_daily_adapter_converts_lots_and_thousand_yuan(monkeypatch):
 
     monkeypatch.setattr(source_rights_gate, "require_source_rights", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(ohlcv_fetch, "_tushare_token", lambda: "test-token")
-    fake_ts = SimpleNamespace(
-        set_token=lambda _token: None,
-        pro_api=lambda: object(),
-        pro_bar=lambda **_kwargs: pd.DataFrame([{
+    monkeypatch.setattr(ohlcv_fetch, "_TUSHARE_COOLDOWNS", {})
+    fake_pro = SimpleNamespace(
+        daily=lambda **_kwargs: pd.DataFrame([{
             "trade_date": "20261023", "open": 9.69, "high": 9.73,
             "low": 9.52, "close": 9.53, "vol": 755926,
             "amount": 726344.396,
         }]),
+        adj_factor=lambda **_kwargs: pd.DataFrame([{
+            "trade_date": "20261023", "adj_factor": 1.25,
+        }]),
+    )
+    fake_ts = SimpleNamespace(
+        set_token=lambda _token: None,
+        pro_api=lambda: fake_pro,
     )
     monkeypatch.setitem(sys.modules, "tushare", fake_ts)
 
     normalized = ohlcv_fetch.fetch_daily_tushare("600000", "20261023", "20261023")
 
+    assert normalized.loc[0, "close"] == pytest.approx(9.53)
     assert normalized.loc[0, "volume"] == 75_592_600.0
     assert normalized.loc[0, "amount"] == 726_344_396.0
+    assert normalized.attrs["provider_observation"]["provider_endpoints"] == ["daily", "adj_factor"]
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_window"),
+    [
+        ("接口(adj_factor)频率超限 1次/分钟", 60),
+        ("接口(adj_factor)频率超限 1次/小时", 3600),
+    ],
+)
+def test_tushare_rate_limit_classification_has_shared_per_endpoint_cooldown(
+    monkeypatch, message, expected_window
+):
+    import sys
+    from types import SimpleNamespace
+    from data_store import source_rights_gate
+
+    monkeypatch.setattr(source_rights_gate, "require_source_rights", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ohlcv_fetch, "_tushare_token", lambda: "test-token")
+    monkeypatch.setattr(ohlcv_fetch, "_TUSHARE_COOLDOWNS", {})
+    calls = {"daily": 0, "adj_factor": 0}
+
+    def daily(**_kwargs):
+        calls["daily"] += 1
+        return pd.DataFrame([{
+            "trade_date": "20261023", "open": 9.69, "high": 9.73,
+            "low": 9.52, "close": 9.53, "vol": 100, "amount": 1000,
+        }])
+
+    def adj_factor(**_kwargs):
+        calls["adj_factor"] += 1
+        raise RuntimeError(message)
+
+    fake_pro = SimpleNamespace(daily=daily, adj_factor=adj_factor)
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(
+        set_token=lambda _token: None, pro_api=lambda: fake_pro,
+    ))
+
+    first = ohlcv_fetch.fetch_daily_tushare("600460", "20261023", "20261023")
+    second = ohlcv_fetch.fetch_daily_tushare("600576", "20261023", "20261023")
+
+    first_observation = first.attrs["provider_observation"]
+    second_observation = second.attrs["provider_observation"]
+    assert first.empty and second.empty
+    assert first_observation["provider_failure_class"] == "rate_limited"
+    assert first_observation["provider_endpoint"] == "adj_factor"
+    assert first_observation["provider_quota_window_seconds"] == expected_window
+    assert second_observation["provider_failure_class"] == "rate_limited_cooldown"
+    assert second_observation["provider_endpoint"] == "adj_factor"
+    assert calls == {"daily": 1, "adj_factor": 1}
+
+
+def test_tushare_generic_error_is_not_misclassified_as_rate_limit(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from data_store import source_rights_gate
+
+    monkeypatch.setattr(source_rights_gate, "require_source_rights", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(ohlcv_fetch, "_tushare_token", lambda: "test-token")
+    monkeypatch.setattr(ohlcv_fetch, "_TUSHARE_COOLDOWNS", {})
+    fake_pro = SimpleNamespace(
+        daily=lambda **_kwargs: pd.DataFrame([{
+            "trade_date": "20261023", "open": 9.69, "high": 9.73,
+            "low": 9.52, "close": 9.53, "vol": 100, "amount": 1000,
+        }]),
+        adj_factor=lambda **_kwargs: (_ for _ in ()).throw(OSError("ERROR.")),
+    )
+    monkeypatch.setitem(sys.modules, "tushare", SimpleNamespace(
+        set_token=lambda _token: None, pro_api=lambda: fake_pro,
+    ))
+
+    frame = ohlcv_fetch.fetch_daily_tushare("600460", "20261023", "20261023")
+
+    assert frame.empty
+    assert frame.attrs["provider_observation"]["provider_failure_class"] == "provider_error"
+    assert frame.attrs["provider_observation"]["provider_endpoint"] == "adj_factor"
+    assert not ohlcv_fetch._TUSHARE_COOLDOWNS
+
+
+def test_daily_source_chain_keeps_tushare_limit_reason_and_uses_allowed_next_source(monkeypatch):
+    limited = pd.DataFrame(columns=ohlcv_fetch._CANON)
+    limited.attrs["provider_observation"] = {
+        "provider_failure_class": "rate_limited",
+        "provider_endpoint": "adj_factor",
+        "provider_quota_window_seconds": 3600,
+        "provider_retry_after_seconds": 3599,
+    }
+    monkeypatch.setattr(ohlcv_fetch, "fetch_daily_tushare", lambda *_args, **_kwargs: limited.copy())
+    monkeypatch.setattr(ohlcv_fetch, "fetch_daily_sina", lambda *_args, **_kwargs: _one_bar())
+    monkeypatch.setattr(ohlcv_fetch, "source_is_allowed", lambda *_args, **_kwargs: True)
+
+    frame, provenance = ohlcv_fetch._fetch_daily_with_provenance(
+        "600460", "20261026", "20261026", require_policy=True,
+        source_order=("tushare", "sina"),
+    )
+
+    assert not frame.empty
+    assert provenance["source"] == "sina"
+    assert provenance["source_attempts"][0]["status"] == "rate_limited"
+    assert provenance["source_attempts"][0]["provider_endpoint"] == "adj_factor"
+    assert provenance["source_attempts"][0]["provider_quota_window_seconds"] == 3600
 
 
 def test_efinance_eastmoney_kline_adapter_converts_lots_and_keeps_missing_amount(monkeypatch):
@@ -345,3 +453,18 @@ def test_eastmoney_fallback_passes_review_scope_and_deadline_to_efinance(monkeyp
     assert not frame.empty
     assert provenance["source"] == "efinance"
     assert calls == [("600000", "20261026", "20261026", 101, "current_review", deadline)]
+
+def test_sina_rejects_missing_or_invalid_required_high_low_without_synthesis(monkeypatch):
+    from data_store import source_rights_gate
+
+    monkeypatch.setattr(source_rights_gate, "require_source_rights", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        ohlcv_fetch, "_http_get_sina_json",
+        lambda *_args, **_kwargs: ([
+            {"day": "2026-10-23", "open": "9.69", "high": "", "low": "9.52", "close": "9.53", "volume": "100"},
+            {"day": "2026-10-24", "open": "9.69", "high": "9.60", "low": "9.70", "close": "9.53", "volume": "100"},
+        ], {"status": "returned"}),
+    )
+    frame = ohlcv_fetch.fetch_daily_sina("600000", "20261023", "20261024")
+    assert frame.empty
+    assert frame.attrs["provider_observation"]["rejected_rows_missing_or_invalid_required_ohlc"] == 2

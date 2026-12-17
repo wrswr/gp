@@ -7,6 +7,7 @@ from typing import Optional
 import pandas as pd
 
 from data_store.connection import get_conn
+from data_store.sqlite_atomic import atomic_savepoint
 
 
 _FIELDS = (
@@ -40,42 +41,44 @@ def upsert_df(df: pd.DataFrame) -> int:
         return 0
 
     conn = get_conn()
-    # This table is a current valuation snapshot, not a historical series.
-    # Reject stale provider batches at ingestion so cleared old values cannot
-    # be repopulated by a delayed sync job.
-    fresh_dates = _fresh_snapshot_dates(
-        work["trade_date"].unique().tolist(), conn=conn,
-        as_of=dt.date.today(), max_trading_sessions=1,
-    )
-    work = work[work["trade_date"].isin(fresh_dates)].copy()
-    if work.empty:
-        return 0
-    work = (work.sort_values(["ts_code", "trade_date"], kind="mergesort")
-                 .drop_duplicates("ts_code", keep="last"))
-
-    current_dates = {
-        str(row[0]): str(row[1] or "")
-        for row in conn.execute(
-            "SELECT ts_code, MAX(REPLACE(trade_date, '-', '')) FROM daily_basic GROUP BY ts_code"
+    # Acquire the writer lock before reading the current snapshot.
+    with atomic_savepoint(conn):
+        conn.execute("UPDATE daily_basic SET ts_code=ts_code WHERE 0")
+        # This table is a current valuation snapshot, not a historical series.
+        # Reject stale provider batches at ingestion so cleared old values cannot
+        # be repopulated by a delayed sync job.
+        fresh_dates = _fresh_snapshot_dates(
+            work["trade_date"].unique().tolist(), conn=conn,
+            as_of=dt.date.today(), max_trading_sessions=1,
         )
-    }
-    work = work[
-        work.apply(
-            lambda row: current_dates.get(row["ts_code"], "") <= row["trade_date"],
-            axis=1,
-        )
-    ].copy()
-    if work.empty:
-        return 0
+        work = work[work["trade_date"].isin(fresh_dates)].copy()
+        if work.empty:
+            return 0
+        work = (work.sort_values(["ts_code", "trade_date"], kind="mergesort")
+                     .drop_duplicates("ts_code", keep="last"))
 
-    rows = [
-        tuple(_to_native(getattr(row, col)) for col in _FIELDS)
-        for row in work.itertuples(index=False)
-    ]
-    delete_rows = list(zip(work["ts_code"].tolist(), work["trade_date"].tolist()))
-    placeholders = ",".join("?" * len(_FIELDS))
-    set_clause = ", ".join(f"{c}=excluded.{c}" for c in _FIELDS if c not in ("ts_code", "trade_date"))
-    with conn:
+        current_dates = {
+            str(row[0]): str(row[1] or "")
+            for row in conn.execute(
+                "SELECT ts_code, MAX(REPLACE(trade_date, '-', '')) FROM daily_basic GROUP BY ts_code"
+            )
+        }
+        work = work[
+            work.apply(
+                lambda row: current_dates.get(row["ts_code"], "") <= row["trade_date"],
+                axis=1,
+            )
+        ].copy()
+        if work.empty:
+            return 0
+
+        rows = [
+            tuple(_to_native(getattr(row, col)) for col in _FIELDS)
+            for row in work.itertuples(index=False)
+        ]
+        delete_rows = list(zip(work["ts_code"].tolist(), work["trade_date"].tolist()))
+        placeholders = ",".join("?" * len(_FIELDS))
+        set_clause = ", ".join(f"{c}=excluded.{c}" for c in _FIELDS if c not in ("ts_code", "trade_date"))
         conn.executemany(
             "DELETE FROM daily_basic WHERE ts_code=? AND REPLACE(trade_date, '-', '')<=?",
             delete_rows,
@@ -87,7 +90,7 @@ def upsert_df(df: pd.DataFrame) -> int:
             """,
             rows,
         )
-    return cur.rowcount if cur.rowcount is not None else len(work)
+        return cur.rowcount if cur.rowcount is not None else len(work)
 
 
 def clear_stale_values_before(trade_date: str) -> int:

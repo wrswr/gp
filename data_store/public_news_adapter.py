@@ -24,6 +24,24 @@ def _clean(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+def _local_direction_from_facts(code: str, title: Any, summary: Any) -> str | None:
+    """Do not infer stock direction from prose keywords or provider labels.
+
+    Article facts remain available for display and future structured rules.
+    Until a separately reviewed fact-to-direction contract exists, prose alone
+    cannot create a score.
+    """
+    return None
+
+
+def _sentiment_audit_metadata(provider_label: Any) -> dict[str, Any]:
+    """Retain the provider's raw label for audit, without treating it as fact."""
+    return {
+        "sentiment_provenance": "direction_not_inferred_from_prose",
+        "provider_sentiment_raw": _clean(provider_label) or None,
+    }
+
+
 def _publication_time(row: dict[str, Any]) -> tuple[str | None, str]:
     invalid_status = None
     for key in ("published_at", "publish_time", "date", "notice_date", "raw_date", "time", "post_time"):
@@ -404,12 +422,8 @@ class PublicNewsDataAdapter:
                             hash_title = candidate_title
                 normalized_hash = _stable_hash(hash_title, published_at, actual_event_type, raw.get("url"))
                 item = merged.get(normalized_hash)
-                sentiment = raw.get("sentiment")
-                if not sentiment:
-                    try:
-                        sentiment = NewsProviderAdapter(code)._analyze_sentiment(f"{title} {summary}")
-                    except Exception:
-                        sentiment = None
+                provider_sentiment = raw.get("sentiment")
+                sentiment = None
                 relation_evidence = _clean(raw.get("relation_evidence"))
                 relation_reason = f"{actual_event_type}:{category}"
                 if relation_evidence:
@@ -453,6 +467,7 @@ class PublicNewsDataAdapter:
                     "captured_at": captured_at,
                     "source_ids": [source_id],
                     "metadata": {
+                        **_sentiment_audit_metadata(provider_sentiment),
                         "scope": "direct" if actual_tier == "direct" else "sector",
                         "raw_publication_time": _clean(raw.get("raw_date") or raw.get("date") or raw.get("publish_time") or raw.get("time")) or None,
                         "captured_at": captured_at,
@@ -474,6 +489,7 @@ class PublicNewsDataAdapter:
                     },
                     "source_metadata_by_id": {
                         source_id: {
+                            **_sentiment_audit_metadata(provider_sentiment),
                             "raw_publication_time": _clean(raw.get("raw_date") or raw.get("date") or raw.get("publish_time") or raw.get("time")) or None,
                             "captured_at": captured_at,
                             "cleaning_status": raw.get("cleaning_status"),

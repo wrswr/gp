@@ -23,6 +23,22 @@ from data_store.eod_snapshot import (
 UTC = dt.timezone.utc
 
 
+@pytest.fixture
+def historical_receipt_clock(monkeypatch):
+    """Synthetic responses are received at the fixture's historical cutoff."""
+    from data_store import eod_collector
+
+    class FixtureClock(dt.datetime):
+        current = dt.datetime(2026, 11, 10, 8, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current.astimezone(tz) if tz else cls.current.replace(tzinfo=None)
+
+    monkeypatch.setattr(eod_collector, "datetime", FixtureClock)
+    return FixtureClock
+
+
 def _expected(*statuses: tuple[str, str, str], identity_as_of: str | None = None):
     rows = []
     for code, status, asof in statuses:
@@ -210,7 +226,7 @@ def test_manifest_permission_and_immutable_write(tmp_path):
         write_immutable_manifest(tmp_path, changed)
 
 
-def test_collector_writes_raw_manifest_and_ledger(tmp_path):
+def test_collector_writes_raw_manifest_and_ledger(tmp_path, historical_receipt_clock):
     result = collect_eod_snapshot(
         anchor_date="20261110", batch_cutoff_at="2026-11-10T08:00:00Z",
         expected_roster=_expected(("000001.SZ", "active", "2026-11-10T07:00:00Z"), identity_as_of="20261110"),
@@ -257,6 +273,103 @@ def test_same_day_explicit_pit_cutoff_is_never_extended_for_late_identity(tmp_pa
         "identity_evidence_received_after_cutoff",
     ]
     assert result["manifest"]["batch_cutoff_at"] == cutoff.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def test_identity_from_source_details_is_persisted_verbatim_for_replay(tmp_path, historical_receipt_clock):
+    day = "20261110"
+    evidence = _identity_check("000001.SZ", day, "2026-11-10T07:00:00Z")
+    result = collect_eod_snapshot(
+        anchor_date=day, batch_cutoff_at="2026-11-10T08:00:00Z",
+        expected_roster=[{"ts_code": "000001.SZ", "status": "active"}],
+        fetch_daily=lambda target: {
+            "rows": _rows("000001.SZ", day=target),
+            "params": {"trade_date": target},
+            "source_details": {"security_identity_checks": [evidence]},
+            "source_id": "tushare_batch", "source_contract_id": "tushare-pro-daily-batch-v1",
+            "permission_status": "verified", "required_fields_status": "ready",
+        },
+        output_root=tmp_path / "snapshots", source_id="multi_source",
+        source_contract_id="unverified", source_revision="test", adjustment_version="raw",
+        code_version="test", permission_status="verified",
+    )
+    assert result["status"] == "ready"
+    params = result["request_record"]["params"]
+    assert params["st_checks"] == [evidence]
+    assert params["security_identity_checks"] == [evidence]
+    assert params["source_details_security_identity_checks"] == [evidence]
+    assert result["manifest"]["coverage"]["identity_evidence_valid_n"] == 1
+
+
+def test_conflicting_identity_aliases_block_and_remain_in_request_record(tmp_path):
+    day = "20261110"
+    non_st = _identity_check("000001.SZ", day, "2026-11-10T07:00:00Z")
+    st = {
+        **non_st, "status": "excluded_st", "is_st": "1",
+        "source": "tushare", "source_contract_id": "tushare-pro-stock-st-dated-v1",
+        "response_sha256": "d" * 64,
+    }
+    result = collect_eod_snapshot(
+        anchor_date=day, batch_cutoff_at="2026-11-10T08:00:00Z",
+        expected_roster=[{"ts_code": "000001.SZ", "status": "active"}],
+        fetch_daily=lambda target: {
+            "rows": _rows("000001.SZ", day=target),
+            "params": {"trade_date": target, "st_checks": [non_st],
+                       "security_identity_checks": [st]},
+        },
+        output_root=tmp_path / "snapshots", source_id="tushare_batch",
+        source_contract_id="tushare-pro-daily-batch-v1", source_revision="test",
+        adjustment_version="raw", code_version="test", permission_status="verified",
+        required_fields_status="ready",
+    )
+    assert result["status"] == "blocked_data"
+    assert result["manifest"]["coverage"]["identity_evidence_conflict_codes"] == ["000001.SZ"]
+    assert result["request_record"]["params"]["st_checks"] == [non_st]
+    assert result["request_record"]["params"]["security_identity_checks"] == [st]
+
+
+def test_identity_alias_order_equivalence_is_allowed_but_duplicate_and_malformed_rows_block(tmp_path):
+    from data_store.eod_snapshot import resolve_identity_evidence
+
+    first = _identity_check("000001.SZ", "20261110", "2026-11-10T07:00:00Z")
+    second = _identity_check("000002.SZ", "20261110", "2026-11-10T07:00:00Z")
+    equivalent = resolve_identity_evidence(
+        {"st_checks": [first, second], "security_identity_checks": [second, first]},
+    )
+    assert equivalent["conflict_codes"] == []
+    assert equivalent["duplicate_codes"] == []
+    assert {row["ts_code"] for row in equivalent["rows"]} == {"000001.SZ", "000002.SZ"}
+
+    duplicate = collect_eod_snapshot(
+        anchor_date="20261110", batch_cutoff_at="2026-11-10T08:00:00Z",
+        expected_roster=[{"ts_code": "000001.SZ", "status": "active"}],
+        fetch_daily=lambda target: {
+            "rows": _rows("000001.SZ", day=target),
+            "params": {"trade_date": target, "st_checks": [first, first]},
+        },
+        output_root=tmp_path / "duplicate", source_id="tushare_batch",
+        source_contract_id="tushare-pro-daily-batch-v1", source_revision="test",
+        adjustment_version="raw", code_version="test", permission_status="verified",
+        required_fields_status="ready",
+    )
+    assert duplicate["status"] == "blocked_data"
+    assert duplicate["manifest"]["coverage"]["identity_evidence_duplicate_codes"] == ["000001.SZ"]
+    assert len(duplicate["request_record"]["params"]["st_checks"]) == 2
+
+    malformed = collect_eod_snapshot(
+        anchor_date="20261110", batch_cutoff_at="2026-11-10T08:00:00Z",
+        expected_roster=[{"ts_code": "000001.SZ", "status": "active"}],
+        fetch_daily=lambda target: {
+            "rows": _rows("000001.SZ", day=target),
+            "params": {"trade_date": target, "st_checks": [first, "not-an-evidence-row"]},
+        },
+        output_root=tmp_path / "malformed", source_id="tushare_batch",
+        source_contract_id="tushare-pro-daily-batch-v1", source_revision="test",
+        adjustment_version="raw", code_version="test", permission_status="verified",
+        required_fields_status="ready",
+    )
+    assert malformed["status"] == "blocked_data"
+    assert malformed["manifest"]["coverage"]["identity_evidence_malformed_rows"]
+    assert malformed["request_record"]["params"]["st_checks"][1] == "not-an-evidence-row"
 
 
 def test_scheduler_freezes_today_at_real_fetch_completion_only_when_explicit(tmp_path):
@@ -308,7 +421,7 @@ def test_empty_unverified_batch_is_classified_as_data_blocked():
     assert manifest["status"] == "blocked_data"
 
 
-def test_daily_history_reader_prefers_immutable_snapshot_and_keeps_unverified_status(tmp_path):
+def test_daily_history_reader_prefers_immutable_snapshot_and_keeps_unverified_status(tmp_path, historical_receipt_clock):
     root = tmp_path / "snapshots"
     result = collect_eod_snapshot(
         anchor_date="20261110", batch_cutoff_at="2026-11-10T08:00:00Z",
@@ -331,9 +444,12 @@ def test_daily_history_reader_prefers_immutable_snapshot_and_keeps_unverified_st
     assert loaded["provenance_status"] == "daily_snapshot_unverified"
 
 
-def test_daily_history_reader_applies_as_of_and_deduplicates_days(tmp_path):
+def test_daily_history_reader_applies_as_of_and_deduplicates_days(tmp_path, historical_receipt_clock):
     root = tmp_path / "snapshots"
     for day, close in (("20261109", 9.5), ("20261110", 10.5)):
+        historical_receipt_clock.current = dt.datetime.strptime(day, "%Y%m%d").replace(
+            hour=8, tzinfo=UTC
+        )
         collect_eod_snapshot(
             anchor_date=day, batch_cutoff_at=f"{day[:4]}-{day[4:6]}-{day[6:]}T08:00:00Z",
             expected_roster=_expected(("000001.SZ", "active", f"{day[:4]}-{day[4:6]}-{day[6:]}T07:00:00Z"), identity_as_of=day),

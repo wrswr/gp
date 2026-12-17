@@ -216,3 +216,70 @@ def test_single_source_manifest_contract_comes_from_selected_rows(monkeypatch):
     assert result["status"] == "success"
     assert result["source_id"] == "tushare"
     assert result["source_contract_id"] == "tushare-pro-daily-batch-v1"
+
+
+def test_duplicate_identity_rows_fail_closed_and_preserve_both_rows(monkeypatch):
+    import pytest
+    from data_store import market_data_service, reserve_daily_sources
+    from data_store.eod_snapshot import resolve_identity_evidence
+
+    monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
+    day = "20261112"
+    code = "600036.SH"
+    first = {
+        "ts_code": code, "name": "测试股份", "is_st": "0", "identity_as_of": day,
+        "source_id": "sina", "source_contract_id": "sina-security-identity-v1",
+        "received_at": "2026-11-12T08:00:00+00:00", "response_sha256": "a" * 64,
+    }
+    second = {
+        **first, "is_st": "1", "response_sha256": "b" * 64,
+    }
+    monkeypatch.setattr(adapter.time, "strftime", lambda _fmt, *_args: day)
+    monkeypatch.setattr(market_data_service, "acquire_dataset", lambda *_args, **_kwargs: {
+        "status": "ready", "records": [first, second], "providers": [],
+    })
+    monkeypatch.setattr(reserve_daily_sources, "fetch_reserve_daily",
+                        lambda *_args, **_kwargs: (None, {"status": "empty"}))
+    monkeypatch.setattr("data_store.daily_market_data_service.fetch_source_daily",
+                        lambda *_args, **_kwargs: pytest.fail("conflicting identity must block OHLCV"))
+
+    result = adapter.fetch_eod_daily_batch(day, [{"ts_code": code}], source_order=("sina",))
+    st_check = result["params"]["st_checks"][0]
+    assert st_check["status"] == "unknown"
+    assert st_check["evidence_conflict"] is True
+    assert st_check["reason"] == "conflicting_identity_records"
+    assert st_check["conflicting_evidence"] == [first, second]
+    resolution = resolve_identity_evidence(result["params"], result["source_details"])
+    assert resolution["conflict_codes"] == [code]
+
+
+def test_malformed_identity_provider_row_is_not_filtered_and_blocks_batch(monkeypatch):
+    import pytest
+    from data_store import market_data_service, reserve_daily_sources
+    from data_store.eod_snapshot import resolve_identity_evidence
+
+    monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
+    day = "20261112"
+    code = "600036.SH"
+    valid = {
+        "ts_code": code, "name": "测试股份", "is_st": "0", "identity_as_of": day,
+        "source_id": "sina", "source_contract_id": "sina-security-identity-v1",
+        "received_at": "2026-11-12T08:00:00+00:00", "response_sha256": "a" * 64,
+    }
+    malformed = "provider-row-without-identity-fields"
+    monkeypatch.setattr(adapter.time, "strftime", lambda _fmt, *_args: day)
+    monkeypatch.setattr(market_data_service, "acquire_dataset", lambda *_args, **_kwargs: {
+        "status": "partial", "records": [valid, malformed], "providers": [],
+    })
+    monkeypatch.setattr(reserve_daily_sources, "fetch_reserve_daily",
+                        lambda *_args, **_kwargs: pytest.fail("malformed batch must not use reserve identity"))
+    monkeypatch.setattr("data_store.daily_market_data_service.fetch_source_daily",
+                        lambda *_args, **_kwargs: pytest.fail("malformed identity must block OHLCV"))
+
+    result = adapter.fetch_eod_daily_batch(day, [{"ts_code": code}], source_order=("sina",))
+    assert result["params"]["identity_batch_malformed_records"] == [malformed]
+    assert result["source_details"]["security_identity_malformed_records"] == [malformed]
+    assert result["params"]["st_checks"][0]["evidence_conflict"] is True
+    resolution = resolve_identity_evidence(result["params"], result["source_details"])
+    assert resolution["malformed_rows"] == ["params.identity_batch_malformed_records[0]"]
+    assert resolution["conflict_codes"] == [code]

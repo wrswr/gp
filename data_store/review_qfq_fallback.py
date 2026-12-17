@@ -104,18 +104,57 @@ def _verified_anchor_matches(bar, reference):
     )
 
 
-def _same_day_non_st_identity(code, day, reference):
+def _same_day_non_st_identity(code, day, reference, cutoff=None):
     if not isinstance(reference, dict):
         return False
-    source = str(reference.get("source_id") or reference.get("source") or "").strip().lower()
+    # A caller may supply both the raw and projected names. Never let the
+    # preferred alias conceal a contradictory identity or provenance field.
+    for key in ("ts_code", "code", "status_evidence_ts_code"):
+        value = reference.get(key)
+        if value is not None and str(value).strip().upper() not in {
+            normalize_stock_code(code), f"{normalize_stock_code(code)}.{'SH' if normalize_stock_code(code).startswith('6') else 'SZ'}"
+        }:
+            return False
+    for keys in (("identity_status", "status"), ("status_source", "source_id", "source"),
+                 ("status_contract_id", "source_contract_id"),
+                 ("status_evidence_sha256", "response_sha256")):
+        values = {str(reference[key]).strip().lower() for key in keys
+                  if reference.get(key) is not None and str(reference[key]).strip()}
+        if len(values) > 1:
+            return False
+    source = str(reference.get("status_source") or reference.get("source_id") or reference.get("source") or "").strip().lower()
     identity_day = str(reference.get("identity_as_of") or "").replace("-", "")[:8]
-    identity_code = normalize_stock_code(reference.get("ts_code") or reference.get("code") or code)
+    supplied_code = reference.get("ts_code") or reference.get("code")
+    identity_code = normalize_stock_code(supplied_code) if supplied_code else None
+    supplied_text = str(supplied_code or "").strip().upper()
+    expected_exchange = "SH" if str(identity_code or "").startswith("6") else "SZ"
+    code_identity_valid = supplied_text in {str(identity_code), f"{identity_code}.{expected_exchange}"}
+    digest = str(reference.get("status_evidence_sha256") or reference.get("response_sha256") or "").strip().lower()
+    contract_id = str(reference.get("status_contract_id") or reference.get("source_contract_id") or "").strip()
+    from data_store.security_identity_adapter import IDENTITY_SOURCE_CONTRACTS
+    try:
+        received = datetime.fromisoformat(str(reference.get("status_available_at") or reference.get("received_at") or "").replace("Z", "+00:00"))
+        cutoff_time = datetime.fromisoformat(str(cutoff or "").replace("Z", "+00:00"))
+        timestamp_valid = (received.tzinfo is not None and cutoff_time.tzinfo is not None
+                           and received <= cutoff_time)
+    except (TypeError, ValueError):
+        timestamp_valid = False
+    st_value = reference.get("is_st")
+    non_st = (st_value is False or (type(st_value) is int and st_value == 0)
+              or (isinstance(st_value, str) and st_value.strip() == "0"))
     return bool(
         source and source not in {"none", "unknown"}
         and identity_code == normalize_stock_code(code)
+        and code_identity_valid
         and identity_day == str(day).replace("-", "")[:8]
-        and str(reference.get("is_st") or "").strip() == "0"
-        and str(reference.get("trade_status") or "1").strip() == "1"
+        and (reference.get("identity_status") or reference.get("status")) == "verified_non_st"
+        and contract_id in IDENTITY_SOURCE_CONTRACTS.get(source, set())
+        and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+        and timestamp_valid
+        and non_st
+        # ST identity and trading status are separate observations. A supplied
+        # contradictory status blocks identity; an absent one proves nothing.
+        and ("trade_status" not in reference or str(reference["trade_status"]).strip() == "1")
     )
 
 
@@ -164,7 +203,7 @@ def _expected_sessions_from_calendar(code, start, day):
 
 
 def _fetch_tencent_qfq_range_with_raw_turnover(
-    code, start, day, *, identity_reference, raw_reference,
+    code, start, day, *, identity_reference, raw_reference, identity_cutoff=None,
 ):
     """Use the shared multi-source Tencent QFQ adapter for current review.
 
@@ -174,7 +213,7 @@ def _fetch_tencent_qfq_range_with_raw_turnover(
     basis before persisting it.
     """
     attempts = []
-    if not _same_day_non_st_identity(code, day, identity_reference):
+    if not _same_day_non_st_identity(code, day, identity_reference, identity_cutoff):
         return pd.DataFrame(), {}, attempts, "missing_same_day_non_st_identity"
 
     try:
@@ -285,21 +324,24 @@ def _fetch_tencent_qfq_range_with_raw_turnover(
 
 
 def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
-                   listing_date=None):
+                   listing_date=None, identity_cutoff=None, _skip_sources=()):
     business_day = pd.Timestamp(day)
     # Match the page's exact 730-calendar-day lookback. The old
     # DateOffset(years=2)+1 formula started one session too late across this
     # leap-year window and could mark a one-row-short QFQ batch complete.
     start = (business_day - pd.Timedelta(days=730)).date().isoformat()
-    if identity_reference is not None and not _same_day_non_st_identity(code, day, identity_reference):
+    if identity_reference is not None and not _same_day_non_st_identity(code, day, identity_reference, identity_cutoff):
         return {"status": "invalid_same_day_non_st_identity"}
     if verified_non_st and identity_reference is None:
         return {"status": "missing_same_day_non_st_identity"}
-    verified_non_st = _same_day_non_st_identity(code, day, identity_reference)
+    verified_non_st = _same_day_non_st_identity(code, day, identity_reference, identity_cutoff)
+    if not verified_non_st:
+        return {"status": "missing_verified_same_day_identity"}
     listing_key = str(listing_date or "").replace("-", "")[:8]
     if listing_key and (len(listing_key) != 8 or not listing_key.isdigit()):
         return {"status": "invalid_listing_date"}
-    existing = _local(code, start, day, "current_review", "qfq", as_of=day)
+    existing = _local(code, start, day, "current_review", "qfq", as_of=day,
+                      observation_cutoff_at=identity_cutoff)
     if existing is not None and existing[1]:
         local_frame, expected, local_contract, _ = existing
     else:
@@ -338,16 +380,29 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
     raw = _independent_anchor(code, day)
     if raw is None:
         return {"status": "missing_or_conflicting_raw_anchor"}
+
+    def retry_after_rejection(reason, **details):
+        rejected = {"source": source, "status": reason, **details}
+        outcome = _collect_stock(
+            code, day, verified_non_st=verified_non_st,
+            identity_reference=identity_reference, listing_date=listing_date,
+            identity_cutoff=identity_cutoff, _skip_sources=(*_skip_sources, source),
+        )
+        return {**outcome, "rejected_candidates": [rejected, *outcome.get("rejected_candidates", [])]}
     prior_ids = [
         batch["batch_id"] for batch in local_contract.get("_observation_batches", [])
         if batch.get("batch_id")
     ]
 
-    if verified_non_st:
-        frame, meta = fetch_source_daily(
-            code, start.replace("-", ""), day.replace("-", ""), purpose="current_review",
-            source_order=("eastmoney",), deadline_at=time.monotonic() + 12,
-        )
+    if verified_non_st and "eastmoney" not in _skip_sources:
+        try:
+            frame, meta = fetch_source_daily(
+                code, start.replace("-", ""), day.replace("-", ""), purpose="current_review",
+                source_order=("eastmoney",), deadline_at=time.monotonic() + 12,
+            )
+        except Exception as exc:  # isolate provider failures before trying another source
+            frame, meta = pd.DataFrame(), {"source_attempts": [
+                {"source": "eastmoney", "status": "request_error", "error_type": type(exc).__name__}]}
         attempts = list(meta.get("source_attempts") or [])
     else:
         # The historical batch path has no separate name/ST snapshot yet.
@@ -375,7 +430,14 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
         # adjustment flags are consistent. With an exact-day identity receipt,
         # Tencent is a second QFQ fallback; its range is accepted only after
         # matching every raw BaoStock session, volume, turnover and prior basis.
-        baostock_frame, baostock_meta = fetch_baostock_qfq(code, start, day)
+        if "baostock" in _skip_sources:
+            baostock_frame, baostock_meta = pd.DataFrame(), {"status": "previously_rejected"}
+        else:
+            try:
+                baostock_frame, baostock_meta = fetch_baostock_qfq(code, start, day)
+            except Exception as exc:  # keep the failure visible to the next source
+                baostock_frame, baostock_meta = pd.DataFrame(), {
+                    "status": "request_error", "error_type": type(exc).__name__}
         attempts.append({key: value for key, value in baostock_meta.items() if key != "received_at"})
         baostock_valid = (
             not baostock_frame.empty and baostock_meta.get("status") == "returned"
@@ -393,9 +455,9 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
             tencent_frame, tencent_meta, tencent_attempts, tencent_failure = (
                 _fetch_tencent_qfq_range_with_raw_turnover(
                     code, start, day, identity_reference=identity_reference,
-                    raw_reference=raw,
+                    raw_reference=raw, identity_cutoff=identity_cutoff,
                 )
-            )
+            ) if "tencent" not in _skip_sources else (pd.DataFrame(), {}, [], "previously_rejected")
             attempts.extend(tencent_attempts)
             if tencent_failure is None:
                 frame, meta = tencent_frame, tencent_meta
@@ -405,10 +467,17 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
                     (tencent_meta.get("adjustment_contract") or {}).get("parameters") or {}
                 )
             else:
-                tushare_frame, tushare_meta = fetch_source_daily(
-                    code, start.replace("-", ""), day.replace("-", ""), purpose="current_review",
-                    source_order=("tushare",), deadline_at=time.monotonic() + 12,
-                )
+                if "tushare" in _skip_sources:
+                    return {"status": "qfq_source_unavailable", "attempts": attempts,
+                            "tencent_fallback_status": tencent_failure}
+                try:
+                    tushare_frame, tushare_meta = fetch_source_daily(
+                        code, start.replace("-", ""), day.replace("-", ""), purpose="current_review",
+                        source_order=("tushare",), deadline_at=time.monotonic() + 12,
+                    )
+                except Exception as exc:
+                    tushare_frame, tushare_meta = pd.DataFrame(), {"source_attempts": [
+                        {"source": "tushare", "status": "request_error", "error_type": type(exc).__name__}]}
                 attempts.extend(tushare_meta.get("source_attempts") or [])
                 tushare_contract = tushare_meta.get("adjustment_contract") or {}
                 tushare_params = tushare_contract.get("parameters") or {}
@@ -428,7 +497,12 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
     columns = [*_PRICES, "volume", "amount"]
     if (not frame[columns].map(math.isfinite).all().all()
             or (frame[["volume", "amount"]] <= 0).any().any()):
-        return {"status": "invalid_prices_or_turnover"}
+        return retry_after_rejection("invalid_prices_or_turnover")
+    target_key = day.replace("-", "")
+    trade_statuses = {str(k).replace("-", ""): str(v).strip()
+                      for k, v in (meta.get("trading_statuses") or {}).items()}
+    if trade_statuses.get(target_key) != "1":
+        return retry_after_rejection("missing_or_unverified_target_trade_status")
 
     # Refresh the target range after the provider reports historical trading
     # status. Then read its prior-session reference separately: a newer partial
@@ -511,7 +585,7 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
             if session <= prior_date_values[-1]
         ]
     if date_values != expected:
-        return {"status": "source_session_mismatch", "expected": len(expected), "returned": len(frame)}
+        return retry_after_rejection("source_session_mismatch", expected=len(expected), returned=len(frame))
     reference_status = "unavailable"
     maximum = None
     compared_sessions = 0
@@ -543,7 +617,7 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
                 last_conflict_idx = int(mismatched[mismatched].index[-1])
                 last_conflict = str(shared_dates[last_conflict_idx])
                 if source != "baostock":
-                    return {"status": "historical_qfq_mismatch", "max_price_difference": maximum}
+                    return retry_after_rejection("historical_qfq_mismatch", max_price_difference=maximum)
                 # Keep BaoStock's explicitly adjusted stream as a separate
                 # immutable series; preserve and report the prior-source conflict.
         else:
@@ -551,9 +625,9 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
     else:
         reference_status = "incomplete_prior_reference"
     if reference_status not in {"matched", "conflict_preserved_as_separate_source"} and source != "baostock":
-        return {"status": "incomplete_verified_qfq_reference"}
+        return retry_after_rejection("incomplete_verified_qfq_reference")
     if not _verified_anchor_matches(frame.iloc[-1], raw):
-        return {"status": "raw_anchor_mismatch"}
+        return retry_after_rejection("raw_anchor_mismatch")
 
     batch = data_coverage_repo.record_observation_only(
         code=code, frequency="1d", source=source, requested_start=start,
@@ -618,26 +692,43 @@ def collect_verified_qfq_fallback(day, eod_result):
         return {"status": "not_current_completed_session", "rows_written": 0}
     request = eod_result.get("request_record") or {}
     params = request.get("params") or {}
-    checks = params.get("st_checks") or []
+    from data_store.eod_snapshot import resolve_identity_evidence
+    identity = resolve_identity_evidence(params, eod_result.get("source_details"))
+    checks = identity["rows"]
+    cutoff = (eod_result.get("manifest") or {}).get("batch_cutoff_at")
+    if identity["malformed_sources"] or identity["malformed_rows"]:
+        return {"status": "malformed_identity_evidence", "rows_written": 0}
     if (str(params.get("trade_date") or "").replace("-", "") != anchor.replace("-", "")
             or not checks or (eod_result.get("persistence") or {}).get("written_rows", 0) < 1):
         return {"status": "missing_same_day_eod_evidence", "rows_written": 0}
 
     st_checks = {}
     for item in checks:
+        if not isinstance(item, dict):
+            continue
         code = normalize_stock_code(item.get("ts_code"))
         if not code or current_stock_universe_rejection(code):
             continue
-        verified = (
-            item.get("status") == "verified_non_st" and item.get("is_st") == "0"
-            and item.get("source") not in {None, "", "none"}
-            and str(item.get("identity_as_of") or "").replace("-", "") == anchor.replace("-", "")
-        )
+        verified = (_same_day_non_st_identity(code, anchor, item, cutoff)
+                    and item.get("ts_code") not in identity["conflict_codes"]
+                    and item.get("ts_code") not in identity["duplicate_codes"])
         prior_check = st_checks.get(code)
         st_checks[code] = {
             "eligible": (prior_check["eligible"] if prior_check else True) and verified,
             "identity_reference": dict(item),
         }
+    eligible_checks = {code: check for code, check in st_checks.items() if check.get("eligible")}
+    if not eligible_checks:
+        return {
+            "status": "no_eligible_codes",
+            "trade_date": anchor,
+            "stocks": {},
+            "rows_written": 0,
+            "identity_checks_received": len(checks),
+            "identity_checks_eligible": 0,
+            "listing_metadata_status": "not_requested_no_eligible_codes",
+        }
+    st_checks = eligible_checks
     listing_dates = {}
     listing_metadata_status = "unavailable"
     try:
@@ -663,9 +754,9 @@ def collect_verified_qfq_fallback(day, eod_result):
             results[code] = _collect_stock(
                 code, anchor, verified_non_st=True,
                 identity_reference=check["identity_reference"],
-                listing_date=listing_dates.get(code),
+                listing_date=listing_dates.get(code), identity_cutoff=cutoff,
             )
-        except (PermissionError, FetchDeadlineExceeded) as exc:
+        except Exception as exc:
             results[code] = {"status": getattr(exc, "reason_code", type(exc).__name__)}
     ready = sum(item["status"] in {"already_complete", "written"} for item in results.values())
     return {
@@ -677,61 +768,95 @@ def collect_verified_qfq_fallback(day, eod_result):
     }
 
 
-def ensure_verified_qfq_for_review(stock_codes, day=None, *, progress_callback=None):
-    """Ensure manual current-review stocks have a verified QFQ series through ``day``.
+def preflight_verified_qfq_for_review(stock_codes, day, *, identity_by_code=None, observation_cutoff_at=None):
+    """Read-only, cutoff-bounded QFQ and identity check. Never fetch or persist."""
+    from data_store.daily_market_data_service import _aware_datetime
 
-    Stocks whose local verified QFQ batch already reaches ``day`` return
-    ``already_complete`` immediately with zero network requests. Missing or
-    stale stocks are fetched sequentially via BaoStock and verified against an
-    independent same-day raw anchor before being recorded as immutable
-    ``baostock-qfq-reconciled-v1`` observation batches.
-    """
-    if not day:
-        from webui.services.capture_kline_service import _expected_latest_eod_session
-
-        day = _expected_latest_eod_session(datetime.now(ZoneInfo("UTC")))
-    if not day:
-        return {"status": "calendar_unavailable", "trade_date": None, "stocks": {}, "written": 0, "already_complete": 0}
-
-    anchor = pd.Timestamp(day).date().isoformat()
+    try:
+        anchor = pd.Timestamp(day).date().isoformat() if day else None
+    except (TypeError, ValueError):
+        anchor = None
+    cutoff = _aware_datetime(observation_cutoff_at)
     results = {}
-    written = 0
-    already_complete = 0
-    failed = []
-    seen = set()
+    identities = identity_by_code if isinstance(identity_by_code, dict) else {}
     for raw_code in stock_codes or []:
         code = normalize_stock_code(raw_code)
-        if not code or code in seen or current_stock_universe_rejection(code):
+        if not code or code in results or current_stock_universe_rejection(code):
             continue
-        seen.add(code)
+        item = {"status": "blocked", "identity_status": "unverified", "market_status": "not_checked"}
+        results[code] = item
+        if not anchor or cutoff is None:
+            item["reason"] = "missing_or_invalid_target_day_or_cutoff"
+            continue
+        identity = identities.get(code)
+        identity_ok = _same_day_non_st_identity(code, anchor, identity, observation_cutoff_at)
+        item["identity_status"] = "verified_non_st" if identity_ok else "unverified"
+        start = (pd.Timestamp(anchor) - pd.Timedelta(days=730)).date().isoformat()
         try:
-            outcome = _collect_stock(code, anchor, verified_non_st=False, identity_reference=None, listing_date=None)
-        except (PermissionError, FetchDeadlineExceeded) as exc:
-            outcome = {"status": getattr(exc, "reason_code", type(exc).__name__)}
-        except Exception as exc:  # noqa: BLE001 — isolate per-stock fetch failures
-            outcome = {"status": f"error:{type(exc).__name__}"}
-        results[code] = outcome
-        status = outcome.get("status")
-        if status == "already_complete":
-            already_complete += 1
-        elif status == "written":
-            written += 1
-            if callable(progress_callback):
-                progress_callback(
-                    f"按需补齐前复权日线：{code} 已通过 {outcome.get('source') or 'baostock'} 核验入库"
-                    f"（{outcome.get('rows', 0)} 根，截至 {outcome.get('observed_end') or anchor}）"
-                )
+            local = _local(code, start, anchor, "current_review", "qfq", as_of=anchor,
+                           observation_cutoff_at=observation_cutoff_at)
+            if not local or local[0] is None or local[0].empty or not local[1]:
+                item["market_status"] = "missing_local_qfq_or_calendar"
+            else:
+                frame, expected, contract, _ = local
+                dates = pd.to_datetime(frame["timestamps"], errors="coerce").dt.strftime("%Y%m%d")
+                expected = set(map(str, expected))
+                params = contract.get("parameters") or {}
+                basis = contract.get("basis_reference")
+                valid = (not dates.isna().any() and not dates.duplicated().any()
+                         and bool(expected) and expected.issubset(set(dates))
+                         and anchor.replace("-", "") in set(dates)
+                         and contract.get("adjustment_mode") == "qfq"
+                         and contract.get("basis_reference_status") == "known"
+                         and basis == f"front_adjusted_as_of_{anchor}"
+                         and (not params.get("adjustment_anchor_date")
+                              or params["adjustment_anchor_date"] == anchor)
+                         and contract.get("_basis_trust") in {
+                             "verified_qfq_contract", "verified_derived_qfq_contract"})
+                item.update(market_status="verified" if valid else "incomplete_or_unverified_qfq",
+                            rows=len(frame), expected_sessions=len(expected),
+                            missing_sessions=sorted(expected - set(dates)))
+        except Exception as exc:  # read errors are not evidence of completeness
+            item.update(market_status="local_read_error", error_type=type(exc).__name__)
+        if not identity_ok:
+            item["reason"] = "missing_verified_same_day_identity"
+        elif item["market_status"] != "verified":
+            item["reason"] = item["market_status"]
         else:
-            failed.append((code, status or "unknown"))
-            if callable(progress_callback):
-                progress_callback(
-                    f"按需补齐前复权日线未通过：{code}（原因：{status or 'unknown'}）"
-                )
-    return {
-        "status": "ready" if (written + already_complete) == len(results) else "partial" if (written + already_complete) else "unavailable",
-        "trade_date": anchor,
-        "stocks": results,
-        "written": written,
-        "already_complete": already_complete,
-        "failed": failed,
-    }
+            item.update(status="already_complete", reason=None)
+    ready = sum(item["status"] == "already_complete" for item in results.values())
+    return {"status": "ready" if results and ready == len(results) else "partial" if ready else "unavailable",
+            "trade_date": anchor, "observation_cutoff_at": observation_cutoff_at,
+            "ready_count": ready, "blocked_count": len(results) - ready, "stocks": results}
+
+
+def ensure_verified_qfq_for_review(stock_codes, day=None, *, identity_by_code=None,
+                                   observation_cutoff_at=None, progress_callback=None):
+    """Explicit non-page collection entry; requires existing identity and cutoff.
+
+    Newly written observations belong to a subsequent freeze, never this cutoff.
+    """
+    preflight = preflight_verified_qfq_for_review(
+        stock_codes, day, identity_by_code=identity_by_code, observation_cutoff_at=observation_cutoff_at)
+    results = {}
+    for code, check in preflight["stocks"].items():
+        if check["status"] == "already_complete":
+            results[code] = {"status": "already_complete"}
+        elif check.get("reason") in {"missing_or_invalid_target_day_or_cutoff",
+                                      "missing_verified_same_day_identity"}:
+            results[code] = {"status": "blocked", "reason": check["reason"]}
+        else:
+            try:
+                results[code] = _collect_stock(
+                    code, preflight["trade_date"], verified_non_st=True,
+                    identity_reference=(identity_by_code or {}).get(code),
+                    identity_cutoff=observation_cutoff_at)
+            except Exception as exc:
+                results[code] = {"status": "error", "error_type": type(exc).__name__}
+        if callable(progress_callback):
+            progress_callback(f"前复权检查 {code}：{results[code].get('status')}")
+    ready = sum(item.get("status") in {"already_complete", "written"} for item in results.values())
+    return {"status": "ready" if results and ready == len(results) else "partial" if ready else "unavailable",
+            "trade_date": preflight["trade_date"], "stocks": results,
+            "written": sum(item.get("status") == "written" for item in results.values()),
+            "already_complete": sum(item.get("status") == "already_complete" for item in results.values())}

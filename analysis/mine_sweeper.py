@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 DEFAULT_DB_PATH = "/data/user/data/lumo_data.sqlite"
 
@@ -56,6 +58,13 @@ def _connect(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def _read_connect(db_path: str | Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
 def ensure_blacklist_table(db_path: str | Path = DEFAULT_DB_PATH) -> None:
     conn = _connect(db_path)
     conn.close()
@@ -69,7 +78,7 @@ def _load_stock_name_map(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, str
     if key in _NAME_CACHE:
         return _NAME_CACHE[key]
     mapping: dict[str, str] = {}
-    conn = _connect(db_path)
+    conn = _read_connect(db_path)
     try:
         sources = [
             ("market_flow_daily", "ts_code", "name"),
@@ -229,57 +238,36 @@ def _load_recent_bars(
     if observation_cutoff_at and cutoff is None:
         return []
     if _table_exists(conn, "ohlcv_observation_bar") and _table_exists(conn, "ohlcv_observation_batch"):
-        # PIT reads must use an immutable, successfully persisted QFQ batch.
-        # The canonical ohlcv table has no receive-time/source contract, so it
-        # is deliberately not a fallback when the caller supplied a cutoff.
-        where = [
-            "ob.code = ?",
-            "ob.frequency = '1d'",
-            "ob.dataset = 'ohlcv'",
-            "ob.fetch_status = 'success'",
-            "ob.persist_status = 'persisted'",
-            "ob.adjustment_contract_status = 'known'",
-            "json_extract(ob.adjustment_contract_json, '$.adjustment_mode') = 'qfq'",
-            "json_extract(ob.adjustment_contract_json, '$.basis_reference_status') = 'known'",
-        ]
-        params: list[Any] = [code]
-        if target_day:
-            where.append("substr(b.ts, 1, 10) <= ?")
-            params.append(target_day.isoformat())
-        if cutoff:
-            where.append("ob.received_at <= ?")
-            params.append(cutoff.isoformat())
-        rows = conn.execute(
-            f"""
-            SELECT b.ts, b.close, b.volume, b.amount, ob.batch_id,
-                   ob.received_at, ob.payload_sha256, ob.adjustment_contract_id
-            FROM ohlcv_observation_bar b
-            JOIN ohlcv_observation_batch ob ON ob.batch_id = b.batch_id
-            WHERE {' AND '.join(where)}
-            ORDER BY b.ts DESC, ob.received_at DESC, ob.batch_id DESC
-            LIMIT 60
-            """,
-            params,
-        ).fetchall()
-        seen: set[str] = set()
-        for r in rows:
-            ts = str(r["ts"] or "")[:10]
-            if not ts or ts in seen:
-                continue
-            seen.add(ts)
-            bars.append({
-                "date": ts,
-                "close": float(r["close"] or 0.0),
-                "volume": float(r["volume"] or 0.0),
-                "amount": float(r["amount"] or 0.0),
-                "_source_batch_id": str(r["batch_id"]),
-                "_source_received_at": str(r["received_at"]),
-                "_source_payload_sha256": str(r["payload_sha256"]),
-                "_source_adjustment_contract_id": str(r["adjustment_contract_id"]),
-            })
-            if len(bars) >= 20:
-                break
-        bars.reverse()
+        # Select and validate one complete source/anchor batch first. In
+        # particular, raw_only is not itself a rejection or an approval: the
+        # shared reader admits it only after QFQ contract, payload digest,
+        # rights and same-day raw-anchor checks. Taking LIMIT over joined rows
+        # before de-duplication would silently shorten the 20-session window.
+        from analysis.forward_ledger import _load_latest_verified_qfq
+
+        series, refs = _load_latest_verified_qfq(
+            conn,
+            min_bars=20,
+            codes_filter={code},
+            observation_cutoff_at=observation_cutoff_at,
+            max_bar_date=target_day.isoformat() if target_day else None,
+            return_refs=True,
+        )
+        source_ref = refs.get(code) or {}
+        verified_bars = series.get(code) or []
+        if verified_bars:
+            bars = [
+                {
+                    **bar,
+                    "_source_batch_id": source_ref.get("batch_id"),
+                    "_source_received_at": source_ref.get("received_at"),
+                    "_source_payload_sha256": source_ref.get("payload_sha256"),
+                    "_source_adjustment_contract_id": source_ref.get("adjustment_contract_id"),
+                    "_source_adjustment_anchor_date": source_ref.get("adjustment_anchor_date"),
+                    "_source_anchor_ref": source_ref.get("anchor_ref"),
+                }
+                for bar in verified_bars[-20:]
+            ]
     if not bars and cutoff is None and _table_exists(conn, "ohlcv"):
         rows = conn.execute(
             """
@@ -292,13 +280,33 @@ def _load_recent_bars(
             (code,),
         ).fetchall()
         for r in reversed(rows):
-            bars.append({
+            item = {
                 "date": str(r["ts"] or "")[:10],
-                "close": float(r["close"] or 0.0),
-                "volume": float(r["volume"] or 0.0),
-                "amount": float(r["amount"] or 0.0),
-            })
+                "close": r["close"],
+                "volume": r["volume"],
+                "amount": r["amount"],
+            }
+            if _valid_price_volume_amount_bar(item):
+                bars.append(item)
     return bars
+
+
+def _valid_price_volume_amount_bar(item: dict[str, Any]) -> bool:
+    """Do not turn missing/non-finite OHLCV fields into plausible zeros."""
+    try:
+        day = _parse_day(item.get("date"))
+        close = float(item["close"])
+        volume = float(item["volume"])
+        amount = float(item["amount"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return bool(
+        day is not None
+        and all(math.isfinite(value) for value in (close, volume, amount))
+        and close > 0
+        and volume >= 0
+        and amount >= 0
+    )
 
 
 def evaluate_stock_mines(
@@ -321,18 +329,20 @@ def evaluate_stock_mines(
     flags: list[str] = []
     metrics: dict[str, Any] = {}
 
-    conn = _connect(db_path)
+    conn = _read_connect(db_path)
     try:
         # 1. Manual permanent blacklist
         bl_entry = None
         if blacklist_map is not None:
             bl_entry = blacklist_map.get(norm)
-        else:
+        elif _table_exists(conn, "stock_blacklist"):
             row = conn.execute(
                 "SELECT code, name, reason, created_at FROM stock_blacklist WHERE code = ?",
                 (norm,),
             ).fetchone()
             bl_entry = dict(row) if row else None
+        else:
+            warning_reasons.append("手工黑名单表缺失，状态待核")
         if bl_entry:
             flags.append("manual_blacklist")
             blocked_reasons.append(f"永久黑名单：{bl_entry.get('reason') or '手动拉黑'}")
@@ -349,7 +359,9 @@ def evaluate_stock_mines(
         cutoff = _parse_cutoff(observation_cutoff_at)
         requested_pit = bool(observation_cutoff_at)
         target_day = _parse_day(as_of_date)
-        if bars is None:
+        if bars is None or requested_pit:
+            # PIT calls always resolve through the local immutable batch
+            # verifier; caller-supplied dictionaries are not provenance.
             use_bars = _load_recent_bars(
                 conn, norm, as_of_date=as_of_date,
                 observation_cutoff_at=observation_cutoff_at,
@@ -362,8 +374,7 @@ def evaluate_stock_mines(
                 day = _parse_day(item.get("date"))
                 if day is None or (target_day and day > target_day):
                     continue
-                received = _parse_cutoff(item.get("_source_received_at"))
-                if requested_pit and (cutoff is None or received is None or received > cutoff):
+                if not _valid_price_volume_amount_bar(item):
                     continue
                 use_bars.append(item)
             use_bars.sort(key=lambda item: str(item.get("date") or ""))
@@ -379,31 +390,39 @@ def evaluate_stock_mines(
             )
         if use_bars:
             recent = use_bars[-20:]
-            last_close = float(recent[-1].get("close") or 0.0)
+            last_close = float(recent[-1]["close"])
             metrics["last_close"] = round(last_close, 2)
             if 0 < last_close < 3.0:
                 flags.append("low_price_lt_3")
                 blocked_reasons.append(f"低价面值退市高危（最新收盘 {last_close:.2f} 元 < 3.00 元）")
 
-            zero_vol_days = sum(1 for b in recent if float(b.get("volume") or 0.0) <= 0)
-            metrics["zero_vol_days_20d"] = zero_vol_days
-            if zero_vol_days >= 3:
-                flags.append("illiquid_zero_vol")
-                blocked_reasons.append(f"近 20 日零成交/停牌达 {zero_vol_days} 天（流动性异常）")
+            metrics["liquidity_evidence_status"] = "available" if len(recent) == 20 else "unavailable"
+            if len(recent) == 20:
+                zero_vol_days = sum(1 for b in recent if float(b["volume"]) <= 0)
+                metrics["zero_vol_days_20d"] = zero_vol_days
+                if zero_vol_days >= 3:
+                    flags.append("illiquid_zero_vol")
+                    blocked_reasons.append(f"近 20 日零成交/停牌达 {zero_vol_days} 天（流动性异常）")
 
-            valid_amounts = [float(b.get("amount") or 0.0) for b in recent if float(b.get("amount") or 0.0) > 0]
-            if len(valid_amounts) >= 5:
-                avg_amt_cny = sum(valid_amounts) / len(valid_amounts)
-                avg_amt_wan = avg_amt_cny / 10000.0
-                metrics["avg_amount_20d_wan"] = round(avg_amt_wan, 1)
-                if avg_amt_cny < 50_000_000.0:
-                    flags.append("low_liquidity_20d")
-                    blocked_reasons.append(f"僵尸股流动性不足（近 20 日日均成交额 {avg_amt_wan:.0f} 万 < 5000 万）")
+                valid_amounts = [float(b["amount"]) for b in recent if float(b["amount"]) > 0]
+                if len(valid_amounts) == 20:
+                    avg_amt_cny = sum(valid_amounts) / len(valid_amounts)
+                    avg_amt_wan = avg_amt_cny / 10000.0
+                    metrics["avg_amount_20d_wan"] = round(avg_amt_wan, 1)
+                    if avg_amt_cny < 50_000_000.0:
+                        flags.append("low_liquidity_20d")
+                        blocked_reasons.append(f"僵尸股流动性不足（近 20 日日均成交额 {avg_amt_wan:.0f} 万 < 5000 万）")
+                else:
+                    metrics["liquidity_evidence_status"] = "unavailable"
+                    warning_reasons.append("近 20 日存在零成交额记录，无法可靠评估日均成交额")
+            else:
+                metrics["liquidity_evidence_reason"] = f"only_{len(recent)}_valid_bars_of_20"
+                warning_reasons.append("成交量/成交额有效日不足 20 个，跳过近 20 日流动性判断")
 
         # 5. Financial health from daily_basic (PB < 0 => negative equity; PE_TTM < 0 => TTM loss)
         if _table_exists(conn, "daily_basic"):
             basic_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(daily_basic)")}
-            if requested_pit and "received_at" not in basic_columns:
+            if requested_pit and (cutoff is None or "received_at" not in basic_columns):
                 db_row = None
                 metrics["financial_evidence_status"] = "unavailable"
                 metrics["financial_evidence_reason"] = "daily_basic_missing_receive_time_provenance"
@@ -414,31 +433,36 @@ def evaluate_stock_mines(
                 if target_day:
                     basic_where.append("replace(substr(trade_date, 1, 10), '-', '') <= ?")
                     basic_params.append(target_day.strftime("%Y%m%d"))
-                if cutoff and "received_at" in basic_columns:
-                    basic_where.append("received_at <= ?")
-                    basic_params.append(cutoff.isoformat())
+                receipt_column = ", received_at" if cutoff else ""
                 db_row = conn.execute(
                     f"""
-                    SELECT trade_date, pe_ttm, pb
+                    SELECT trade_date, pe_ttm, pb{receipt_column}
                     FROM daily_basic
                     WHERE {' AND '.join(basic_where)}
                     ORDER BY trade_date DESC
-                    LIMIT 1
                     """,
                     basic_params,
-                ).fetchone()
+                )
+                # Compare aware instants, including offsets and subsecond precision.
+                db_row = next((row for row in db_row if not cutoff or (
+                    _parse_cutoff(row["received_at"]) is not None
+                    and _parse_cutoff(row["received_at"]) <= cutoff)), None)
                 metrics["financial_evidence_status"] = "available" if db_row else "unavailable"
                 if not db_row:
                     metrics["financial_evidence_reason"] = "no_point_in_time_daily_basic_row"
             if db_row:
                 pb_val = db_row["pb"]
                 pe_ttm_val = db_row["pe_ttm"]
-                if pb_val is not None:
+                if type(pb_val) not in (int, float) or not math.isfinite(pb_val):
+                    metrics["financial_evidence_status"] = "unavailable"
+                    metrics["financial_evidence_reason"] = "invalid_or_missing_pb"
+                    warning_reasons.append("财务排雷证据未知（PB 缺失或无效）")
+                else:
                     metrics["pb"] = round(float(pb_val), 2)
                     if float(pb_val) < 0:
                         flags.append("negative_net_assets")
                         blocked_reasons.append(f"资不抵债高危（PB={float(pb_val):.2f} < 0，净资产为负）")
-                if pe_ttm_val is not None:
+                if type(pe_ttm_val) in (int, float) and math.isfinite(pe_ttm_val):
                     metrics["pe_ttm"] = round(float(pe_ttm_val), 2)
                     if float(pe_ttm_val) < 0:
                         flags.append("ttm_loss")
@@ -449,11 +473,25 @@ def evaluate_stock_mines(
             news_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(stock_related_news)")}
             evaluation_day = target_day or _parse_day(bars_as_of) or datetime.now(timezone.utc).date()
             news_start = (evaluation_day - timedelta(days=90)).isoformat()
-            if cutoff and "fetched_at" not in news_columns:
+            if requested_pit and cutoff is None:
                 news_rows = []
                 metrics["news_evidence_status"] = "unavailable"
-                metrics["news_evidence_reason"] = "stock_related_news_missing_receive_time_provenance"
-                warning_reasons.append("公告排雷证据未知（公告表没有接收时间，无法按该时点回放）")
+                metrics["news_evidence_reason"] = "invalid_observation_cutoff"
+            elif cutoff:
+                from data_store.stock_related_news_repo import latest_for_code
+                snapshot = latest_for_code(norm, received_at_cutoff=cutoff.isoformat(), conn=conn)
+                news_rows = []
+                for item in snapshot.get("items", []):
+                    published = _parse_cutoff(item.get("published_at"))
+                    received = _parse_cutoff(item.get("available_at"))
+                    if (published and received and published <= received <= cutoff
+                            and news_start <= published.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+                            <= evaluation_day.isoformat()):
+                        news_rows.append(item)
+                metrics["news_evidence_status"] = "available" if news_rows else "unavailable"
+                metrics["news_evidence_reason"] = snapshot.get("pit_status")
+                if not news_rows:
+                    warning_reasons.append("公告排雷证据待核（截止前版本或明确发布时间不足）")
             else:
                 news_where = [
                     "code = ?",
@@ -462,9 +500,6 @@ def evaluate_stock_mines(
                     "substr(published_at, 1, 10) <= ?",
                 ]
                 news_params: list[Any] = [norm, news_start, evaluation_day.isoformat()]
-                if cutoff:
-                    news_where.append("fetched_at <= ?")
-                    news_params.append(cutoff.isoformat())
                 news_rows = conn.execute(
                     f"""
                     SELECT title, published_at

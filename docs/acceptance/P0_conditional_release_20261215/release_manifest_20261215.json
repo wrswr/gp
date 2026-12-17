@@ -1,0 +1,47 @@
+{
+  "image_id": "sha256:a838303e18df2365a4530bf5bd46d0415bbdbe42e7f3f8776757a218bccaaa47",
+  "service": "lumo-trade",
+  "schema_version": 48,
+  "files": {
+    "analysis/chip_distribution.py": {
+      "old_sha256": "76ec5c28f143e0695a1d0a2392e124f7f73a8e35b64e17e0820d3282eb9dee9a",
+      "deployed_sha256": "8cb6c8d1f083730357540978653ea6fb680a89049e39b0e26d8e0ce74d541226"
+    },
+    "analysis/forward_ledger.py": {
+      "old_sha256": "31a003db448c019de2b6e00018cbc9c6fb8ab47208719dfe44768833847fffee",
+      "deployed_sha256": "5a97bffc5ca4241cec99b8e2d41d283073b33c8299acacbb7a8cdf3fe7699960"
+    },
+    "analysis/mine_sweeper.py": {
+      "old_sha256": "8c443057f4777bdaf3bfb6d59ba12493bd1e14d547e7893d80a24e2fe7c2d205",
+      "deployed_sha256": "aff22811afcea28a9ffe2b00078459ddb25fcd3801ca48322c4e65b4ed7433b3"
+    },
+    "analysis/short_term_data_driven_engine.py": {
+      "old_sha256": "9e5d076eb9a985243de2351fa1891f1fb2820dd6a20d5d3983434ca8bb2abb9f",
+      "deployed_sha256": "55df0b8c8bea41fda5ff460ae9cd813da0fed454173890fcd20f407f300a091d"
+    },
+    "data_store/unlock_schedule_repo.py": {
+      "old_sha256": "90614e8032d7bfa788546ab2bae78b03c76491cdada7becba5a31ad76da716fa",
+      "deployed_sha256": "5f71e340aaa6ac9970119e5b49394e5dd5f4b690593dd34418c63c9dd4fa5323"
+    },
+    "webui/core.py": {
+      "old_sha256": "0ea81d1c11a06d6cee1a72a99f2417d47c153d2497d73c79b9b59a7303024dac",
+      "deployed_sha256": "95ec9ad911aaa755688205ebc60a18d67d51af08b3288b351b2f1f6dda6abd9f"
+    },
+    "webui/robyn_app.py": {
+      "old_sha256": "e2d2c4c37d5cd60edbd7cd2a7c01b2f7b243db16263c45430b03d2d7d76dc13c",
+      "deployed_sha256": "6019ed8e85e96f28b583626f2f767911b052981f72d348c4cf6cb5f2ab3c0711"
+    },
+    "webui/services/chart_rank_evidence.py": {
+      "old_sha256": null,
+      "deployed_sha256": "70da51d772e1072444c27df91aa0b33d2a9c71480543ecc146fdf2014390f52d"
+    },
+    "webui/static/lumo_conditional_scenarios.js": {
+      "old_sha256": null,
+      "deployed_sha256": "ad0e5ec5e9d34fa3501ad7f2b5c24ef63f66cb0d16671c2a752a068f5a9d8366"
+    },
+    "webui/templates/stock_analysis_home.html": {
+      "old_sha256": "1e98ea4b7012d635d2919cc8f4f41ff3c476b25611ba30892f46ce0b995b6ad4",
+      "deployed_sha256": "79d218d915a1af2677d49bbe13534d9baec50db8ab6cd50046025d38c3be06a8"
+    }
+  }
+}

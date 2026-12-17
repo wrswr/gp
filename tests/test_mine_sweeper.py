@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from analysis.mine_sweeper import (
+    _load_recent_bars,
     add_to_blacklist,
     evaluate_batch_mines,
     evaluate_stock_mines,
@@ -27,7 +28,9 @@ def _setup_test_db(path: Path) -> None:
         );
         """
     )
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    # News is available on the same historical timeline as the seeded bars;
+    # a wall-clock publication date would correctly be excluded in PIT mode.
+    seeded_news_day = "2026-11-20"
     # 000001: healthy liquid stock
     for i in range(1, 21):
         conn.execute(
@@ -52,7 +55,7 @@ def _setup_test_db(path: Path) -> None:
     conn.execute("INSERT INTO daily_basic VALUES ('600002.SH', '20261211', -15.4, -0.8)")
     conn.execute(
         "INSERT INTO stock_related_news (code, title, published_at) VALUES ('600002', '关于收到中国证监会立案告知书的公告', ?)",
-        (today,),
+        (seeded_news_day,),
     )
     conn.commit()
     conn.close()
@@ -108,8 +111,47 @@ def test_unlock_snapshot_date_must_match_evaluated_bar_date():
                 "amount": 120_000_000,
             }],
             name="平安银行", db_path=db, as_of_date="2026-11-20",
-            observation_cutoff_at="2026-11-20T07:30:00Z",
         )
         assert result["metrics"]["unlock_supply_status"] == "unavailable"
         assert result["metrics"]["unlock_supply_reason"] == "unlock_as_of_date_mismatch_with_price_bars"
         assert result["severity"] == "warning"
+
+
+def test_missing_volume_or_amount_is_not_zero_filled_or_counted_as_20d():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "missing_volume_amount.sqlite"
+        _setup_test_db(db)
+        conn = sqlite3.connect(str(db))
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "UPDATE ohlcv SET volume=NULL, amount=NULL WHERE code='000001' AND ts='2026-11-01'"
+        )
+        conn.commit()
+        bars = _load_recent_bars(conn, "000001")
+        conn.close()
+        assert len(bars) == 19
+        assert all(bar["date"] != "2026-11-01" for bar in bars)
+        result = evaluate_stock_mines("000001", name="平安银行", db_path=db)
+        assert result["metrics"]["liquidity_evidence_status"] == "unavailable"
+        assert "avg_amount_20d_wan" not in result["metrics"]
+
+
+def test_pit_mine_call_does_not_trust_caller_supplied_bar_metadata():
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "caller_supplied_pit.sqlite"
+        _setup_test_db(db)
+        result = evaluate_stock_mines(
+            "000001", name="平安银行", db_path=db, as_of_date="2026-11-20",
+            observation_cutoff_at="2026-11-20T07:30:00Z",
+            bars=[{
+                "date": "2026-11-20", "open": 10, "high": 11, "low": 9,
+                "close": 10.5, "volume": 5_000_000, "amount": 120_000_000,
+                "_source_batch_id": "fabricated", "_source_received_at": "2026-11-20T07:00:00Z",
+                "_source_payload_sha256": "a" * 64,
+                "_source_adjustment_contract_id": "fabricated",
+                "_source_adjustment_anchor_date": "2026-11-20",
+                "_source_anchor_ref": {"verification": "same_day_raw_price_anchor_match"},
+            }],
+        )
+        assert result["metrics"]["price_evidence_status"] == "unavailable"
+        assert result["metrics"]["price_evidence_reason"] == "no_qfq_batch_received_by_cutoff"

@@ -42,6 +42,8 @@ def _fixture(tmp_path):
         "schema_version": "eod-snapshot-v1", "immutable": True,
         "snapshot_id": "a" * 64, "anchor_date": "20261106",
         "created_at": "2026-11-08T08:00:00+00:00", "status": "ready",
+        "batch_cutoff_at": "2026-11-06T08:30:00Z",
+        "response_received_at": "2026-11-06T08:29:59Z", "response_cutoff_status": "on_time",
         "calendar_sha256": "b" * 64,
         "input_sha256": sha256_json([row]), "raw_paths": [str(raw)],
         "formal_chain_touched": False,
@@ -280,14 +282,23 @@ def test_scheduler_publishes_only_ready_artifact_and_preserves_collector_success
         "created_at": "2026-11-08T08:00:00+00:00", "status": "ready",
         "calendar_sha256": "b" * 64, "input_sha256": "c" * 64,
         "raw_paths": [], "formal_chain_touched": False,
+        "batch_cutoff_at": "2026-11-06T08:30:00Z",
+        "response_received_at": "2026-11-06T08:29:59Z", "response_cutoff_status": "on_time",
     }
     manifest_path.write_text(json.dumps(ready_manifest), encoding="utf-8")
-    base = {"status": "ready", "manifest": {"status": "ready"},
+    base = {"status": "ready", "manifest": ready_manifest,
+            "request_record": {"finished_at": "2026-11-06T08:29:59Z"},
             "manifest_path": str(manifest_path)}
     with ExitStack() as stack:
         stack.enter_context(patch.object(scheduler, "_enabled", return_value=True))
         stack.enter_context(patch.object(scheduler, "resolve_expected_roster", return_value=([{"ts_code":"600000.SH"}], {})))
         stack.enter_context(patch.object(scheduler, "collector_preflight", return_value=[]))
+        for name in ("_collect_full_market_daily", "_collect_eod_turnover_rate",
+                     "_collect_stock_news", "_collect_unlock_schedule_eod", "_with_label_maturity"):
+            stack.enter_context(patch.object(scheduler, name, side_effect=(
+                (lambda day, result: result) if name == "_with_label_maturity" else (lambda *a, **kw: {})
+            )))
+        stack.enter_context(patch.object(scheduler, "record_forward_ledger_from_eod_result", return_value={}))
         collect = stack.enter_context(patch.object(scheduler, "collect_eod_snapshot", return_value=dict(base)))
         publish = stack.enter_context(patch("data_store.eod_knowledge_bridge.publish_to_shared_knowledge_graph", return_value={"status":"complete","accepted":1}))
         result = scheduler.run_once("20261106")

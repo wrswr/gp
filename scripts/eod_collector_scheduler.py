@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import logging
 import math
@@ -18,9 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from data_store.eod_collector import collect_eod_snapshot
 from data_store import market_snapshot_repo
+from data_store.eod_run_lock import eod_run_lock
 from data_store.eod_control_state import (
     collector_preflight, configured_collection_sources, read_control, read_worker_status,
-    resolve_expected_roster, write_worker_status,
+    resolve_expected_roster, write_worker_status, status_path,
 )
 
 
@@ -36,6 +38,54 @@ def _tz() -> ZoneInfo:
         return ZoneInfo(os.getenv("EOD_TIMEZONE", "Asia/Shanghai"))
     except Exception:  # noqa: BLE001
         return ZoneInfo("Asia/Shanghai")
+
+
+def _normalized_trade_day(value: object) -> str | None:
+    """Normalize an exact YYYYMMDD/ISO date without accepting timestamps."""
+    raw = str(value or "").strip()
+    if len(raw) == 8 and raw.isdigit():
+        candidate = raw
+    elif len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+        candidate = raw.replace("-", "")
+    else:
+        return None
+    try:
+        dt.datetime.strptime(candidate, "%Y%m%d")
+    except ValueError:
+        return None
+    return candidate
+
+
+def _bind_frozen_trade_date(result: dict, scheduled_day: str) -> dict:
+    """Bind the scheduler day only when the immutable manifest and request agree."""
+    if not isinstance(result, dict):
+        return {"status": "blocked", "reason": "frozen_eod_result_missing"}
+    manifest = result.get("manifest") if isinstance(result.get("manifest"), dict) else {}
+    request = result.get("request_record") if isinstance(result.get("request_record"), dict) else {}
+    params = request.get("params") if isinstance(request.get("params"), dict) else {}
+    expected = _normalized_trade_day(scheduled_day)
+    manifest_day = _normalized_trade_day(manifest.get("anchor_date"))
+    request_day = _normalized_trade_day(params.get("trade_date"))
+    prior_value = result.get("trade_date")
+    prior_present = bool(str(prior_value or "").strip())
+    prior_result_day = _normalized_trade_day(prior_value)
+    verified = bool(
+        expected and manifest_day == expected and request_day == expected
+        and (not prior_present or prior_result_day == expected)
+    )
+    binding = {
+        "status": "verified" if verified else "blocked",
+        "expected_trade_date": expected,
+        "manifest_anchor_date": manifest_day,
+        "request_trade_date": request_day,
+        "result_trade_date_before_binding": prior_result_day,
+        "result_trade_date_was_present": prior_present,
+        "reason": None if verified else "frozen_eod_trade_date_mismatch",
+    }
+    if verified:
+        result["trade_date"] = expected
+    result["trade_date_binding"] = binding
+    return binding
 
 
 def _load_roster(path: Path) -> list[dict]:
@@ -153,8 +203,11 @@ def _write_cache_receipt(output_root: Path, manifest: dict, receipt: dict) -> st
 
 def _persist_market_daily(rows: list[dict], manifest: dict, *, day: str, output_root: Path) -> dict:
     """Persist valid authorized raw rows, including partial batches, idempotently."""
+    from data_store.eod_snapshot import response_within_frozen_cutoff
     enabled = os.getenv("EOD_PERSIST_NORMALIZED", "1").strip().lower() in {"1", "true", "yes", "on"}
     base = {"table": "market_daily", "written_rows": 0}
+    if not response_within_frozen_cutoff(manifest):
+        return {**base, "status": "blocked_response_cutoff_unverified_or_late"}
     if not enabled:
         return {**base, "status": "disabled"}
     permission_status = str(manifest.get("permission_status") or "unknown").strip().lower()
@@ -205,6 +258,7 @@ def _collect_full_market_daily(day: str, previous: dict | None = None) -> dict:
     received_rows = int(previous.get("received_rows") or 0)
     if (str(previous.get("trade_date") or "").replace("-", "") == str(day).replace("-", "")
             and previous.get("status") == "complete"
+            and (previous.get("market_scan_freeze") or {}).get("status") == "published"
             and expected_rows > 0 and received_rows == expected_rows):
         return {**previous, "reused": True,
                 "reuse_reason": "complete_same_day_batch_already_persisted"}
@@ -286,6 +340,17 @@ def _collect_full_market_daily(day: str, previous: dict | None = None) -> dict:
     # whose required adjustment basis is QFQ.
     publication = market_data_service.publish_eod_rows(rows, merge_canonical=False)
     complete = batch.get("status") == "success" and len(rows) == len(frame)
+    freeze = {"status": "blocked", "reason": "market_observations_not_clean"}
+    if complete and not publication.get("conflicts") and not publication.get("errors"):
+        from data_store.local_market_scan import publish_market_scan
+        try:
+            freeze = publish_market_scan(day, batch)
+        except Exception as exc:
+            # A failed independent master must never abort the selected-stock job.
+            reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
+            freeze = {"status": "unavailable", "reason": reason}
+            logger.warning("Market scan freeze unavailable: %s", reason)
+    base["market_scan_freeze"] = freeze
     return {
         **base,
         "status": "complete" if complete else "partial",
@@ -392,7 +457,9 @@ def _collect_eod_turnover_rate(day: str, roster: list[dict]) -> dict:
         CONTRACT_VERSION as TURNOVER_CONTRACT_VERSION,
         fetch_baostock_turnover_history_batch,
     )
-    from data_store.turnover_history_repo import read_turnover_series, upsert_turnover_rows
+    from data_store.turnover_history_repo import (
+        read_turnover_series, turnover_observation_error, upsert_turnover_rows,
+    )
     from data_store.stock_universe import normalize_stock_code
 
     try:
@@ -417,28 +484,24 @@ def _collect_eod_turnover_rate(day: str, roster: list[dict]) -> dict:
     missing = []
     blocked = []
     missing_codes = []
+    observations = {}
     for code in codes:
         try:
             local_rows = read_turnover_series(code, day_iso, day_iso, source="baostock")
         except Exception as exc:
             missing.append({"code": code, "status": "local_read_error", "reason": type(exc).__name__})
             continue
-        valid_local = any(
-            isinstance(row, dict)
-            and str(row.get("trade_date") or "")[:10] == day_iso
-            and row.get("source") == "baostock"
-            and row.get("unit") == "pct"
-            and str(row.get("as_of") or "")[:10] == day_iso
-            and row.get("contract_version") == TURNOVER_CONTRACT_VERSION
-            for row in (local_rows or [])
-        )
-        if valid_local:
+        valid_local = next((row for row in (local_rows or []) if not turnover_observation_error(
+            row, code, day_iso, TURNOVER_CONTRACT_VERSION)), None)
+        if valid_local is not None:
+            observations[code] = dict(valid_local)
             observed += 1
             already_present += 1
         else:
             missing_codes.append(code)
 
     fetched = {"status": "not_requested", "per_stock": {}, "rows": []}
+    write_result = {"status": "not_requested", "written": 0, "conflicts": []}
     if missing_codes:
         try:
             fetched = fetch_baostock_turnover_history_batch(
@@ -451,53 +514,67 @@ def _collect_eod_turnover_rate(day: str, roster: list[dict]) -> dict:
                 if not isinstance(row, dict):
                     continue
                 code = normalize_stock_code(row.get("code"))
-                try:
-                    turnover = float(row.get("turnover_rate"))
-                except (TypeError, ValueError, OverflowError):
-                    continue
-                if (code in expected_codes
-                        and str(row.get("trade_date") or "")[:10] == day_iso
-                        and row.get("source") == "baostock"
-                        and row.get("unit") == "pct"
-                        and str(row.get("as_of") or "")[:10] == day_iso
-                        and row.get("contract_version") == TURNOVER_CONTRACT_VERSION
-                        and math.isfinite(turnover) and 0.0 < turnover <= 100.0):
+                if code in expected_codes and not turnover_observation_error(
+                        row, code, day_iso, TURNOVER_CONTRACT_VERSION):
                     valid_rows.append(row)
             if valid_rows:
-                upsert_turnover_rows(valid_rows)
+                write_result = upsert_turnover_rows(valid_rows)
         except Exception as exc:
             fetched = {"status": "error", "per_stock": {}, "rows": [],
                        "reason": type(exc).__name__}
 
     per_stock = fetched.get("per_stock") if isinstance(fetched.get("per_stock"), dict) else {}
+    fetched_rows = fetched.get("rows") if isinstance(fetched.get("rows"), list) else []
+    provider_outcomes: dict[str, dict] = {}
+    conflicts_by_code = {row["code"]: row for row in (write_result or {}).get("conflicts", [])
+                         if isinstance(row, dict) and row.get("code")}
     for code in missing_codes:
+        conflict = conflicts_by_code.get(code)
+        conflict_reason = (conflict or {}).get("reason")
         try:
             saved = read_turnover_series(code, day_iso, day_iso, source="baostock")
         except Exception:
             saved = []
-        if any(
-            isinstance(row, dict)
-            and str(row.get("trade_date") or "")[:10] == day_iso
-            and row.get("source") == "baostock"
-            and row.get("unit") == "pct"
-            and str(row.get("as_of") or "")[:10] == day_iso
-            and row.get("contract_version") == TURNOVER_CONTRACT_VERSION
-            for row in (saved or [])
-        ):
+        valid_saved = next((row for row in (saved or []) if not turnover_observation_error(
+            row, code, day_iso, TURNOVER_CONTRACT_VERSION)), None)
+        if valid_saved is not None and not conflict:
+            observations[code] = dict(valid_saved)
             observed += 1
+            provider_outcomes[code] = {
+                "status": "persisted_and_read_back", "source": "baostock",
+                "trade_date": day_iso,
+            }
             continue
         result = per_stock.get(code) if isinstance(per_stock.get(code), dict) else {}
-        if (result.get("status") == "empty"
+        result_rows = result.get("rows") if isinstance(result.get("rows"), list) else []
+        provider_outcomes[code] = {
+            "status": "stored_conflict" if conflict else str(result.get("status") or fetched.get("status") or "missing"),
+            "reason": conflict_reason or "turnover_observation_conflict" if conflict else (
+                result.get("reason") or result.get("reason_code") or fetched.get("reason")),
+            "source": result.get("source") or fetched.get("source") or "baostock",
+            "received_at": result.get("received_at") or fetched.get("received_at"),
+            "returned_rows_for_code": len(result_rows),
+            "skipped_suspended": result.get("skipped_suspended"),
+            "skipped_invalid": result.get("skipped_invalid"),
+        }
+        if conflict:
+            missing.append({"code": code, "status": "stored_conflict",
+                            "reason": provider_outcomes[code]["reason"]})
+        elif (result.get("status") == "empty" and result.get("code") == code
+                and result.get("source") == "baostock" and result.get("unit") == "pct"
+                and result.get("contract_version") == TURNOVER_CONTRACT_VERSION
+                and result.get("received_at")
                 and str(result.get("skipped_suspended") or "0").isdigit()
                 and int(result.get("skipped_suspended") or 0) > 0):
             suspended.append(code)
+            observations[code] = {"received_at": result["received_at"], "suspended": True}
         elif result.get("status") == "rights_blocked":
             blocked.append(code)
         else:
             missing.append({
                 "code": code,
-                "status": result.get("status") or fetched.get("status") or "missing",
-                "reason": result.get("reason") or result.get("reason_code") or fetched.get("reason"),
+                "status": provider_outcomes[code]["status"],
+                "reason": provider_outcomes[code]["reason"],
             })
 
     resolved = observed + len(suspended)
@@ -516,7 +593,46 @@ def _collect_eod_turnover_rate(day: str, roster: list[dict]) -> dict:
         "suspended_codes": suspended,
         "source": "baostock",
         "unit": "pct",
+        "provider_status": fetched.get("status"),
+        "provider_received_at": fetched.get("received_at"),
+        "provider_returned_rows": len(fetched_rows),
+        "persistence_result": write_result,
+        "provider_outcomes_by_code": provider_outcomes,
+        "observations_by_code": observations,
     }
+
+
+def _turnover_at_cutoff(result, cutoff):
+    """Assess the already-read observations against the actual snapshot cutoff."""
+    from analysis.point_in_time_contract import parse_timestamp
+    from data_store.turnover_history_adapter import CONTRACT_VERSION
+    from data_store.turnover_history_repo import turnover_observation_error
+    upper = parse_timestamp(cutoff)
+    observations = result.get("observations_by_code") or {}
+    usable, suspended, rejected = [], [], {}
+    for code, row in observations.items():
+        if upper is None:
+            rejected[code] = "turnover_cutoff_unverified"
+        elif row.get("suspended") is True:
+            received = parse_timestamp(row.get("received_at"))
+            if received is not None and received <= upper:
+                suspended.append(code)
+            else:
+                rejected[code] = "turnover_received_at_unverified_or_late"
+        else:
+            error = turnover_observation_error(row, code, result["trade_date"], CONTRACT_VERSION, cutoff=cutoff)
+            if error:
+                rejected[code] = error
+            else:
+                usable.append(code)
+    count = result.get("stocks_requested", 0)
+    status = ("complete" if count and len(usable) + len(suspended) == count else
+              "partial" if usable or suspended else "unavailable")
+    return {**result, "collection_status": result.get("status"),
+            "collection_observed": result.get("observed", 0), "status": status,
+            "observation_cutoff_at": cutoff, "observed": len(usable),
+            "verified_suspended": len(suspended), "suspended_codes": suspended,
+            "cutoff_usable_codes": usable, "cutoff_rejected_by_code": rejected}
 
 
 def _collect_unlock_schedule_eod(
@@ -612,7 +728,7 @@ def _collect_eod_cyq(day: str, expected_roster: list[dict] | None = None) -> dic
     It reuses the existing provider chain and sync_log; it never substitutes an
     estimated chip distribution when upstream providers are unavailable.
     """
-    enabled = os.getenv("EOD_CYQ_COLLECTION_ENABLED", "1").strip().lower()
+    enabled = os.getenv("EOD_CYQ_FORCE_ENABLE", "0").strip().lower()
     if enabled not in {"1", "true", "yes", "on"}:
         return {"status": "disabled", "trade_date": day, "source": "institutional_cyq_adapter"}
 
@@ -778,7 +894,9 @@ def _latest_completed_session(now: dt.datetime) -> str | None:
     """Return the latest official exchange session whose close is complete."""
     from data_store.official_calendar import calendar_rows
 
-    local = now.astimezone(_tz())
+    if now.tzinfo is None or now.utcoffset() is None:
+        return None
+    local = now.astimezone(ZoneInfo("Asia/Shanghai"))
     today = local.date()
     sessions, _ = calendar_rows((today - dt.timedelta(days=45)).isoformat(), today.isoformat())
     if not sessions:
@@ -792,13 +910,74 @@ def _latest_completed_session(now: dt.datetime) -> str | None:
     return dt.datetime.strptime(completed[-1], "%Y%m%d").date().isoformat()
 
 
+def run_forward_ledger_maturity(*, db_path: str | None = None,
+                                now: dt.datetime | str | None = None) -> dict:
+    """Mature forward-ledger outcomes only after a verified exchange close.
+
+    This is separate from daily forecast/KG label maturity and never collects
+    data. The ledger reader consumes only verified local observations received
+    by the explicit cutoff.
+    """
+    instant = now or dt.datetime.now(_tz())
+    if isinstance(instant, str):
+        try:
+            instant = dt.datetime.fromisoformat(instant.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "invalid_maturity_cutoff", "checked": 0, "matured": 0}
+    if not isinstance(instant, dt.datetime) or instant.tzinfo is None or instant.utcoffset() is None:
+        return {"ok": False, "reason": "invalid_maturity_cutoff", "checked": 0, "matured": 0}
+    local = instant.astimezone(_tz())
+    if local.time().replace(tzinfo=None) < dt.time(15, 5):
+        return {"ok": False, "reason": "after_close_cutoff_not_reached", "checked": 0, "matured": 0}
+    try:
+        latest = _latest_completed_session(local)
+    except (OSError, ValueError):
+        latest = None
+    if not latest:
+        return {"ok": False, "reason": "official_completed_session_unavailable", "checked": 0, "matured": 0}
+    # A weekend/holiday request must not advance labels based on wall clock alone.
+    if latest != local.date().isoformat():
+        return {"ok": False, "reason": "today_not_verified_completed_session", "checked": 0, "matured": 0,
+                "latest_completed_session": latest}
+    try:
+        gate = _completed_session_error(dt.date.fromisoformat(latest), local)
+    except (OSError, ValueError):
+        gate = "official_trade_calendar_unavailable"
+    if gate:
+        return {"ok": False, "reason": gate, "checked": 0, "matured": 0,
+                "latest_completed_session": latest}
+    try:
+        from analysis.forward_ledger import DEFAULT_DB_PATH, backfill_matured_outcomes
+        target_db = db_path or os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+        result = backfill_matured_outcomes(
+            target_db, now_iso=instant.astimezone(dt.timezone.utc).isoformat(),
+        )
+    except Exception as exc:
+        logger.exception("Forward ledger outcome maturity failed")
+        result = {"ok": False, "reason": "forward_ledger_maturity_failed",
+                  "error_type": type(exc).__name__, "checked": 0, "matured": 0}
+    return {**result, "gate": "official_session_after_1505", "maturity_as_of": latest,
+            "label_domain": "forward_prediction_outcomes", "kg_label_maturity_separate": True}
+
+
 def _should_freeze_scheduled_fetch_completion(day: str, now: dt.datetime) -> bool:
     """Only a newly scheduled batch for today's completed session may freeze late.
 
     Historical/catch-up runs and weekend reruns must retain their caller cutoff.
     """
-    local = now.astimezone(_tz())
-    target = str(day or "").strip()[:10]
+    if now.tzinfo is None or now.utcoffset() is None:
+        return False
+    local = now.astimezone(ZoneInfo("Asia/Shanghai"))
+    text = str(day or "").strip()
+    try:
+        if len(text) == 8 and text.isdigit():
+            target = dt.datetime.strptime(text, "%Y%m%d").date().isoformat()
+        elif len(text) == 10:
+            target = dt.date.fromisoformat(text).isoformat()
+        else:
+            return False
+    except ValueError:
+        return False
     return bool(
         target == local.date().isoformat()
         and local.time() >= dt.time(15, 5)
@@ -963,10 +1142,1288 @@ def _has_retryable_eod_auxiliary_gap(result: dict) -> bool:
     """Retry once when daily adapter data may appear later than the close run."""
     auxiliary = result.get("auxiliary_datasets") or {}
     retryable = {"empty", "unavailable", "error", "partial", "failed", "not_due"}
-    return any(
+    other_auxiliary_gap = any(
         (auxiliary.get(name) or {}).get("status") in retryable
         for name in ("auxiliary_capital_flow", "turnover_rate")
     )
+    qfq = result.get("qfq_coverage") if isinstance(result.get("qfq_coverage"), dict) else {}
+    try:
+        qfq_missing = int(qfq.get("retryable_missing_count") or 0)
+    except (TypeError, ValueError, OverflowError):
+        qfq_missing = 0
+    qfq_available_for_next_freeze = (
+        qfq.get("status") == "available_for_next_freeze"
+        and bool(qfq.get("available_for_next_freeze_codes"))
+    )
+    return (other_auxiliary_gap or qfq_missing > 0
+            or qfq.get("status") == "retryable_gap" or qfq_available_for_next_freeze)
+
+
+def _eod_retry_assessment(result: dict) -> dict:
+    """Explain the real scheduler retry decision without promoting readiness."""
+    retry_reasons = []
+    if result.get("status") in {"partial", "not_ready", "blocked_data", "failed"}:
+        retry_reasons.append("snapshot_or_collection_incomplete")
+    auxiliary = result.get("auxiliary_datasets") if isinstance(result.get("auxiliary_datasets"), dict) else {}
+    index_status = (auxiliary.get("review_indices") or {}).get("status")
+    if index_status in {"partial", "unavailable", "error"}:
+        retry_reasons.append("index_dataset_gap")
+    maturity_status = (result.get("label_maturity") or {}).get("status")
+    if result.get("status") == "ready" and maturity_status in {"held", "partial", "failed"}:
+        retry_reasons.append("label_maturity_incomplete")
+    qfq = result.get("qfq_coverage") if isinstance(result.get("qfq_coverage"), dict) else {}
+    try:
+        qfq_missing_count = int(qfq.get("retryable_missing_count") or 0)
+    except (TypeError, ValueError, OverflowError):
+        qfq_missing_count = 0
+    qfq_available_for_next_freeze = (
+        qfq.get("status") == "available_for_next_freeze"
+        and bool(qfq.get("available_for_next_freeze_codes"))
+    )
+    qfq_retryable = (
+        qfq.get("status") == "retryable_gap" or qfq_missing_count > 0
+        or qfq_available_for_next_freeze
+    )
+    if qfq_retryable:
+        retry_reasons.append("qfq_verified_roster_gap")
+    auxiliary_gap = _has_retryable_eod_auxiliary_gap(result)
+    if auxiliary_gap and not qfq_retryable:
+        retry_reasons.append("auxiliary_dataset_gap")
+    forward = result.get("forward_ledger") if isinstance(result.get("forward_ledger"), dict) else {}
+    if forward.get("retryable") is True and forward.get("reason") == "forward_cohort_sqlite_busy":
+        retry_reasons.append("forward_ledger_sqlite_busy")
+    return {
+        "retryable": bool(retry_reasons),
+        "reason_codes": retry_reasons,
+        "qfq_status": qfq.get("status", "not_assessed"),
+        "qfq_retryable_missing_count": qfq_missing_count,
+    }
+
+
+def _retry_time(result, now, remaining):
+    """Reserve the last existing attempt for late bars, without raising the daily cap."""
+    due = now + dt.timedelta(seconds=max(60, int(os.getenv("EOD_RETRY_DELAY_SECONDS", "900"))))
+    stocks = ((result.get("auxiliary_datasets") or {}).get("review_qfq_fallback") or {}).get("stocks") or {}
+    if (remaining == 1 and result.get("status") == "ready"
+            and not (result.get("forward_ledger") or {}).get("retryable")
+            and any(item.get("status") == "qfq_source_unavailable" and any(
+                a.get("source") == "baostock" and a.get("status") == "anchor_not_verified_as_traded_non_st"
+                for a in item.get("attempts") or []) for item in stocks.values())):
+        evening = now.astimezone(_tz()).replace(hour=20, minute=30, second=0, microsecond=0)
+        due = max(due, evening.astimezone(dt.timezone.utc))
+    return due.isoformat()
+
+
+def _worker_retry_plan(
+    status: dict, trade_date: str, now_utc: dt.datetime, max_attempts: int,
+) -> dict:
+    """Pure worker decision for the current session's bounded retry budget.
+
+    A consumed retry budget is terminal for this trade date, but a later
+    session starts with a fresh budget. Keeping this separate makes the
+    exhaustion boundary testable without starting the long-lived worker.
+    """
+    last_attempt = str(status.get("last_attempt_trade_date") or "")
+    attempt_day = str(status.get("attempt_day") or "")
+    count = int(status.get("attempt_count") or 0) if attempt_day == trade_date else 0
+    if last_attempt != trade_date or attempt_day != trade_date:
+        return {"should_attempt": True, "attempt_count": 0, "exhausted": False,
+                "retry_due": True}
+    # RAW status can be ready while auxiliary data still requires a retry.
+    # The persisted composite assessment is authoritative after completion.
+    state = status.get("state")
+    detail = status.get("last_result_detail") or {}
+    assessment = detail.get("retry_assessment") if isinstance(detail, dict) else None
+    if state != "running" and state != "waiting_for_candidate_list":
+        if isinstance(assessment, dict) and assessment.get("retryable") is False:
+            return {"should_attempt": False, "attempt_count": count, "exhausted": False,
+                    "retry_due": False}
+        if (not isinstance(assessment, dict) and state != "retry_wait"
+                and status.get("last_result") and not status.get("next_run_at")):
+            return {"should_attempt": False, "attempt_count": count, "exhausted": False,
+                    "retry_due": False}
+    if count >= max(1, int(max_attempts)):
+        return {"should_attempt": False, "attempt_count": count, "exhausted": True,
+                "retry_due": False}
+    if count <= 0 and status.get("state") != "waiting_for_candidate_list":
+        return {"should_attempt": True, "attempt_count": 0, "exhausted": False,
+                "retry_due": True}
+    retry_at_text = str(status.get("next_run_at") or "")
+    try:
+        retry_at = dt.datetime.fromisoformat(retry_at_text.replace("Z", "+00:00"))
+        retry_due = (
+            retry_at.tzinfo is not None
+            and now_utc.tzinfo is not None
+            and now_utc.astimezone(dt.timezone.utc) >= retry_at.astimezone(dt.timezone.utc)
+        )
+    except (TypeError, ValueError, OverflowError):
+        retry_due = False
+    return {"should_attempt": bool(retry_due), "attempt_count": count,
+            "exhausted": False, "retry_due": bool(retry_due)}
+
+
+def _read_local_qfq_window(code: str, target: str, cutoff_at: dt.datetime) -> dict | None:
+    """Read the exact local QFQ window at a supplied observation cutoff."""
+    import pandas as pd
+    from data_store.daily_market_data_service import _local
+
+    target_iso = str(target or "").replace("-", "")[:8]
+    target_date = dt.datetime.strptime(target_iso, "%Y%m%d").date()
+    start = (target_date - dt.timedelta(days=730)).isoformat()
+    selected = _local(
+        code, start, target_date.isoformat(), "current_review", "qfq", as_of=target_date.isoformat(),
+        observation_cutoff_at=cutoff_at,
+    )
+    if selected is None:
+        return None
+    frame, expected, contract, _status = selected
+    latest = contract.get("_latest_bar_observation") or {}
+    contract_params = contract.get("parameters") if isinstance(contract.get("parameters"), dict) else {}
+    dates = pd.to_datetime(frame.get("timestamps"), errors="coerce")
+    latest_day = dates.max().date().isoformat() if not dates.empty and dates.notna().any() else None
+    expected_days = {str(value).replace("-", "")[:8] for value in (expected or []) if value}
+    present_days = set(dates.dropna().dt.strftime("%Y%m%d")) if not dates.empty else set()
+    missing_days = sorted(expected_days - present_days)
+    return {
+        "code": code,
+        "latest_trade_date": latest_day,
+        "window_start": min(expected_days) if expected_days else None,
+        "window_end": max(expected_days) if expected_days else None,
+        "expected_session_count": len(expected_days),
+        "observed_session_count": len(expected_days & present_days),
+        "missing_session_count": len(missing_days),
+        "missing_session_examples": missing_days[:10],
+        "complete_session_window": bool(expected_days)
+            and target_iso in expected_days and not missing_days,
+        "received_at": latest.get("received_at"),
+        "adjustment_contract_id": latest.get("adjustment_contract_id"),
+        "observation_batch_refs": contract.get("_observation_batches") or [],
+        "source": contract.get("source"),
+        "basis_reference": contract.get("basis_reference"),
+        "basis_reference_status": contract.get("basis_reference_status"),
+        "basis_trust": contract.get("_basis_trust"),
+        "adjustment_mode": contract.get("adjustment_mode"),
+        "adjustment_anchor_date": contract_params.get("adjustment_anchor_date"),
+    }
+
+
+def _qfq_window_verified(row: dict | None, target_day: str, cutoff_utc: dt.datetime) -> bool:
+    if not isinstance(row, dict) or cutoff_utc.tzinfo is None:
+        return False
+    target_day_compact = str(target_day).replace("-", "")[:8]
+    target_iso = dt.datetime.strptime(target_day_compact, "%Y%m%d").date().isoformat()
+    def received(value):
+        try:
+            parsed = dt.datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
+    latest_received = received(row.get("received_at"))
+    try:
+        expected_count = int(row.get("expected_session_count") or 0)
+        missing_count = int(row.get("missing_session_count") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    refs = row.get("observation_batch_refs")
+    if not isinstance(refs, list) or not refs or not str(row.get("adjustment_contract_id") or "").strip():
+        return False
+    ref_times = []
+    for ref in refs:
+        if not isinstance(ref, dict) or not str(ref.get("batch_id") or "").strip():
+            return False
+        digest = str(ref.get("payload_sha256") or "").lower()
+        if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            return False
+        ref_time = received(ref.get("received_at"))
+        if ref_time is None or ref_time.astimezone(dt.timezone.utc) > cutoff_utc.astimezone(dt.timezone.utc):
+            return False
+        ref_times.append(ref_time)
+    try:
+        anchor = str(row.get("adjustment_anchor_date") or "").replace("-", "")
+    except Exception:
+        return False
+    return bool(
+        row.get("latest_trade_date") == target_iso
+        and row.get("complete_session_window") is True
+        and expected_count > 0 and missing_count == 0
+        and latest_received is not None
+        and latest_received.astimezone(dt.timezone.utc) <= cutoff_utc.astimezone(dt.timezone.utc)
+        and row.get("adjustment_mode") == "qfq"
+        and str(row.get("source") or "").strip()
+        and row.get("basis_reference_status") == "known"
+        and row.get("basis_reference") == f"front_adjusted_as_of_{target_iso}"
+        and anchor == target_day_compact
+        and max(ref_times).astimezone(dt.timezone.utc) <= cutoff_utc.astimezone(dt.timezone.utc)
+        and row.get("basis_trust") in {"verified_qfq_contract", "verified_derived_qfq_contract"}
+    )
+
+
+def _late_qfq_local_receipt(status: dict, now: dt.datetime, *, local_reader=None) -> dict | None:
+    """Verify a complete same-pool QFQ view and identify late members.
+
+    This is read-only. Partial coverage is diagnostic and cannot trigger a
+    refreeze; every member in the frozen roster must have a verified local
+    QFQ window and traceable observation batches at the same check time.
+    """
+    if not isinstance(status, dict) or now.tzinfo is None or now.utcoffset() is None:
+        return None
+    local = now.astimezone(_tz())
+    day = local.strftime("%Y%m%d")
+    if local.time().replace(tzinfo=None) < dt.time(15, 5) or _latest_completed_session(now) != local.date().isoformat():
+        return None
+    detail = status.get("last_result_detail") if isinstance(status.get("last_result_detail"), dict) else {}
+    manifest = detail.get("manifest") if isinstance(detail.get("manifest"), dict) else {}
+    if (str(status.get("last_attempt_trade_date") or "").replace("-", "")[:8] != day
+            or str(detail.get("trade_date") or "").replace("-", "")[:8] != day
+            or str(manifest.get("anchor_date") or "").replace("-", "")[:8] != day):
+        return None
+    try:
+        prior_cutoff = dt.datetime.fromisoformat(str(manifest.get("batch_cutoff_at") or "").replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if prior_cutoff.tzinfo is None or prior_cutoff.utcoffset() is None:
+        return None
+    prior_utc = prior_cutoff.astimezone(dt.timezone.utc)
+    now_utc = now.astimezone(dt.timezone.utc)
+    if now_utc <= prior_utc:
+        return None
+    coverage = manifest.get("coverage") if isinstance(manifest.get("coverage"), dict) else {}
+    old_qfq = detail.get("qfq_coverage") if isinstance(detail.get("qfq_coverage"), dict) else {}
+    try:
+        qfq_gap = old_qfq.get("status") != "complete" or int(old_qfq.get("retryable_missing_count") or 0) > 0
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not qfq_gap:
+        return None
+    try:
+        expected_count = int(coverage.get("expected_n") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    roster = detail.get("target_roster")
+    roster_codes = []
+    roster_rows = []
+    if isinstance(roster, list) and roster:
+        from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+        for item in roster:
+            row = item if isinstance(item, dict) else {"ts_code": item}
+            code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+            if not code or not is_sh_sz_mainboard_code(code):
+                return None
+            roster_codes.append(code)
+            roster_rows.append(dict(row, ts_code=code))
+    else:
+        request = detail.get("request_record") if isinstance(detail.get("request_record"), dict) else {}
+        params = request.get("params") if isinstance(request.get("params"), dict) else {}
+        checks = params.get("st_checks")
+        if not isinstance(checks, list):
+            checks = params.get("security_identity_checks")
+        if not isinstance(checks, list) or not checks:
+            return None
+        from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+        for item in checks:
+            if not isinstance(item, dict):
+                return None
+            code = normalize_stock_code(item.get("ts_code") or item.get("code") or item.get("symbol"))
+            if not code or not is_sh_sz_mainboard_code(code):
+                return None
+            roster_codes.append(code)
+            roster_rows.append({"ts_code": code, "status": "active"})
+    if not expected_count or len(roster_codes) != expected_count or len(set(roster_codes)) != expected_count:
+        return None
+    if local_reader is None:
+        local_reader = _read_local_qfq_window
+    verified_members = []
+    late_codes = []
+    missing_codes = []
+    for code in sorted(roster_codes):
+        try:
+            current = local_reader(code, day, now_utc)
+            from data_store.stock_universe import normalize_stock_code
+            if (not isinstance(current, dict)
+                    or normalize_stock_code(current.get("code")) != code
+                    or not _qfq_window_verified(current, day, now_utc)):
+                missing_codes.append(code)
+                continue
+            refs = current.get("observation_batch_refs") or []
+            late_refs = []
+            for ref in refs:
+                if not isinstance(ref, dict):
+                    raise ValueError("qfq_batch_reference_invalid")
+                parsed = dt.datetime.fromisoformat(str(ref.get("received_at") or "").replace("Z", "+00:00"))
+                if (parsed.tzinfo is None or parsed.utcoffset() is None
+                        or parsed.astimezone(dt.timezone.utc) > now_utc):
+                    raise ValueError("qfq_batch_reference_time_invalid")
+                if parsed.astimezone(dt.timezone.utc) > prior_utc:
+                    late_refs.append({
+                        "batch_id": str(ref.get("batch_id")),
+                        "payload_sha256": str(ref.get("payload_sha256")).lower(),
+                        "received_at": parsed.astimezone(dt.timezone.utc).isoformat(),
+                    })
+            member = {
+                "code": code,
+                "source": str(current.get("source") or "").strip(),
+                "adjustment_contract_id": str(current.get("adjustment_contract_id") or "").strip(),
+                "adjustment_anchor_date": str(current.get("adjustment_anchor_date") or "").replace("-", "")[:8],
+                "received_at": str(current.get("received_at") or ""),
+                "observation_batch_refs": [dict(ref) for ref in refs],
+                "late_batches": late_refs,
+            }
+            if not member["source"] or not member["adjustment_contract_id"]:
+                missing_codes.append(code)
+                continue
+            verified_members.append(member)
+            if late_refs:
+                late_codes.append(code)
+        except (OSError, ValueError, TypeError, PermissionError):
+            missing_codes.append(code)
+            continue
+    if not verified_members or not late_codes:
+        return None
+    verified_codes = [item["code"] for item in verified_members]
+    return {
+        "status": "ready" if verified_codes == sorted(roster_codes) else "partial",
+        "checked_at": now_utc.isoformat(),
+        "source": "verified_local_qfq_observations",
+        "signature": verified_members,
+        "verified_codes": verified_codes,
+        "verified_late_codes": sorted(late_codes),
+        "missing_codes": sorted(set(missing_codes)),
+        "target_roster_n": len(roster_codes),
+    }
+
+
+def _late_qfq_refreeze_candidate(status: dict, receipts: dict, now: dt.datetime) -> dict | None:
+    """Plan one *new* same-session freeze after a late QFQ import.
+
+    This is not a retry of the immutable manifest: the late import may only
+    qualify for a separately collected snapshot with a new cutoff.  Historical
+    sessions and receipts without a verifiable arrival time/signature are never
+    promoted automatically.
+    """
+    if not isinstance(status, dict) or not isinstance(receipts, dict):
+        return None
+    if now.tzinfo is None or now.utcoffset() is None:
+        return None
+    local = now.astimezone(_tz())
+    day = local.strftime("%Y%m%d")
+    if local.time().replace(tzinfo=None) < dt.time(15, 5):
+        return None
+    if _latest_completed_session(now) != local.date().isoformat():
+        return None
+    max_attempts = max(1, int(os.getenv("EOD_MAX_ATTEMPTS_PER_DAY", "2")))
+    if (str(status.get("attempt_day") or "").replace("-", "")[:8] != day
+            or int(status.get("attempt_count") or 0) < max_attempts
+            or not _worker_retry_plan(status, day, now.astimezone(dt.timezone.utc), max_attempts).get("exhausted")):
+        return None
+    if status.get("late_qfq_refreeze_in_progress"):
+        return None
+    if str(status.get("late_qfq_refreeze_attempt_day") or "").replace("-", "")[:8] == day:
+        return None
+    attempts = status.get("late_qfq_refreeze_attempts")
+    if isinstance(attempts, list) and any(
+            isinstance(item, dict)
+            and str(item.get("trade_date") or "").replace("-", "")[:8] == day
+            for item in attempts):
+        return None
+    detail = status.get("last_result_detail")
+    detail = detail if isinstance(detail, dict) else {}
+    manifest = detail.get("manifest")
+    manifest = manifest if isinstance(manifest, dict) else {}
+    if (str(status.get("last_attempt_trade_date") or "").replace("-", "")[:8] != day
+            or str(detail.get("trade_date") or "").replace("-", "")[:8] != day
+            or str(manifest.get("anchor_date") or "").replace("-", "")[:8] != day):
+        return None
+    receipt = receipts.get(day)
+    if not isinstance(receipt, dict) or receipt.get("status") != "ready":
+        return None
+    signature = receipt.get("signature")
+    if not isinstance(signature, list) or not signature:
+        return None
+    try:
+        cutoff = dt.datetime.fromisoformat(str(manifest.get("batch_cutoff_at") or "").replace("Z", "+00:00"))
+        checked_at = dt.datetime.fromisoformat(str(receipt.get("checked_at") or "").replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (cutoff.tzinfo is None or cutoff.utcoffset() is None
+            or checked_at.tzinfo is None or checked_at.utcoffset() is None
+            or checked_at.astimezone(dt.timezone.utc) <= cutoff.astimezone(dt.timezone.utc)
+            or checked_at.astimezone(dt.timezone.utc) > now.astimezone(dt.timezone.utc)
+            or checked_at.astimezone(_tz()).strftime("%Y%m%d") != day):
+        return None
+    coverage = manifest.get("coverage") if isinstance(manifest.get("coverage"), dict) else {}
+    qfq = detail.get("qfq_coverage") if isinstance(detail.get("qfq_coverage"), dict) else {}
+    try:
+        missing_qfq = int(qfq.get("retryable_missing_count") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    qfq_gap = qfq.get("status") != "complete" or missing_qfq > 0
+    if not qfq_gap:
+        return None
+    roster = detail.get("target_roster")
+    if not isinstance(roster, list) or not roster:
+        return None
+    from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+    roster_codes = []
+    for item in roster:
+        row = item if isinstance(item, dict) else {"ts_code": item}
+        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+        if not code or not is_sh_sz_mainboard_code(code):
+            return None
+        roster_codes.append(code)
+    try:
+        expected_count = int(coverage.get("expected_n") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (not expected_count or len(roster_codes) != expected_count
+            or len(set(roster_codes)) != expected_count):
+        return None
+    expected_codes = sorted(roster_codes)
+    verified_late_codes = receipt.get("verified_late_codes")
+    if (receipt.get("target_roster_n") != expected_count
+            or sorted(receipt.get("verified_codes") or []) != expected_codes
+            or not isinstance(verified_late_codes, list)
+            or not verified_late_codes
+            or not set(verified_late_codes).issubset(set(expected_codes))):
+        return None
+    members_by_code = {}
+    for member in signature:
+        if not isinstance(member, dict):
+            return None
+        code = normalize_stock_code(member.get("code"))
+        if not code or code in members_by_code or code not in set(expected_codes):
+            return None
+        if (not str(member.get("source") or "").strip()
+                or not str(member.get("adjustment_contract_id") or "").strip()
+                or str(member.get("adjustment_anchor_date") or "").replace("-", "")[:8] != day):
+            return None
+        refs = member.get("observation_batch_refs")
+        if not isinstance(refs, list) or not refs:
+            return None
+        batch_facts = set()
+        for ref in refs:
+            if not isinstance(ref, dict) or not str(ref.get("batch_id") or "").strip():
+                return None
+            digest = str(ref.get("payload_sha256") or "").lower()
+            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                return None
+            try:
+                received = dt.datetime.fromisoformat(str(ref.get("received_at") or "").replace("Z", "+00:00"))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if (received.tzinfo is None or received.utcoffset() is None
+                    or received.astimezone(dt.timezone.utc) > checked_at.astimezone(dt.timezone.utc)):
+                return None
+            batch_facts.add((str(ref["batch_id"]), digest, received.astimezone(dt.timezone.utc)))
+        late_refs = member.get("late_batches")
+        if not isinstance(late_refs, list):
+            return None
+        for ref in late_refs:
+            if not isinstance(ref, dict):
+                return None
+            digest = str(ref.get("payload_sha256") or "").lower()
+            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                return None
+            try:
+                received = dt.datetime.fromisoformat(str(ref.get("received_at") or "").replace("Z", "+00:00"))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if (received.tzinfo is None or received.utcoffset() is None
+                    or received.astimezone(dt.timezone.utc) <= cutoff.astimezone(dt.timezone.utc)
+                    or received.astimezone(dt.timezone.utc) > checked_at.astimezone(dt.timezone.utc)):
+                return None
+            if (str(ref.get("batch_id") or ""), digest,
+                    received.astimezone(dt.timezone.utc)) not in batch_facts:
+                return None
+        members_by_code[code] = member
+    if set(members_by_code) != set(expected_codes):
+        return None
+    actual_late_codes = sorted(
+        code for code, member in members_by_code.items() if member.get("late_batches")
+    )
+    if actual_late_codes != sorted(set(verified_late_codes)):
+        return None
+    signature_hash = hashlib.sha256(json.dumps(
+        signature, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    refreeze_key = f"{day}:{signature_hash}"
+    processed = status.get("late_qfq_refreeze_keys") or []
+    if not isinstance(processed, list):
+        return None
+    if refreeze_key in {str(item) for item in processed}:
+        return None
+    return {
+        "trade_date": day,
+        "refreeze_key": refreeze_key,
+        "qfq_signature_sha256": signature_hash,
+        "prior_snapshot_id": str(manifest.get("snapshot_id") or ""),
+        "prior_cutoff_at": str(manifest.get("batch_cutoff_at") or ""),
+        "qfq_checked_at": checked_at.isoformat(),
+        "qfq_receipt_source": str(receipt.get("source") or "unspecified"),
+        "same_pool_codes": expected_codes,
+        "verified_codes": expected_codes,
+        "verified_late_codes": actual_late_codes,
+        "trigger": "late_qfq_import_requires_new_immutable_freeze",
+    }
+
+
+def _run_late_qfq_refreeze(day: str, status: dict, plan: dict) -> dict:
+    """Create one new immutable EOD batch for the prior same-session roster.
+
+    Only the existing rights-gated daily adapter is used to obtain a fresh
+    response and dated identity evidence. QFQ is read locally at the new
+    freeze cutoff. Auxiliary collectors and KG publication are intentionally
+    not repeated by this narrow recovery pass.
+    """
+    target_day = str(day or "").replace("-", "")[:8]
+
+    def blocked(reason, **extra):
+        return {"status": "blocked_data", "trade_date": target_day,
+                "late_qfq_refreeze": {"status": "blocked", "reason": reason, **extra},
+                "forward_ledger": {"ok": False, "status": "blocked", "reason": reason,
+                                   "inserted": 0}}
+
+    if not isinstance(status, dict) or not isinstance(plan, dict):
+        return blocked("late_qfq_refreeze_context_missing")
+    detail = status.get("last_result_detail")
+    detail = detail if isinstance(detail, dict) else {}
+    prior_manifest = detail.get("manifest") if isinstance(detail.get("manifest"), dict) else {}
+    if (target_day != str(plan.get("trade_date") or "").replace("-", "")[:8]
+            or target_day != str(prior_manifest.get("anchor_date") or "").replace("-", "")[:8]
+            or str(prior_manifest.get("snapshot_id") or "") != str(plan.get("prior_snapshot_id") or "")
+            or str(prior_manifest.get("batch_cutoff_at") or "") != str(plan.get("prior_cutoff_at") or "")):
+        return blocked("late_qfq_refreeze_prior_batch_changed")
+
+    roster = detail.get("target_roster")
+    if not isinstance(roster, list) or not roster:
+        return blocked("late_qfq_refreeze_roster_missing")
+    from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+    roster_codes = []
+    for item in roster:
+        row = item if isinstance(item, dict) else {"ts_code": item}
+        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+        if not code or not is_sh_sz_mainboard_code(code):
+            return blocked("late_qfq_refreeze_roster_invalid")
+        roster_codes.append(code)
+    if (len(roster_codes) != len(set(roster_codes))
+            or sorted(roster_codes) != sorted(plan.get("same_pool_codes") or [])):
+        return blocked("late_qfq_refreeze_pool_changed",
+                       expected_codes=plan.get("same_pool_codes"), actual_codes=sorted(roster_codes))
+    frozen_roster = _freeze_roster_codes(roster)
+    if len(frozen_roster) != len(roster_codes):
+        return blocked("late_qfq_refreeze_roster_normalization_mismatch")
+
+    now = dt.datetime.now(_tz())
+    if (_latest_completed_session(now) != f"{target_day[:4]}-{target_day[4:6]}-{target_day[6:8]}"
+            or now.strftime("%Y%m%d") != target_day or now.time().replace(tzinfo=None) < dt.time(15, 5)):
+        return blocked("late_qfq_refreeze_not_current_completed_session")
+    permission_blockers = collector_preflight()
+    if permission_blockers:
+        return blocked("late_qfq_refreeze_source_rights_or_adapter_blocked",
+                       blockers=permission_blockers)
+
+    now_utc = now.astimezone(dt.timezone.utc)
+    output_root = Path(os.getenv("EOD_OUTPUT_ROOT", "/data/user/research/eod_snapshots"))
+    request_ledger_path = Path(os.getenv("EOD_REQUEST_LEDGER_PATH", "/data/user/research/eod_request_log.jsonl"))
+    prior_roster_source = detail.get("roster_source")
+    try:
+        result = collect_eod_snapshot(
+            anchor_date=target_day,
+            batch_cutoff_at=now_utc,
+            expected_roster=frozen_roster,
+            fetch_daily=lambda requested_day: _fetch_daily(
+                requested_day, frozen_roster,
+                roster_metadata={"status": "ready", "source": "same_session_frozen_roster",
+                                 "member_count": len(frozen_roster),
+                                 "prior_source": prior_roster_source},
+            ),
+            output_root=output_root,
+            source_id="multi_source",
+            source_contract_id="unverified",
+            source_revision=os.getenv("EOD_SOURCE_REVISION", "unrecorded"),
+            adjustment_version="per_row_source_contract",
+            code_version=os.getenv("EOD_CODE_VERSION", "dev"),
+            permission_status="unknown",
+            required_fields_status="unavailable",
+            request_ledger_path=request_ledger_path,
+            request_started_at=now_utc,
+            freeze_at_fetch_completion=True,
+            persist_daily=lambda rows, manifest: _persist_market_daily(
+                rows, manifest, day=target_day, output_root=output_root,
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - keep recovery failure explicit
+        logger.exception("Late QFQ refreeze failed for %s", target_day)
+        return blocked("late_qfq_refreeze_collection_failed", error_type=type(exc).__name__)
+
+    trade_date_binding = _bind_frozen_trade_date(result, target_day)
+    result["target_roster"] = frozen_roster
+    result["roster_source"] = {
+        "status": "ready", "source": "same_session_frozen_roster",
+        "member_count": len(frozen_roster), "prior_source": prior_roster_source,
+    }
+    result["cache_write"] = result.get("persistence") or {"status": "not_recorded", "written_rows": 0}
+    result["cache_write_receipt_path"] = result["cache_write"].get("receipt_path")
+    result["knowledge_graph"] = {"status": "not_attempted", "reason": "late_qfq_refreeze_does_not_publish_kg"}
+    result["label_maturity"] = {"status": "not_attempted", "reason": "late_qfq_refreeze_is_input_recovery_only"}
+    result["forward_ledger_maturity"] = {
+        "ok": False, "reason": "late_qfq_refreeze_input_recovery_only",
+        "checked": 0, "matured": 0, "kg_label_maturity_separate": True,
+    }
+    from data_store.eod_snapshot import response_within_frozen_cutoff
+    response_on_time = response_within_frozen_cutoff(
+        result.get("manifest") or {}, result.get("request_record") or {},
+    )
+    if response_on_time and trade_date_binding.get("status") == "verified":
+        result["qfq_observation_checked_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        try:
+            result["qfq_coverage"] = _verified_qfq_roster_coverage(result, target_day)
+        except Exception as exc:
+            logger.exception("Late QFQ refreeze coverage check failed for %s", target_day)
+            result["qfq_coverage"] = {
+                "status": "not_assessed", "reason": "qfq_coverage_read_failed",
+                "error_type": type(exc).__name__, "retryable_missing_count": 0,
+            }
+        try:
+            result["forward_ledger"] = record_forward_ledger_from_eod_result(result)
+        except Exception as exc:
+            logger.exception("Late QFQ refreeze forward ledger failed for %s", target_day)
+            result["forward_ledger"] = {
+                "ok": False, "status": "blocked", "reason": "forward_ledger_integration_error",
+                "error_type": type(exc).__name__, "inserted": 0,
+            }
+    elif not response_on_time:
+        result["qfq_coverage"] = {
+            "status": "not_assessed", "reason": "refreeze_response_receipt_missing_or_late",
+            "retryable_missing_count": 0,
+        }
+        result["forward_ledger"] = {
+            "ok": False, "status": "blocked", "reason": "eod_response_receipt_missing_or_after_cutoff",
+            "inserted": 0,
+        }
+    else:
+        result["qfq_coverage"] = {
+            "status": "blocked_contract", "reason": "frozen_eod_trade_date_mismatch",
+            "retryable_missing_count": 0,
+        }
+        result["forward_ledger"] = {
+            "ok": False, "status": "blocked", "reason": "frozen_eod_trade_date_mismatch",
+            "inserted": 0,
+        }
+    result["retry_assessment"] = _eod_retry_assessment(result)
+    result["stage_summary"] = _eod_stage_summary(result)
+    ledger = result.get("forward_ledger") if isinstance(result.get("forward_ledger"), dict) else {}
+    result["late_qfq_refreeze"] = {
+        **plan,
+        "status": "complete" if ledger.get("ok") is True else "blocked",
+        "new_snapshot_id": (result.get("manifest") or {}).get("snapshot_id"),
+        "new_cutoff_at": (result.get("manifest") or {}).get("batch_cutoff_at"),
+    }
+    return result
+
+
+def _worker_result_detail(result: dict) -> dict:
+    """Persist the exact frozen inputs and stage receipts needed for replay."""
+    return {
+        "eod_status": result.get("status"),
+        "trade_date": result.get("trade_date"),
+        "trade_date_binding": result.get("trade_date_binding"),
+        "manifest": result.get("manifest"),
+        "request_record": _persisted_request_record(result),
+        "target_roster": result.get("target_roster"),
+        "forward_ledger": result.get("forward_ledger"),
+        "source_details": result.get("source_details"),
+        "cache_write": result.get("cache_write"),
+        "knowledge_graph": result.get("knowledge_graph"),
+        "label_maturity": result.get("label_maturity"),
+        "forward_ledger_maturity": result.get("forward_ledger_maturity"),
+        "calendar_coverage": result.get("calendar_coverage"),
+        "reasons": result.get("reasons"),
+        "roster_source": result.get("roster_source"),
+        "market_wide_daily": result.get("market_wide_daily"),
+        "auxiliary_datasets": result.get("auxiliary_datasets"),
+        "stage_summary": result.get("stage_summary"),
+        "qfq_coverage": result.get("qfq_coverage"),
+        "retry_assessment": result.get("retry_assessment"),
+    }
+
+
+def _late_qfq_refreeze_check_due(status: dict, now: dt.datetime) -> bool:
+    """Throttle the full local QFQ roster scan after normal retries exhaust."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        return False
+    checked_text = str(status.get("late_qfq_refreeze_checked_at") or "")
+    if not checked_text:
+        return True
+    try:
+        checked = dt.datetime.fromisoformat(checked_text.replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return True
+    if checked.tzinfo is None or checked.utcoffset() is None:
+        return True
+    elapsed = (now.astimezone(dt.timezone.utc) - checked.astimezone(dt.timezone.utc)).total_seconds()
+    return elapsed >= max(30, int(os.getenv("EOD_LATE_QFQ_POLL_SECONDS", "60")))
+
+
+def _handle_exhausted_worker_attempt(trade_date: str, max_attempts: int,
+                                     now: dt.datetime | None = None) -> dict:
+    """Under the worker lock, re-read state and optionally run one late-QFQ batch."""
+    day = str(trade_date or "").replace("-", "")[:8]
+    instant = now or dt.datetime.now(_tz())
+    if instant.tzinfo is None or instant.utcoffset() is None or len(day) != 8 or not day.isdigit():
+        return {"status": "blocked", "reason": "late_qfq_worker_context_invalid"}
+    with eod_run_lock(status_path().with_suffix(".run.lock")) as acquired:
+        if not acquired:
+            return {"status": "skipped", "reason": "eod_worker_lock_busy"}
+        latest = read_worker_status()
+        latest_plan = _worker_retry_plan(
+            latest, day, instant.astimezone(dt.timezone.utc), max_attempts,
+        )
+        if not latest_plan.get("exhausted"):
+            return {"status": "not_exhausted"}
+        if latest.get("state") not in {
+                "attempts_exhausted", "late_qfq_refreeze_running",
+                "late_qfq_refreeze_interrupted", "late_qfq_refreeze_blocked",
+                "late_qfq_refreeze_completed"}:
+            write_worker_status(
+                state="attempts_exhausted", next_run_at=None,
+                blockers=["daily_attempt_limit_reached"],
+                last_attempt_trade_date=day, attempt_day=day,
+                attempt_count=latest_plan["attempt_count"],
+            )
+            latest = read_worker_status()
+
+        attempted_day = str(latest.get("late_qfq_refreeze_attempt_day") or "").replace("-", "")[:8]
+        if attempted_day == day:
+            if (latest.get("late_qfq_refreeze_in_progress") is True
+                    or latest.get("state") == "late_qfq_refreeze_running"):
+                interrupted = {
+                    "status": "interrupted", "reason": "worker_restarted_during_late_qfq_refreeze",
+                    "trade_date": day, "refreeze_key": latest.get("late_qfq_refreeze_attempt_key"),
+                }
+                write_worker_status(
+                    state="late_qfq_refreeze_interrupted", late_qfq_refreeze_state="interrupted",
+                    late_qfq_refreeze_in_progress=False, late_qfq_refreeze_last_result=interrupted,
+                    last_error="late_qfq_refreeze_interrupted_no_same_day_replay",
+                )
+                return interrupted
+            if should_retry_forward_ledger_only(latest, day):
+                detail = latest.get("last_result_detail") or {}
+                manifest = detail.get("manifest") or {}
+                previous = latest.get("late_qfq_refreeze_last_result") or {}
+                if (not manifest.get("snapshot_id")
+                        or manifest.get("snapshot_id") != previous.get("new_snapshot_id")):
+                    return {"status": "blocked", "reason": "late_qfq_ledger_retry_snapshot_mismatch"}
+                count = int(latest.get("late_qfq_ledger_retry_count") or 0)
+                if count >= max_attempts:
+                    return {"status": "blocked", "reason": "late_qfq_ledger_retry_exhausted"}
+                if not _late_qfq_refreeze_check_due(latest, instant):
+                    return {"status": "not_due"}
+                stamp = instant.astimezone(dt.timezone.utc).isoformat()
+                write_worker_status(late_qfq_ledger_retry_count=count + 1,
+                                    late_qfq_refreeze_checked_at=stamp)
+                try:
+                    retried = retry_forward_ledger_from_worker_status(latest)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Late QFQ ledger retry failed for %s", day)
+                    return {"status": "blocked", "reason": "late_qfq_ledger_retry_failed",
+                            "error_type": type(exc).__name__}
+                ledger = retried.get("forward_ledger") or {}
+                complete = ledger.get("ok") is True
+                outcome = {**previous, "status": "completed" if complete else "blocked"}
+                write_worker_status(
+                    state="late_qfq_refreeze_completed" if complete else "late_qfq_refreeze_blocked",
+                    last_result_detail=retried, late_qfq_refreeze_last_result=outcome,
+                    late_qfq_refreeze_state=outcome["status"],
+                    last_error=None if complete else ledger.get("reason"),
+                    blockers=[] if complete else [str(ledger.get("reason") or "ledger_retry_failed")],
+                )
+                return outcome
+            return {"status": "already_attempted", "trade_date": day}
+        if latest.get("late_qfq_refreeze_in_progress") is True:
+            write_worker_status(late_qfq_refreeze_in_progress=False,
+                                late_qfq_refreeze_state="interrupted",
+                                late_qfq_refreeze_last_result={
+                                    "status": "interrupted", "reason": "prior_session_worker_interrupted",
+                                    "trade_date": attempted_day,
+                                })
+            latest = read_worker_status()
+        if not _enabled():
+            return {"status": "blocked", "reason": "eod_collection_disabled"}
+        if not _late_qfq_refreeze_check_due(latest, instant):
+            return {"status": "not_due"}
+
+        receipt = _late_qfq_local_receipt(latest, instant)
+        receipts = {day: receipt} if isinstance(receipt, dict) else {}
+        candidate = _late_qfq_refreeze_candidate(latest, receipts, instant)
+        if candidate is None:
+            missing = (receipt or {}).get("missing_codes") if isinstance(receipt, dict) else None
+            check = {
+                "status": "not_ready",
+                "reason": ("late_qfq_roster_incomplete" if isinstance(receipt, dict)
+                           and receipt.get("status") != "ready"
+                           else "complete_verified_late_qfq_cohort_not_available"),
+                "checked_at": instant.astimezone(dt.timezone.utc).isoformat(),
+                "verified_count": len((receipt or {}).get("verified_codes") or []),
+                "late_count": len((receipt or {}).get("verified_late_codes") or []),
+                "target_roster_n": (receipt or {}).get("target_roster_n"),
+                "missing_codes": missing or [],
+            }
+            write_worker_status(
+                late_qfq_refreeze_checked_at=check["checked_at"],
+                late_qfq_refreeze_last_check=check,
+            )
+            return check
+
+        attempts = latest.get("late_qfq_refreeze_attempts")
+        attempts = list(attempts) if isinstance(attempts, list) else []
+        attempt = {"trade_date": day, "refreeze_key": candidate["refreeze_key"],
+                   "state": "running", "started_at": instant.astimezone(dt.timezone.utc).isoformat()}
+        attempts.append(attempt)
+        keys = latest.get("late_qfq_refreeze_keys")
+        keys = list(keys) if isinstance(keys, list) else []
+        if candidate["refreeze_key"] not in keys:
+            keys.append(candidate["refreeze_key"])
+        write_worker_status(
+            state="late_qfq_refreeze_running", next_run_at=None,
+            last_attempt_trade_date=day, attempt_day=day,
+            attempt_count=latest_plan["attempt_count"],
+            late_qfq_refreeze_attempts=attempts,
+            late_qfq_refreeze_keys=keys,
+            late_qfq_refreeze_attempt_day=day,
+            late_qfq_refreeze_attempt_key=candidate["refreeze_key"],
+            late_qfq_refreeze_state="running", late_qfq_refreeze_in_progress=True,
+            late_qfq_refreeze_started_at=attempt["started_at"],
+            late_qfq_refreeze_checked_at=attempt["started_at"],
+            late_qfq_refreeze_last_check={"status": "ready", **candidate},
+            blockers=[],
+        )
+        # Re-read after the durable claim; no caller can reuse a stale snapshot
+        # or initiate a second same-day refreeze after a restart.
+        claimed = read_worker_status()
+        if (str(claimed.get("late_qfq_refreeze_attempt_key") or "") != candidate["refreeze_key"]
+                or claimed.get("late_qfq_refreeze_in_progress") is not True):
+            return {"status": "blocked", "reason": "late_qfq_refreeze_claim_lost"}
+        try:
+            result = _run_late_qfq_refreeze(day, claimed, candidate)
+        except Exception as exc:  # noqa: BLE001 - persist an actionable terminal reason
+            logger.exception("Late QFQ refreeze worker failed for %s", day)
+            result = {
+                "status": "failed", "trade_date": day,
+                "error": "late_qfq_refreeze_worker_exception",
+                "late_qfq_refreeze": {**candidate, "status": "failed",
+                                       "error_type": type(exc).__name__},
+                "forward_ledger": {"ok": False, "reason": "late_qfq_refreeze_worker_exception",
+                                   "inserted": 0},
+            }
+        ledger = result.get("forward_ledger") if isinstance(result.get("forward_ledger"), dict) else {}
+        completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
+        final_state = "completed" if ledger.get("ok") is True else "blocked"
+        result_detail = _worker_result_detail(result)
+        if not result.get("manifest"):
+            result_detail = dict(claimed.get("last_result_detail") or {})
+            result_detail["forward_ledger"] = ledger
+        result_detail["late_qfq_refreeze"] = {
+            **(result.get("late_qfq_refreeze") if isinstance(result.get("late_qfq_refreeze"), dict) else candidate),
+            "status": final_state,
+            "completed_at": completed_at,
+            "prior_snapshot_id": candidate.get("prior_snapshot_id"),
+            "prior_cutoff_at": candidate.get("prior_cutoff_at"),
+        }
+        attempts[-1] = {**attempt, "state": final_state, "completed_at": completed_at,
+                        "new_snapshot_id": (result.get("manifest") or {}).get("snapshot_id"),
+                        "forward_ledger_reason": ledger.get("reason")}
+        write_worker_status(
+            state=("late_qfq_refreeze_completed" if final_state == "completed"
+                   else "late_qfq_refreeze_blocked"),
+            last_attempt_trade_date=day, attempt_day=day,
+            attempt_count=latest_plan["attempt_count"],
+            last_run_at=completed_at, last_result=result.get("status"),
+            last_error=(None if final_state == "completed" else
+                        str(ledger.get("reason") or result.get("error") or "late_qfq_refreeze_blocked")),
+            last_result_detail=result_detail,
+            late_qfq_refreeze_attempts=attempts,
+            late_qfq_refreeze_state=final_state, late_qfq_refreeze_in_progress=False,
+            late_qfq_ledger_retry_count=0,
+            late_qfq_refreeze_last_result=result_detail["late_qfq_refreeze"],
+            late_qfq_refreeze_checked_at=completed_at,
+            next_run_at=None,
+            blockers=[] if final_state == "completed" else [str(ledger.get("reason") or "late_qfq_refreeze_blocked")],
+        )
+        return result_detail["late_qfq_refreeze"]
+
+
+def _verified_qfq_roster_coverage(result: dict, day: str, *, local_reader=None) -> dict:
+    """Read-only QFQ coverage for this exact roster, date, and frozen cutoff.
+
+    A source-level ``ready`` receipt is diagnostic only. Every active roster
+    code must have one individually verified, same-session QFQ stream whose
+    latest observation was received by the immutable EOD cutoff.
+    """
+    from data_store.stock_universe import normalize_stock_code
+
+    roster = result.get("target_roster")
+    if not isinstance(roster, list):
+        return {"status": "blocked_contract", "reason": "frozen_target_roster_missing"}
+    if not roster:
+        return {
+            "status": "not_ready_empty_roster", "stocks_requested": 0,
+            "excluded_codes": [], "complete_codes": [], "missing_codes": [],
+            "blocked_codes": [], "retryable_missing_codes": [],
+            "retryable_missing_count": 0,
+        }
+
+    manifest = result.get("manifest") if isinstance(result.get("manifest"), dict) else {}
+    request = result.get("request_record") if isinstance(result.get("request_record"), dict) else {}
+    params = request.get("params") if isinstance(request.get("params"), dict) else {}
+    target_day = str(day or "").replace("-", "")[:8]
+    manifest_day = str(manifest.get("anchor_date") or "").replace("-", "")[:8]
+    request_day = str(params.get("trade_date") or "").replace("-", "")[:8]
+    if not manifest or not request:
+        return {"status": "not_assessed", "reason": "missing_frozen_eod_manifest"}
+    if target_day != manifest_day or request_day != target_day:
+        return {"status": "blocked_contract", "reason": "qfq_target_day_mismatch"}
+    cutoff_text = str(manifest.get("batch_cutoff_at") or "")
+    try:
+        cutoff = dt.datetime.fromisoformat(cutoff_text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        cutoff = None
+    if cutoff is None or cutoff.tzinfo is None or cutoff.utcoffset() is None:
+        return {"status": "blocked_contract", "reason": "qfq_frozen_cutoff_missing_or_invalid"}
+
+    active_codes = []
+    excluded_codes = []
+    unknown_codes = []
+    for item in roster:
+        row = item if isinstance(item, dict) else {"ts_code": item}
+        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+        if not code:
+            continue
+        status = str(row.get("status") or "active").strip().lower()
+        if status in {"", "active", "enabled", "tradable", "normal"}:
+            active_codes.append(code)
+        elif status in {"suspended", "delisted", "not_listed", "st_excluded"}:
+            excluded_codes.append(code)
+        else:
+            unknown_codes.append(code)
+    active_codes = sorted(set(active_codes))
+    excluded_codes = sorted(set(excluded_codes))
+    unknown_codes = sorted(set(unknown_codes))
+    if not roster or not (active_codes or unknown_codes):
+        return {
+            "status": "not_ready_empty_roster",
+            "stocks_requested": 0,
+            "excluded_codes": excluded_codes,
+            "complete_codes": [], "missing_codes": [], "blocked_codes": [],
+            "retryable_missing_codes": [], "retryable_missing_count": 0,
+        }
+
+    coverage = manifest.get("coverage") if isinstance(manifest.get("coverage"), dict) else {}
+    raw_evidence_errors = coverage.get("identity_evidence_errors_by_code") or {}
+    evidence_errors = {
+        normalize_stock_code(code): reasons for code, reasons in raw_evidence_errors.items()
+        if normalize_stock_code(code)
+    }
+    unknown_from_manifest = {
+        normalize_stock_code(code) for code in (coverage.get("unknown_status_codes") or [])
+        if normalize_stock_code(code)
+    }
+    auxiliary = result.get("auxiliary_datasets") if isinstance(result.get("auxiliary_datasets"), dict) else {}
+    review_receipt = auxiliary.get("review_qfq_fallback") or {}
+    raw_review_stocks = review_receipt.get("stocks") if isinstance(review_receipt.get("stocks"), dict) else {}
+    review_stocks = {
+        normalize_stock_code(code): row
+        for code, row in raw_review_stocks.items()
+        if normalize_stock_code(code) and isinstance(row, dict)
+    }
+    pingan_receipt = auxiliary.get("pingan_qfq") or {}
+    pingan_rows = pingan_receipt.get("exports") if isinstance(pingan_receipt.get("exports"), list) else []
+    pingan_stocks = {
+        normalize_stock_code(row.get("code")): row
+        for row in pingan_rows if isinstance(row, dict) and row.get("code")
+    }
+
+    if local_reader is None:
+        def local_reader(code, target, cutoff_at):
+            import pandas as pd
+            from data_store.daily_market_data_service import _local
+
+            start = (pd.Timestamp(target) - pd.Timedelta(days=730)).date().isoformat()
+            selected = _local(
+                code, start, target, "current_review", "qfq", as_of=target,
+                observation_cutoff_at=cutoff_at,
+            )
+            if selected is None:
+                return None
+            frame, expected, contract, _status = selected
+            latest = contract.get("_latest_bar_observation") or {}
+            contract_params = contract.get("parameters") if isinstance(contract.get("parameters"), dict) else {}
+            dates = pd.to_datetime(frame.get("timestamps"), errors="coerce")
+            latest_day = dates.max().date().isoformat() if not dates.empty and dates.notna().any() else None
+            expected_days = {str(value).replace("-", "")[:8] for value in (expected or []) if value}
+            present_days = set(dates.dropna().dt.strftime("%Y%m%d")) if not dates.empty else set()
+            missing_days = sorted(expected_days - present_days)
+            return {
+                "latest_trade_date": latest_day,
+                "window_start": min(expected_days) if expected_days else None,
+                "window_end": max(expected_days) if expected_days else None,
+                "expected_session_count": len(expected_days),
+                "observed_session_count": len(expected_days & present_days),
+                "missing_session_count": len(missing_days),
+                "missing_session_examples": missing_days[:10],
+                "complete_session_window": bool(expected_days)
+                    and target.replace("-", "") in expected_days and not missing_days,
+                "received_at": latest.get("received_at"),
+                "adjustment_contract_id": latest.get("adjustment_contract_id"),
+                "observation_batch_refs": contract.get("_observation_batches") or [],
+                "source": contract.get("source"),
+                "basis_reference": contract.get("basis_reference"),
+                "basis_reference_status": contract.get("basis_reference_status"),
+                "basis_trust": contract.get("_basis_trust"),
+                "adjustment_mode": contract.get("adjustment_mode"),
+                "adjustment_anchor_date": contract_params.get("adjustment_anchor_date"),
+            }
+
+    complete_codes, missing_codes, blocked_codes, retryable_codes = [], [], [], []
+    available_next_freeze_codes = []
+    window_coverage_by_code = {}
+    next_freeze_window_coverage_by_code = {}
+    reasons = {}
+    cutoff_utc = cutoff.astimezone(dt.timezone.utc)
+    checked_text = str(result.get("qfq_observation_checked_at") or "")
+    try:
+        availability_cutoff = dt.datetime.fromisoformat(checked_text.replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        availability_cutoff = None
+    if availability_cutoff is not None and (
+            availability_cutoff.tzinfo is None or availability_cutoff.utcoffset() is None
+            or availability_cutoff.astimezone(dt.timezone.utc) < cutoff_utc):
+        availability_cutoff = None
+    target_iso = dt.datetime.strptime(target_day, "%Y%m%d").date().isoformat()
+
+    def _received_at(row):
+        try:
+            value = dt.datetime.fromisoformat(str(row.get("received_at") or "").replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        return value if value.tzinfo is not None and value.utcoffset() is not None else None
+
+    def _valid_for_cutoff(row, upper_utc):
+        if not isinstance(row, dict):
+            return False
+        received = _received_at(row)
+        anchor = str(row.get("adjustment_anchor_date") or "").replace("-", "")
+        try:
+            expected_session_count = int(row.get("expected_session_count") or 0)
+            missing_session_count = int(row.get("missing_session_count") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        batch_refs = row.get("observation_batch_refs")
+        if not isinstance(batch_refs, list) or not batch_refs or not row.get("adjustment_contract_id"):
+            return False
+        batch_received = []
+        for ref in batch_refs:
+            if not isinstance(ref, dict) or not str(ref.get("batch_id") or "").strip():
+                return False
+            digest = str(ref.get("payload_sha256") or "").lower()
+            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+                return False
+            ref_received = _received_at(ref)
+            if ref_received is None or ref_received.astimezone(dt.timezone.utc) > upper_utc:
+                return False
+            batch_received.append(ref_received.astimezone(dt.timezone.utc))
+        return bool(
+            row.get("latest_trade_date") == target_iso
+            and row.get("complete_session_window") is True
+            and expected_session_count > 0
+            and missing_session_count == 0
+            and received is not None
+            and received.astimezone(dt.timezone.utc) <= upper_utc
+            and row.get("adjustment_mode") == "qfq"
+            and bool(str(row.get("source") or "").strip())
+            and row.get("basis_reference_status") == "known"
+            and row.get("basis_reference") == f"front_adjusted_as_of_{target_iso}"
+            and anchor == target_day
+            and max(batch_received) <= upper_utc
+            and row.get("basis_trust") in {"verified_qfq_contract", "verified_derived_qfq_contract"}
+        )
+
+    def _record_window(target, code, row):
+        if not isinstance(row, dict):
+            return
+        batch_receipts = []
+        for ref in row.get("observation_batch_refs") or []:
+            if not isinstance(ref, dict):
+                continue
+            parsed = _received_at(ref)
+            if parsed is not None:
+                batch_receipts.append(parsed)
+        latest_batch_received = (
+            max(batch_receipts, key=lambda value: value.astimezone(dt.timezone.utc)).isoformat()
+            if batch_receipts else None
+        )
+        target[code] = {
+            "start": row.get("window_start"),
+            "end": row.get("window_end"),
+            "expected_sessions": row.get("expected_session_count"),
+            "observed_sessions": row.get("observed_session_count"),
+            "missing_sessions": row.get("missing_session_count"),
+            "complete": row.get("complete_session_window") is True,
+            "batch_count": len(row.get("observation_batch_refs") or []),
+            "latest_batch_received_at": latest_batch_received,
+        }
+
+    global_receipts = [review_receipt, pingan_receipt]
+    for code in active_codes:
+        if code in unknown_from_manifest or code in evidence_errors:
+            blocked_codes.append(code)
+            reasons[code] = "identity_evidence_not_verified"
+            continue
+        observed = None
+        try:
+            observed = local_reader(code, target_iso, cutoff)
+        except PermissionError:
+            blocked_codes.append(code)
+            reasons[code] = "qfq_source_rights_blocked"
+            continue
+        except Exception as exc:
+            observed = None
+            read_error = type(exc).__name__
+        else:
+            read_error = None
+        _record_window(window_coverage_by_code, code, observed)
+        if _valid_for_cutoff(observed, cutoff_utc):
+            complete_codes.append(code)
+            continue
+
+        later_observed = None
+        later_read_error = None
+        if availability_cutoff is not None and availability_cutoff.astimezone(dt.timezone.utc) > cutoff_utc:
+            try:
+                later_observed = local_reader(code, target_iso, availability_cutoff)
+            except PermissionError:
+                blocked_codes.append(code)
+                missing_codes.append(code)
+                reasons[code] = "qfq_source_rights_blocked"
+                continue
+            except Exception as exc:
+                later_read_error = type(exc).__name__
+        if isinstance(later_observed, dict):
+            _record_window(next_freeze_window_coverage_by_code, code, later_observed)
+        if (availability_cutoff is not None
+                and _valid_for_cutoff(later_observed, availability_cutoff.astimezone(dt.timezone.utc))):
+            missing_codes.append(code)
+            available_next_freeze_codes.append(code)
+            reasons[code] = "qfq_window_verified_after_initial_freeze_available_for_next_freeze"
+            continue
+
+        observed_for_contract = later_observed if isinstance(later_observed, dict) else observed
+        if isinstance(observed_for_contract, dict) and (
+                observed_for_contract.get("adjustment_mode") != "qfq"
+                or observed_for_contract.get("basis_reference_status") != "known"
+                or observed_for_contract.get("basis_trust") not in {
+                    "verified_qfq_contract", "verified_derived_qfq_contract",
+                }
+                or observed_for_contract.get("basis_reference") != f"front_adjusted_as_of_{target_iso}"
+                or str(observed_for_contract.get("adjustment_anchor_date") or "").replace("-", "") != target_day):
+            blocked_codes.append(code)
+            missing_codes.append(code)
+            reasons[code] = "qfq_source_contract_unverified"
+            continue
+
+        window_candidate = later_observed if isinstance(later_observed, dict) else observed
+        try:
+            window_missing_count = int((window_candidate or {}).get("missing_session_count") or 0)
+        except (TypeError, ValueError, OverflowError):
+            window_missing_count = 0
+        window_incomplete = isinstance(window_candidate, dict) and (
+            window_candidate.get("complete_session_window") is not True or window_missing_count > 0
+        )
+
+        source_statuses = []
+        row = review_stocks.get(code) if isinstance(review_stocks, dict) else None
+        if isinstance(row, dict):
+            source_statuses.append(str(row.get("status") or "unknown"))
+        pingan_row = pingan_stocks.get(code)
+        if isinstance(pingan_row, dict):
+            source_statuses.append(str(pingan_row.get("status") or "unknown"))
+        source_statuses.extend(
+            str(receipt.get("status") or "unknown") for receipt in global_receipts
+            if isinstance(receipt, dict) and receipt.get("status")
+        )
+        blocker_statuses = {
+            "blocked_source_rights", "blocked_permission", "blocked_contract",
+            "missing_same_day_eod_evidence", "no_eligible_codes",
+            "not_current_completed_session", "invalid_same_day_non_st_identity",
+            "missing_same_day_non_st_identity", "missing_local_qfq_or_calendar",
+            "missing_local_qfq_or_calendar_after_status", "source_contract_unverified",
+        }
+        blocking = next((status for status in source_statuses
+                         if status in blocker_statuses or "contract_unverified" in status
+                         or "identity" in status or "rights_blocked" in status), None)
+        missing_codes.append(code)
+        if blocking or read_error or later_read_error:
+            blocked_codes.append(code)
+            reasons[code] = blocking or f"qfq_local_read_error:{read_error or later_read_error}"
+        else:
+            retryable_codes.append(code)
+            reasons[code] = (
+                "qfq_history_window_incomplete" if window_incomplete
+                else "missing_verified_same_day_qfq_before_frozen_cutoff"
+            )
+
+    total = len(active_codes) + len(unknown_codes)
+    if not total:
+        status = "not_ready_empty_roster"
+    elif retryable_codes:
+        status = "retryable_gap"
+    elif blocked_codes or unknown_codes:
+        status = "blocked"
+    elif len(complete_codes) == total:
+        status = "complete"
+    elif available_next_freeze_codes and len(complete_codes) + len(available_next_freeze_codes) == total:
+        status = "available_for_next_freeze"
+    else:
+        status = "incomplete"
+    return {
+        "status": status,
+        "trade_date": dt.datetime.strptime(target_day, "%Y%m%d").date().isoformat(),
+        "frozen_cutoff_at": cutoff.isoformat(),
+        "stocks_requested": total,
+        "active_codes_checked": len(active_codes),
+        "excluded_codes": excluded_codes,
+        "complete_codes": sorted(complete_codes),
+        "missing_codes": sorted(missing_codes),
+        "frozen_cutoff_missing_codes": sorted(set(missing_codes)),
+        "available_for_next_freeze_codes": sorted(available_next_freeze_codes),
+        "window_coverage_by_code": window_coverage_by_code,
+        "next_freeze_window_coverage_by_code": next_freeze_window_coverage_by_code,
+        "blocked_codes": sorted(set(blocked_codes) | set(unknown_codes)),
+        "retryable_missing_codes": sorted(retryable_codes),
+        "retryable_missing_count": len(retryable_codes),
+        "reasons_by_code": reasons,
+        "source_receipts": {
+            "review_qfq_fallback": review_receipt.get("status"),
+            "pingan_qfq": pingan_receipt.get("status"),
+        },
+    }
+
+
+def _freeze_roster_codes(roster: list[dict]) -> list[dict]:
+    from data_store.stock_universe import normalize_stock_code
+
+    frozen = []
+    seen = set()
+    for item in roster or []:
+        row = item if isinstance(item, dict) else {"ts_code": item}
+        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        # resolve_expected_roster has already applied scope filtering. An
+        # omitted status therefore means a requested member; only an explicit
+        # unknown status remains unresolved for the frozen cutoff.
+        frozen.append({"ts_code": code, "status": str(row.get("status") or "active").strip().lower()})
+    return frozen
 
 
 def _collect_recent_pingan_exports(day: str, previous: dict) -> dict:
@@ -1269,8 +2726,109 @@ def _collect_verified_sector_metrics(day: str) -> dict:
         }
 
 
+def _eod_stage_summary(result: dict) -> dict:
+    """Keep raw, identity, QFQ, auxiliary, and snapshot states distinct."""
+    manifest = result.get("manifest") if isinstance(result.get("manifest"), dict) else {}
+    coverage = manifest.get("coverage") if isinstance(manifest.get("coverage"), dict) else {}
+    request_record = result.get("request_record") if isinstance(result.get("request_record"), dict) else {}
+    auxiliary = result.get("auxiliary_datasets") if isinstance(result.get("auxiliary_datasets"), dict) else {}
+    qfq_keys = sorted(key for key in auxiliary if "qfq" in str(key).lower())
+    qfq_statuses = {
+        key: str((auxiliary.get(key) or {}).get("status") or "unknown")
+        for key in qfq_keys if isinstance(auxiliary.get(key), dict)
+    }
+    qfq_coverage = result.get("qfq_coverage") if isinstance(result.get("qfq_coverage"), dict) else None
+    if qfq_coverage is not None:
+        qfq_status = str(qfq_coverage.get("status") or "not_assessed")
+    elif qfq_statuses:
+        # Receipts describe source activity, not per-code verified coverage.
+        qfq_status = "source_receipt_only_unverified"
+    else:
+        qfq_status = "not_assessed"
+
+    unknown_identity = int(coverage.get("unknown_status_n") or 0)
+    invalid_identity = int(coverage.get("identity_evidence_missing_or_invalid_n") or 0)
+    if not coverage:
+        identity_status = "not_checked"
+    elif unknown_identity or invalid_identity or coverage.get("status") == "blocked_data":
+        identity_status = "blocked_or_incomplete"
+    elif coverage.get("status") == "ready":
+        identity_status = "verified_for_roster"
+    else:
+        identity_status = "partial"
+
+    return {
+        "raw_daily": {
+            "request_status": request_record.get("status", "not_recorded"),
+            "returned_rows": request_record.get("returned_rows"),
+            "expected_codes": coverage.get("expected_n"),
+            "observed_active_codes": coverage.get("observed_active_n"),
+            "missing_active_codes": coverage.get("missing_active_n"),
+            "coverage_status": coverage.get("status", "not_checked"),
+        },
+        "identity": {
+            "status": identity_status,
+            "unknown_status_codes": unknown_identity,
+            "missing_or_invalid_evidence": invalid_identity,
+            "coverage_errors": coverage.get("errors", []),
+        },
+        "qfq": {"status": qfq_status, "coverage": qfq_coverage, "receipts": qfq_statuses},
+        "auxiliary": {
+            key: str(value.get("status") or "unknown")
+            for key, value in auxiliary.items() if isinstance(value, dict)
+        },
+        # This is the immutable EOD snapshot's status, not review admission.
+        "snapshot_manifest_status": manifest.get("status", result.get("status", "not_recorded")),
+        "canonical_persistence": result.get("persistence") or result.get("cache_write") or {
+            "status": "not_recorded"
+        },
+    }
+
+
+def _persisted_request_record(result: dict) -> dict:
+    """Retain exact request/identity provenance for manual and retry replay.
+
+    The worker status is the input to ledger-only retry and the manual cohort
+    endpoint.  Persist the original request record rather than a reduced
+    ``trade_date + st_checks`` projection, and copy the exact identity rows
+    from the supported adapter locations when needed.  Missing receipt fields
+    remain missing and will continue to fail closed.
+    """
+    request = result.get("request_record") if isinstance(result, dict) else None
+    if not isinstance(request, dict):
+        return {}
+    saved = json.loads(json.dumps(request, ensure_ascii=False, default=str))
+    params = saved.get("params") if isinstance(saved.get("params"), dict) else {}
+    source_details = result.get("source_details") if isinstance(result.get("source_details"), dict) else {}
+    if "security_identity_checks" in source_details:
+        params.setdefault("source_details_security_identity_checks", source_details.get("security_identity_checks"))
+    checks = params.get("st_checks")
+    if "st_checks" not in params:
+        checks = params.get("security_identity_checks")
+        if checks is None:
+            checks = source_details.get("security_identity_checks")
+        params["st_checks"] = checks if checks is not None else []
+    params.setdefault(
+        "identity_evidence_origin",
+        "request_record_and_source_details"
+        if source_details.get("security_identity_checks") is not None
+        and params.get("source_details_security_identity_checks") is not None
+        else "request_record.params" if params.get("st_checks") is not None else "missing",
+    )
+    saved["params"] = params
+    return saved
+
+
 def _with_label_maturity(day: str, result: dict) -> dict:
     """Finish independent local datasets and fail-closed labels at every EOD exit."""
+    try:
+        from data_store.official_calendar import calendar_coverage_health
+        calendar_health = calendar_coverage_health(dt.datetime.now(_tz()))
+        result["calendar_coverage"] = calendar_health
+        if calendar_health.get("alert") in {"warning_90d", "critical_30d", "calendar_source_unknown"}:
+            logger.warning("Official calendar coverage requires review: %s", calendar_health)
+    except Exception as exc:
+        result["calendar_coverage"] = {"status": "unavailable", "reason": type(exc).__name__}
     if result.get("status") != "disabled":
         datasets = result.setdefault("auxiliary_datasets", {})
         datasets["pingan_auto_export"] = _queue_pingan_terminal_export(day)
@@ -1323,6 +2881,7 @@ def _with_label_maturity(day: str, result: dict) -> dict:
                 "source": "institutional_cyq_adapter", "error_type": type(exc).__name__,
                 "written_rows": 0,
             }
+    result["qfq_observation_checked_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     try:
         from data_store.daily_forecast_maturity import mature_daily_forecast_labels
 
@@ -1341,12 +2900,265 @@ def _with_label_maturity(day: str, result: dict) -> dict:
             "reason_codes": ["maturity_integration_error"],
             "error_type": type(exc).__name__,
         }
+    try:
+        result["qfq_coverage"] = _verified_qfq_roster_coverage(result, day)
+    except Exception as exc:
+        logger.exception("Read-only QFQ roster coverage failed for %s", day)
+        result["qfq_coverage"] = {
+            "status": "not_assessed", "reason": "qfq_coverage_read_failed",
+            "error_type": type(exc).__name__, "retryable_missing_count": 0,
+        }
+    result["retry_assessment"] = _eod_retry_assessment(result)
+    if result.get("status") == "disabled":
+        result["forward_ledger_maturity"] = {
+            "ok": False, "reason": "eod_disabled", "checked": 0, "matured": 0,
+            "label_domain": "forward_prediction_outcomes", "kg_label_maturity_separate": True,
+        }
+    else:
+        result["forward_ledger_maturity"] = run_forward_ledger_maturity()
+    result["stage_summary"] = _eod_stage_summary(result)
     return result
 
 
-def run_once(day: str) -> dict:
+def record_forward_ledger_from_eod_result(result: dict, *, db_path: str | None = None,
+                                          generated_at: str | None = None) -> dict:
+    """Write a forward cohort only from one complete frozen after-close EOD batch.
+
+    This helper is shared by the scheduler and explicit manual endpoint. It is
+    read-only with respect to collection: it never calls a market adapter.
+    """
+    from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+
+    def blocked(reason, **extra):
+        return {"ok": False, "status": "blocked", "reason": reason,
+                "inserted": 0, **extra}
+
+    def parse_aware(value):
+        try:
+            parsed = dt.datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed.tzinfo is not None and parsed.utcoffset() is not None else None
+
+    if not isinstance(result, dict):
+        return blocked("frozen_eod_result_missing")
+    manifest = result.get("manifest") if isinstance(result.get("manifest"), dict) else {}
+    request = result.get("request_record") if isinstance(result.get("request_record"), dict) else {}
+    params = request.get("params") if isinstance(request.get("params"), dict) else {}
+    coverage = manifest.get("coverage") if isinstance(manifest.get("coverage"), dict) else {}
+    day = str(result.get("trade_date") or "").replace("-", "")[:8]
+    manifest_day = str(manifest.get("anchor_date") or "").replace("-", "")[:8]
+    request_day = str(params.get("trade_date") or "").replace("-", "")[:8]
+    if not day or len(day) != 8 or not day.isdigit() or day != manifest_day or day != request_day:
+        return blocked("frozen_eod_trade_date_mismatch")
+    if result.get("status") != "ready" or manifest.get("status") != "ready":
+        return blocked("eod_snapshot_not_ready", snapshot_status=manifest.get("status"))
+    from data_store.eod_snapshot import response_within_frozen_cutoff
+    if not response_within_frozen_cutoff(manifest, request):
+        return blocked("eod_response_receipt_missing_or_after_cutoff")
+    if (coverage.get("status") != "ready" or coverage.get("errors")
+            or int(coverage.get("unknown_status_n") or 0)
+            or int(coverage.get("identity_evidence_missing_or_invalid_n") or 0)
+            or int(coverage.get("missing_active_n") or 0)
+            or int(coverage.get("duplicate_expected_n") or 0)
+            or int(coverage.get("duplicate_observed_n") or 0)):
+        return blocked("eod_identity_or_roster_coverage_unverified")
+    roster_sha = str(coverage.get("expected_roster_sha256") or "").lower()
+    if len(roster_sha) != 64 or any(c not in "0123456789abcdef" for c in roster_sha):
+        return blocked("frozen_roster_digest_missing")
+    manifest_roster_sha = str(manifest.get("expected_roster_sha256") or "").lower()
+    calendar_sha = str(manifest.get("calendar_sha256") or "").lower()
+    snapshot_id = str(manifest.get("snapshot_id") or "").strip()
+    if manifest_roster_sha != roster_sha:
+        return blocked("manifest_roster_digest_mismatch")
+    if (len(calendar_sha) != 64 or any(c not in "0123456789abcdef" for c in calendar_sha)
+            or not str(manifest.get("calendar_version") or "").strip()
+            or len(snapshot_id) != 64):
+        return blocked("frozen_manifest_calendar_or_snapshot_evidence_missing")
+    manifest_contract = str(manifest.get("source_contract_id") or "").strip().lower()
+    if manifest_contract in {"", "unverified", "unknown", "none"}:
+        return blocked("eod_source_contract_unverified")
+    cutoff_text = str(manifest.get("batch_cutoff_at") or "")
+    try:
+        cutoff = dt.datetime.fromisoformat(cutoff_text.replace("Z", "+00:00"))
+        if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+            raise ValueError("naive")
+    except (TypeError, ValueError):
+        return blocked("eod_frozen_cutoff_invalid")
+    effective_generated = generated_at or dt.datetime.now(dt.timezone.utc).isoformat()
+    try:
+        generated = dt.datetime.fromisoformat(effective_generated.replace("Z", "+00:00"))
+        if generated.tzinfo is None or generated.utcoffset() is None:
+            raise ValueError("naive")
+    except (TypeError, ValueError):
+        return blocked("forward_generation_time_invalid")
+    local = generated.astimezone(_tz())
+    target_iso = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+    if local.date().isoformat() != target_iso or local.time().replace(tzinfo=None) < dt.time(15, 5):
+        return blocked("after_close_or_current_session_not_verified")
+    if generated.astimezone(dt.timezone.utc) < cutoff.astimezone(dt.timezone.utc):
+        return blocked("forward_generation_precedes_frozen_cutoff")
+    try:
+        reason = _completed_session_error(dt.date.fromisoformat(target_iso), generated.astimezone(_tz()))
+    except (OSError, ValueError):
+        reason = "official_trade_calendar_unavailable"
+    if reason:
+        return blocked(reason)
+    roster = result.get("target_roster")
+    if not isinstance(roster, list) or not roster:
+        return blocked("frozen_target_roster_missing")
+    roster_codes: list[str] = []
+    for item in roster:
+        row = item if isinstance(item, dict) else {"ts_code": item}
+        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+        if not code or not is_sh_sz_mainboard_code(code):
+            return blocked("frozen_roster_contains_invalid_or_out_of_scope_code")
+        roster_codes.append(code)
+    if len(roster_codes) != len(set(roster_codes)):
+        return blocked("frozen_roster_duplicate_code")
+    if int(coverage.get("expected_n") or 0) != len(roster_codes):
+        return blocked("frozen_roster_manifest_count_mismatch")
+
+    from data_store.eod_snapshot import resolve_identity_evidence
+    source_details = result.get("source_details") if isinstance(result.get("source_details"), dict) else {}
+    identity_resolution = resolve_identity_evidence(params, source_details)
+    if (identity_resolution["malformed_sources"] or identity_resolution["malformed_rows"]
+            or identity_resolution["duplicate_codes"] or identity_resolution["conflict_codes"]):
+        return blocked(
+            "frozen_identity_evidence_conflict_or_malformed",
+            malformed_sources=identity_resolution["malformed_sources"],
+            malformed_rows=identity_resolution["malformed_rows"],
+            duplicate_codes=identity_resolution["duplicate_codes"],
+            conflict_codes=identity_resolution["conflict_codes"],
+        )
+    identity_rows = identity_resolution["rows"]
+    if not isinstance(identity_rows, list):
+        return blocked("frozen_identity_evidence_missing")
+    identity_by_code = {}
+    for item in identity_rows:
+        if not isinstance(item, dict):
+            return blocked("frozen_identity_evidence_invalid")
+        code = normalize_stock_code(item.get("ts_code") or item.get("code"))
+        if not code or code in identity_by_code:
+            return blocked("frozen_identity_evidence_duplicate_or_invalid")
+        identity_by_code[code] = item
+    if set(identity_by_code) != set(roster_codes):
+        return blocked("frozen_identity_roster_membership_mismatch",
+                       missing_codes=sorted(set(roster_codes) - set(identity_by_code)),
+                       unexpected_codes=sorted(set(identity_by_code) - set(roster_codes)))
+    eligible_codes, excluded_codes = [], []
+    for code in roster_codes:
+        evidence = identity_by_code.get(code)
+        if not evidence:
+            return blocked("frozen_identity_evidence_missing", code=code)
+        received = parse_aware(evidence.get("received_at"))
+        digest = str(evidence.get("response_sha256") or "").lower()
+        evidence_code = normalize_stock_code(evidence.get("ts_code") or evidence.get("code"))
+        if (evidence_code != code or str(evidence.get("identity_as_of") or "").replace("-", "")[:8] != day
+                or not received or received.astimezone(dt.timezone.utc) > cutoff.astimezone(dt.timezone.utc)
+                or not str(evidence.get("source") or evidence.get("source_id") or "").strip()
+                or not str(evidence.get("source_contract_id") or "").strip()
+                or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+            return blocked("frozen_identity_evidence_invalid_or_late", code=code)
+        identity_status = str(evidence.get("status") or "").strip().lower()
+        is_st = str(evidence.get("is_st") or "").strip()
+        if identity_status == "verified_non_st" and is_st == "0":
+            eligible_codes.append(code)
+        elif identity_status == "excluded_st" and is_st == "1":
+            excluded_codes.append(code)
+        else:
+            return blocked("frozen_identity_not_verified_non_st", code=code)
+    if not eligible_codes:
+        return blocked("frozen_non_st_pool_empty")
+
+    qfq = result.get("qfq_coverage") if isinstance(result.get("qfq_coverage"), dict) else {}
+    qfq_cutoff = parse_aware(qfq.get("frozen_cutoff_at"))
+    complete_qfq = {normalize_stock_code(code) for code in qfq.get("complete_codes", [])
+                    if normalize_stock_code(code)}
+    if (qfq.get("status") != "complete" or not qfq_cutoff
+            or qfq_cutoff.astimezone(dt.timezone.utc) != cutoff.astimezone(dt.timezone.utc)
+            or not set(eligible_codes).issubset(complete_qfq)):
+        return blocked("frozen_qfq_pool_coverage_incomplete",
+                       expected_count=len(eligible_codes),
+                       verified_count=len(set(eligible_codes) & complete_qfq),
+                       missing_codes=sorted(set(eligible_codes) - complete_qfq))
+
+    from analysis.forward_ledger import DEFAULT_DB_PATH, record_forward_snapshot
+    target_db = db_path or os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    rec = record_forward_snapshot(
+        target_db, signal_date=target_iso, now_iso=generated.astimezone(dt.timezone.utc).isoformat(),
+        observation_cutoff_at=cutoff.astimezone(dt.timezone.utc).isoformat(),
+        expected_codes=eligible_codes, require_complete_cohort=True,
+    )
+    return {**rec, "status": "ready" if rec.get("ok") else "blocked",
+            "trade_date": target_iso, "observation_cutoff_at": cutoff.isoformat(),
+            "generated_at": generated.isoformat(), "pool_member_count": len(eligible_codes),
+            "excluded_st_count": len(excluded_codes),
+            "frozen_roster_sha256": roster_sha,
+            "frozen_eod_snapshot_id": snapshot_id}
+
+
+def retry_forward_ledger_from_worker_status(status: dict, *, db_path: str | None = None,
+                                            generated_at: str | None = None) -> dict:
+    """Retry only an atomic ledger write against the exact saved EOD freeze.
+
+    No collection, manifest regeneration, or source read is performed here.
+    """
+    detail = status.get("last_result_detail") if isinstance(status, dict) else None
+    detail = detail if isinstance(detail, dict) else {}
+    frozen = dict(detail)
+    frozen.update({
+        "status": detail.get("eod_status") or status.get("last_result"),
+        "trade_date": detail.get("trade_date") or status.get("last_attempt_trade_date"),
+        "manifest": detail.get("manifest"),
+        "request_record": detail.get("request_record"),
+        "target_roster": detail.get("target_roster"),
+        "qfq_coverage": detail.get("qfq_coverage"),
+    })
+    rec = record_forward_ledger_from_eod_result(
+        frozen, db_path=db_path, generated_at=generated_at,
+    )
+    frozen["forward_ledger"] = rec
+    frozen["retry_assessment"] = _eod_retry_assessment(frozen)
+    frozen["forward_ledger_retry_only"] = True
+    return frozen
+
+
+def should_retry_forward_ledger_only(status: dict, trade_date: str) -> bool:
+    """Accept a busy-write retry only for the still-claimed same EOD day."""
+    if not isinstance(status, dict):
+        return False
+    target = str(trade_date or "").replace("-", "")[:8]
+    detail = status.get("last_result_detail")
+    detail = detail if isinstance(detail, dict) else {}
+    forward = detail.get("forward_ledger")
+    forward = forward if isinstance(forward, dict) else {}
+    manifest = detail.get("manifest")
+    manifest = manifest if isinstance(manifest, dict) else {}
+    detail_day = str(detail.get("trade_date") or "").replace("-", "")[:8]
+    manifest_day = str(manifest.get("anchor_date") or "").replace("-", "")[:8]
+    return bool(
+        len(target) == 8 and target.isdigit()
+        and str(status.get("last_attempt_trade_date") or "").replace("-", "")[:8] == target
+        and str(status.get("attempt_day") or "").replace("-", "")[:8] == target
+        and detail_day == target and manifest_day == target
+        and forward.get("retryable") is True
+        and forward.get("reason") == "forward_cohort_sqlite_busy"
+    )
+
+
+def dispatch_eod_attempt(trade_date: str, status: dict, *, scheduled: bool = False) -> dict:
+    """Retry the saved ledger write only when all persisted day keys agree."""
+    if should_retry_forward_ledger_only(status, trade_date):
+        return retry_forward_ledger_from_worker_status(status)
+    return run_once(trade_date, scheduled=True) if scheduled else run_once(trade_date)
+
+
+def run_once(day: str, *, scheduled: bool = False) -> dict:
     if not _enabled():
-        return _with_label_maturity(day, {"status": "disabled", "trade_date": day})
+        return _with_label_maturity(day, {
+            "status": "disabled", "trade_date": day, "target_roster": [],
+        })
     previous_detail = read_worker_status().get("last_result_detail") or {}
     market_wide_result = _collect_full_market_daily(
         day, previous=previous_detail.get("market_wide_daily"),
@@ -1360,11 +3172,13 @@ def run_once(day: str) -> dict:
             "status": "failed", "trade_date": day, "error": str(exc),
             "market_wide_daily": market_wide_result,
         })
+    frozen_roster = _freeze_roster_codes(roster)
     turnover_result = _collect_eod_turnover_rate(day, roster)
     if not roster:
         return _with_label_maturity(day, {
             "status": "waiting_for_candidate_list",
             "trade_date": day,
+            "target_roster": frozen_roster,
             "roster_source": roster_metadata,
             "market_wide_daily": market_wide_result,
             "auxiliary_datasets": {
@@ -1378,6 +3192,7 @@ def run_once(day: str) -> dict:
         unlock_result = _collect_unlock_schedule_eod(day, roster, allow_fetch=False)
         return _with_label_maturity(day, {
             "status": "blocked_permission", "trade_date": day, "reasons": blockers,
+            "target_roster": frozen_roster,
             "market_wide_daily": market_wide_result,
             "auxiliary_datasets": {
                 "stock_related_news": news_result,
@@ -1405,8 +3220,9 @@ def run_once(day: str) -> dict:
             required_fields_status="unavailable",
             request_ledger_path=ledger_path,
             request_started_at=now,
-            request_finished_at=dt.datetime.now(dt.timezone.utc),
-            freeze_at_fetch_completion=_should_freeze_scheduled_fetch_completion(day, now),
+            freeze_at_fetch_completion=(
+                scheduled and _should_freeze_scheduled_fetch_completion(day, now)
+            ),
             persist_daily=lambda rows, manifest: _persist_market_daily(
                 rows, manifest, day=day, output_root=output_root,
             ),
@@ -1415,6 +3231,7 @@ def run_once(day: str) -> dict:
         logger.exception("EOD collection failed for %s: %s", day, exc)
         return _with_label_maturity(day, {
             "status": "failed", "trade_date": day, "error": str(exc),
+            "target_roster": frozen_roster,
             "market_wide_daily": market_wide_result,
             "auxiliary_datasets": {
                 "stock_related_news": news_result,
@@ -1423,6 +3240,8 @@ def run_once(day: str) -> dict:
             },
         })
     manifest = result.get("manifest") or {}
+    turnover_result = _turnover_at_cutoff(turnover_result, manifest.get("batch_cutoff_at"))
+    result["target_roster"] = frozen_roster
     result["cache_write"] = result.get("persistence") or {"status": "not_recorded", "written_rows": 0}
     result["cache_write_receipt_path"] = result["cache_write"].get("receipt_path")
     result["roster_source"] = roster_metadata
@@ -1431,9 +3250,33 @@ def run_once(day: str) -> dict:
         "turnover_rate": turnover_result,
         "unlock_schedule": unlock_result,
     }
+    trade_date_binding = _bind_frozen_trade_date(result, day)
+    if trade_date_binding.get("status") != "verified":
+        result["snapshot_status"] = result.get("status")
+        result["status"] = "blocked_data"
+        result["knowledge_graph"] = {
+            "status": "not_attempted", "reason": "frozen_eod_trade_date_mismatch",
+        }
+        result["qfq_coverage"] = {
+            "status": "blocked_contract", "reason": "frozen_eod_trade_date_mismatch",
+            "retryable_missing_count": 0,
+        }
+        result["forward_ledger"] = {
+            "ok": False, "status": "blocked", "reason": "frozen_eod_trade_date_mismatch",
+            "inserted": 0,
+        }
+        result["retry_assessment"] = {
+            "retryable": False, "reason_codes": ["frozen_eod_trade_date_mismatch"],
+        }
+        result["stage_summary"] = _eod_stage_summary(result)
+        return result
     # Archive canonical bars before any later page request consumes the snapshot.
     # This is a separate receipt; immutable collector artifacts stay unchanged.
-    if manifest.get("status") == "ready":
+    from data_store.eod_snapshot import response_within_frozen_cutoff
+    response_on_time = response_within_frozen_cutoff(manifest, result.get("request_record") or {})
+    if not response_on_time:
+        result["knowledge_graph"] = {"status": "not_attempted", "reason": "response_cutoff_unverified_or_late"}
+    elif manifest.get("status") == "ready":
         try:
             from data_store.eod_knowledge_bridge import publish_to_shared_knowledge_graph
             result["knowledge_graph"] = publish_to_shared_knowledge_graph(result["manifest_path"])
@@ -1469,7 +3312,28 @@ def run_once(day: str) -> dict:
             }
     result["market_wide_daily"] = market_wide_result
     logger.info("EOD collection %s: %s", day, result["status"])
-    return _with_label_maturity(day, result)
+    if response_on_time:
+        result = _with_label_maturity(day, result)
+    else:
+        # This routine also launches auxiliary QFQ collection and label
+        # processing. A late batch must remain an observation only.
+        result["stage_summary"] = _eod_stage_summary(result)
+    if not response_on_time:
+        result["forward_ledger"] = {
+            "ok": False, "status": "blocked", "reason": "eod_response_receipt_missing_or_after_cutoff",
+            "inserted": 0,
+        }
+    else:
+        try:
+            result["forward_ledger"] = record_forward_ledger_from_eod_result(result)
+        except Exception as exc:
+            logger.exception("Frozen forward cohort failed for %s", day)
+            result["forward_ledger"] = {
+                "ok": False, "status": "blocked", "reason": "forward_ledger_integration_error",
+                "error_type": type(exc).__name__, "inserted": 0,
+            }
+    result["retry_assessment"] = _eod_retry_assessment(result)
+    return result
 
 
 def _next_run(now: dt.datetime, run_at: str) -> dt.datetime:
@@ -1491,27 +3355,42 @@ def main() -> int:
     tz = _tz()
     run_at = os.getenv("EOD_RUN_AT", "16:30")
     if args.once:
-        day = (args.trade_date or dt.datetime.now(tz).strftime("%Y%m%d")).replace("-", "")
-        result = run_once(day)
-        write_worker_status(
-            state=result.get("status", "unknown"),
-            last_attempt_trade_date=day,
-            last_run_at=dt.datetime.now(dt.timezone.utc).isoformat(),
-            last_result=result.get("status"),
-            last_error=result.get("error"),
-            last_result_detail={
-                "source_details": result.get("source_details"),
-                "cache_write": result.get("cache_write"),
-                "knowledge_graph": result.get("knowledge_graph"),
-                "label_maturity": result.get("label_maturity"),
-                "reasons": result.get("reasons"),
-                "roster_source": result.get("roster_source"),
-                "market_wide_daily": result.get("market_wide_daily"),
-                "auxiliary_datasets": result.get("auxiliary_datasets"),
-            },
-        )
-        return 0 if result.get("status") in {"ready", "partial", "not_ready", "waiting_for_candidate_list"} else 1
-
+        with eod_run_lock(status_path().with_suffix(".run.lock")) as acquired:
+            if not acquired:
+                logger.warning("EOD run already active; manual run skipped")
+                return 2
+            day = (args.trade_date or dt.datetime.now(tz).strftime("%Y%m%d")).replace("-", "")
+            result = run_once(day)
+            write_worker_status(
+                state=result.get("status", "unknown"),
+                last_attempt_trade_date=day,
+                last_run_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                last_result=result.get("status"),
+                last_error=result.get("error"),
+                last_result_detail={
+                    "eod_status": result.get("status"),
+                    "trade_date": result.get("trade_date"),
+                    "trade_date_binding": result.get("trade_date_binding"),
+                    "manifest": result.get("manifest"),
+                    "request_record": _persisted_request_record(result),
+                    "target_roster": result.get("target_roster"),
+                    "forward_ledger": result.get("forward_ledger"),
+                    "source_details": result.get("source_details"),
+                    "cache_write": result.get("cache_write"),
+                    "knowledge_graph": result.get("knowledge_graph"),
+                    "label_maturity": result.get("label_maturity"),
+                    "forward_ledger_maturity": result.get("forward_ledger_maturity"),
+                    "reasons": result.get("reasons"),
+                    "roster_source": result.get("roster_source"),
+                    "market_wide_daily": result.get("market_wide_daily"),
+                    "calendar_coverage": result.get("calendar_coverage"),
+                    "auxiliary_datasets": result.get("auxiliary_datasets"),
+                    "stage_summary": result.get("stage_summary"),
+                    "qfq_coverage": result.get("qfq_coverage"),
+                    "retry_assessment": result.get("retry_assessment"),
+                },
+            )
+            return 0 if result.get("status") in {"ready", "partial", "not_ready", "waiting_for_candidate_list"} else 1
     logger.info("EOD worker started; collection is controlled by the persistent page setting")
     next_qfq_poll = 0.0
     while True:
@@ -1560,84 +3439,112 @@ def main() -> int:
         next_run = _next_run(now, run_at)
         if now.weekday() < 5 and now.strftime("%H:%M") >= run_at:
             day = now.strftime("%Y%m%d")
-            attempt_day = str(status.get("attempt_day") or "")
-            attempt_count = int(status.get("attempt_count") or 0) if attempt_day == day else 0
             max_attempts = max(1, int(os.getenv("EOD_MAX_ATTEMPTS_PER_DAY", "2")))
+            retry_plan = _worker_retry_plan(
+                status, day, dt.datetime.now(dt.timezone.utc), max_attempts,
+            )
+            attempt_count = int(retry_plan["attempt_count"])
             retry_at_text = str(status.get("next_run_at") or "")
-            retry_due = True
-            if last_attempt == day and attempt_day == day and attempt_count > 0:
-                try:
-                    retry_at = dt.datetime.fromisoformat(retry_at_text.replace("Z", "+00:00"))
-                    retry_due = retry_at.tzinfo is not None and dt.datetime.now(dt.timezone.utc) >= retry_at.astimezone(dt.timezone.utc)
-                except ValueError:
-                    retry_due = False
-                except TypeError:
-                    retry_due = False
-                if not retry_due and status.get("state") == "retry_wait" and retry_at_text:
-                    write_worker_status(state="retry_wait", next_run_at=retry_at_text, blockers=[])
-                    time.sleep(min(60, max(5, int(os.getenv("EOD_RETRY_POLL_SECONDS", "30")))))
-                    continue
-            if retry_due and attempt_count < max_attempts and (last_attempt != day or attempt_day == day):
-                write_worker_status(
-                    state="running",
-                    last_run_at=dt.datetime.now(dt.timezone.utc).isoformat(),
-                    last_error=None,
-                    blockers=[],
-                )
-                result = run_once(day)
-                if result.get("status") == "waiting_for_candidate_list":
-                    next_check = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)
+            if retry_plan["exhausted"]:
+                _handle_exhausted_worker_attempt(day, max_attempts, now)
+                time.sleep(15)
+                continue
+            if (not retry_plan["retry_due"] and status.get("state") == "retry_wait"
+                    and retry_at_text):
+                time.sleep(min(60, max(5, int(os.getenv("EOD_RETRY_POLL_SECONDS", "30")))))
+                continue
+            if not retry_plan["should_attempt"]:
+                time.sleep(15)
+                continue
+            if retry_plan["should_attempt"]:
+                with eod_run_lock(status_path().with_suffix(".run.lock")) as acquired:
+                    if not acquired:
+                        time.sleep(15)
+                        continue
+                    latest_status = read_worker_status()
+                    latest_plan = _worker_retry_plan(
+                        latest_status, day, dt.datetime.now(dt.timezone.utc), max_attempts
+                    )
+                    if not latest_plan["should_attempt"]:
+                        continue
+                    attempt_count = int(latest_plan["attempt_count"])
+                    claim_time = dt.datetime.now(dt.timezone.utc)
                     write_worker_status(
-                        state="waiting_for_candidate_list",
-                        next_run_at=next_check.isoformat(),
+                        state="running", last_attempt_trade_date=day, attempt_day=day,
+                        attempt_count=attempt_count + 1, last_run_at=claim_time.isoformat(),
+                        next_run_at=(claim_time + dt.timedelta(seconds=max(
+                            60, int(os.getenv("EOD_RETRY_DELAY_SECONDS", "900"))
+                        ))).isoformat(), last_error=None, blockers=[],
+                    )
+                    result = dispatch_eod_attempt(day, latest_status, scheduled=True)
+                    if result.get("status") == "waiting_for_candidate_list":
+                        next_check = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)
+                        write_worker_status(
+                            state="waiting_for_candidate_list",
+                            last_attempt_trade_date=day, attempt_day=day,
+                            attempt_count=attempt_count, next_run_at=next_check.isoformat(),
+                            last_result=result.get("status"),
+                            last_result_detail={
+                                "eod_status": result.get("status"),
+                                "trade_date": result.get("trade_date"),
+                                "trade_date_binding": result.get("trade_date_binding"),
+                                "manifest": result.get("manifest"),
+                                "request_record": _persisted_request_record(result),
+                                "target_roster": result.get("target_roster"),
+                                "forward_ledger": result.get("forward_ledger"),
+                                "roster_source": result.get("roster_source"),
+                                "market_wide_daily": result.get("market_wide_daily"),
+                                "calendar_coverage": result.get("calendar_coverage"),
+                                "label_maturity": result.get("label_maturity"),
+                                "forward_ledger_maturity": result.get("forward_ledger_maturity"),
+                                "auxiliary_datasets": result.get("auxiliary_datasets"),
+                                "stage_summary": result.get("stage_summary"),
+                                "qfq_coverage": result.get("qfq_coverage"),
+                                "retry_assessment": result.get("retry_assessment"),
+                            },
+                            blockers=[],
+                        )
+                        continue
+                    completed_attempts = attempt_count + 1
+                    retry_assessment = _eod_retry_assessment(result)
+                    result["retry_assessment"] = retry_assessment
+                    retry_status = bool(retry_assessment["retryable"])
+                    can_retry = retry_status and completed_attempts < max_attempts
+                    next_retry = _retry_time(
+                        result, dt.datetime.now(dt.timezone.utc), max_attempts - completed_attempts,
+                    ) if can_retry else None
+                    write_worker_status(
+                        state=("disabled" if not _enabled() else "retry_wait" if can_retry else result.get("status", "waiting")),
+                        last_attempt_trade_date=day,
+                        attempt_day=day,
+                        attempt_count=completed_attempts,
                         last_result=result.get("status"),
+                        last_error=result.get("error"),
                         last_result_detail={
+                            "eod_status": result.get("status"),
+                            "trade_date": result.get("trade_date"),
+                            "trade_date_binding": result.get("trade_date_binding"),
+                            "manifest": result.get("manifest"),
+                            "request_record": _persisted_request_record(result),
+                            "target_roster": result.get("target_roster"),
+                            "forward_ledger": result.get("forward_ledger"),
+                            "source_details": result.get("source_details"),
+                            "cache_write": result.get("cache_write"),
+                            "knowledge_graph": result.get("knowledge_graph"),
+                            "label_maturity": result.get("label_maturity"),
+                            "forward_ledger_maturity": result.get("forward_ledger_maturity"),
+                            "calendar_coverage": result.get("calendar_coverage"),
+                            "reasons": result.get("reasons"),
                             "roster_source": result.get("roster_source"),
                             "market_wide_daily": result.get("market_wide_daily"),
-                            "label_maturity": result.get("label_maturity"),
                             "auxiliary_datasets": result.get("auxiliary_datasets"),
+                            "stage_summary": result.get("stage_summary"),
+                            "qfq_coverage": result.get("qfq_coverage"),
+                            "retry_assessment": retry_assessment,
                         },
-                        blockers=[],
+                        next_run_at=next_retry,
                     )
-                    time.sleep(60)
                     continue
-                completed_attempts = attempt_count + 1
-                maturity_status = (result.get("label_maturity") or {}).get("status")
-                auxiliary = result.get("auxiliary_datasets") or {}
-                index_status = (auxiliary.get("review_indices") or {}).get("status")
-                retry_status = (
-                    result.get("status") in {"partial", "not_ready", "blocked_data", "failed"}
-                    or index_status in {"partial", "unavailable", "error"}
-                    or (result.get("status") == "ready"
-                        and maturity_status in {"held", "partial", "failed"})
-                    or _has_retryable_eod_auxiliary_gap(result)
-                )
-                can_retry = retry_status and completed_attempts < max_attempts
-                next_retry = (
-                    dt.datetime.now(dt.timezone.utc)
-                    + dt.timedelta(seconds=max(60, int(os.getenv("EOD_RETRY_DELAY_SECONDS", "900"))))
-                ).isoformat() if can_retry else None
-                write_worker_status(
-                    state=("disabled" if not _enabled() else "retry_wait" if can_retry else result.get("status", "waiting")),
-                    last_attempt_trade_date=day,
-                    attempt_day=day,
-                    attempt_count=completed_attempts,
-                    last_result=result.get("status"),
-                    last_error=result.get("error"),
-                    last_result_detail={
-                        "source_details": result.get("source_details"),
-                        "cache_write": result.get("cache_write"),
-                        "knowledge_graph": result.get("knowledge_graph"),
-                        "label_maturity": result.get("label_maturity"),
-                        "reasons": result.get("reasons"),
-                        "roster_source": result.get("roster_source"),
-                        "market_wide_daily": result.get("market_wide_daily"),
-                        "auxiliary_datasets": result.get("auxiliary_datasets"),
-                    },
-                    next_run_at=next_retry,
-                )
-                continue
-
         write_worker_status(state="waiting", next_run_at=next_run.isoformat(), blockers=[])
         time.sleep(15)
 

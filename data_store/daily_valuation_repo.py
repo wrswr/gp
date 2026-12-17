@@ -10,9 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import datetime as _dt
 from typing import Any, Iterable, Mapping
 
 from data_store.connection import get_conn, readonly_conn
+from data_store.sqlite_atomic import atomic_savepoint, execute_statements
 from data_store.stock_universe import normalize_stock_code
 
 
@@ -39,7 +41,20 @@ CREATE INDEX IF NOT EXISTS idx_daily_valuation_code_date
 
 
 def _ensure_table(conn) -> None:
-    conn.executescript(_SCHEMA_SQL)
+    execute_statements(conn, _SCHEMA_SQL)
+
+
+def _aware_utc(value: Any) -> _dt.datetime | None:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = _dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(_dt.timezone.utc)
 
 
 def upsert_daily_valuation_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, int | str]:
@@ -93,8 +108,8 @@ def upsert_daily_valuation_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, 
         return {"status": "empty", "written": 0, "skipped": skipped}
 
     conn = get_conn()
-    _ensure_table(conn)
-    with conn:
+    with atomic_savepoint(conn):
+        _ensure_table(conn)
         conn.executemany(
             """INSERT OR IGNORE INTO daily_valuation_observation
                (code, trade_date, source, contract_version, pe_ttm, pb_mrq, ps_ttm,
@@ -112,12 +127,21 @@ def read_daily_valuation(
     end_date: str,
     *,
     source: str | None = None,
+    received_at_cutoff: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Read local source-specific rows, latest received revision per session."""
+    """Read local rows, optionally excluding versions received after a PIT cutoff.
+
+    A cutoff must be timezone-aware. Rows with missing/naive receipt timestamps
+    are ineligible when a cutoff is requested; the reader never guesses their
+    timezone or promotes a later provider revision into a historical view.
+    """
     normalized = normalize_stock_code(code)
     start = str(start_date or "").strip()[:10]
     end = str(end_date or "").strip()[:10]
     if not normalized or len(start) != 10 or len(end) != 10 or start > end:
+        return []
+    cutoff = _aware_utc(received_at_cutoff) if received_at_cutoff is not None else None
+    if received_at_cutoff is not None and cutoff is None:
         return []
     with readonly_conn() as conn:
         if conn is None:
@@ -139,14 +163,33 @@ def read_daily_valuation(
         sql += " ORDER BY trade_date ASC, received_at DESC"
         rows = conn.execute(sql, params).fetchall()
     by_date: dict[str, dict[str, Any]] = {}
+    received_by_date: dict[str, _dt.datetime | None] = {}
     for row in rows:
         item = dict(row)
-        by_date.setdefault(item["trade_date"], item)
+        received = _aware_utc(item.get("received_at"))
+        if cutoff is not None and (received is None or received > cutoff):
+            continue
+        day = item["trade_date"]
+        previous = by_date.get(day)
+        previous_received = received_by_date.get(day)
+        if previous is None:
+            by_date[day] = item
+            received_by_date[day] = received
+        elif received is not None and (previous_received is None or received > previous_received):
+            by_date[day] = item
+            received_by_date[day] = received
+        elif (received is None and previous_received is None
+              and str(item.get("received_at") or "") > str(previous.get("received_at") or "")):
+            by_date[day] = item
     return [by_date[day] for day in sorted(by_date)]
 
 
 def read_daily_valuation_for_date(
     code: str, trade_date: str, *, source: str = "baostock",
+    received_at_cutoff: str | None = None,
 ) -> dict[str, Any] | None:
-    rows = read_daily_valuation(code, trade_date, trade_date, source=source)
+    rows = read_daily_valuation(
+        code, trade_date, trade_date, source=source,
+        received_at_cutoff=received_at_cutoff,
+    )
     return rows[-1] if rows else None

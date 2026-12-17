@@ -1637,6 +1637,10 @@ class StockKlineService:
         )
         observation_refs = raw_contract.get("_observation_batches")
         observation_refs = observation_refs if isinstance(observation_refs, list) else []
+        observation_ref_by_trade_date = raw_contract.get("_observation_ref_by_trade_date")
+        observation_ref_by_trade_date = (
+            observation_ref_by_trade_date if isinstance(observation_ref_by_trade_date, dict) else {}
+        )
         source_observation_refs = [
             {
                 "code": code,
@@ -1739,6 +1743,7 @@ class StockKlineService:
             "source": source_id,
             "source_id": source_id,
             "source_observation_refs": source_observation_refs,
+            "source_observation_ref_by_trade_date": observation_ref_by_trade_date,
             "source_observation_batch_ids": range_coverage["batch_ids"],
             "market_input_ref": market_input_ref,
             "cache_status": metadata.get("cache_status") or "local_observation",

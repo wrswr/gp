@@ -65,6 +65,7 @@ class AsyncOpportunityScorer:
         scoring_run_id: Optional[str] = None,
         market_observation_cutoff_at: Optional[str] = None,
         market_observation_trade_date: Optional[str] = None,
+        local_snapshot_only: bool = False,
     ):
         """
         初始化异步打分系统
@@ -78,9 +79,10 @@ class AsyncOpportunityScorer:
         self.max_concurrent = max_concurrent
         self.timeout_per_stock = timeout_per_stock
         self.use_v4_1 = use_v4_1
-        self.allow_market_fetch = bool(allow_market_fetch)
+        self.allow_market_fetch = bool(allow_market_fetch) and not local_snapshot_only
         self.market_observation_cutoff_at = market_observation_cutoff_at
         self.market_observation_trade_date = market_observation_trade_date
+        self.local_snapshot_only = bool(local_snapshot_only)
         self.scoring_run_id = re.sub(
             r"[^A-Za-z0-9_.:-]+", "_", str(scoring_run_id or uuid.uuid4().hex[:12])
         )[:80]
@@ -645,6 +647,7 @@ class AsyncOpportunityScorer:
                 allow_market_fetch=self.allow_market_fetch,
                 market_observation_cutoff_at=self.market_observation_cutoff_at,
                 market_observation_trade_date=self.market_observation_trade_date,
+                **({"local_snapshot_only": True} if self.local_snapshot_only else {}),
                 **self._collected_inputs(stock_code),
             )
             return result
@@ -670,6 +673,7 @@ class AsyncOpportunityScorer:
                 allow_market_fetch=self.allow_market_fetch,
                 market_observation_cutoff_at=self.market_observation_cutoff_at,
                 market_observation_trade_date=self.market_observation_trade_date,
+                **({"local_snapshot_only": True} if self.local_snapshot_only else {}),
                 **self._collected_inputs(stock_code),
             )
             return result

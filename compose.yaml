@@ -10,6 +10,10 @@ services:
       - "${LUMO_BIND_ADDRESS:-127.0.0.1}:7070:7070"
     environment:
       LUMO_RESEARCH_TOKEN: ${LUMO_RESEARCH_TOKEN:?Set LUMO_RESEARCH_TOKEN in .env}
+      # Remote POSTs require this token; loopback use remains unchanged.
+      LUMO_REMOTE_WRITE_TOKEN: ${LUMO_REMOTE_WRITE_TOKEN:-}
+      # Optional exact browser origins; unset disables cross-origin browser access.
+      LUMO_CORS_ALLOW_ORIGINS: ${LUMO_CORS_ALLOW_ORIGINS:-}
       # Exact frozen candidate snapshot; blank means no model output, never auto-pick latest.
       LUMO_KG_CANDIDATE_MODEL_SNAPSHOT_ID: ${LUMO_KG_CANDIDATE_MODEL_SNAPSHOT_ID:-}
       LUMO_RESEARCH_ASSET_ROOT: /data/user
@@ -22,7 +26,9 @@ services:
       # lineage and review outputs are being audited. Manual page reviews remain available.
       KRONOS_DISABLE_BACKGROUND_SCHEDULERS: ${KRONOS_DISABLE_BACKGROUND_SCHEDULERS:-1}
       EOD_CONTROL_STATE_PATH: /data/user/config/eod_collector_control.json
+      LUMO_EOD_PORTFOLIO_REVIEW: ${LUMO_EOD_PORTFOLIO_REVIEW:-1}
       EOD_WORKER_STATUS_PATH: /data/user/config/eod_collector_status.json
+      EOD_INCLUDE_WATCHLIST: ${EOD_INCLUDE_WATCHLIST:-1}
       EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
       EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
       EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,tushare_batch,pingan_terminal}
@@ -118,6 +124,7 @@ services:
     environment:
       EOD_CONTROL_STATE_PATH: /data/user/config/eod_collector_control.json
       EOD_WORKER_STATUS_PATH: /data/user/config/eod_collector_status.json
+      EOD_INCLUDE_WATCHLIST: ${EOD_INCLUDE_WATCHLIST:-1}
       EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
       # Empty host value intentionally disables auxiliary flow collection;
       # unset preserves the scheduler's active-roster default.

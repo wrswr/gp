@@ -129,6 +129,13 @@ def test_current_review_uses_best_single_source_stream_and_marks_unknown_basis(l
     assert meta['source']=='sina'
     assert meta['adjustment_contract']['_basis_trust']=='unverified_basis_accepted_for_current_review'
     assert meta['adjustment_contract']['_cache_storage']=='immutable_observation'
+    target_ref = meta['adjustment_contract']['_observation_ref_by_trade_date']['2026-11-12']
+    assert target_ref['code'] == '600036'
+    assert target_ref['source'] == 'sina'
+    assert target_ref['trade_date'] == '2026-11-12'
+    assert target_ref['batch_id']
+    assert len(target_ref['payload_sha256']) == 64
+    assert pd.Timestamp(target_ref['received_at']) == pd.Timestamp('2026-11-12T09:00:00Z')
 
 
 def test_unknown_basis_observation_is_not_admitted_to_historical_research(local):
@@ -267,8 +274,10 @@ def test_v34_migration_adds_observation_index_and_is_idempotent():
     assert migrate(conn) == latest_version
     conn.execute('DELETE FROM schema_version WHERE version >= 34')
     conn.execute('''CREATE TABLE ohlcv_observation_batch(
-        batch_id TEXT PRIMARY KEY, code TEXT NOT NULL, frequency TEXT NOT NULL,
+        batch_id TEXT PRIMARY KEY, dataset TEXT NOT NULL, code TEXT NOT NULL,
+        source TEXT NOT NULL, frequency TEXT NOT NULL,
         fetch_status TEXT NOT NULL, received_at TEXT NOT NULL,
+        observed_end TEXT NOT NULL, adjustment_contract_json TEXT NOT NULL,
         adjustment_contract_id TEXT)''')
     conn.execute('''CREATE TABLE ohlcv_observation_bar(
         batch_id TEXT NOT NULL, ts TEXT NOT NULL, open REAL, high REAL, low REAL,
@@ -391,3 +400,103 @@ def test_latest_security_status_preserves_explicit_suspension_evidence(local):
 
 def test_missing_security_status_stays_unknown(local):
     assert service.get_latest_security_status('002129') is None
+
+def test_amount_supplement_local_candidate_read_uses_explicit_pit_cutoff(monkeypatch):
+    from data_store import market_data_service
+
+    cutoff = "2026-12-14T17:00:00+08:00"
+    seen = {}
+    def local_candidate(*args, **kwargs):
+        seen.update(kwargs)
+        return None
+    monkeypatch.setattr("data_store.daily_market_data_service._local", local_candidate)
+    rows, receipt = market_data_service.supplement_kline_amount(
+        [{"timestamps": "2026-12-14 00:00:00", "open": 10, "high": 11,
+          "low": 9, "close": 10, "volume": 100, "amount": None}],
+        "600460", purpose="current_review", cutoff_at=cutoff,
+    )
+    assert rows[0]["amount"] is None
+    assert receipt["status"] == "unavailable"
+    assert seen["observation_cutoff_at"] == cutoff
+
+
+def test_verified_qfq_target_observation_reads_exact_local_reference_only(local, monkeypatch):
+    day = '2026-12-15'
+    day_key = day.replace('-', '')
+    connection.get_conn().execute(
+        'INSERT INTO trade_calendar(cal_date,is_open) VALUES(?,1)', (day_key,)
+    )
+    contract = {
+        'provider': 'tencent', 'source': 'tencent', 'adjustment_mode': 'qfq',
+        'basis_reference_status': 'known', 'basis_reference': f'front_adjusted_as_of_{day}',
+        'parameters': {
+            'adjustment_anchor_date': day, 'included_completed_session': day,
+            'verification': 'tencent-qfq-range-same-day-raw-anchor-v1',
+            'fq': 'qfq', 'frequency': '1d', 'current_review_only': True,
+            'raw_anchor_source_id': 'tushare', 'raw_anchor_price_match': True,
+            'raw_anchor_trade_date': day, 'raw_anchor_batch_id': 'raw-anchor',
+            'raw_anchor_payload_sha256': 'b' * 64,
+            'provider_response_sha256': 'c' * 64,
+            'volume_rounding_difference_shares': 0.0,
+            'volume_source': 'tushare_daily_raw', 'amount_source': 'tushare_daily_raw',
+            'raw_turnover_source_id': 'tushare', 'raw_turnover_row_count': 1,
+            'raw_turnover_payload_sha256': 'd' * 64,
+            'raw_turnover_observed_end': day,
+        },
+    }
+    frame = pd.DataFrame([{
+        'timestamps': f'{day} 00:00:00', 'open': 3.57, 'high': 3.61,
+        'low': 3.56, 'close': 3.59, 'volume': 1_000, 'amount': 3_590,
+    }])
+    monkeypatch.setattr(
+        'data_store.source_rights_gate.require_source_rights', lambda *_args, **_kwargs: None,
+    )
+    data_coverage_repo.record_observation_and_merge(
+        code='601375', frequency='1d', source='tencent', adjustment_contract=contract,
+        requested_start=day_key, requested_end=day_key,
+        received_at='2026-12-15T16:40:25+08:00', frame=frame,
+    )
+
+    result = service.get_verified_qfq_target_observation(
+        '601375', day, verification_at='2026-12-16T09:00:00+08:00',
+    )
+
+    assert result['available'] is True
+    assert result['code'] == '601375'
+    assert result['records'][0]['date'] == day
+    assert result['source'] == 'tencent'
+    assert result['source_observation_refs'][0]['trade_date'] == day
+    assert result['source_observation_refs'][0]['batch_id']
+    assert result['source_observation_refs'][0]['payload_sha256']
+    assert result['source_observation_ref_by_trade_date'][day] == result['source_observation_refs'][0]
+    assert result['adjustment_contract']['basis_reference'] == f'front_adjusted_as_of_{day}'
+
+
+def test_verified_qfq_target_observation_rejects_post_cutoff_reference(local, monkeypatch):
+    day = '2026-12-15'
+    ref = {
+        'code': '601375', 'source': 'tencent', 'trade_date': day,
+        'batch_id': 'batch-1', 'payload_sha256': 'a' * 64,
+        'received_at': '2026-12-16T09:00:00+08:00',
+    }
+    contract = {
+        'source': 'tencent', 'provider': 'tencent', 'adjustment_mode': 'qfq',
+        'basis_reference_status': 'known', 'basis_reference': f'front_adjusted_as_of_{day}',
+        '_basis_trust': 'verified_qfq_contract',
+        '_observation_ref_by_trade_date': {day: ref},
+        'parameters': {'adjustment_anchor_date': day, 'included_completed_session': day},
+    }
+    frame = pd.DataFrame([{
+        'timestamps': f'{day} 00:00:00', 'open': 3.57, 'high': 3.61,
+        'low': 3.56, 'close': 3.59, 'volume': 1_000, 'amount': 3_590,
+    }])
+    monkeypatch.setattr(service, '_local', lambda *_args, **_kwargs: (
+        frame, [day.replace('-', '')], contract, {},
+    ))
+
+    result = service.get_verified_qfq_target_observation(
+        '601375', day, verification_at='2026-12-15T17:00:00+08:00',
+    )
+
+    assert result['available'] is False
+    assert result['reason'] == 'target_observation_receipt_out_of_window'

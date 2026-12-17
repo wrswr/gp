@@ -319,3 +319,113 @@ def test_invalid_ohlc_is_not_used_as_short_term_input():
     assert result["input_data"]["status"] == "unavailable"
     assert result["input_data"]["bar_count"] == 0
     assert result["action_summary"]["code"] == "risk_observation"
+
+def test_incomplete_19_of_20_turnover_evidence_warns_without_erasing_observation():
+    result = build_short_term_data_driven_review(
+        stock_code="600460",
+        stock_name="士兰微",
+        historical_data=_synthetic_bars(120),
+        historical_source="verified_qfq_test_fixture",
+        decision_assessment={"short_heat": {"available": True, "level": "正常", "summary": "已核验"}},
+        health_indicators={
+            "avg_amount_20d_wan": 125407.84,
+            "liquidity_data_status": "partial",
+            "liquidity_amount_evidence_status": "verified",
+            "liquidity_turnover_evidence_status": "missing",
+            "liquidity_amount_observation_count": 20,
+            "liquidity_turnover_observation_count": 19,
+            "liquidity_required_observation_count": 20,
+            "liquidity_missing_inputs": ["20日换手率"],
+        },
+        unlock_supply={"status": "available", "completeness_status": "verified_empty", "upcoming_count": 0},
+        score_data={"details": {"fundamental": {"financial_quality": {
+            "status": "checked", "report_date": "2026-09-30",
+            "cash_flow_report_date": "2026-09-30", "net_profit_yi": 1.2,
+            "operating_cash_flow_yi": 0.9,
+        }}}},
+        market_pulse={"regime": "neutral"},
+    )
+    gate = next(item for item in result["redline_gates"]["items"] if item["id"] == "liquidity_floor")
+    assert gate["status"] == "warn"
+    assert gate["evidence_status"] == "missing"
+    assert "19/20" in gate["detail"]
+    assert "不视为通过" in gate["detail"]
+    assert result["redline_gates"]["blocked"] is False
+    assert result["action_summary"]["code"] == "risk_observation"
+
+
+def test_complete_liquidity_components_can_pass_the_gate():
+    result = build_short_term_data_driven_review(
+        stock_code="600460", stock_name="士兰微",
+        historical_data=_synthetic_bars(120),
+        historical_source="verified_qfq_test_fixture",
+        decision_assessment={"short_heat": {"available": True, "level": "正常", "summary": "已核验"}},
+        health_indicators={
+            "avg_amount_20d_wan": 125407.84,
+            "liquidity_data_status": "available",
+            "liquidity_amount_evidence_status": "verified",
+            "liquidity_turnover_evidence_status": "verified",
+            "liquidity_amount_observation_count": 20,
+            "liquidity_turnover_observation_count": 20,
+            "liquidity_required_observation_count": 20,
+        },
+        unlock_supply={"status": "available", "completeness_status": "verified_empty", "upcoming_count": 0},
+        score_data={"details": {"fundamental": {"financial_quality": {
+            "status": "checked", "report_date": "2026-09-30",
+            "cash_flow_report_date": "2026-09-30", "net_profit_yi": 1.2,
+            "operating_cash_flow_yi": 0.9,
+        }}}},
+        market_pulse={"regime": "neutral"},
+    )
+    gate = next(item for item in result["redline_gates"]["items"] if item["id"] == "liquidity_floor")
+    assert gate["status"] == "pass"
+    assert gate["evidence_status"] == "verified"
+
+
+def test_liquidity_cannot_shrink_required_window_to_nineteen_days():
+    result = build_short_term_data_driven_review(
+        stock_code="600460", stock_name="士兰微",
+        historical_data=_synthetic_bars(120),
+        historical_source="verified_qfq_test_fixture",
+        decision_assessment={"short_heat": {"available": True, "level": "正常", "summary": "已核验"}},
+        health_indicators={
+            "avg_amount_20d_wan": 4000.0,
+            "liquidity_data_status": "available",
+            "liquidity_amount_evidence_status": "verified",
+            "liquidity_turnover_evidence_status": "verified",
+            "liquidity_amount_observation_count": 19,
+            "liquidity_turnover_observation_count": 19,
+            "liquidity_required_observation_count": 19,
+        },
+        unlock_supply={"status": "available", "completeness_status": "verified_empty", "upcoming_count": 0},
+        market_pulse={"regime": "neutral"},
+    )
+    gate = next(item for item in result["redline_gates"]["items"] if item["id"] == "liquidity_floor")
+    assert gate["status"] == "warn"
+    assert gate["evidence_status"] == "missing"
+    assert "成交额 19/20 日" in gate["detail"]
+    assert "换手率 19/20 日" in gate["detail"]
+    assert "20日均成交额未完整核验" in gate["detail"]
+
+
+def test_verified_full_twenty_day_low_amount_still_blocks():
+    result = build_short_term_data_driven_review(
+        stock_code="600460", stock_name="士兰微",
+        historical_data=_synthetic_bars(120),
+        historical_source="verified_qfq_test_fixture",
+        decision_assessment={"short_heat": {"available": True, "level": "正常", "summary": "已核验"}},
+        health_indicators={
+            "avg_amount_20d_wan": 4000.0,
+            "liquidity_data_status": "partial",
+            "liquidity_amount_evidence_status": "verified",
+            "liquidity_turnover_evidence_status": "missing",
+            "liquidity_amount_observation_count": 20,
+            "liquidity_turnover_observation_count": 19,
+            "liquidity_required_observation_count": 19,
+        },
+        unlock_supply={"status": "available", "completeness_status": "verified_empty", "upcoming_count": 0},
+        market_pulse={"regime": "neutral"},
+    )
+    gate = next(item for item in result["redline_gates"]["items"] if item["id"] == "liquidity_floor")
+    assert gate["status"] == "block"
+    assert gate["evidence_status"] == "verified"

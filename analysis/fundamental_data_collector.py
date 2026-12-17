@@ -73,7 +73,11 @@ _COMPREHENSIVE_DATA_CACHE_TTL = 900
 class FundamentalDataCollector:
     """基本面财务数据采集器"""
 
-    def __init__(self, stock_code, minimal_api_mode: bool = None):
+    def __init__(
+        self, stock_code, minimal_api_mode: bool = None, *,
+        valuation_received_at_cutoff: str | None = None,
+        valuation_trade_date: str | None = None,
+    ):
         """
         初始化基本面数据采集器
 
@@ -81,6 +85,10 @@ class FundamentalDataCollector:
             stock_code: 股票代码 (例如: '688343', '000001')
         """
         self.stock_code = stock_code
+        # Historical/replay callers may set an explicit receipt-time watermark.
+        # None preserves the live current-review lookup behavior.
+        self.valuation_received_at_cutoff = valuation_received_at_cutoff
+        self.valuation_trade_date = str(valuation_trade_date or "").strip()[:10] or None
         if minimal_api_mode is None:
             env_flag = os.environ.get('KRONOS_MINIMAL_FUNDAMENTAL_API', '1').strip().lower()
             minimal_api_mode = env_flag in {'1', 'true', 'yes', 'on'}
@@ -197,7 +205,8 @@ class FundamentalDataCollector:
             from data_store.daily_valuation_repo import read_daily_valuation_for_date
 
             row = read_daily_valuation_for_date(
-                self.stock_code, target_day, source="baostock"
+                self.stock_code, target_day, source="baostock",
+                received_at_cutoff=self.valuation_received_at_cutoff,
             )
         except Exception as exc:  # noqa: BLE001 — unavailable local table keeps fields missing
             logger.debug("local BaoStock daily valuation read failed for %s: %s", self.stock_code, exc)
@@ -281,14 +290,21 @@ class FundamentalDataCollector:
         return out
 
     def _get_local_baostock_daily_valuation(self):
-        """Use a local BaoStock row only for the latest completed official session."""
+        """Use one local BaoStock row for the explicitly requested session or live session."""
         try:
             from data_store.daily_valuation_repo import read_daily_valuation_for_date
-            from data_store.official_calendar import latest_completed_session
 
-            target_day = str(latest_completed_session() or "").strip()[:10]
+            target_day = self.valuation_trade_date
+            if not target_day and self.valuation_received_at_cutoff:
+                # A historical cutoff without its target session is ambiguous;
+                # never substitute the machine's latest completed session.
+                return None
+            if not target_day:
+                from data_store.official_calendar import latest_completed_session
+                target_day = str(latest_completed_session() or "").strip()[:10]
             row = read_daily_valuation_for_date(
-                self.stock_code, target_day, source="baostock"
+                self.stock_code, target_day, source="baostock",
+                received_at_cutoff=self.valuation_received_at_cutoff,
             ) if len(target_day) == 10 else None
         except Exception as exc:  # noqa: BLE001 — no local snapshot leaves the source unavailable
             logger.debug("local BaoStock daily valuation lookup failed for %s: %s", self.stock_code, exc)
@@ -340,6 +356,24 @@ class FundamentalDataCollector:
                 item['error_type'] = type(error).__name__
                 item['reason'] = _safe_exception_text(error)
             attempts.append(item)
+
+        # A historical receipt cutoff cannot use current provider endpoints or
+        # the legacy daily_basic table (which has no row-level receipt lineage).
+        # Only the dated local valuation repository can satisfy this read.
+        if self.valuation_received_at_cutoff:
+            if not self.valuation_trade_date:
+                record('historical_valuation', 'blocked_missing_trade_date')
+                return None
+            try:
+                local = self._get_local_baostock_daily_valuation()
+            except Exception as exc:  # noqa: BLE001 — fail closed on local read errors
+                record('baostock_local_daily_valuation', 'error', exc)
+                return None
+            if self._has_valid_indicator_values(local):
+                record('baostock_local_daily_valuation', 'available')
+                return local
+            record('baostock_local_daily_valuation', 'missing_or_stale')
+            return None
 
         try:
             db_data = self._get_indicators_from_daily_basic()
@@ -697,6 +731,14 @@ class FundamentalDataCollector:
             'current_ratio': None,
         }
 
+    @staticmethod
+    def _cash_flow_pit_valid(items, observation_received_at):
+        from data_store.financial_report_pit_repo import _instant
+        published = _instant(items.get("cash_flow_published_at"))
+        received = _instant(items.get("cash_flow_received_at"))
+        bound = _instant(observation_received_at)
+        return bool(published and received and bound and published <= received <= bound)
+
     def get_financial_reports(self):
         """
         获取最新财报数据 - 使用可靠的东方财富API
@@ -704,6 +746,28 @@ class FundamentalDataCollector:
         Returns:
             dict: 财报数据
         """
+        if self.valuation_received_at_cutoff:
+            # Only an explicitly received, versioned report can satisfy a frozen read.
+            from data_store.connection import readonly_conn
+            from data_store.financial_report_pit_repo import read_financial_observations
+            try:
+                with readonly_conn() as conn:
+                    rows = read_financial_observations(
+                        conn, self.stock_code, "report_summary", self.valuation_received_at_cutoff
+                    ) if conn is not None else []
+                if not rows:
+                    return None
+                first = rows[0]
+                peers = [r for r in rows if r["report_date"] == first["report_date"]]
+                if len({r["payload_sha256"] for r in peers}) != 1:
+                    return None
+                return {**first["payload"], "report_date": first["report_date"],
+                        "published_at": first["published_at"], "received_at": first["received_at"],
+                        "data_source": first["source"], "source_url": first["source_url"],
+                        "payload_sha256": first["payload_sha256"]}
+            except Exception as exc:
+                logger.warning("Frozen financial report unavailable for %s: %s", self.stock_code, type(exc).__name__)
+                return None
         try:
             # 使用东方财富业绩报表API - 最可靠的数据源
             url = "http://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -821,16 +885,22 @@ class FundamentalDataCollector:
                             with readonly_conn() as conn:
                                 if conn is not None:
                                     rep_day = str(reports.get('report_date') or '')[:10]
-                                    row = conn.execute(
-                                        """
-                                        SELECT report_date, source, created_at, items_json
-                                        FROM financial_statement
-                                        WHERE code=? AND statement_type='key_indicators'
-                                          AND source='eastmoney_f10_zyzb' AND report_date=?
-                                        ORDER BY created_at DESC, id DESC LIMIT 1
-                                        """,
-                                        (self.stock_code, rep_day),
-                                    ).fetchone() if rep_day else None
+                                    from datetime import timezone
+                                    from data_store.financial_report_pit_repo import read_financial_observations
+                                    observations = read_financial_observations(
+                                        conn, self.stock_code, "key_indicators",
+                                        datetime.now(timezone.utc).isoformat(),
+                                    )
+                                    matching = [item for item in observations if
+                                        item["report_date"] == rep_day
+                                        and item["source"] == "eastmoney_f10_zyzb"]
+                                    row = None
+                                    if len(matching) == 1:
+                                        item = matching[0]
+                                        fields = {**item["payload"], "source_url": item["source_url"],
+                                            "published_at": item["published_at"],
+                                            "received_at": item["received_at"]}
+                                        row = (rep_day, item["source"], item["received_at"], json.dumps(fields))
                                     if row and row[1]:
                                         import json as _json
                                         local_rep_day = self._normalize_data_as_of(row[0])
@@ -883,6 +953,7 @@ class FundamentalDataCollector:
                                             and str(items.get('cash_flow_source') or '').strip()
                                             and cash_flow_received_at
                                             and cash_flow_received_at[:10] <= today
+                                            and self._cash_flow_pit_valid(items, items.get('received_at'))
                                             and cash_flow_report_day
                                             and cash_flow_report_day[:10] == rep_day
                                         ):
@@ -1130,6 +1201,21 @@ class FundamentalDataCollector:
         多空评审团·价值派 能在 ROE / 净利润同比上正常裁决（这两项原本仅来自被本机屏蔽的
         eastmoney datacenter）。Tushare 不可用时原样返回，绝不抛错。
         """
+        if self.valuation_received_at_cutoff:
+            # This path performs live requests and has no receipt-time archive.
+            # A historical cutoff must not be satisfied by a value fetched now,
+            # even if the provider reports the requested trade date.
+            acquisition = data.setdefault('financial_indicator_acquisition', {
+                'status': 'unavailable', 'attempts': [],
+            })
+            if isinstance(acquisition, dict):
+                acquisition.setdefault('attempts', []).append({
+                    'source': 'tushare_daily_basic',
+                    'status': 'blocked_historical_receipt_archive_unavailable',
+                    'requested_as_of': self.valuation_trade_date,
+                    'received_at_cutoff': self.valuation_received_at_cutoff,
+                })
+            return data
         try:
             from data_store import tushare_client
         except Exception:  # noqa: BLE001
@@ -1213,6 +1299,28 @@ class FundamentalDataCollector:
                     ), None),
                 })
             rows = bundle.get("records") or []
+            if rows:
+                r = rows[0]
+                db_as_of = self._normalize_data_as_of(r.get('trade_date'))
+                returned_code = str(r.get('ts_code') or '').strip().upper()
+                returned_source = str(r.get('source_id') or '').strip()
+                returned_contract = str(r.get('source_contract_version') or '').strip()
+                if (
+                    returned_code != str(code).strip().upper()
+                    or db_as_of != target_day
+                    or returned_source != 'tushare_daily_basic'
+                    or returned_contract != 'tushare-daily-basic-v1'
+                ):
+                    rows = []
+                    if isinstance(acquisition, dict):
+                        acquisition['status'] = 'error'
+                        acquisition['attempts'][-1].update({
+                            'status': 'error',
+                            'reason': 'provider_row_identity_date_or_contract_mismatch',
+                            'returned_as_of': db_as_of,
+                            'returned_source': returned_source or None,
+                            'returned_contract': returned_contract or None,
+                        })
             if rows:
                 r = rows[0]
                 db_as_of = self._normalize_data_as_of(r.get('trade_date'))
@@ -1326,6 +1434,23 @@ class FundamentalDataCollector:
         Returns:
             dict: 综合基本面数据
         """
+        if self.valuation_received_at_cutoff:
+            # Never reuse the unversioned live cache or call live providers in replay.
+            indicators = self.get_financial_indicators()
+            reports = self.get_financial_reports()
+            return {
+                "stock_code": self.stock_code,
+                "financial_indicators": indicators,
+                "financial_reports": reports,
+                "shareholder_info": None,
+                "industry_comparison": None,
+                "financial_indicator_acquisition": {
+                    "status": "available" if indicators else "unavailable",
+                    "attempts": list(self.last_financial_indicator_attempts),
+                },
+                "financial_report_status": "available" if reports else "missing_verified_pit_observation",
+                "received_at_cutoff": self.valuation_received_at_cutoff,
+            }
         cache_key = f"{self.stock_code}:{int(self.minimal_api_mode)}"
         cached = _COMPREHENSIVE_DATA_CACHE.get(cache_key)
         if cached and time.time() - cached['timestamp'] < _COMPREHENSIVE_DATA_CACHE_TTL:

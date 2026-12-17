@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 import re
+import re
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -37,6 +38,11 @@ from webui.services import intraday_forecast_journal
 from webui.services.watchlist_service import WatchlistStorageError
 from webui.services.c6_candidate_snapshot_service import CandidateSnapshotError
 from webui.services.auth_service import AuthService
+from webui.services.http_security import (
+    configured_cors_origins,
+    remote_write_is_authorized,
+    route_has_existing_write_auth,
+)
 from webui.services.c6_request_auth import (
     C6AuthenticationError,
     bearer_token_from_headers,
@@ -61,7 +67,9 @@ def _robyn_config() -> Config:
 
 
 app = Robyn(__file__, config=_robyn_config())
-ALLOW_CORS(app, "*")
+_CORS_ORIGINS = configured_cors_origins()
+if _CORS_ORIGINS:
+    ALLOW_CORS(app, _CORS_ORIGINS)
 
 TEMPLATE_ENV = Environment(
     loader=FileSystemLoader(str(Path(__file__).resolve().parent / "templates")),
@@ -83,12 +91,41 @@ def _asset_version(filename: str) -> str:
 
 TEMPLATE_ENV.globals["asset_v"] = _asset_version
 NATIVE_ROUTE_KEYS: set[tuple[str, str]] = set()
+_ACCOUNT_REVIEW_ROUTES = {
+    "/api/quick-review/start", "/api/batch-analysis/start", "/api/watchlist/samples",
+    "/api/watchlist/auto-archive",
+    "/api/watchlist", "/api/watchlist/alerts", "/api/watchlist/add", "/api/watchlist/remove",
+    "/api/watchlist/pin", "/api/jobs", "/api/jobs/:job_id", "/api/quick-review-llm",
+    "/api/quick-review-llm/:job_id",
+}
+
+
+def _login_required_enabled() -> bool:
+    return os.environ.get("LUMO_REQUIRE_LOGIN", "").strip().lower() in {"1", "true", "yes"}
+
+
 def _native_route(method: str, route: str):
     def decorator(handler):
         normalized_method = method.upper()
-        app.add_route(normalized_method, route, handler)
+        if route in _ACCOUNT_REVIEW_ROUTES:
+            from functools import wraps
+
+            @wraps(handler)
+            def scoped(request, *args, **kwargs):
+                if not _login_required_enabled():
+                    return handler(request, *args, **kwargs)
+                try:
+                    with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+                        return handler(request, *args, **kwargs)
+                except C6AuthenticationError as exc:
+                    return _c6_auth_error(exc)
+
+            registered = scoped
+        else:
+            registered = handler
+        app.add_route(normalized_method, route, registered)
         NATIVE_ROUTE_KEYS.add((normalized_method, route))
-        return handler
+        return registered
 
     return decorator
 
@@ -98,7 +135,31 @@ def _native_get(route: str):
 
 
 def _native_post(route: str):
-    return _native_route("POST", route)
+    from functools import wraps
+
+    def decorate(handler):
+        @wraps(handler)
+        def guarded(request, *args, **kwargs):
+            if not _login_required_enabled():
+                return handler(request, *args, **kwargs)
+            # These routes resolve the account in _native_route before invoking
+            # this handler. The account session is their write authorization.
+            if route in _ACCOUNT_REVIEW_ROUTES:
+                return handler(request, *args, **kwargs)
+            if (not route_has_existing_write_auth(route)
+                    and not remote_write_is_authorized(
+                        getattr(request, "ip_addr", None),
+                        request.headers.get("Authorization") or "",
+                    )):
+                return _json_response(
+                    {"success": False, "error": "remote_write_auth_required"},
+                    status_code=401,
+                )
+            return handler(request, *args, **kwargs)
+
+        return _native_route("POST", route)(guarded)
+
+    return decorate
 
 
 def _jvquant_individual_request(handler):
@@ -252,6 +313,8 @@ def _stock_universe_rejection_response(code: Any, name: Any = "") -> Response | 
     )
 
     normalized = normalize_stock_code(code)
+    if not normalized:
+        return _json_response({"error": "Invalid stock code"}, status_code=400)
     reason = current_stock_universe_rejection(normalized, name)
     if not reason:
         return None
@@ -977,15 +1040,22 @@ def get_market_cloud(request: Request) -> Response:
 @_native_get("/api/stock-kline/:stock_code")
 @_jvquant_individual_request
 def get_stock_kline(request: Request, stock_code=None) -> Response:
+    requested_purpose = _query_value(request, "purpose", "")
     payload, error = webui_core._get_stock_kline_payload(
         _path_param(request, "stock_code", stock_code),
         period=_query_value(request, "period", "daily"),
         limit=_query_value(request, "limit", 120),
         enforce_research_universe=False,
         as_of=_query_value(request, "as_of", "") or None,
-        purpose=("display_history" if _query_value(request, "purpose", "") == "three_day_forecast" else "historical_research" if _query_value(request, "purpose", "") == "historical_research" else None),
+        purpose=(
+            "verified_target_outcome" if requested_purpose == "verified_target_outcome"
+            else "display_history" if requested_purpose == "three_day_forecast"
+            else "historical_research" if requested_purpose == "historical_research"
+            else None
+        ),
+        target_date=_query_value(request, "target_date", "") or None,
         prefer_adjusted=(
-            _query_value(request, "purpose", "") == "three_day_forecast"
+            requested_purpose == "three_day_forecast"
             and _query_value(request, "prefer_adjusted", "") == "1"
         ),
     )
@@ -1306,6 +1376,24 @@ def run_daily_forecast(request: Request) -> Response:
     return _json_response(result, status_code=status_code)
 
 
+@_native_get("/api/stock/chart-rank-evidence")
+def chart_rank_evidence(request: Request) -> Response:
+    from webui.services.chart_rank_evidence import read_chart_m1_rank
+    from data_store.stock_universe import normalize_stock_code, current_stock_universe_rejection
+    code = normalize_stock_code(_query_value(request, "code"))
+    if not code or current_stock_universe_rejection(code):
+        return _json_response({"error": "invalid_stock_code"}, status_code=400)
+    # Robyn may already decode query values. Preserve a decoded timezone '+' instead
+    # of applying unquote_plus a second time.
+    raw_cutoff = request.query_params.to_dict().get("cutoff", "")
+    if isinstance(raw_cutoff, list):
+        raw_cutoff = raw_cutoff[0] if len(raw_cutoff) == 1 else ""
+    cutoff = unquote(str(raw_cutoff)) if isinstance(raw_cutoff, str) else ""
+    return _json_response(read_chart_m1_rank(
+        code, str(_query_value(request, "day") or ""), cutoff,
+        str(_query_value(request, "batch_id") or ""), str(_query_value(request, "sha256") or "")))
+
+
 @_native_get("/api/forward-ledger/summary")
 def get_forward_ledger_summary(request: Request) -> Response:
     from analysis.forward_ledger import DEFAULT_DB_PATH, get_ledger_summary
@@ -1315,15 +1403,26 @@ def get_forward_ledger_summary(request: Request) -> Response:
 
 @_native_post("/api/forward-ledger/run")
 def run_forward_ledger_snapshot(request: Request) -> Response:
-    from analysis.forward_ledger import (
-        DEFAULT_DB_PATH,
-        backfill_matured_outcomes,
-        get_ledger_summary,
-        record_forward_snapshot,
+    from analysis.forward_ledger import DEFAULT_DB_PATH, get_ledger_summary
+    from data_store.eod_control_state import read_worker_status
+    from scripts.eod_collector_scheduler import (
+        record_forward_ledger_from_eod_result, run_forward_ledger_maturity,
     )
+
     db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
-    rec = record_forward_snapshot(db_path)
-    bf = backfill_matured_outcomes(db_path)
+    status = read_worker_status()
+    detail = status.get("last_result_detail") if isinstance(status.get("last_result_detail"), dict) else {}
+    frozen_result = {
+        "status": detail.get("eod_status") or status.get("last_result"),
+        "trade_date": detail.get("trade_date") or status.get("last_attempt_trade_date"),
+        "manifest": detail.get("manifest"),
+        "request_record": detail.get("request_record"),
+        "source_details": detail.get("source_details"),
+        "target_roster": detail.get("target_roster"),
+        "qfq_coverage": detail.get("qfq_coverage"),
+    }
+    rec = record_forward_ledger_from_eod_result(frozen_result, db_path=db_path)
+    bf = run_forward_ledger_maturity(db_path=db_path)
     return _json_response({
         "success": bool(rec.get("ok")),
         "record": rec,
@@ -2135,8 +2234,7 @@ def start_opportunity_discovery(request: Request) -> Response:
     params, error = webui_core.ANALYSIS_JOB_PARSER.opportunity_params(_request_json(request))
     if error:
         return _json_response({"error": error}, status_code=400)
-    job = webui_core.JOB_SERVICE.start("opportunity_discovery", params, webui_core._run_opportunity_job)
-    return _json_response({"success": True, "job": webui_core._get_job_snapshot(job["id"])})
+    return _json_response(webui_core.start_command_center_recompute(), status_code=410)
 
 
 @_native_post("/api/batch-analysis/start")
@@ -2181,9 +2279,23 @@ def start_explicit_single_quick_review(request: Request) -> Response:
 def start_quick_review_llm(request: Request) -> Response:
     """Generate a fact-cited explanation from one completed quick-review snapshot."""
     body = _request_json(request) or {}
+    # The client may select a completed job and code, but cannot supply its own
+    # facts, verification flags, scores or directions to the formatter.
+    job_id = str(body.get("job_id") or "").strip() if isinstance(body, dict) else ""
+    code = str(body.get("code") or "").strip() if isinstance(body, dict) else ""
+    if not job_id or not re.fullmatch(r"\d{6}", code):
+        return _json_response({"success": False, "error": "需要已完成研判任务 ID 和股票代码。"}, status_code=400)
+    job = webui_core._get_job_snapshot(job_id)
+    if not isinstance(job, dict) or job.get("type") != "batch_analysis" or job.get("status") != "finished":
+        return _json_response({"success": False, "error": "研判任务不存在或尚未完成。"}, status_code=404)
+    result = job.get("result") if isinstance(job.get("result"), dict) else {}
+    stocks = result.get("stocks") if isinstance(result.get("stocks"), list) else []
+    matches = [stock for stock in stocks if isinstance(stock, dict) and stock.get("code") == code]
+    if len(matches) != 1:
+        return _json_response({"success": False, "error": "任务中没有唯一匹配的股票快照。"}, status_code=400)
     try:
         return _json_response(QUICK_REVIEW_LLM_SERVICE.start(
-            body.get("stock"), force_refresh=bool(body.get("force_refresh", False))))
+            matches[0], force_refresh=bool(body.get("force_refresh", False))))
     except ValueError as exc:
         return _json_response({"success": False, "status": "failed", "error": str(exc)}, status_code=400)
     except Exception as exc:  # noqa: BLE001
@@ -2194,6 +2306,50 @@ def start_quick_review_llm(request: Request) -> Response:
 @_native_get("/api/quick-review-llm/:job_id")
 def get_quick_review_llm(request: Request, job_id=None) -> Response:
     return _json_response(QUICK_REVIEW_LLM_SERVICE.get(_path_param(request, "job_id", job_id)))
+
+
+def _hydrate_history_stock_names(items: list[dict]) -> list[dict]:
+    """Fill missing or numeric-only stock names in prediction-history payloads from local SQLite."""
+    from analysis.mine_sweeper import resolve_stock_names
+    codes: set[str] = set()
+    for entry in items:
+        res = entry.get("result") if isinstance(entry, dict) else None
+        if not isinstance(res, dict):
+            continue
+        for st in (res.get("stocks") or []):
+            if isinstance(st, dict):
+                c = str(st.get("code") or "").strip()
+                n = str(st.get("name") or "").strip()
+                if c and (not n or n == c or n == "名称待获取"):
+                    codes.add(c)
+        for sl in (res.get("daily_candidate_slots") or []):
+            if isinstance(sl, dict):
+                c = str(sl.get("code") or "").strip()
+                n = str(sl.get("name") or "").strip()
+                if c and (not n or n == c or n == "名称待获取"):
+                    codes.add(c)
+    if not codes:
+        return items
+    name_map = resolve_stock_names(list(codes))
+    if not name_map:
+        return items
+    for entry in items:
+        res = entry.get("result") if isinstance(entry, dict) else None
+        if not isinstance(res, dict):
+            continue
+        for st in (res.get("stocks") or []):
+            if isinstance(st, dict):
+                c = str(st.get("code") or "").strip()
+                n = str(st.get("name") or "").strip()
+                if c in name_map and (not n or n == c or n == "名称待获取"):
+                    st["name"] = name_map[c]
+        for sl in (res.get("daily_candidate_slots") or []):
+            if isinstance(sl, dict):
+                c = str(sl.get("code") or "").strip()
+                n = str(sl.get("name") or "").strip()
+                if c in name_map and (not n or n == c or n == "名称待获取"):
+                    sl["name"] = name_map[c]
+    return items
 
 
 @_native_get("/api/prediction-history")
@@ -2207,13 +2363,14 @@ def get_prediction_history(request: Request) -> Response:
     limit = webui_core._safe_int(_query_value(request, "limit", str(default_limit)), default_limit,
                                  minimum=1, maximum=200)
     if summary_flag:
-        items = webui_core.PREDICTION_HISTORY_SERVICE.list_summaries(limit)
+        items = _hydrate_history_stock_names(webui_core.PREDICTION_HISTORY_SERVICE.list_summaries(limit))
         return _json_response({"items": items, "summary_only": True})
     items = webui_core.PREDICTION_HISTORY_SERVICE.list(limit)
     # Re-apply the current per-stock feedback correction when an older
     # snapshot is reopened.  The saved base snapshot remains unchanged.
-    items = webui_core.STOCK_FEEDBACK_SERVICE.decorate_history(items)
-    return _json_response({"items": items})
+    items = _hydrate_history_stock_names(webui_core.STOCK_FEEDBACK_SERVICE.decorate_history(items))
+    from webui.services.stock_review_presentation import review_display_copy
+    return _json_response({"items": review_display_copy(items)})
 
 
 @_native_get("/api/prediction-history/:history_id")
@@ -2222,8 +2379,51 @@ def get_prediction_history_detail(request: Request, history_id=None) -> Response
     record = webui_core.PREDICTION_HISTORY_SERVICE.get(record_id)
     if record is None:
         return _json_response({"success": False, "error": "预测历史记录不存在"}, status_code=404)
-    decorated = webui_core.STOCK_FEEDBACK_SERVICE.decorate_history([record])
-    return _json_response({"success": True, "item": decorated[0] if decorated else record})
+    decorated = _hydrate_history_stock_names(webui_core.STOCK_FEEDBACK_SERVICE.decorate_history([record]))
+    from webui.services.stock_review_presentation import review_display_copy
+    return _json_response({"success": True, "item": review_display_copy(decorated[0] if decorated else record)})
+
+
+@_native_get("/api/stock/forecast-track")
+def get_stock_forecast_track_api(request: Request) -> Response:
+    code = str(_query_value(request, "code", "") or "").strip()
+    anchor_date = str(_query_value(request, "anchor_date", "") or "").strip() or None
+    days = webui_core._safe_int(_query_value(request, "days", "15"), 15, minimum=5, maximum=60)
+    from analysis.forecast_track_service import get_stock_forecast_track
+    payload = get_stock_forecast_track(code=code, anchor_date=anchor_date, days=days)
+    status = 200 if payload.get("success") else 400
+    return _json_response(payload, status_code=status)
+
+
+@_native_get("/api/market/turnover-gate")
+def get_market_turnover_gate_api(request: Request) -> Response:
+    from analysis.market_turnover_gate import evaluate_market_turnover_gate
+    return _json_response(evaluate_market_turnover_gate(allow_online=True))
+
+
+@_native_post("/api/market/turnover-gate")
+def update_market_turnover_gate_api(request: Request) -> Response:
+    from analysis.market_turnover_gate import evaluate_market_turnover_gate, save_gate_config
+    raw_body = getattr(request, "body", None) or "{}"
+    if isinstance(raw_body, bytes):
+        raw_body = raw_body.decode("utf-8", errors="ignore")
+    try:
+        body = json.loads(raw_body) if isinstance(raw_body, str) else (raw_body if isinstance(raw_body, dict) else {})
+    except Exception:
+        body = {}
+    threshold = body.get("threshold_trillion")
+    enabled = body.get("enabled")
+    save_gate_config(
+        threshold_trillion=float(threshold) if threshold is not None else None,
+        enabled=bool(enabled) if enabled is not None else None,
+    )
+    return _json_response(evaluate_market_turnover_gate(allow_online=True))
+
+
+@_native_get("/api/market/external-windvane")
+def get_external_windvane_api(request: Request) -> Response:
+    from analysis.external_market_service import fetch_external_windvane
+    return _json_response(fetch_external_windvane())
 
 
 @_native_post("/api/prediction-history/:history_id/score")
@@ -2309,7 +2509,8 @@ def get_job(request: Request, job_id=None) -> Response:
             replay = load_latest_short_term_replay(stock["code"], webui_core.USER_ROOT)
             if replay:
                 stock["historical_replay"] = replay
-    return _json_response({"job": job})
+    from webui.services.stock_review_presentation import review_display_copy
+    return _json_response({"job": review_display_copy(job)})
 
 
 def _safe_portfolio_user_id(value: Any) -> bool:
@@ -3302,7 +3503,7 @@ def command_center_overview(request: Request) -> Response:
 
 @_native_post("/api/command-center/recompute")
 def command_center_recompute(request: Request) -> Response:
-    return _json_response(webui_core.start_command_center_recompute())
+    return _json_response(webui_core.start_command_center_recompute(), status_code=410)
 
 
 @_native_get("/api/market-pulse")
@@ -3862,8 +4063,7 @@ def screener_meta(request: Request) -> Response:
 def screener_run(request: Request) -> Response:
     """条件选股:body 为条件 JSON(market/flow/radar/accum/dragon/opportunity/tech + sort/limit)。
 
-    行情基座注入大盘云图快照(缓存优先,不强刷);技术条件注入 STOCK_KLINE_SERVICE
-    (60s TTL,候选封顶见服务 TECH_CAP)。
+    行情与技术条件仅使用同截止本地冻结数据。
     """
     try:
         cond = _request_json(request) or {}
@@ -3889,9 +4089,10 @@ def screener_run(request: Request) -> Response:
             "market_snapshot": {"status": "unavailable", "as_of": None},
             "stocks": [],
         }, status_code=503)
-    cloud = webui_core._market_cloud_payload(
-        limit=6000, force_refresh=True, trade_date=as_of,
-    ) or {}
+    from data_store.local_market_scan import read_local_market_scan_snapshot
+    scan_cutoff = datetime.now(timezone.utc).isoformat()
+    cloud = read_local_market_scan_snapshot(as_of, scan_cutoff)
+    scan_cutoff = cloud.get('observation_cutoff_at') or scan_cutoff
     market_rows = cloud.get("stocks") if isinstance(cloud.get("stocks"), list) else []
     row_validation = cloud.get("row_validation") if isinstance(cloud.get("row_validation"), dict) else {}
     if (cloud.get("error") or len(market_rows) < MARKET_CLOUD_MINIMUM_ROWS
@@ -3905,12 +4106,28 @@ def screener_run(request: Request) -> Response:
                 "source": cloud.get("source"), "unique_rows": len(market_rows),
                 "required_minimum_rows": MARKET_CLOUD_MINIMUM_ROWS,
                 "row_validation": row_validation,
+                "quote_status": cloud.get("quote_status"),
+                "roster_status": (cloud.get("universe_coverage") or {}).get("status"),
+                "roster_reason": (cloud.get("universe_coverage") or {}).get("reason_code"),
             },
             "stocks": [],
         }, status_code=503)
     target_coverage = webui_core._verify_market_snapshot_target_universe(
         market_rows, cloud.get("universe_coverage"), as_of,
     )
+    unsupported = [key for key in ('flow', 'radar', 'accum', 'dragon', 'opportunity')
+                   if isinstance(cond.get(key), dict)
+                   and any(value not in (None, '', False, []) for value in cond[key].values())]
+    if isinstance(cond.get('market'), dict) and cond['market'].get('turnover_min') is not None:
+        unsupported.append('market.turnover_min')
+    if cond.get('sort') not in (None, '', 'change_pct', 'rsi', 'quant_buy'):
+        unsupported.append('sort:' + str(cond['sort']))
+    if unsupported:
+        return _json_response({
+            'ok': False, 'status': 'incomplete', 'error': 'point_in_time_dimensions_unavailable',
+            'message': '以下条件尚无同截止时间的本地证据，未运行或保存筛选。', 'dimensions': unsupported,
+        }, status_code=409)
+    screen_cond = {**cond, 'sort': cond.get('sort') or 'change_pct'}
     if persist_query and target_coverage.get("status") != "complete":
         return _json_response({
             "ok": False, "status": "incomplete",
@@ -3939,12 +4156,18 @@ def screener_run(request: Request) -> Response:
             frame, metadata = get_daily(
                 code, start_day.isoformat(), as_of, purpose="current_review",
                 allow_fetch=False, as_of=as_of, required_adjustment_mode="qfq",
-                allow_partial=True,
+                allow_partial=True, observation_cutoff_at=scan_cutoff,
             )
             if (frame is None or frame.empty or len(frame) < int(limit)
                     or not isinstance(metadata, dict)
                     or metadata.get("coverage_status") != "complete"
                     or str(metadata.get("data_as_of") or "")[:10] != as_of):
+                return []
+            contract = metadata.get("adjustment_contract") or {}
+            if (not isinstance(contract, dict) or contract.get("adjustment_mode") != "qfq"
+                    or contract.get("basis_reference_status") != "known"
+                    or contract.get("_basis_trust") not in {
+                        "verified_qfq_contract", "verified_derived_qfq_contract"}):
                 return []
             rows = []
             for item in frame.tail(int(limit)).to_dict("records"):
@@ -3961,8 +4184,9 @@ def screener_run(request: Request) -> Response:
             return []
 
     payload = stock_screener_service.screen(
-        cond,
+        screen_cond,
         market_rows_fn=lambda: market_rows,
+        flow_window_fn=lambda _days: [], radar_rows_fn=lambda: [],
         kline_fetcher=eod_kline_fetcher,
         include_full_matches_for_snapshot=persist_query,
     )
@@ -3970,6 +4194,10 @@ def screener_run(request: Request) -> Response:
         "status": ("target_universe_verified" if target_coverage.get("status") == "complete"
                    else "sample_only_coverage_unverified"),
         "as_of": as_of,
+        "observation_cutoff_at": scan_cutoff,
+        "local_snapshot_id": cloud.get('snapshot_id'),
+        "local_roster_snapshot_id": cloud.get('roster_snapshot_id'),
+        "local_identity_snapshot_id": cloud.get('identity_snapshot_id'),
         "source": cloud.get("source"),
         "unique_rows": len(market_rows),
         "minimum_rows": MARKET_CLOUD_MINIMUM_ROWS,
@@ -4222,16 +4450,26 @@ def opportunity_canvas_export(request: Request) -> Response:
 
 @_native_get("/api/stock/financial-statements")
 def stock_financial_statements(request: Request) -> Response:
-    """个股财务三大表(默认读缓存,?force=1 强制联网刷新)。"""
     code = (_query_value(request, "code") or "").strip()
     if not code:
-        return _json_response({"error": "缺少股票代码"}, status_code=400)
+        return _json_response({"error": "missing_stock_code"}, status_code=400)
     scope_error = _stock_universe_rejection_response(code)
     if scope_error:
         return scope_error
-    force = str(_query_value(request, "force", "") or "").lower() in {"1", "true", "yes"}
-    return _json_response(webui_core.stock_financial_statements(code, force_refresh=force))
+    if str(_query_value(request, "force", "") or "").lower() in {"1", "true", "yes"}:
+        return _json_response({"error": "use_post_for_refresh"}, status_code=405)
+    return _json_response(webui_core.stock_financial_statements(code))
 
+
+@_native_post("/api/stock/financial-statements/refresh")
+def refresh_stock_financial_statements(request: Request) -> Response:
+    code = (_query_value(request, "code") or "").strip()
+    if not code:
+        return _json_response({"error": "missing_stock_code"}, status_code=400)
+    scope_error = _stock_universe_rejection_response(code)
+    if scope_error:
+        return scope_error
+    return _json_response(webui_core.stock_financial_statements(code, force_refresh=True))
 
 
 @_native_get("/api/status/pingan-terminal")
@@ -4358,6 +4596,55 @@ def _watchlist_response(operation, *args, **kwargs) -> Response:
     return _json_response(result)
 
 
+@_native_get("/api/watchlist/samples")
+def watchlist_sample_status(request: Request) -> Response:
+    return _watchlist_samples_response(False)
+
+
+@_native_get("/api/watchlist/auto-archive")
+def watchlist_auto_archive_status(request: Request) -> Response:
+    return _watchlist_auto_archive_response()
+
+
+@_native_post("/api/watchlist/auto-archive")
+def watchlist_auto_archive_update(request: Request) -> Response:
+    body = _request_json(request)
+    if not isinstance(body, dict) or type(body.get("enabled")) is not bool:
+        return _json_response({"error": "enabled_must_be_boolean"}, status_code=400)
+    return _watchlist_auto_archive_response(enabled=body["enabled"])
+
+
+def _watchlist_auto_archive_response(*, enabled=None) -> Response:
+    from webui.services.eod_portfolio_review import account_preference
+    from webui.services.user_context import current_user_id
+    user_id = current_user_id()
+    if not user_id:
+        if not _login_required_enabled():
+            user_id = "local_default"
+        else:
+            return _json_response({"error": "authorization_required"}, status_code=401)
+    try:
+        return _json_response({"success": True, **account_preference(
+            webui_core.USER_ROOT, user_id, enabled=enabled)})
+    except (ValueError, OSError):
+        return _json_response({"error": "auto_archive_storage_error"}, status_code=503)
+
+
+@_native_post("/api/watchlist/samples")
+def watchlist_samples(request: Request) -> Response:
+    return _watchlist_samples_response(True)
+
+
+def _watchlist_samples_response(run: bool) -> Response:
+    from webui.services.eod_portfolio_review import dispatch
+    try:
+        return _json_response(dispatch(webui_core, run=run))
+    except Exception as exc:
+        import logging
+        logging.exception("Watchlist samples unavailable")
+        return _json_response({"error": "自选样本检查失败 · " + type(exc).__name__}, status_code=503)
+
+
 @_native_get("/api/watchlist")
 def watchlist_list(request: Request) -> Response:
     return _watchlist_response(webui_core.WATCHLIST_SERVICE.list_with_quotes)
@@ -4407,6 +4694,9 @@ def startup() -> None:
     if _env_enabled("KRONOS_OFFLINE_TEST_MODE"):
         print("[startup] KRONOS_OFFLINE_TEST_MODE enabled; background data and scheduler tasks are disabled")
         return
+    if _env_enabled("LUMO_EOD_PORTFOLIO_REVIEW"):
+        from webui.services.eod_portfolio_review import start as start_eod_review
+        start_eod_review(webui_core)
     if not _env_enabled("KRONOS_DISABLE_AUTO_LOAD_MODEL"):
         import threading
 
@@ -4434,7 +4724,6 @@ def startup() -> None:
     webui_core.start_market_monitor()
     webui_core.start_pattern_autorefresh()
     webui_core.start_paper_eod()
-    webui_core.start_stock_push_scheduler()
     quant_radar_service.start_autosave()
     webui_core.start_sector_refresh()
 

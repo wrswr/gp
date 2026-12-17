@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import sqlite3
+from data_store.sqlite_atomic import atomic_savepoint, execute_statements
 from typing import List, Tuple
 
 
@@ -1224,6 +1225,40 @@ _MIGRATIONS: List[Tuple[int, str]] = [
           ON external_moneyflow_conflict_observation(ts_code, trade_date DESC);
         """,
     ),
+    (
+        49,
+        """-- News rows carry first/last observed receipt times; legacy rows stay unknown.""",
+    ),
+    (
+        50,
+        """-- Immutable point-in-time versions of event content and evidence.
+        CREATE TABLE IF NOT EXISTS stock_related_news_version (
+          code TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          version_sha256 TEXT NOT NULL,
+          item_json TEXT NOT NULL,
+          first_received_at TEXT,
+          last_received_at TEXT,
+          PRIMARY KEY(code, event_id, version_sha256)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_stock_related_news_version_pit
+          ON stock_related_news_version(code, first_received_at, event_id);
+        """,
+    ),
+    (
+        51,
+        """-- Append-only financial evidence. Legacy rows have no inferred receipt time.
+        CREATE TABLE IF NOT EXISTS financial_report_observation (
+          code TEXT NOT NULL, statement_type TEXT NOT NULL, report_date TEXT NOT NULL,
+          source TEXT NOT NULL, contract_version TEXT NOT NULL, source_url TEXT NOT NULL,
+          published_at TEXT NOT NULL, received_at TEXT NOT NULL,
+          payload_json TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
+          PRIMARY KEY(code, statement_type, report_date, source, contract_version, received_at, payload_sha256)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_fin_report_pit
+          ON financial_report_observation(code, statement_type, report_date DESC, received_at DESC);
+        """,
+    ),
 ]
 
 
@@ -1328,87 +1363,95 @@ def _add_review_news_excerpt_columns(conn: sqlite3.Connection) -> None:
 
 
 def migrate(conn: sqlite3.Connection) -> int:
-    """Apply pending migrations. Returns the final version.
+    """Apply each migration and its version marker in one SQLite savepoint.
 
-    Each migration script uses IF NOT EXISTS, so a partial failure followed
-    by re-run lands in the same final state. We do not wrap in a transaction
-    because `executescript` auto-commits any pending transaction in
-    autocommit-mode connections.
+    The writer lock serializes concurrent migrators. A failed migration is
+    rolled back, including DDL, without committing a caller's transaction.
     """
     current = _current_version(conn)
     for version, sql in _MIGRATIONS:
         if version <= current:
             continue
-        if version == 8:
-            _migrate_v8_raw_json(conn)
-        elif version == 11:
-            _migrate_v11_opportunity_item_sector(conn)
-        elif version == 19:
-            _migrate_v19_quant_radar_direction(conn)
-        elif version == 29:
-            _migrate_v29_paper_lots(conn)
-            if sql.strip():
-                conn.executescript(sql)
-        elif version == 30:
-            _migrate_v30_paper_execution_certainty(conn)
-            if sql.strip():
-                conn.executescript(sql)
-        elif version == 31:
-            _add_column_if_missing(conn, "data_source_contract", "valid_until", "valid_until TEXT")
-            if sql.strip():
-                conn.executescript(sql)
-        elif version == 32:
-            _add_intraday_audit_columns(conn)
-            _add_intraday_completeness_columns(conn)
-        elif version == 33:
-            _add_column_if_missing(conn, "market_flow_daily", "source", "source TEXT")
-            _add_column_if_missing(conn, "market_flow_daily", "detail_level", "detail_level TEXT")
-        elif version == 34:
-            # The OHLCV observation tables are owned by data_coverage_repo and
-            # may not exist in older installations. Add the lookup index only
-            # when the append-only batch table has already been created.
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ohlcv_observation_batch'"
-            ).fetchone()
-            if exists:
-                conn.execute(
-                    """CREATE INDEX IF NOT EXISTS idx_ohlcv_observation_batch_code_recent
-                       ON ohlcv_observation_batch(
-                           code, frequency, fetch_status, received_at DESC, batch_id DESC,
-                           adjustment_contract_id
-                       )"""
-                )
-        elif version == 44:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ohlcv_observation_batch'"
-            ).fetchone()
-            if exists:
-                conn.execute(
-                    """CREATE INDEX IF NOT EXISTS idx_ohlcv_observation_batch_review_qfq
-                       ON ohlcv_observation_batch(
-                           source,
-                           json_extract(adjustment_contract_json,
-                                        '$.parameters.adjustment_anchor_date'),
-                           observed_end, received_at DESC, batch_id DESC
-                       )
-                       WHERE dataset='ohlcv' AND frequency='1d'
-                         AND json_extract(adjustment_contract_json,
-                                          '$.adjustment_mode')='qfq'"""
-                )
-        elif version == 46:
-            _add_column_if_missing(conn, "jgdy_detail", "source_id", "source_id TEXT")
-            _add_column_if_missing(conn, "jgdy_detail", "source_record_id", "source_record_id TEXT")
-            _add_column_if_missing(conn, "jgdy_detail", "notice_date", "notice_date TEXT")
-            _add_column_if_missing(conn, "jgdy_detail", "raw_payload_json", "raw_payload_json TEXT")
-            if sql.strip():
-                conn.executescript(sql)
-        elif version == 38:
-            _add_review_news_excerpt_columns(conn)
-        elif sql.strip():
-            conn.executescript(sql)
-        conn.execute(
-            "INSERT INTO schema_version(version, applied_at) VALUES(?, ?)",
-            (version, _dt.datetime.now().isoformat(timespec="seconds")),
-        )
-        current = version
+        with atomic_savepoint(conn):
+            conn.execute("UPDATE schema_version SET version=version WHERE 0")
+            if version <= _current_version(conn):
+                current = _current_version(conn)
+                continue
+            if version == 8:
+                _migrate_v8_raw_json(conn)
+            elif version == 11:
+                _migrate_v11_opportunity_item_sector(conn)
+            elif version == 19:
+                _migrate_v19_quant_radar_direction(conn)
+            elif version == 29:
+                _migrate_v29_paper_lots(conn)
+                if sql.strip():
+                    execute_statements(conn, sql)
+            elif version == 30:
+                _migrate_v30_paper_execution_certainty(conn)
+                if sql.strip():
+                    execute_statements(conn, sql)
+            elif version == 31:
+                _add_column_if_missing(conn, "data_source_contract", "valid_until", "valid_until TEXT")
+                if sql.strip():
+                    execute_statements(conn, sql)
+            elif version == 32:
+                _add_intraday_audit_columns(conn)
+                _add_intraday_completeness_columns(conn)
+            elif version == 33:
+                _add_column_if_missing(conn, "market_flow_daily", "source", "source TEXT")
+                _add_column_if_missing(conn, "market_flow_daily", "detail_level", "detail_level TEXT")
+            elif version == 34:
+                # The OHLCV observation tables are owned by data_coverage_repo and
+                # may not exist in older installations. Add the lookup index only
+                # when the append-only batch table has already been created.
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ohlcv_observation_batch'"
+                ).fetchone()
+                if exists:
+                    conn.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_ohlcv_observation_batch_code_recent
+                           ON ohlcv_observation_batch(
+                               code, frequency, fetch_status, received_at DESC, batch_id DESC,
+                               adjustment_contract_id
+                           )"""
+                    )
+            elif version == 44:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ohlcv_observation_batch'"
+                ).fetchone()
+                if exists:
+                    conn.execute(
+                        """CREATE INDEX IF NOT EXISTS idx_ohlcv_observation_batch_review_qfq
+                           ON ohlcv_observation_batch(
+                               source,
+                               json_extract(adjustment_contract_json,
+                                            '$.parameters.adjustment_anchor_date'),
+                               observed_end, received_at DESC, batch_id DESC
+                           )
+                           WHERE dataset='ohlcv' AND frequency='1d'
+                             AND json_extract(adjustment_contract_json,
+                                              '$.adjustment_mode')='qfq'"""
+                    )
+            elif version == 46:
+                _add_column_if_missing(conn, "jgdy_detail", "source_id", "source_id TEXT")
+                _add_column_if_missing(conn, "jgdy_detail", "source_record_id", "source_record_id TEXT")
+                _add_column_if_missing(conn, "jgdy_detail", "notice_date", "notice_date TEXT")
+                _add_column_if_missing(conn, "jgdy_detail", "raw_payload_json", "raw_payload_json TEXT")
+                if sql.strip():
+                    execute_statements(conn, sql)
+            elif version == 38:
+                _add_review_news_excerpt_columns(conn)
+            elif version == 49:
+                _add_column_if_missing(conn, "stock_related_news", "first_received_at", "first_received_at TEXT")
+                _add_column_if_missing(conn, "stock_related_news", "last_received_at", "last_received_at TEXT")
+                if sql.strip():
+                    execute_statements(conn, sql)
+            elif sql.strip():
+                execute_statements(conn, sql)
+            conn.execute(
+                "INSERT INTO schema_version(version, applied_at) VALUES(?, ?)",
+                (version, _dt.datetime.now().isoformat(timespec="seconds")),
+            )
+            current = version
     return current

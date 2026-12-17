@@ -1,6 +1,7 @@
 """个股关联新闻缓存：每次刷新整体替换该 code 的记录（缓存优先+按需刷新）。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import datetime as _dt
@@ -49,6 +50,18 @@ def _parse_fetch_time(value: Any) -> _dt.datetime | None:
         return parsed.astimezone(_dt.timezone.utc)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _received_time(item: Dict[str, Any], fallback: str) -> str | None:
+    """Normalize an explicit aware receipt time; never invent a zone for naive values."""
+    raw = item.get("received_at") if item.get("received_at") not in (None, "") else fallback
+    try:
+        value = _dt.datetime.fromisoformat(str(raw or "").strip().replace("Z", "+00:00"))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if value.tzinfo is None:
+        return None
+    return value.astimezone(_dt.timezone.utc).isoformat()
 
 
 def _source_metadata(item: Dict[str, Any]) -> str | None:
@@ -132,34 +145,8 @@ def _merge_source_metadata(existing_json: str | None, incoming_json: str | None)
 
 
 def replace_for_code(code: str, items: List[Dict[str, Any]], fetched_at: str) -> int:
-    conn = get_conn()
-    conn.execute("BEGIN")
-    try:
-        conn.execute("DELETE FROM stock_related_news WHERE code=?", (code,))
-        n = 0
-        for it in items:
-            if not is_clean_news_item(it):
-                continue
-            cleaned_source = _clean_source_chain(it.get("source"))
-            conn.execute(
-                """INSERT OR IGNORE INTO stock_related_news
-                   (code, tier, title, url, source, published_at,
-                    relation_reason, sentiment, content_hash, fetched_at,
-                    source_excerpt, source_excerpt_kind, source_metadata_json)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (code, it.get("tier"), str(it.get("title") or "").strip(), str(it.get("url") or "").strip(),
-                 cleaned_source, str(it.get("published_at") or "").strip(), it.get("relation_reason"),
-                 it.get("sentiment"), it.get("content_hash"), fetched_at,
-                 (str(it.get("source_excerpt") or it.get("summary") or "").strip()[:4000] or None),
-                 (str(it.get("source_excerpt_kind") or "").strip() or None),
-                 _source_metadata(it)),
-            )
-            n += 1
-        conn.execute("COMMIT")
-        return n
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+    """Deprecated compatibility name; merge without deleting earlier disclosures."""
+    return merge_for_code(code, items, fetched_at)
 
 
 
@@ -189,14 +176,15 @@ def merge_for_code(code: str, items: List[Dict[str, Any]], fetched_at: str) -> i
             source_metadata_json = _merge_source_metadata(
                 existing[3] if existing else None, _source_metadata(item)
             )
+            received_at = _received_time(item, fetched_at)
             reason = str(item.get("relation_reason") or "")
             publication_status = str(item.get("published_at_status") or "missing")
             reason = f"{reason}; publication_time={publication_status}" if reason else f"publication_time={publication_status}"
             conn.execute(
                 """INSERT INTO stock_related_news
                    (code,tier,title,url,source,published_at,relation_reason,sentiment,content_hash,fetched_at,
-                    source_excerpt,source_excerpt_kind,source_metadata_json)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    source_excerpt,source_excerpt_kind,source_metadata_json,first_received_at,last_received_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                    ON CONFLICT(code,content_hash) DO UPDATE SET
                      tier=CASE WHEN excluded.tier='direct' THEN excluded.tier ELSE stock_related_news.tier END,
                      url=COALESCE(stock_related_news.url,excluded.url),
@@ -217,11 +205,21 @@ def merge_for_code(code: str, items: List[Dict[str, Any]], fetched_at: str) -> i
                          THEN excluded.source_excerpt_kind
                        ELSE COALESCE(stock_related_news.source_excerpt_kind,excluded.source_excerpt_kind) END,
                      source_metadata_json=COALESCE(excluded.source_metadata_json,stock_related_news.source_metadata_json),
-                     fetched_at=excluded.fetched_at""",
+                     last_received_at=CASE
+                       WHEN excluded.last_received_at IS NULL THEN stock_related_news.last_received_at
+                       WHEN stock_related_news.last_received_at IS NULL THEN excluded.last_received_at
+                       WHEN julianday(excluded.last_received_at)>=julianday(stock_related_news.last_received_at)
+                         THEN excluded.last_received_at
+                       ELSE stock_related_news.last_received_at END,
+                     fetched_at=CASE
+                       WHEN julianday(excluded.fetched_at)>=julianday(stock_related_news.fetched_at)
+                         THEN excluded.fetched_at
+                       ELSE stock_related_news.fetched_at END""",
                 (code,item.get("tier") or "direct",title,item.get("url"),source,item.get("published_at"),
                  reason,item.get("sentiment"),content_hash,fetched_at,
-                 source_excerpt,source_excerpt_kind,source_metadata_json),
+                 source_excerpt,source_excerpt_kind,source_metadata_json,received_at,received_at),
             )
+            _archive_news_input_version(conn, code, content_hash, item, received_at)
             written += 1
         conn.execute("COMMIT")
         return written
@@ -230,21 +228,186 @@ def merge_for_code(code: str, items: List[Dict[str, Any]], fetched_at: str) -> i
         raise
 
 
-def latest_for_code(code: str) -> Dict[str, Any]:
-    conn = get_conn()
+def _archive_news_input_version(
+    conn, code: str, event_id: str, incoming: Dict[str, Any], received_at: str | None,
+) -> None:
+    """Archive this observed payload only; never snapshot fields merged from later receipts."""
+    reason = str(incoming.get("relation_reason") or "")
+    publication_status = str(incoming.get("published_at_status") or "missing")
+    reason = f"{reason}; publication_time={publication_status}" if reason else f"publication_time={publication_status}"
+    payload = {
+        "code": code,
+        "content_hash": event_id,
+        "tier": incoming.get("tier") or "direct",
+        "title": str(incoming.get("title") or "").strip(),
+        "url": incoming.get("url"),
+        "source": _clean_source_chain(incoming.get("source")),
+        "published_at": incoming.get("published_at"),
+        "relation_reason": reason,
+        "sentiment": incoming.get("sentiment"),
+        "source_excerpt": str(incoming.get("source_excerpt") or incoming.get("summary") or "").strip()[:4000] or None,
+        "source_excerpt_kind": str(incoming.get("source_excerpt_kind") or "").strip() or None,
+        "source_metadata_json": _source_metadata(incoming),
+    }
+    item_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(item_json.encode("utf-8")).hexdigest()
+    conn.execute(
+        """INSERT INTO stock_related_news_version
+           (code,event_id,version_sha256,item_json,first_received_at,last_received_at)
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(code,event_id,version_sha256) DO UPDATE SET
+             first_received_at=COALESCE(stock_related_news_version.first_received_at,
+                                        excluded.first_received_at),
+             last_received_at=CASE
+               WHEN excluded.last_received_at IS NULL THEN stock_related_news_version.last_received_at
+               WHEN stock_related_news_version.last_received_at IS NULL THEN excluded.last_received_at
+               WHEN julianday(excluded.last_received_at)>=julianday(stock_related_news_version.last_received_at)
+                 THEN excluded.last_received_at
+               ELSE stock_related_news_version.last_received_at END""",
+        (code, event_id, digest, item_json, received_at, received_at),
+    )
+
+
+def _merge_pit_news_version(previous: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """Rebuild only evidence observed by the requested cutoff, in receipt-time order."""
+    merged = dict(previous)
+    old_source = str(merged.get("source") or "")
+    new_source = str(incoming.get("source") or "")
+    merged["source"] = _clean_source_chain(" / ".join(v for v in (old_source, new_source) if v))
+    merged["source_metadata_json"] = _merge_source_metadata(
+        merged.get("source_metadata_json"), incoming.get("source_metadata_json")
+    )
+    current_kind = merged.get("source_excerpt_kind")
+    incoming_kind = incoming.get("source_excerpt_kind")
+    if incoming_kind == "cninfo_pdf_text":
+        merged["source_excerpt"] = incoming.get("source_excerpt")
+        merged["source_excerpt_kind"] = incoming_kind
+    elif incoming_kind == "eastmoney_search_excerpt_unverified" and current_kind != "cninfo_pdf_text":
+        merged["source_excerpt"] = incoming.get("source_excerpt")
+        merged["source_excerpt_kind"] = incoming_kind
+    elif not current_kind and incoming_kind:
+        merged["source_excerpt"] = incoming.get("source_excerpt")
+        merged["source_excerpt_kind"] = incoming_kind
+    if incoming.get("tier") == "direct":
+        merged["tier"] = "direct"
+    for key in ("url", "published_at", "relation_reason", "sentiment"):
+        if incoming.get(key) not in (None, ""):
+            if key in {"url", "published_at", "sentiment"}:
+                merged[key] = merged.get(key) or incoming[key]
+            else:
+                merged[key] = incoming[key]
+    merged["available_at"] = incoming.get("available_at") or merged.get("available_at")
+    return merged
+
+
+def latest_for_code(code: str, *, received_at_cutoff: str | None = None,
+                    conn=None) -> Dict[str, Any]:
+    """Read latest events or a strict receipt-time snapshot when a cutoff is supplied.
+
+    Historical reads use immutable event/evidence versions. Legacy canonical rows
+    and versions without a timezone-aware receipt time are intentionally excluded.
+    """
+    conn = conn if conn is not None else get_conn()
+    if received_at_cutoff is None:
+        rows = conn.execute(
+            "SELECT * FROM stock_related_news WHERE code=? ", (code,)
+        ).fetchall()
+        if not rows:
+            return {"items": [], "fetched_at": None}
+        items = [dict(r) for r in rows]
+        items.sort(key=lambda r: _TIER_ORDER.get(r.get("tier"), 9))
+        latest_fetch = max(
+            (item.get("fetched_at") for item in items
+             if _parse_fetch_time(item.get("fetched_at")) is not None),
+            key=lambda value: _parse_fetch_time(value),
+            default=None,
+        )
+        return {"items": items, "fetched_at": latest_fetch}
+
+    normalized_cutoff = _received_time({"received_at": received_at_cutoff}, "")
+    if normalized_cutoff is None:
+        return {
+            "items": [], "fetched_at": None, "as_of_cutoff": None,
+            "pit_status": "blocked_invalid_cutoff", "ambiguous_event_ids": [],
+        }
+    cutoff_dt = _dt.datetime.fromisoformat(normalized_cutoff)
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_related_news_version'"
+    ).fetchone()
+    if not table:
+        return {
+            "items": [], "fetched_at": None, "as_of_cutoff": normalized_cutoff,
+            "pit_status": "blocked_version_archive_missing", "ambiguous_event_ids": [],
+        }
     rows = conn.execute(
-        "SELECT * FROM stock_related_news WHERE code=? ", (code,)
+        """SELECT event_id,version_sha256,item_json,first_received_at,last_received_at
+           FROM stock_related_news_version WHERE code=?""",
+        (code,),
     ).fetchall()
-    if not rows:
-        return {"items": [], "fetched_at": None}
-    items = [dict(r) for r in rows]
-    items.sort(key=lambda r: _TIER_ORDER.get(r.get("tier"), 9))
-    latest_fetch = max(
-        (item.get("fetched_at") for item in items if _parse_fetch_time(item.get("fetched_at")) is not None),
-        key=lambda value: _parse_fetch_time(value),
+    eligible: dict[str, list[dict[str, Any]]] = {}
+    unknown_count = 0
+    invalid_version_count = 0
+    for raw in rows:
+        row = dict(raw)
+        received = _received_time({"received_at": row.get("first_received_at")}, "")
+        if received is None:
+            unknown_count += 1
+            continue
+        received_dt = _dt.datetime.fromisoformat(received)
+        if received_dt > cutoff_dt:
+            continue
+        raw_item_json = str(row.get("item_json") or "")
+        if hashlib.sha256(raw_item_json.encode("utf-8")).hexdigest() != row.get("version_sha256"):
+            invalid_version_count += 1
+            continue
+        try:
+            item = json.loads(raw_item_json)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(item, dict) or item.get("content_hash") != row["event_id"]:
+            continue
+        item["available_at"] = received
+        eligible.setdefault(row["event_id"], []).append({
+            "received_at": received_dt, "sha256": row["version_sha256"], "item": item,
+        })
+
+    selected: list[dict[str, Any]] = []
+    ambiguous: list[str] = []
+    for event_id, versions in eligible.items():
+        versions.sort(key=lambda version: (version["received_at"], version["sha256"]))
+        body_versions_by_time: dict[_dt.datetime, set[str]] = {}
+        for version in versions:
+            item = version["item"]
+            if item.get("source_excerpt_kind") == "cninfo_pdf_text" and item.get("source_excerpt"):
+                body_versions_by_time.setdefault(version["received_at"], set()).add(
+                    hashlib.sha256(item["source_excerpt"].encode("utf-8")).hexdigest()
+                )
+        if any(len(digests) > 1 for digests in body_versions_by_time.values()):
+            ambiguous.append(event_id)
+            continue
+        current = dict(versions[0]["item"])
+        for version in versions[1:]:
+            current = _merge_pit_news_version(current, version["item"])
+        selected.append(current)
+    selected.sort(key=lambda item: _TIER_ORDER.get(item.get("tier"), 9))
+    fetched_at = max(
+        (item["available_at"] for item in selected),
+        key=lambda value: _dt.datetime.fromisoformat(value),
         default=None,
     )
-    return {"items": items, "fetched_at": latest_fetch}
+    pit_status = "available" if selected else "empty_no_verified_pre_cutoff_version"
+    if invalid_version_count:
+        pit_status = "partial_integrity_failure" if selected else "blocked_invalid_version_archive"
+    elif ambiguous:
+        pit_status = "partial_ambiguous_event_versions" if selected else "blocked_ambiguous_event_versions"
+    return {
+        "items": selected, "fetched_at": fetched_at,
+        "as_of_cutoff": normalized_cutoff,
+        "pit_status": pit_status,
+        "unknown_received_version_count": unknown_count,
+        "invalid_version_count": invalid_version_count,
+        "ambiguous_event_ids": sorted(ambiguous),
+    }
 
 
 def record_acquisition_for_code(

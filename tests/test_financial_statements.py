@@ -62,30 +62,44 @@ def test_repo_upsert_overwrites_same_period(conn):
 
 
 def test_core_cache_first_and_force(conn, monkeypatch):
-    import webui.core as core
-    calls = {"n": 0}
-    def fake_fetch(code):
-        calls["n"] += 1
-        return {"balance": _rows(), "income": [], "cashflow": [], "source": "akshare", "partial": True}
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from webui.services import financial_statements_service as service
+    from data_store import source_rights_gate, financial_statements_repo
     from analysis import financial_statements_provider as provider
-    monkeypatch.setattr(provider, "fetch_three_statements", fake_fetch)
-
-    # 1) 缓存缺失 → 取数一次并落库,标记 cached=False
-    out = core.stock_financial_statements("600519")
-    assert calls["n"] == 1
-    assert out["cached"] is False
-    assert out["statements"]["balance"][0]["items"]["资产总计"] == 1000.0
-    assert out["source"] == "akshare"
-
-    # 2) 再次调用 → 命中缓存,provider 不再被调用
-    out2 = core.stock_financial_statements("600519")
-    assert calls["n"] == 1
-    assert out2["cached"] is True
-
-    # 3) force=True → 即使有缓存也重新取数
-    out3 = core.stock_financial_statements("600519", force_refresh=True)
-    assert calls["n"] == 2
-    assert out3["cached"] is False
+    import webui.core as core
+    calls = []
+    @contextmanager
+    def read():
+        yield conn
+    monkeypatch.setattr(service, "readonly_conn", read)
+    monkeypatch.setattr(source_rights_gate, "check_source_rights",
+                        lambda *a, **k: SimpleNamespace(allowed=True, reason_code="approved"))
+    monkeypatch.setattr(provider, "_fetch_em", lambda code: {})
+    monkeypatch.setattr(provider, "_fetch_em_recent", lambda code, limit: calls.append(code) or
+                        {"balance": _rows(), "income": [], "cashflow": []})
+    empty = core.stock_financial_statements("600460")
+    assert not calls and not empty["cached"] and empty["statements"]["balance"] == []
+    financial_statements_repo.save_statements("600460", "balance", _rows(), source="akshare")
+    cached = core.stock_financial_statements("600460")
+    assert cached["cached"] and cached["source"] == "akshare" and not calls
+    assert cached["pit_status"] == "unverified_legacy_cache"
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    monkeypatch.setattr(service, "stock_financial_statements", service.stock_financial_statements)
+    blocked = service.stock_financial_statements("600460", force_refresh=True,
+        now=datetime.fromisoformat("2026-12-15T10:00:00+08:00"))
+    assert blocked["refresh"]["reason"] == "requires_completed_session" and not calls
+    monkeypatch.setattr("data_store.official_calendar.latest_completed_session",
+                        lambda now: now.date().isoformat())
+    refreshed = service.stock_financial_statements("600460", force_refresh=True,
+        now=datetime.fromisoformat("2026-12-15T16:00:00+08:00"))
+    assert calls == ["600460"] and refreshed["refresh"]["status"] == "partial"
+    monkeypatch.setattr(source_rights_gate, "check_source_rights",
+                        lambda *a, **k: SimpleNamespace(allowed=False, reason_code="pending"))
+    denied = service.stock_financial_statements("600460", force_refresh=True,
+        now=datetime.fromisoformat("2026-12-15T16:00:00+08:00"))
+    assert denied["refresh"]["reason"] == "pending" and calls == ["600460"]
 
 
 def test_core_missing_code(conn):

@@ -82,3 +82,12 @@ def test_range_rejects_lagging_sohu_and_uses_exact_tushare(monkeypatch):
     assert params["latest_is_st_source_id"] == "sina"
     assert frame.iloc[0]["volume"] == 10000.0
     assert frame.iloc[0]["amount"] == 5000000.0
+
+def test_empty_qfq_result_preserves_diagnostic_keyword_details():
+    import data_store.tencent_qfq_source as adapter
+
+    frame = adapter._empty("qfq_range_has_unverified_missing_sessions", missing_session_count=2)
+    observation = frame.attrs["provider_observation"]
+    assert observation["status"] == "qfq_range_has_unverified_missing_sessions"
+    assert observation["missing_session_count"] == 2
+    assert observation["provider_contract_version"] == adapter.TENCENT_CONTRACT_VERSION

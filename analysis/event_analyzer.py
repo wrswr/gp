@@ -28,7 +28,8 @@ from data_store.source_rights_gate import check_source_rights
 class EventAnalyzer:
     """利好利空事件分析器 - 基于真实公告提取"""
 
-    def __init__(self, stock_code, news_data=None, as_of=None):
+    def __init__(self, stock_code, news_data=None, as_of=None, *,
+                 directional_evidence_policy="legacy_keyword_screen"):
         """
         初始化事件分析器
 
@@ -38,6 +39,7 @@ class EventAnalyzer:
         """
         self.stock_code = stock_code
         self.news_data = news_data
+        self.directional_evidence_policy = str(directional_evidence_policy or "legacy_keyword_screen")
         try:
             self.as_of_date = datetime.strptime(str(as_of)[:10], '%Y-%m-%d').date() if as_of else None
         except ValueError:
@@ -265,6 +267,23 @@ class EventAnalyzer:
         positive_events = []
         negative_events = []
 
+        if self.directional_evidence_policy == "verified_structured_only":
+            for announcement in announcements:
+                title = str(announcement.get('title') or '').strip()
+                if not title:
+                    continue
+                self.ambiguous_events.append({
+                    'event': title,
+                    'date': announcement.get('date') or announcement.get('publish_time') or '',
+                    'source': announcement.get('source') or '公告来源未记录',
+                    'url': announcement.get('url') or '',
+                    'summary': announcement.get('summary') or '',
+                    'record_kind': 'announcement',
+                    'reason': '公告事实保留展示；尚无已准入的结构化事实方向规则',
+                    'verification_status': 'direction_not_admitted',
+                })
+            return positive_events, negative_events
+
         for announcement in announcements:
             title = announcement.get('title', '')
             date = announcement.get('date', '') or announcement.get('publish_time', '')
@@ -471,6 +490,22 @@ class EventAnalyzer:
         """从新闻中提取利好利空事件"""
         positive_events = []
         negative_events = []
+
+        if self.directional_evidence_policy == "verified_structured_only":
+            for news in news_list[:15]:
+                title = str(news.get('title') or '').strip()
+                if not title:
+                    continue
+                self.ambiguous_events.append({
+                    'event': title,
+                    'date': news.get('date') or news.get('publish_time') or '',
+                    'source': news.get('source') or '来源未记录',
+                    'url': news.get('url') or '',
+                    'summary': news.get('summary') or '',
+                    'reason': '新闻事实保留展示；标题、摘要和供应商情绪标签不作为方向证据',
+                    'verification_status': 'direction_not_admitted',
+                })
+            return positive_events, negative_events
 
         for news in news_list[:15]:  # 适度增加覆盖
             title = news.get('title', '')
@@ -742,7 +777,7 @@ class EventAnalyzer:
 
         # 综合评级。没有可判方向的证据时，不把“没找到”伪装成中性。
         if not all_positive_events and not all_negative_events and self.ambiguous_events:
-            data['summary']['rating'] = '方向冲突，待核实'
+            data['summary']['rating'] = ('事实已保留，方向待核验' if self.directional_evidence_policy == 'verified_structured_only' else '方向冲突，待核实')
         elif not all_positive_events and not all_negative_events:
             data['summary']['rating'] = '材料不足，暂无法判断'
         elif total_score >= 15:
@@ -758,7 +793,7 @@ class EventAnalyzer:
 
         data['summary']['decision_text'] = (
             f"{data['summary']['rating']}；纳入 {len(all_positive_events) + len(all_negative_events)} 条方向性事件，"
-            f"合并 {duplicates_merged} 条重复标题，另有 {len(self.ambiguous_events)} 条方向冲突待核实。"
+            f"合并 {duplicates_merged} 条重复标题，另有 {len(self.ambiguous_events)} 条待核实事件。"
             "当前结论仅为标题规则初筛，不能替代原文核验。"
             if all_positive_events or all_negative_events or self.ambiguous_events
             else (

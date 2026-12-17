@@ -1811,6 +1811,7 @@ class StockAnalysisSuite:
     @staticmethod
     def _augment_fundamental_from_local(
         code: str, out: Dict[str, Any], *, as_of_date: Optional[str] = None,
+        received_at_cutoff: Optional[str] = None,
     ) -> None:
         """Fill missing fundamentals from source-aware local snapshots.
 
@@ -1831,15 +1832,21 @@ class StockAnalysisSuite:
 
                 with readonly_conn() as conn:
                     if conn is not None:
-                        rows = conn.execute(
-                            """
-                            SELECT rowid AS evidence_rowid, report_date, source, items_json
-                            FROM financial_statement
-                            WHERE code = ? AND statement_type = 'key_indicators'
-                            ORDER BY report_date DESC, created_at DESC
-                            """,
-                            (str(code).zfill(6),),
-                        ).fetchall()
+                        from datetime import datetime, timezone
+                        from data_store.financial_report_pit_repo import read_financial_observations
+                        # This method serves the current review. Historical callers
+                        # without a precise receipt cutoff cannot verify availability.
+                        current_day = StockAnalysisSuite._expected_latest_trading_day().isoformat()
+                        observations = read_financial_observations(
+                            conn, str(code).zfill(6), "key_indicators",
+                            received_at_cutoff or datetime.now(timezone.utc).isoformat()
+                        ) if received_at_cutoff or cutoff_day == current_day else []
+                        rows = [{
+                            "evidence_rowid": item["payload_sha256"],
+                            "report_date": item["report_date"], "source": item["source"],
+                            "items_json": json.dumps({**item["payload"], "source_url": item["source_url"],
+                                "published_at": item["published_at"], "received_at": item["received_at"]}),
+                        } for item in observations]
                         for row in rows:
                             try:
                                 items = json.loads(row["items_json"] or "{}")
@@ -1865,7 +1872,7 @@ class StockAnalysisSuite:
                             provenance = provenance if isinstance(provenance, dict) else {}
                             fields_added = False
                             matched_fields = []
-                            evidence_id = f"financial_statement:{int(row['evidence_rowid'])}"
+                            evidence_id = f"financial_report_observation:{row['evidence_rowid']}"
                             row_matches_active_report = (
                                 str(fundam.get("data_source") or "").strip() == source
                                 and normalize_date(fundam.get("report_period")) == report_date[:10]

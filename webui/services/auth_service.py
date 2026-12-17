@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 PBKDF2_ROUNDS = 310_000
@@ -17,6 +17,16 @@ _lock = threading.RLock()
 
 
 class AuthService:
+    @staticmethod
+    def existing_account_ids(base_root: Path) -> list[str]:
+        """Read the existing account registry without creating or migrating it."""
+        path = Path(base_root) / "data" / "accounts.sqlite3"
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.execute("PRAGMA query_only=ON")
+            return [row[0] for row in conn.execute("SELECT id FROM users ORDER BY id")]
+
     def __init__(self, base_root: Path):
         self.base_root = Path(base_root).expanduser()
         self.db_path = self.base_root / "data" / "accounts.sqlite3"

@@ -87,52 +87,15 @@ def test_writer_exception_swallowed():
     t.finalize(ok=False)
 
 
-def test_runner_bridges_progress_to_job_store(tmp_path, monkeypatch):
-    """伪造 OpportunityDiscovery:只发埋点事件;断言 progress 落入 job 行并终态 100%。"""
-    import importlib
-    import sys
-    import time as _t
-    import types
-
+def test_retired_discovery_does_not_start_a_job(monkeypatch, tmp_path):
+    """旧挖掘执行器不可用时，不创建任务或调用旧脚本。"""
     monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path))
-    monkeypatch.setenv("KRONOS_DISABLE_PATTERN_AUTOREFRESH", "1")
-    monkeypatch.setenv("KRONOS_DISABLE_QUANT_RADAR_AUTOSAVE", "1")
-    sys.modules.pop("webui.core", None)
-    core = importlib.import_module("webui.core")
+    import webui.core as core
 
-    class FakeDiscovery:
-        def __init__(self, max_workers=10, progress_hook=None):
-            self.hook = progress_hook
-            self.report_generator = types.SimpleNamespace(latest_top_report_path="")
-
-        def run(self, limit=100, test_codes=None, source="multi"):
-            self.hook("stage_start", stage="candidates")
-            self.hook("stage_done", stage="candidates", detail="2只")
-            self.hook("stage_start", stage="analyze")
-            self.hook("analyze_total", total=2)
-            for c in ("600977", "000001"):
-                self.hook("stock_start", code=c, name="x")
-                self.hook("stock_done", code=c, ok=True)
-            self.hook("stage_done", stage="analyze")
-            return ""
-
-    fake_mod = types.SimpleNamespace(OpportunityDiscovery=FakeDiscovery)
-    monkeypatch.setitem(sys.modules, "scripts.run_opportunity_discovery", fake_mod)
-
-    job = core.JOB_SERVICE.start(
-        "opportunity_discovery", {"limit": 5, "workers": 2}, core._run_opportunity_job
-    )
-    row = None
-    for _ in range(200):
-        row = core.JOB_STORE.get(job["id"])
-        if row and row["status"] in ("finished", "failed"):
-            break
-        _t.sleep(0.05)
-    assert row is not None and row["status"] == "finished", (row or {}).get("error")
-    prog = row["progress"]
-    assert prog and prog["v"] == 1
-    assert prog["percent"] == 100.0
-    by_key = {s["key"]: s for s in prog["stages"]}
-    assert by_key["analyze"]["done"] == 2
-    assert by_key["candidates"]["status"] == "done"
-    sys.modules.pop("webui.core", None)
+    calls = []
+    monkeypatch.setattr(core.JOB_SERVICE, "start", lambda *a, **kw: calls.append(a))
+    result = core.start_command_center_recompute()
+    assert result["success"] is False
+    assert result["status"] == "unavailable"
+    assert result["reason"] == "local_post_close_discovery_executor_unavailable"
+    assert result["error"] and not calls

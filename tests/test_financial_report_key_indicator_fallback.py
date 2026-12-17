@@ -41,6 +41,16 @@ def test_financial_report_fallback_reads_matching_key_indicator_row(db, monkeypa
             "2026-12-04T20:15:55+00:00",
         ),
     )
+    # Explicit versioned fixture; legacy mutable rows alone are not PIT evidence.
+    from data_store.financial_report_pit_repo import append_financial_observation
+    append_financial_observation(db, code="600460", statement_type="key_indicators",
+        report_date="2026-09-30", source="eastmoney_f10_zyzb", contract_version="fixture-v1",
+        source_url="https://data.eastmoney.com/bbsj/600460.html",
+        published_at="2026-10-31T10:00:00+08:00", received_at="2026-12-05T02:00:00+00:00",
+        payload={"debt_ratio": 53.92, "cash_flow": 8.76, "cash_flow_report_date": "2026-09-30",
+                 "cash_flow_source": "eastmoney_rpt_dmsk_fn_cashflow",
+                 "cash_flow_published_at": "2026-10-31T10:00:00+08:00",
+                 "cash_flow_received_at": "2026-12-05T01:20:55+00:00"})
     # Newer same-period raw statement rows must not shadow normalized indicators.
     db.execute(
         """INSERT INTO financial_statement(

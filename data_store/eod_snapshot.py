@@ -135,6 +135,104 @@ def roster_hash(expected_roster: Sequence[Any]) -> str:
     return sha256_json(normalized)
 
 
+def resolve_identity_evidence(params: Mapping[str, Any] | None,
+                              source_details: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve supported identity-evidence aliases without hiding disagreement.
+
+    Equivalent copies may arrive in a different order and are deduplicated by
+    security.  A duplicate inside one source list, a malformed row, or
+    contradictory evidence for the same code is retained and reported so the
+    automatic manifest and a later manual replay make the same fail-closed
+    decision.
+    """
+    params = params if isinstance(params, Mapping) else {}
+    source_details = source_details if isinstance(source_details, Mapping) else {}
+    aliases: list[tuple[str, list[Any]]] = []
+    malformed_sources: list[str] = []
+    malformed_rows: list[str] = []
+    for name, container, key in (
+        ("params.st_checks", params, "st_checks"),
+        ("params.security_identity_checks", params, "security_identity_checks"),
+        ("params.source_details_security_identity_checks", params, "source_details_security_identity_checks"),
+        ("source_details.security_identity_checks", source_details, "security_identity_checks"),
+    ):
+        if key not in container or container.get(key) is None:
+            continue
+        value = container.get(key)
+        if not isinstance(value, (list, tuple)):
+            malformed_sources.append(name)
+            continue
+        aliases.append((name, list(value)))
+
+    def _norm(row: Mapping[str, Any]) -> tuple[str, ...]:
+        code = str(_field(row, "ts_code", "code", "symbol") or "").strip().upper()
+        status = str(_field(row, "status", "identity_status", "evidence_status") or "").strip().lower()
+        flag_value = _field(row, "is_st")
+        flag = str(flag_value).strip() if isinstance(flag_value, str) else "<invalid-type>" if flag_value is not None else ""
+        as_of = str(_field(row, "identity_as_of", "trade_date", "as_of") or "").strip().replace("-", "")
+        source = str(_field(row, "source", "source_id", "status_source") or "").strip().lower()
+        contract = str(_field(row, "source_contract_id", "status_contract_id") or "").strip()
+        received = str(_field(row, "received_at", "status_available_at") or "").strip()
+        try:
+            parsed = _dt.datetime.fromisoformat(received.replace("Z", "+00:00"))
+            if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                received = parsed.astimezone(_dt.timezone.utc).isoformat()
+        except (TypeError, ValueError, OverflowError):
+            pass
+        digest = str(_field(row, "response_sha256", "status_evidence_sha256") or "").strip().lower()
+        return code, status, flag, as_of, source, contract, received, digest
+
+    merged: list[Any] = []
+    selected_by_code: dict[str, Mapping[str, Any]] = {}
+    duplicate_codes: set[str] = set()
+    conflict_codes: set[str] = set()
+    malformed_batch_rows = params.get("identity_batch_malformed_records")
+    if "identity_batch_malformed_records" in params:
+        if isinstance(malformed_batch_rows, (list, tuple)):
+            for index, row in enumerate(malformed_batch_rows):
+                malformed_rows.append(f"params.identity_batch_malformed_records[{index}]")
+                merged.append(row)
+        else:
+            malformed_sources.append("params.identity_batch_malformed_records")
+    for alias_name, rows in aliases:
+        seen_in_alias: set[str] = set()
+        for index, row in enumerate(rows):
+            if not isinstance(row, Mapping):
+                malformed_rows.append(f"{alias_name}[{index}]")
+                merged.append(row)
+                continue
+            norm = _norm(row)
+            code = norm[0]
+            if not code:
+                malformed_rows.append(f"{alias_name}[{index}].code")
+                merged.append(dict(row))
+                continue
+            if row.get("evidence_conflict") is True:
+                conflict_codes.add(code)
+            if code in seen_in_alias:
+                duplicate_codes.add(code)
+                merged.append(dict(row))
+                continue
+            seen_in_alias.add(code)
+            previous = selected_by_code.get(code)
+            if previous is None:
+                selected_by_code[code] = row
+                merged.append(dict(row))
+                continue
+            if _norm(previous) == norm:
+                continue
+            conflict_codes.add(code)
+            merged.append(dict(row))
+    return {
+        "rows": merged,
+        "malformed_sources": sorted(set(malformed_sources)),
+        "malformed_rows": sorted(set(malformed_rows)),
+        "duplicate_codes": sorted(duplicate_codes),
+        "conflict_codes": sorted(conflict_codes),
+        "source_count": len(aliases),
+    }
+
+
 def validate_expected_roster(
     expected_roster: Sequence[Any],
     observed_rows: Iterable[Mapping[str, Any]],
@@ -142,6 +240,9 @@ def validate_expected_roster(
     anchor_date: str,
     batch_cutoff_at: Any,
     identity_evidence: Iterable[Mapping[str, Any]] = (),
+    identity_evidence_conflict_codes: Iterable[str] = (),
+    identity_evidence_malformed_sources: Iterable[str] = (),
+    identity_evidence_malformed_rows: Iterable[str] = (),
 ) -> dict[str, Any]:
     """按点时股票池和证券状态验证 EOD 批次，不使用固定行数阈值。
 
@@ -153,12 +254,15 @@ def validate_expected_roster(
     expected = [_normalize_expected(row) for row in expected_roster]
     evidence_by_code: dict[str, Mapping[str, Any]] = {}
     duplicate_identity_evidence: list[str] = []
+    malformed_identity_evidence_rows: list[str] = []
     for evidence in identity_evidence or ():
         if not isinstance(evidence, Mapping):
+            malformed_identity_evidence_rows.append(type(evidence).__name__)
             continue
         try:
             code = normalize_code(_field(evidence, "ts_code", "code", "symbol"))
         except EODSnapshotError:
+            malformed_identity_evidence_rows.append("identity_code_invalid")
             continue
         if code in evidence_by_code:
             duplicate_identity_evidence.append(code)
@@ -173,6 +277,9 @@ def validate_expected_roster(
             invalid_date.append(row["ts_code"])
 
     identity_evidence_errors_by_code: dict[str, list[str]] = {}
+    conflict_codes = sorted({normalize_code(code) for code in identity_evidence_conflict_codes if str(code or "").strip()})
+    for code in conflict_codes:
+        identity_evidence_errors_by_code.setdefault(code, []).append("identity_evidence_alias_conflict")
     for row in expected:
         code = row["ts_code"]
         supplied = evidence_by_code.get(code)
@@ -295,7 +402,10 @@ def validate_expected_roster(
         errors.append("observed_known_excluded_code")
     if unknown_codes:
         errors.append("unknown_or_undated_status")
-    if identity_evidence_errors_by_code:
+    malformed_sources = sorted(set(map(str, identity_evidence_malformed_sources or ())))
+    malformed_rows = sorted(set(map(str, identity_evidence_malformed_rows or ()))
+                            | set(malformed_identity_evidence_rows))
+    if identity_evidence_errors_by_code or malformed_sources or malformed_rows:
         errors.append("identity_evidence_invalid")
 
     if errors and any(item in errors for item in ("duplicate_expected_roster", "duplicate_identity_evidence", "observed_trade_date_mismatch", "duplicate_observed_code", "unknown_or_undated_status", "identity_evidence_invalid")):
@@ -320,7 +430,14 @@ def validate_expected_roster(
         "known_excluded_n": len(excluded_codes),
         "unknown_status_n": len(unknown_codes),
         "identity_evidence_valid_n": sum(1 for row in expected_by_code.values() if row["status"] != "unknown"),
-        "identity_evidence_missing_or_invalid_n": len(identity_evidence_errors_by_code),
+        "identity_evidence_missing_or_invalid_n": (
+            len(identity_evidence_errors_by_code) + len(set(duplicate_identity_evidence))
+            + len(malformed_sources) + len(malformed_rows)
+        ),
+        "identity_evidence_conflict_codes": conflict_codes,
+        "identity_evidence_duplicate_codes": sorted(set(duplicate_identity_evidence)),
+        "identity_evidence_malformed_sources": malformed_sources,
+        "identity_evidence_malformed_rows": malformed_rows,
         "duplicate_expected_n": len(duplicate_expected),
         "duplicate_observed_n": len(duplicate_observed),
         "unexpected_n": len(unexpected),
@@ -499,6 +616,25 @@ def build_eod_manifest(
     return manifest
 
 
+def response_within_frozen_cutoff(
+    manifest: Mapping[str, Any], request: Mapping[str, Any] | None = None,
+) -> bool:
+    """Require an actual, timezone-aware response receipt no later than the freeze."""
+    try:
+        def parsed(value):
+            result = _dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            if result.tzinfo is None or result.utcoffset() is None:
+                raise ValueError("naive timestamp")
+            return result.astimezone(_dt.timezone.utc)
+        received = parsed(manifest.get("response_received_at"))
+        cutoff = parsed(manifest.get("batch_cutoff_at"))
+        if manifest.get("response_cutoff_status") != "on_time" or received > cutoff:
+            return False
+        return request is None or parsed(request.get("finished_at")) == received
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def write_immutable_manifest(root: str | Path, manifest: Mapping[str, Any]) -> Path:
     if not manifest.get("immutable") or not manifest.get("snapshot_id"):
         raise EODSnapshotError("manifest must be immutable and contain snapshot_id")
@@ -543,6 +679,8 @@ def read_snapshot_rows(
         raise EODSnapshotError(
             f"snapshot status {manifest.get('status')!r} is not admitted as {require_status!r}"
         )
+    if require_status == "ready" and not response_within_frozen_cutoff(manifest):
+        raise EODSnapshotError("snapshot_response_receipt_missing_or_after_cutoff")
     raw_paths = manifest.get("raw_paths")
     if not isinstance(raw_paths, list) or len(raw_paths) != 1:
         raise EODSnapshotError("snapshot raw path is missing or ambiguous")

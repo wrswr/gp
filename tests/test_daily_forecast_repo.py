@@ -27,6 +27,34 @@ PRICE_ADJUSTMENT = "qfq"
 NAMESPACE = "daily-forecast-v1"
 
 
+def test_batch_target_lookup_checks_anchor_model_and_commits_once(tmp_path, monkeypatch):
+    repository = DailyForecastRepository(tmp_path / 'repo')
+    inputs = _input_snapshot()
+    # Synthetic fixture for the repository's verified QFQ lookup contract.
+    inputs['input_contract']['price_adjustment_evidence'] = 'front_adjusted_as_of_2026-10-27'
+    def predict(request_id, model):
+        return DailyForecastService().predict(inputs, model, request_id=request_id,
+                                              generated_at=GENERATED_AT, calendar_ref=_calendar())
+    b0 = predict('batch-b0', 'zero-return-b0-v1')
+    b1 = predict('batch-b1', 'legacy-drift-b1-v1')
+    repository.create_forecast(b0)
+    repository.create_forecast(b1)
+    reads = []
+    original = repository._load_committed
+    def load(fid):
+        reads.append(fid)
+        return original(fid)
+    monkeypatch.setattr(repository, '_load_committed', load)
+    result = repository.target_forecasts_for_codes(
+        [CODE, '600001'], ['2026-10-28'], anchor_date='2026-10-27',
+        model_id='zero-return-b0-v1', include_all_ids=True)
+    assert [row['code'] for row in result['forecasts']] == [CODE]
+    assert result['verified_ids'] == {b0['forecast_id']: CODE}
+    assert reads == [b0['forecast_id']]
+    assert not repository.target_forecasts_for_codes(
+        [CODE], ['2026-10-28'], anchor_date='2026-10-26')['forecasts']
+
+
 def _records(count: int = 21) -> list[dict[str, object]]:
     rows = []
     cursor = date(2026, 10, 27)

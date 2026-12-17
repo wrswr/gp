@@ -1,3 +1,4 @@
+import datetime as dt
 import pandas as pd
 import pytest
 
@@ -29,20 +30,20 @@ def test_calendar_is_open_flag(tmp_db):
 def test_daily_basic_upsert_and_query(tmp_db):
     df = pd.DataFrame({
         "ts_code": ["000001.SZ", "688343.SH"],
-        "trade_date": ["20260520", "20260520"],
+        "trade_date": [dt.date.today().strftime("%Y%m%d"), dt.date.today().strftime("%Y%m%d")],
         "close": [11.5, 30.1],
         "pe": [5.4, 35.2],
         "circ_mv": [1.2e6, 8e4],
     })
     n = daily_basic_repo.upsert_df(df)
     assert n == 2
-    out = daily_basic_repo.get_for_date("20260520")
+    out = daily_basic_repo.get_for_date(dt.date.today().strftime("%Y%m%d"))
     assert set(out["ts_code"].tolist()) == {"000001.SZ", "688343.SH"}
     assert out["close"].sum() == pytest.approx(41.6)
 
 
 def test_daily_basic_upsert_is_idempotent(tmp_db):
-    df = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20260520"], "close": [11.5]})
+    df = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [dt.date.today().strftime("%Y%m%d")], "close": [11.5]})
     daily_basic_repo.upsert_df(df)
     df.loc[0, "close"] = 99.9
     daily_basic_repo.upsert_df(df)

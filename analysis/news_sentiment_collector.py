@@ -1175,7 +1175,11 @@ class NewsSentimentCollector:
             "message_metadata": bundle.get("providers") or [],
         }
         if verbose:
-            print(f"消息采集完成：公告 {len(announcements)}，新闻/板块/热点 {len(news)}，研报 {len(reports)}")
+            try:
+                print(f"消息采集完成：公告 {len(announcements)}，新闻/板块/热点 {len(news)}，研报 {len(reports)}")
+            except UnicodeEncodeError:
+                print("News collection complete: announcements=%d news=%d reports=%d" %
+                      (len(announcements), len(news), len(reports)))
         return result
 
     def __getattr__(self, name):
