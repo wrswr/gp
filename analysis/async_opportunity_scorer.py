@@ -7,7 +7,7 @@
 
 import asyncio
 import pandas as pd
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple, Optional, Callable
 from pathlib import Path
 import sys
 import logging
@@ -66,6 +66,7 @@ class AsyncOpportunityScorer:
         market_observation_cutoff_at: Optional[str] = None,
         market_observation_trade_date: Optional[str] = None,
         local_snapshot_only: bool = False,
+        progress_callback: Optional[Callable[[Dict], None]] = None,
     ):
         """
         初始化异步打分系统
@@ -83,6 +84,7 @@ class AsyncOpportunityScorer:
         self.market_observation_cutoff_at = market_observation_cutoff_at
         self.market_observation_trade_date = market_observation_trade_date
         self.local_snapshot_only = bool(local_snapshot_only)
+        self.progress_callback = progress_callback if callable(progress_callback) else None
         self.scoring_run_id = re.sub(
             r"[^A-Za-z0-9_.:-]+", "_", str(scoring_run_id or uuid.uuid4().hex[:12])
         )[:80]
@@ -168,10 +170,26 @@ class AsyncOpportunityScorer:
         with self._error_lock:
             self._scoring_error_details.clear()
 
-        tasks = []
-        for stock_code in stock_codes:
-            task = self._score_stock_with_timeout(stock_code, market_data)
-            tasks.append(task)
+        completed_count = 0
+
+        async def score_one(stock_code):
+            nonlocal completed_count
+            try:
+                return await self._score_stock_with_timeout(stock_code, market_data)
+            finally:
+                completed_count += 1
+                if self.progress_callback is not None:
+                    try:
+                        self.progress_callback({
+                            "phase": "scoring",
+                            "processed_stock_count": completed_count,
+                            "total_stock_count": len(stock_codes),
+                            "last_code": str(stock_code),
+                        })
+                    except Exception:
+                        logger.exception("Scoring progress callback failed for %s", stock_code)
+
+        tasks = [score_one(stock_code) for stock_code in stock_codes]
 
         if show_progress:
             print(f"🔄 开始并发评分 {len(stock_codes)} 支股票...")

@@ -55,6 +55,36 @@ def test_batch_target_lookup_checks_anchor_model_and_commits_once(tmp_path, monk
         [CODE], ['2026-10-28'], anchor_date='2026-10-26')['forecasts']
 
 
+def test_batch_target_lookup_can_verify_explicit_receipt_ids_without_archive_scan(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    repository = DailyForecastRepository(tmp_path / 'repo')
+    inputs = _input_snapshot()
+    inputs['input_contract']['price_adjustment_evidence'] = 'front_adjusted_as_of_2026-10-27'
+    snapshot = DailyForecastService().predict(
+        inputs, 'zero-return-b0-v1', request_id='receipt-id-fast-path',
+        generated_at=GENERATED_AT, calendar_ref=_calendar(),
+    )
+    repository.create_forecast(snapshot)
+    namespace = repository._namespace_path()
+    original_iterdir = Path.iterdir
+
+    def guarded_iterdir(path):
+        if path == namespace:
+            raise AssertionError('explicit receipt lookup must not scan the archive root')
+        yield from original_iterdir(path)
+
+    monkeypatch.setattr(Path, 'iterdir', guarded_iterdir)
+    result = repository.target_forecasts_for_codes(
+        [CODE], ['2026-10-28'], anchor_date='2026-10-27',
+        model_id='zero-return-b0-v1', include_all_ids=True,
+        forecast_ids=[snapshot['forecast_id']],
+    )
+
+    assert [row['forecast_id'] for row in result['forecasts']] == [snapshot['forecast_id']]
+    assert result['verified_ids'] == {snapshot['forecast_id']: CODE}
+
+
 def _records(count: int = 21) -> list[dict[str, object]]:
     rows = []
     cursor = date(2026, 10, 27)

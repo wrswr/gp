@@ -19,6 +19,7 @@ def _service(tmp_path, monkeypatch, runner):
 
 def test_failed_and_capped_stocks_remain_in_frozen_denominator(tmp_path, monkeypatch):
     calls = []
+    progress = []
 
     def runner(request):
         calls.append(request["code"])
@@ -31,7 +32,8 @@ def test_failed_and_capped_stocks_remain_in_frozen_denominator(tmp_path, monkeyp
     repository, service = _service(tmp_path, monkeypatch, runner)
     result = service.run(cohort_id="batch-1", codes=["000001", "600000", "600001"],
                          executable_codes=["000001", "600000"],
-                         submitted_codes=["000001", "600000", "600001", "000001"])
+                         submitted_codes=["000001", "600000", "600001", "000001"],
+                         progress_callback=progress.append)
     assert calls == ["000001", "600000"]
     assert result["counts"] == {"requested_units": 3, "submitted_tokens": 4,
                                 "terminal_units": 3, "produced": 0, "abstained": 0,
@@ -40,6 +42,10 @@ def test_failed_and_capped_stocks_remain_in_frozen_denominator(tmp_path, monkeyp
     stored = repository.get_review_cohort("batch-1")
     assert stored["manifest"]["codes"] == ["000001", "600000", "600001"]
     assert len(stored["events"]) == 6
+    assert [(item["processed_stock_count"], item["total_stock_count"]) for item in progress] == [
+        (0, 3), (1, 3), (2, 3), (3, 3),
+    ]
+    assert progress[-1]["last_code"] == "600001"
     assert {event["code"] for event in stored["events"] if event["status"] != "running"} == set(stored["manifest"]["codes"])
     assert "private supplier detail" not in json.dumps(stored)
     with pytest.raises(ValueError, match="manifest_conflict"):

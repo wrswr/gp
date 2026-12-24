@@ -129,8 +129,10 @@
                         ? `当日研判候选池：${count} 只（${data.stock_roster_lineage_status || "lineage 未知"}）`
                         : "当日研判候选池尚未生成；可手工填写名单，后台会等待名单而不请求行情";
         }
-        statusEl.textContent = (labels[data.worker_state] || data.worker_state || "未知")
-            + (data.enabled ? " · 关闭页面后仍由后台服务运行" : "");
+        const stateText = (data.enabled && (!data.worker_state || data.worker_state === "disabled"))
+            ? "已开启（待命中）"
+            : (labels[data.worker_state] || data.worker_state || "未知");
+        statusEl.textContent = stateText + (data.enabled ? " · 关闭页面后仍由后台服务运行" : "");
         const rosterMode = data.stock_roster_source === "manual_roster" ? "使用手工名单" : "自动跟随当日候选池";
         summaryEl.textContent = (data.enabled ? "后台采集已开启" : "后台采集已关闭") + " · " + rosterMode;
         lastEl.textContent = data.last_run_at
@@ -159,8 +161,18 @@
                     : "";
             const providers = sourceDetails.providers && typeof sourceDetails.providers === "object"
                 ? sourceDetails.providers : {};
+            const marketWide = objectDetail.market_wide_daily && typeof objectDetail.market_wide_daily === "object"
+                ? objectDetail.market_wide_daily : {};
+            const marketWideUniverse = marketWide.universe && typeof marketWide.universe === "object"
+                ? marketWide.universe : {};
             const providerText = Object.entries(providers)
-                .map(([name, stats]) => `${name} ${Number(stats.returned || 0)}/${Number(stats.stocks_attempted || 0)}`)
+                .map(([name, stats]) => {
+                    if (name === "tushare_batch" && (Number(marketWide.expected_rows || 0) > 0
+                            || Number(marketWideUniverse.provider_rows || 0) > 0)) {
+                        return `${name} 原始接口 ${Number(marketWideUniverse.provider_rows || stats.returned || 0)} 行；主板有效 ${Number(marketWide.received_rows || 0)}/${Number(marketWide.expected_rows || 0)} 行；候选名单 ${Number(stats.stocks_attempted || 0)} 只`;
+                    }
+                    return `${name} 返回 ${Number(stats.returned || 0)} / 目标 ${Number(stats.stocks_attempted || 0)} 只`;
+                })
                 .join("，");
             errorEl.textContent = data.last_error
                 ? "最近错误：" + data.last_error

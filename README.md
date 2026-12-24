@@ -1,5 +1,7 @@
 # Lumo Trade
 
+接手研判开发请先读 [研判项目交接手册](docs/review_handoff.md)，包含启动、数据口径、代码入口、回归测试和待处理问题。
+
 <div align="center">
   <p><strong>本地优先的 A 股智能投研工作站</strong></p>
   <p>行情 · 资金 · 量化 · 风控 · 模拟盘 · 复盘</p>

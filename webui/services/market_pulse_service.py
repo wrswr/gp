@@ -54,6 +54,17 @@ class MarketPulseService:
         self._lock = threading.Lock()
         self._cache: Dict[str, Any] = {"ts": 0.0, "key": None, "payload": None}
 
+    def cached_snapshot(self) -> Dict[str, Any]:
+        """Return cached index/sector output without invoking source callables."""
+        with self._lock:
+            cache = dict(self._cache)
+        ts = cache.get("ts") or 0
+        return {
+            "payload": cache.get("payload"),
+            "age_seconds": max(0, int(time.time() - float(ts))) if ts else None,
+            "ttl_seconds": self._ttl,
+        }
+
     @staticmethod
     def _safe(fn, default):
         try:

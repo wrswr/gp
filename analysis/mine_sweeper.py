@@ -73,42 +73,66 @@ def ensure_blacklist_table(db_path: str | Path = DEFAULT_DB_PATH) -> None:
 _NAME_CACHE: dict[str, dict[str, str]] = {}
 
 
-def _load_stock_name_map(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, str]:
-    key = str(db_path)
-    if key in _NAME_CACHE:
-        return _NAME_CACHE[key]
-    mapping: dict[str, str] = {}
+def _load_stock_name_map(
+    db_path: str | Path,
+    requested_codes: list[str] | tuple[str, ...],
+) -> dict[str, str]:
+    """Resolve only requested symbols through indexed code columns.
+
+    Scanning every historical row with ``SELECT DISTINCT`` made a cold name
+    lookup expensive on the multi-gigabyte runtime database. The supported
+    source tables all have code indexes, so restrict each query to the symbols
+    the caller needs and keep positive results in a per-database cache.
+    """
+    key = str(Path(db_path).resolve())
+    mapping = _NAME_CACHE.setdefault(key, {})
+    requested = list(dict.fromkeys(
+        code for raw in requested_codes
+        if (code := _normalize_code(raw)).isdigit() and len(code) == 6
+    ))
+    missing = {code for code in requested if code not in mapping}
+    if not missing:
+        return mapping
+
+    alias_to_code: dict[str, str] = {}
+    for code in missing:
+        for alias in (code, f"{code}.SH", f"{code}.SZ", f"SH{code}", f"SZ{code}"):
+            alias_to_code[alias] = code
+    aliases = list(alias_to_code)
+    sources = [
+        ("market_flow_daily", "ts_code", "name"),
+        ("external_moneyflow_observation", "ts_code", "name"),
+        ("quant_radar_stock_daily", "code", "name"),
+        ("dragon_tiger_list", "ts_code", "name"),
+        ("opportunity_item", "code", "name"),
+    ]
     conn = _read_connect(db_path)
     try:
-        sources = [
-            ("market_flow_daily", "ts_code", "name"),
-            ("external_moneyflow_observation", "ts_code", "name"),
-            ("quant_radar_stock_daily", "code", "name"),
-            ("dragon_tiger_list", "ts_code", "name"),
-            ("opportunity_item", "code", "name"),
-        ]
         for tbl, col_c, col_n in sources:
+            if not missing:
+                break
             if not _table_exists(conn, tbl):
                 continue
-            rows = conn.execute(
-                f'SELECT DISTINCT {col_c}, {col_n} FROM "{tbl}" WHERE {col_n} IS NOT NULL AND {col_n} != ""'
-            ).fetchall()
-            for r in rows:
-                norm = _normalize_code(r[0])
-                nm = str(r[1] or "").strip()
-                if (
-                    norm
-                    and nm
-                    and norm.isdigit()
-                    and len(norm) == 6
-                    and nm != norm
-                    and not nm.isdigit()
-                    and norm not in mapping
-                ):
-                    mapping[norm] = nm
+            active_aliases = [alias for alias, code in alias_to_code.items() if code in missing]
+            for offset in range(0, len(active_aliases), 500):
+                batch = active_aliases[offset:offset + 500]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    f'SELECT "{col_c}", "{col_n}" FROM "{tbl}" '
+                    f'WHERE "{col_c}" IN ({placeholders}) '
+                    f'AND "{col_n}" IS NOT NULL AND "{col_n}" != ""',
+                    batch,
+                ).fetchall()
+                for row in rows:
+                    code = alias_to_code.get(str(row[0] or "").strip().upper())
+                    name = str(row[1] or "").strip()
+                    if (code in missing and name and name != code and not name.isdigit()):
+                        mapping[code] = name
+                        missing.remove(code)
+                if not missing:
+                    break
     finally:
         conn.close()
-    _NAME_CACHE[key] = mapping
     return mapping
 
 
@@ -117,12 +141,17 @@ def resolve_stock_names(
     db_path: str | Path = DEFAULT_DB_PATH,
 ) -> dict[str, str]:
     """Resolve 6-digit A-share codes to Chinese stock names from local SQLite tables."""
-    name_map = _load_stock_name_map(db_path)
+    requested = list(dict.fromkeys(
+        code for raw in codes
+        if (code := _normalize_code(raw)).isdigit() and len(code) == 6
+    ))
+    if not requested:
+        return {}
+    name_map = _load_stock_name_map(db_path, requested)
     result: dict[str, str] = {}
-    for raw in codes:
-        norm = _normalize_code(raw)
-        if norm in name_map:
-            result[norm] = name_map[norm]
+    for code in requested:
+        if code in name_map:
+            result[code] = name_map[code]
     return result
 
 

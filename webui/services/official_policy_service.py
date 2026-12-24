@@ -171,6 +171,17 @@ class OfficialPolicyService:
         self._lock = threading.RLock()
         self._cache: dict[str, Any] = {"ts": 0.0, "payload": None}
 
+    def cached_snapshot(self) -> dict[str, Any]:
+        """Read the last policy-feed result without requesting official sites."""
+        with self._lock:
+            cache = dict(self._cache)
+        ts = cache.get("ts") or 0
+        return {
+            "payload": cache.get("payload"),
+            "age_seconds": max(0, int(time.time() - float(ts))) if ts else None,
+            "ttl_seconds": self.ttl_seconds,
+        }
+
     def _fetch_source(self, source: dict[str, str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         checked_at = dt.datetime.now().astimezone().isoformat(timespec="seconds")
         meta = {

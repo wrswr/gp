@@ -46,6 +46,36 @@ def calendar_rows(start, end, *, schedule=None):
     return result,data
 
 
+def reviewed_calendar_window(anchor_date, *, before_days=7, after_days=14):
+    """Bound a local forecast window to the reviewed contiguous calendar span.
+
+    A request that crosses an unreviewed year must not make already-reviewed
+    dates unavailable. The returned interval is clipped to the contiguous set
+    of calendar years containing ``anchor_date``. Forecast consumers can then
+    decide whether that verified interval contains enough future sessions.
+    """
+    anchor = date.fromisoformat(str(anchor_date))
+    if (isinstance(before_days, bool) or not isinstance(before_days, int) or before_days < 0
+            or isinstance(after_days, bool) or not isinstance(after_days, int) or after_days < 0):
+        raise ValueError("calendar_window_days_invalid")
+    stat = SCHEDULE.stat()
+    data = _load_schedule_cached(str(SCHEDULE.resolve()), stat.st_mtime_ns, stat.st_size)
+    years = data.get("years") if isinstance(data, dict) else None
+    years = years if isinstance(years, dict) else {}
+    if str(anchor.year) not in years:
+        return None
+    first_year = last_year = anchor.year
+    while str(first_year - 1) in years:
+        first_year -= 1
+    while str(last_year + 1) in years:
+        last_year += 1
+    lower_bound = date(first_year, 1, 1)
+    upper_bound = date(last_year, 12, 31)
+    start = max(anchor - timedelta(days=before_days), lower_bound)
+    end = min(anchor + timedelta(days=after_days), upper_bound)
+    return start.isoformat(), end.isoformat(), data
+
+
 def latest_completed_session(moment=None, *, close_cutoff=time(15, 5)):
     """Return the latest official session whose close cutoff has passed.
 

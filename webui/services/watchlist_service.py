@@ -476,40 +476,28 @@ class WatchlistService:
                     eligible_sources.add(source_id)
             if not eligible_sources:
                 return {}
-        # 东财 ulist.np 字段最全（含主力净流入），但在部分网络/本机会被直接断开；
-        # 取不到时回退腾讯行情（qt.gtimg.cn，无主力净流入字段），保证自选行情可用。
-        eastmoney_error_type = None
-        if "eastmoney" in eligible_sources:
+        # 优先走腾讯批量行情（qt.gtimg.cn 稳定且 <0.3s），缺失代码再回退东财，避免东财限流导致 25s+ 超时。
+        out = {}
+        tencent_error_type = None
+        if "tencent" in eligible_sources:
             try:
-                out = self._quotes_eastmoney(valid)
-            except Exception as exc:  # noqa: BLE001 — 行情失败时降级，不应阻断自选列表
-                eastmoney_error_type = type(exc).__name__
-                logger.warning(
-                    "Eastmoney quote source unavailable; trying Tencent fallback (%s)",
-                    eastmoney_error_type,
-                )
-                out = {}
-        else:
-            eastmoney_error_type = "source_rights_blocked"
-            out = {}
-        missing = [code for code in valid if code not in out]
-        if missing and "tencent" in eligible_sources:
-            try:
-                fallback = self._quotes_tencent(missing)
+                out = self._quotes_tencent(valid)
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Tencent quote fallback unavailable (%s)", type(exc).__name__)
+                tencent_error_type = type(exc).__name__
+                logger.warning("Tencent quote source unavailable; trying Eastmoney fallback (%s)", tencent_error_type)
+                out = {}
+        missing = [code for code in valid if code not in out]
+        if missing and "eastmoney" in eligible_sources:
+            try:
+                fallback = self._quotes_eastmoney(missing)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Eastmoney quote fallback unavailable (%s)", type(exc).__name__)
                 fallback = {}
         else:
             fallback = {}
         for code, quote in fallback.items():
-            if not isinstance(quote, dict):
-                continue
-            quote["fallback_reason"] = (
-                "eastmoney_source_rights_blocked"
-                if eastmoney_error_type == "source_rights_blocked"
-                else f"eastmoney_request_failed:{eastmoney_error_type}"
-                if eastmoney_error_type else "eastmoney_quote_missing_code"
-            )
+            if isinstance(quote, dict):
+                out[code] = quote
         return {**out, **fallback}
 
     def _quotes_eastmoney(self, valid: list[str]) -> dict[str, dict[str, Any]]:
@@ -518,7 +506,9 @@ class WatchlistService:
             "https://push2.eastmoney.com/api/qt/ulist.np/get?"
             "fltt=2&invt=2&fields=f12,f14,f2,f3,f4,f62,f124&secids=" + secids
         )
-        payload = request_json(url, headers=_QUOTE_HEADERS, timeout=4, retries=2)
+        payload = request_json(
+            url, headers=_QUOTE_HEADERS, timeout=4, retries=2, trust_env=False
+        )
         diff = ((payload or {}).get("data") or {}).get("diff") or []
         rows = diff.values() if isinstance(diff, dict) else diff
         out: dict[str, dict[str, Any]] = {}
@@ -563,6 +553,7 @@ class WatchlistService:
             encoding="gbk",
             errors="ignore",
             retries=2,
+            trust_env=False,
         )
         out: dict[str, dict[str, Any]] = {}
         for line in text.splitlines():
@@ -604,6 +595,40 @@ class WatchlistService:
                 "source": "tencent",
             }
         return out
+
+    def list_with_quotes_quick(self) -> dict[str, Any]:
+        """Return batched quote fields without per-stock sector web lookups."""
+        items = self.list_items()
+        quote_map = self.quotes([it["code"] for it in items]) if items else {}
+        merged: list[dict[str, Any]] = []
+        for item in items:
+            quote = quote_map.get(item["code"], {})
+            merged.append({
+                "code": item["code"],
+                "name": item.get("name") or quote.get("name") or item["code"],
+                "added_at": item["added_at"],
+                "pinned": bool(item.get("pinned")),
+                "price": quote.get("price"),
+                "change_pct": quote.get("change_pct"),
+                "change_amount": quote.get("change_amount"),
+                "main_net_inflow": quote.get("main_net_inflow"),
+                "quote_date": quote.get("quote_date"),
+                "quote_time": quote.get("quote_time"),
+                "source": quote.get("source"),
+            })
+        quoted_count = sum(
+            1 for item in merged
+            if _safe_float(item.get("price")) is not None
+            and _safe_float(item.get("change_pct")) is not None
+        )
+        return {
+            "items": merged,
+            "storage_notice": self._storage_notice,
+            "count": len(merged),
+            "quoted": quoted_count > 0,
+            "quoted_count": quoted_count,
+            "updated_at": _now(),
+        }
 
     def list_with_quotes(self) -> dict[str, Any]:
         with self._locked():

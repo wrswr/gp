@@ -124,6 +124,10 @@ def resolve_expected_roster(trade_date: str) -> tuple[list[dict[str, Any]], dict
         rows = [row for row in submitted if not current_stock_universe_rejection(
             row.get("ts_code") or row.get("code") or row.get("symbol"), row.get("name") or row.get("stock_name")
         )]
+        if include:
+            priority = {_decision_code_to_ts_code(item["code"]) for item in watch}
+            rows.sort(key=lambda row: _decision_code_to_ts_code(
+                row.get("ts_code") or row.get("code") or row.get("symbol")) not in priority)
         return rows, {
             "status": "ready" if rows else "empty_after_universe_filter",
             "source": "manual_roster+watchlist" if added else "manual_roster",

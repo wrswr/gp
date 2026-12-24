@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timezone
 import hashlib
 import heapq
@@ -21,6 +22,47 @@ _LOCAL_LOCK = threading.RLock()
 _FORECAST_ID_RE = re.compile(r"^dfv1-[0-9a-f]{64}$")
 _HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 _HORIZONS = (1, 2, 3)
+
+
+def _iter_archive_snapshot_bytes(
+    namespace: Path, forecast_ids: list[str] | None = None,
+) -> Iterator[tuple[str, bytes]]:
+    """Read immutable archive snapshots with bounded I/O concurrency.
+
+    The directory and file checks remain in the caller's order. Only the small
+    snapshot reads are overlapped, with at most eight outstanding reads so a
+    network mounted archive does not turn a page status lookup into thousands
+    of serial round trips or an unbounded memory queue.
+    """
+    pending: list[tuple[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="forecast-snapshot-read") as pool:
+        if forecast_ids is None:
+            folders = namespace.iterdir()
+        else:
+            folders = (namespace / f".f-{forecast_id[5:37]}" for forecast_id in forecast_ids)
+        for folder in folders:
+            name = folder.name
+            if forecast_ids is not None and not folder.exists() and not folder.is_symlink():
+                continue
+            if name.startswith(".stg-") or not name.startswith(".f-"):
+                continue
+            is_junction = getattr(folder, "is_junction", lambda: False)()
+            if (not re.fullmatch(r"\.f-[0-9a-f]{32}", name)
+                    or folder.is_symlink() or is_junction or not folder.is_dir()):
+                raise ValueError("daily_forecast_archive_entry_invalid")
+            snapshot_path = folder / "snapshot.jsonl"
+            is_junction = getattr(snapshot_path, "is_junction", lambda: False)()
+            if snapshot_path.is_symlink() or is_junction:
+                raise ValueError("snapshot.jsonl_must_not_be_symlink")
+            if not snapshot_path.is_file():
+                raise ValueError("missing_stream:snapshot.jsonl")
+            pending.append((name, pool.submit(snapshot_path.read_bytes)))
+            if len(pending) >= 8:
+                for entry_name, future in pending:
+                    yield entry_name, future.result()
+                pending.clear()
+        for entry_name, future in pending:
+            yield entry_name, future.result()
 
 
 def _require_json_value(value: Any, path: str = "$") -> None:
@@ -567,8 +609,9 @@ class DailyForecastRepository:
 
     def target_forecasts_for_codes(self, codes: list[str], target_dates: list[str], *,
                                    anchor_date: str | None = None,
-                                   model_id: str | None = None, include_all_ids: bool = False) -> dict[str, Any]:
-        """Verify committed prospective forecasts in one archive scan."""
+                                   model_id: str | None = None, include_all_ids: bool = False,
+                                   forecast_ids: list[str] | None = None) -> dict[str, Any]:
+        """Verify prospective forecasts by archive scan or explicit commit IDs."""
         if (not isinstance(codes, list) or not 1 <= len(codes) <= 1000
                 or any(not isinstance(c, str) or not re.fullmatch(r"[0-9]{6}", c) for c in codes)
                 or len(set(codes)) != len(codes)):
@@ -580,6 +623,12 @@ class DailyForecastRepository:
                 or any(not isinstance(day, str) for day in target_dates)
                 or len(set(target_dates)) != len(target_dates)):
             raise ValueError("daily_forecast_target_dates_invalid")
+        if (forecast_ids is not None and (
+                not isinstance(forecast_ids, list) or len(forecast_ids) > 1000
+                or any(not isinstance(fid, str) or not _FORECAST_ID_RE.fullmatch(fid)
+                       for fid in forecast_ids)
+                or len(set(forecast_ids)) != len(forecast_ids))):
+            raise ValueError("daily_forecast_target_forecast_ids_invalid")
         targets = {_safe_date(day, "target_date") for day in target_dates}
         best: dict[tuple[str, str], tuple[tuple[datetime, str], str, dict[str, Any]]] = {}
         eligible_ids = {}
@@ -590,23 +639,7 @@ class DailyForecastRepository:
         if _path_is_symlink(namespace) or not _path_is_dir(namespace):
             raise ValueError("repository_namespace_invalid")
 
-        for folder in namespace.iterdir():
-            name = folder.name
-            if name.startswith(".stg-"):
-                continue
-            if not name.startswith(".f-"):
-                continue
-            is_junction = getattr(folder, "is_junction", lambda: False)()
-            if (not re.fullmatch(r"\.f-[0-9a-f]{32}", name)
-                    or folder.is_symlink() or is_junction or not folder.is_dir()):
-                raise ValueError("daily_forecast_archive_entry_invalid")
-            snapshot_path = folder / "snapshot.jsonl"
-            is_junction = getattr(snapshot_path, "is_junction", lambda: False)()
-            if snapshot_path.is_symlink() or is_junction:
-                raise ValueError("snapshot.jsonl_must_not_be_symlink")
-            if not snapshot_path.is_file():
-                raise ValueError("missing_stream:snapshot.jsonl")
-            raw_snapshot = snapshot_path.read_bytes()
+        for name, raw_snapshot in _iter_archive_snapshot_bytes(namespace, forecast_ids):
             if not raw_snapshot or not raw_snapshot.endswith(b"\n"):
                 raise ValueError("snapshot.jsonl_invalid")
             snapshot_lines = raw_snapshot.splitlines()
@@ -717,12 +750,20 @@ class DailyForecastRepository:
         # full archive audit; snapshot hashes and commit markers still get
         # checked before any displayed value is returned.
         verified_ids = {}
-        for fid, (expected_code, target_day, price) in eligible_ids.items():
-            committed = self._load_committed(fid)
-            row = next((h for h in committed.get("horizon_results", []) if h.get("target_date") == target_day), None)
-            if committed.get("code") != expected_code or not isinstance(row, dict) or row.get("point_price") != price:
-                raise ValueError("daily_forecast_target_snapshot_mismatch")
-            verified_ids[fid] = expected_code
+        eligible_entries = list(eligible_ids.items())
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(eligible_entries))),
+                                thread_name_prefix="forecast-commit-verify") as pool:
+            committed_snapshots = pool.map(
+                self._load_committed, [fid for fid, _details in eligible_entries],
+            )
+            for (fid, (expected_code, target_day, price)), committed in zip(
+                    eligible_entries, committed_snapshots):
+                row = next((h for h in committed.get("horizon_results", [])
+                            if h.get("target_date") == target_day), None)
+                if (committed.get("code") != expected_code
+                        or not isinstance(row, dict) or row.get("point_price") != price):
+                    raise ValueError("daily_forecast_target_snapshot_mismatch")
+                verified_ids[fid] = expected_code
         forecasts = []
         for code, day in sorted(best):
             _order_key, forecast_id, forecast = best[(code, day)]

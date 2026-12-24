@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import threading
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -104,6 +105,42 @@ class JobStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_webui_jobs_scope_created "
                 "ON webui_jobs(scope_id, created_at DESC)"
+            )
+            # Job rows may contain large result_json payloads. Cover the compact
+            # polling projections so SQLite can answer them from these indexes
+            # without visiting the large table records on every UI refresh.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_webui_jobs_recent_summary "
+                "ON webui_jobs(created_at DESC, id, type, status, started_at, "
+                "finished_at, scope_id, params_json, progress_json, logs_json)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_webui_jobs_scope_recent_summary "
+                "ON webui_jobs(scope_id, created_at DESC, id, type, status, "
+                "started_at, finished_at, params_json, progress_json, logs_json)"
+            )
+
+            # The minute poll and the idempotency check must not scan historical reports.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_watch_day ON webui_jobs("
+                         "type, scope_id, json_extract(params_json, '$._eod_review.day'), created_at, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_watch_key ON webui_jobs("
+                         "type, json_extract(params_json, '$.eod_review_key'), created_at DESC)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ui_action_triggers (
+                    id TEXT PRIMARY KEY,
+                    scope_id TEXT NOT NULL,
+                    action_key TEXT NOT NULL,
+                    trigger_source TEXT NOT NULL,
+                    target TEXT,
+                    triggered_at TEXT NOT NULL,
+                    trigger_day TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_ui_action_triggers_scope_time "
+                "ON ui_action_triggers(scope_id, triggered_at DESC)"
             )
 
     @staticmethod
@@ -400,13 +437,24 @@ class JobStore:
         with self._read_connection() as conn:
             rows = conn.execute("""
                 SELECT id, status, params_json, error,
-                       json_extract(result_json, '$.sample_receipts') AS receipts
+                       json_extract(result_json, '$.sample_receipts') AS receipts,
+                       progress_json
                 FROM webui_jobs WHERE type='batch_analysis' AND scope_id=?
                 AND json_extract(params_json, '$._eod_review.day')=?
                 ORDER BY created_at, id""", (scope, day)).fetchall()
-        return [dict(id=r['id'], status=r['status'], error=r['error'],
-                     plan=json.loads(r['params_json'])['_eod_review'],
-                     receipts=json.loads(r['receipts'] or '{}')) for r in rows]
+        result = []
+        for row in rows:
+            try:
+                progress = json.loads(row['progress_json'] or '{}')
+            except (TypeError, ValueError):
+                progress = {}
+            result.append(dict(
+                id=row['id'], status=row['status'], error=row['error'],
+                plan=json.loads(row['params_json'])['_eod_review'],
+                receipts=json.loads(row['receipts'] or '{}'),
+                progress=progress if isinstance(progress, dict) else {},
+            ))
+        return result
 
     def list_recent(self, limit: int = 20, *, scope_id: str | None = None) -> list[dict[str, Any]]:
         where = ""
@@ -476,6 +524,63 @@ class JobStore:
                 "error": None,
             })
         return summaries
+
+    def record_ui_action_trigger(self, action_key: str, *, scope_id: str,
+                                 trigger_source: str = "button",
+                                 target: str | None = None) -> dict[str, Any]:
+        """Persist one explicit UI or scheduler trigger for the activity lamps."""
+        from zoneinfo import ZoneInfo
+
+        action_key = str(action_key or "").strip()
+        scope_id = str(scope_id or "").strip()
+        trigger_source = str(trigger_source or "button").strip()
+        if not action_key or not scope_id:
+            raise ValueError("action_key and scope_id are required")
+        if trigger_source not in {"button", "scheduled"}:
+            raise ValueError("unsupported trigger source")
+        safe_target = str(target or "").strip()[:48] or None
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        day = datetime.datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+        row = {
+            "id": uuid.uuid4().hex[:16],
+            "scope_id": scope_id,
+            "action_key": action_key,
+            "trigger_source": trigger_source,
+            "target": safe_target,
+            "triggered_at": now,
+            "trigger_day": day,
+        }
+        cutoff_day = (datetime.date.fromisoformat(day) - datetime.timedelta(days=30)).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO ui_action_triggers "
+                "(id, scope_id, action_key, trigger_source, target, triggered_at, trigger_day) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (row["id"], row["scope_id"], row["action_key"], row["trigger_source"],
+                 row["target"], row["triggered_at"], row["trigger_day"]),
+            )
+            conn.execute(
+                "DELETE FROM ui_action_triggers WHERE scope_id = ? AND trigger_day < ?",
+                (scope_id, cutoff_day),
+            )
+            conn.execute(
+                "DELETE FROM ui_action_triggers WHERE scope_id = ? AND id NOT IN "
+                "(SELECT id FROM ui_action_triggers WHERE scope_id = ? "
+                "ORDER BY triggered_at DESC, id DESC LIMIT 200)",
+                (scope_id, scope_id),
+            )
+        return row
+
+    def list_ui_action_triggers(self, *, scope_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock, self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, action_key, trigger_source, target, triggered_at, trigger_day "
+                "FROM ui_action_triggers WHERE scope_id = ? "
+                "ORDER BY triggered_at DESC, id DESC LIMIT ?",
+                (str(scope_id), safe_limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def list_by_status(self, statuses: list[str] | tuple[str, ...], limit: int = 100,
                        *, scope_id: str | None = None) -> list[dict[str, Any]]:

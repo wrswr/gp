@@ -179,7 +179,8 @@ class PredictionHistoryService:
 
     def list(self, limit: int = 100) -> list[dict]:
         with self._lock:
-            return self._read()[:max(1, min(int(limit), self.limit))]
+            rows = self._read(copy_records=False)[:max(1, min(int(limit), self.limit))]
+            return copy.deepcopy(rows)
 
     @staticmethod
     def _summarize_record(record: dict) -> dict:
@@ -214,19 +215,32 @@ class PredictionHistoryService:
     def get(self, record_id: str) -> dict | None:
         """Read one saved completed review without creating or changing it."""
         with self._lock:
-            return next((item for item in self._read()
-                         if str(item.get("id")) == str(record_id)), None)
+            record = next((item for item in self._read(copy_records=False)
+                           if str(item.get("id")) == str(record_id)), None)
+            return copy.deepcopy(record) if record is not None else None
 
     def _write(self, rows: list[dict]) -> None:
         _sanitize_history_records(rows)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(rows, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        temp_path.replace(self.path)
+        encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+        try:
+            with temp_path.open("w", encoding="utf-8", newline="") as stream:
+                for chunk in encoder.iterencode(rows):
+                    stream.write(chunk)
+            temp_path.replace(self.path)
+        except Exception:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         try:
             st = self.path.stat()
             self._cache_stat = (st.st_mtime_ns, st.st_size)
-            self._cache_records = copy.deepcopy(rows)
+            # Callers pass private working lists. Keeping that list as the cache
+            # avoids a second full copy of large historical review snapshots.
+            self._cache_records = rows
         except OSError:
             self._cache_stat = None
             self._cache_records = None
@@ -244,18 +258,22 @@ class PredictionHistoryService:
             "review_status": "待复盘" if score <= 2 else "已记录",
         }
         with self._lock:
-            rows = self._read()
-            record = next((item for item in rows if str(item.get("id")) == str(record_id)), None)
-            if record is None:
+            cached_rows = self._read(copy_records=False)
+            index = next((index for index, item in enumerate(cached_rows)
+                          if str(item.get("id")) == str(record_id)), None)
+            if index is None:
                 return None
+            rows = list(cached_rows)
+            record = copy.deepcopy(rows[index])
             record["feedback"] = feedback
+            rows[index] = record
             self._write(rows)
-            return record
+            return copy.deepcopy(record)
 
     def remove(self, record_id: str) -> bool:
         """Remove exactly one history record and its feedback."""
         with self._lock:
-            rows = self._read()
+            rows = self._read(copy_records=False)
             remaining = [item for item in rows if str(item.get("id")) != str(record_id)]
             if len(remaining) == len(rows):
                 return False
@@ -274,7 +292,7 @@ class PredictionHistoryService:
         }
         _sanitize_history_records([record])
         with self._lock:
-            rows = [record, *self._read()]
+            rows = [record, *self._read(copy_records=False)]
             rows = rows[:self.limit]
             self._write(rows)
-        return record
+        return copy.deepcopy(record)

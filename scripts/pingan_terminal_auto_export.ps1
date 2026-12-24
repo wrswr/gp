@@ -36,6 +36,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $script:PingAnProcessId = 0
 $script:PingAnMainWindowHandle = [IntPtr]::Zero
+$script:PingAnStartCalendarMonth = [datetime]::MinValue
+$script:PingAnEndCalendarMonth = [datetime]::MinValue
 
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -191,6 +193,22 @@ function Invoke-ClientClick([int]$X, [int]$Y) {
     Start-Sleep -Milliseconds 350
 }
 
+function Invoke-ClientDoubleClick([int]$X, [int]$Y) {
+    [uint32]$foregroundProcessId = 0
+    [void][PingAnWindowActivation]::GetWindowThreadProcessId(
+        [PingAnWindowActivation]::GetForegroundWindow(), [ref]$foregroundProcessId)
+    if ($foregroundProcessId -ne [uint32]$script:PingAnProcessId) {
+        throw "平安终端不是前台窗口，拒绝双击：($X, $Y)"
+    }
+    [PingAnWindowActivation]::SetCursorPos($X, $Y) | Out-Null
+    [PingAnWindowActivation]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [PingAnWindowActivation]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 80
+    [PingAnWindowActivation]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [PingAnWindowActivation]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Start-Sleep -Milliseconds 350
+}
+
 function Send-Key([byte]$Key) {
     [PingAnWindowActivation]::keybd_event($Key, 0, 0, [UIntPtr]::Zero)
     [PingAnWindowActivation]::keybd_event($Key, 0, 2, [UIntPtr]::Zero)
@@ -198,13 +216,15 @@ function Send-Key([byte]$Key) {
 
 function Send-ClientText([string]$Text) {
     if ($Text -notmatch '^\d{6}$') { throw '股票代码必须是 6 位数字' }
-    # Use paced Unicode keystrokes after the chart has focus. The terminal can
-    # drop the leading digit when virtual-key events arrive during page routing.
+    # The terminal's quote canvas listens to digit key events for fast code
+    # entry. Unicode WM_CHAR input can leave the current stock selected while
+    # the export dialog later receives the requested code as its filename.
+    Start-Sleep -Milliseconds 350
     foreach ($character in $Text.ToCharArray()) {
-        [PingAnWindowActivation]::SendUnicode([string]$character)
-        Start-Sleep -Milliseconds 160
+        Send-Key ([byte](0x30 + [int]::Parse([string]$character)))
+        Start-Sleep -Milliseconds 220
     }
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 300
     Send-Key 0x0D
 }
 
@@ -440,12 +460,17 @@ function Test-PinganQfqExport([IO.FileInfo]$File, [string]$Date, [string]$StartD
             $expectedStart = [datetime]::ParseExact($StartDate, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
             # PingAn's date controls are custom panes in some client builds and
             # expose no UIA ValuePattern. Validate the exported payload instead.
-            if ($firstBarDate -gt $expectedStart.AddDays(7) -or $rowCount -lt 450) { return $null }
+            # The terminal occasionally leaves its date range open-ended when a
+            # custom calendar click lands in the wrong month. Bound both ends of
+            # the first bar date so an oversized history export cannot pass.
+            if ($firstBarDate -lt $expectedStart.AddDays(-7) -or
+                $firstBarDate -gt $expectedStart.AddDays(14) -or $rowCount -lt 450) { return $null }
         }
         return [pscustomobject]@{
             code = $code; name = $name; path = $File.FullName
             bytes = $bytes.Length
             first_trade_date = $firstBarDate.ToString('yyyy-MM-dd'); rows = $rowCount
+            last_write_time_utc = $File.LastWriteTimeUtc
             sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $File.FullName).Hash.ToLowerInvariant()
         }
     } catch { return $null }
@@ -467,16 +492,24 @@ function Stage-PinganQfqExports([string]$Date, [bool]$NoWrite) {
         return [pscustomobject]@{ status = 'missing_qfq_export'; trade_date = $Date; source_root = $sourceRoot; files = @(); reason = 'no_verified_front_adjusted_text_for_trade_date' }
     }
     $groups = @($candidates | Group-Object code)
-    $conflicts = @($groups | Where-Object { (@($_.Group.sha256 | Select-Object -Unique)).Count -gt 1 })
-    if ($conflicts.Count -gt 0) {
-        return [pscustomobject]@{ status = 'conflict'; trade_date = $Date; source_root = $sourceRoot; conflicting_codes = @($conflicts | ForEach-Object { $_.Name }); files = @() }
-    }
     $targetDir = Join-Path (Join-Path $inboxRoot $Date) 'qfq'
     if (-not $NoWrite) { New-Item -ItemType Directory -Force -Path $targetDir | Out-Null }
     $staged = @()
     $already = @()
+    $superseded = @()
     foreach ($group in $groups) {
-        $source = $group.Group[0]
+        # Repeated UI exports can legitimately differ after a prior interrupted
+        # attempt. Every candidate has already passed the same QFQ/date checks;
+        # keep the newest verified terminal export and retain older files for
+        # audit instead of blocking the entire roster on stale duplicates.
+        $ordered = @($group.Group | Sort-Object last_write_time_utc -Descending)
+        $source = $ordered[0]
+        foreach ($older in @($ordered | Select-Object -Skip 1)) {
+            $superseded += [pscustomobject]@{
+                code = $older.code; path = $older.path; sha256 = $older.sha256
+                superseded_by = $source.path
+            }
+        }
         $target = Join-Path $targetDir ("{0}_QFQ_{1}.txt" -f $source.code, $Date)
         if (Test-Path -LiteralPath $target -PathType Leaf) {
             $existingHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLowerInvariant()
@@ -493,11 +526,41 @@ function Stage-PinganQfqExports([string]$Date, [bool]$NoWrite) {
         $temporary = Join-Path $targetDir (".{0}.{1}.tmp" -f ([IO.Path]::GetFileName($target)), $PID)
         try {
             Copy-Item -LiteralPath $source.path -Destination $temporary -ErrorAction Stop
-            [IO.File]::Move($temporary, $target)
+            $moveComplete = $false
+            $moveDeadline = [DateTimeOffset]::UtcNow.AddSeconds(8)
+            do {
+                try {
+                    [IO.File]::Move($temporary, $target)
+                    $staged += [pscustomobject]@{ code = $source.code; source = $source.path; target = $target; sha256 = $source.sha256; status = 'staged' }
+                    $moveComplete = $true
+                    break
+                } catch [IO.IOException] {
+                    # The collector can consume a just-staged file while this
+                    # bridge is committing the same target. Treat a matching
+                    # concurrent target as success; retry if it was consumed
+                    # between the collision and hash check.
+                    if (Test-Path -LiteralPath $target -PathType Leaf) {
+                        try {
+                            $concurrentHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash.ToLowerInvariant()
+                            if ($concurrentHash -eq $source.sha256) {
+                                $already += [pscustomobject]@{ code = $source.code; source = $source.path; target = $target; sha256 = $source.sha256; status = 'already_staged_concurrently' }
+                                $moveComplete = $true
+                                break
+                            }
+                            return [pscustomobject]@{ status = 'conflict'; trade_date = $Date; code = $source.code; target = $target; reason = 'concurrent_staged_payload_hash_mismatch'; files = @($staged + $already) }
+                        } catch {
+                            # A collector may move the file before this read;
+                            # retry the atomic commit while the temporary copy exists.
+                        }
+                    }
+                    if ([DateTimeOffset]::UtcNow -ge $moveDeadline) { throw }
+                    Start-Sleep -Milliseconds 200
+                }
+            } while ([DateTimeOffset]::UtcNow -lt $moveDeadline)
+            if (-not $moveComplete) { throw "无法提交已验证行情文件：$target" }
         } finally {
             if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
         }
-        $staged += [pscustomobject]@{ code = $source.code; source = $source.path; target = $target; sha256 = $source.sha256; status = 'staged' }
     }
     $status = if ($staged.Count -gt 0 -and -not $NoWrite) { 'staged' }
         elseif ($staged.Count -gt 0) { 'dry_run' }
@@ -505,7 +568,7 @@ function Stage-PinganQfqExports([string]$Date, [bool]$NoWrite) {
     return [pscustomobject]@{
         status = $status; trade_date = $Date; source_root = $sourceRoot
         inbox = $targetDir; files_staged = $staged.Count; files_already_staged = $already.Count
-        files = @($staged + $already); source_files_retained = $true
+        files = @($staged + $already); superseded_files = $superseded; source_files_retained = $true
         note = 'Only verified per-stock QFQ text is staged; native .盘后 files are never treated as front-adjusted data.'
     }
 }
@@ -606,31 +669,43 @@ function Set-DialogDateRange([System.Windows.Automation.AutomationElement]$Dialo
         Start-Sleep -Milliseconds 100
     }
 
+    $liveDates = @(Get-DialogDateValues $Dialog)
+    if ($liveDates.Count -ge 2) {
+        try {
+            $startCurrent = [datetime]::Parse([string]$liveDates[0].Pattern.Current.Value,
+                [Globalization.CultureInfo]::CurrentCulture)
+            $endCurrent = [datetime]::Parse([string]$liveDates[1].Pattern.Current.Value,
+                [Globalization.CultureInfo]::CurrentCulture)
+            $script:PingAnStartCalendarMonth = [datetime]::new($startCurrent.Year, $startCurrent.Month, 1)
+            $script:PingAnEndCalendarMonth = [datetime]::new($endCurrent.Year, $endCurrent.Month, 1)
+        } catch { }
+    }
+
     function Set-OneCalendarDate([string]$Text, [bool]$IsEnd) {
         $target = [datetime]::ParseExact($Text, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
-        $today = (Get-Date).Date
         if ($IsEnd) {
-            $initialMonth = Get-Date -Year $today.Year -Month $today.Month -Day 1
-            $buttonX = 599; $arrowX = 428; $gridX = 439
+            $buttonX = 599; $gridX = 439; $leftMonthX = 431; $rightMonthX = 553
+            $currentMonth = $script:PingAnEndCalendarMonth
         } else {
-            $initial = $today.AddMonths(-1)
-            $initialMonth = Get-Date -Year $initial.Year -Month $initial.Month -Day 1
             # DatePicker drop arrow is at the far-right edge of the start editor.
-            $buttonX = 331; $arrowX = 147; $gridX = 160
+            $buttonX = 331; $gridX = 160; $leftMonthX = 148; $rightMonthX = 270
+            $currentMonth = $script:PingAnStartCalendarMonth
         }
-        $targetMonth = Get-Date -Year $target.Year -Month $target.Month -Day 1
-        $monthsBack = (($initialMonth.Year - $targetMonth.Year) * 12) + $initialMonth.Month - $targetMonth.Month
-        if ($monthsBack -lt 0) { throw "日期 $Text 晚于平安终端日历默认月份" }
+        if ($currentMonth -isnot [datetime] -or $currentMonth -eq [datetime]::MinValue) {
+            $today = Get-Date
+            $currentMonth = [datetime]::new($today.Year, $today.Month, 1)
+            if (-not $IsEnd) { $currentMonth = $currentMonth.AddMonths(-1) }
+        }
 
         # First click focuses this custom editor; the second opens its calendar.
         Invoke-ClientClick ([int]($bounds.X + $buttonX)) ([int]($bounds.Y + 288))
         Invoke-ClientClick ([int]($bounds.X + $buttonX)) ([int]($bounds.Y + 288))
-        Start-Sleep -Milliseconds 100
-        for ($i = 0; $i -lt $monthsBack; $i++) {
-            Invoke-ClientClick ([int]($bounds.X + $arrowX)) ([int]($bounds.Y + 335))
-            Start-Sleep -Milliseconds 35
+        $targetMonth = [datetime]::new($target.Year, $target.Month, 1)
+        $monthDelta = (($targetMonth.Year - $currentMonth.Year) * 12) + ($targetMonth.Month - $currentMonth.Month)
+        $monthButtonX = if ($monthDelta -lt 0) { $leftMonthX } else { $rightMonthX }
+        for ($monthStep = 0; $monthStep -lt [math]::Abs($monthDelta); $monthStep++) {
+            Invoke-ClientClick ([int]($bounds.X + $monthButtonX)) ([int]($bounds.Y + 336))
         }
-
         $firstDay = Get-Date -Year $target.Year -Month $target.Month -Day 1
         $mondayFirstOffset = ([int]$firstDay.DayOfWeek + 6) % 7
         $cellIndex = $mondayFirstOffset + $target.Day - 1
@@ -640,6 +715,9 @@ function Set-DialogDateRange([System.Windows.Automation.AutomationElement]$Dialo
         $y = [int]($bounds.Y + 398 + (26 * $row))
         Invoke-ClientClick $x $y
         Start-Sleep -Milliseconds 100
+        $newMonth = [datetime]::new($target.Year, $target.Month, 1)
+        if ($IsEnd) { $script:PingAnEndCalendarMonth = $newMonth }
+        else { $script:PingAnStartCalendarMonth = $newMonth }
     }
 
     Set-OneCalendarDate $StartText $false
@@ -658,25 +736,35 @@ function Invoke-PinganQfqExportForCode([string]$Code, [string]$Date) {
     $window = Get-WindowRoot
     $windowBounds = $window.Current.BoundingRectangle
     if ($windowBounds.IsEmpty) { throw '无法读取平安终端窗口位置' }
+    if ($window.Current.Name -match '自选股') {
+        # When the terminal opens on a quote list, first enter its chart view.
+        # Typing a code while the table is active can leave the old chart selected.
+        $rowX = [int]($windowBounds.X + 230)
+        $rowY = [int]($windowBounds.Y + 230)
+        Invoke-ClientDoubleClick $rowX $rowY
+        Start-Sleep -Milliseconds 900
+        $window = Get-WindowRoot
+        if ($window.Current.Name -match '自选股') {
+            throw '自选股列表未进入个股行情图，拒绝继续导出'
+        }
+        $windowBounds = $window.Current.BoundingRectangle
+    }
     # 当前窗口的日线图在客户区左侧；敲入 6 位代码后由终端切换到对应个股。
     $chartX = [int]($windowBounds.X + 300)
     $chartY = [int]($windowBounds.Y + 250)
+    # Clear a stale keyboard-helper query before entering the requested symbol.
+    Send-Key 0x1B
+    Start-Sleep -Milliseconds 100
     Invoke-ClientClick $chartX $chartY
     Send-ClientText $Code
-    Start-Sleep -Milliseconds 900
-    $mainTitle = (Get-Process -Id $script:PingAnProcessId).MainWindowTitle
-    if ($mainTitle -match '分时走势') {
-        # This client build's K-line tab is on the top chart tab strip; the old
-        # left-rail coordinate could leave the app in intraday mode.
-        $windowBounds = $window.Current.BoundingRectangle
-        Invoke-ClientClick ([int]($windowBounds.X + 130)) ([int]($windowBounds.Y + 147))
-        Start-Sleep -Milliseconds 600
-        $mainTitle = (Get-Process -Id $script:PingAnProcessId).MainWindowTitle
-        if ($mainTitle -match '分时走势') { throw "$Code 无法切换到日线 K 线图" }
-    }
-    # This PingAn build keeps a generic main-window title even on a stock K-line
-    # page. Do not gate on that title; the exported file header, adjustment mark,
-    # date range and full row count are the authoritative checks before staging.
+    # The quote panel changes before the K-line canvas finishes replacing its
+    # data. Wait for that refresh before opening the daily export menu.
+    Start-Sleep -Milliseconds 2500
+    # Select the visible 日线 tab on both quote-list and intraday chart layouts.
+    # The main window title remains generic in this client build.
+    $windowBounds = $window.Current.BoundingRectangle
+    Invoke-ClientClick ([int]($windowBounds.X + 130)) ([int]($windowBounds.Y + 147))
+    Start-Sleep -Milliseconds 1500
     $window = Get-WindowRoot
     Invoke-ClientRightClick $chartX $chartY
     # PingAn's custom context menu is not exposed by UIA. Its verified final
@@ -739,19 +827,25 @@ function Invoke-PinganQfqExportForCode([string]$Code, [string]$Date) {
     }
     $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
     $valid = $null
+    $defaultNamePattern = '^' + [regex]::Escape("${Code}_日线_前复权_${Date}") + '(?:_auto(?:_[^.]+)?)?\.txt$'
+    $freshnessCutoff = $exportStartedAt.AddSeconds(-3)
     do {
         # The client may ignore the custom filename and always write its
-        # default "<code>_日线_前复权_<date>.txt". Match only files updated by
-        # this export attempt, then validate their complete QFQ payload.
+        # default "<code>_日线_前复权_<date>_auto.txt". Validate matching files
+        # directly. NTFS timestamp precision and the terminal's file writer
+        # can make LastWriteTime appear a fraction before exportStartedAt even
+        # when this export just completed.
         $candidates = @(Get-ChildItem -LiteralPath (Get-PinganQfqExportRoot) -Filter '*.txt' -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -ge $exportStartedAt } |
+            Where-Object {
+                $_.FullName -eq $expectedPath -or
+                ($_.Name -match $defaultNamePattern -and $_.LastWriteTime -ge $freshnessCutoff)
+            } |
             ForEach-Object { Test-PinganQfqExport $_ $Date $startText } |
-            Where-Object { $null -ne $_ -and $_.code -eq $Code })
-        $candidateHashes = @($candidates | Select-Object -ExpandProperty sha256 -Unique)
-        if ($candidateHashes.Count -gt 1) {
-            throw "$Code 平安导出失败：本次生成了内容冲突的前复权文件"
+            Where-Object { $null -ne $_ })
+        if ($candidates.Count -gt 0) {
+            $valid = @($candidates | Sort-Object last_write_time_utc -Descending)[0]
+            break
         }
-        if ($candidates.Count -gt 0) { $valid = $candidates[0]; break }
         Start-Sleep -Milliseconds 500
     } while ([datetime]::UtcNow -lt $deadline)
     if ($null -eq $valid) {
@@ -761,8 +855,50 @@ function Invoke-PinganQfqExportForCode([string]$Code, [string]$Date) {
     }
     $notice = Find-TopWindow @('数据导出提示', '数据导出') -Timeout 2
     if ($null -ne $notice) {
+        $noticeHandle = [IntPtr]$notice.Current.NativeWindowHandle
         $done = Find-Element $notice '完成' 2
-        if ($null -ne $done) { Invoke-Element $done }
+        if ($null -ne $done) {
+            try { Invoke-Element $done } catch { }
+        }
+        Start-Sleep -Milliseconds 250
+        $noticeStillOpen = @([PingAnWindowActivation]::FindWindows([uint32]$script:PingAnProcessId) |
+            Where-Object { $_ -eq $noticeHandle }).Count -gt 0
+        if ($noticeStillOpen) {
+            # The completion prompt is a native modal with the blue “完成”
+            # button focused by default on this build. Enter is reliable across
+            # the terminal's DPI-scaled dialog coordinates.
+            [PingAnWindowActivation]::ActivateWindow($noticeHandle)
+            Start-Sleep -Milliseconds 100
+            Send-Key 0x0D
+            Start-Sleep -Milliseconds 250
+            $noticeStillOpen = @([PingAnWindowActivation]::FindWindows([uint32]$script:PingAnProcessId) |
+                Where-Object { $_ -eq $noticeHandle }).Count -gt 0
+        }
+        if ($noticeStillOpen) {
+            # Some terminal builds draw the completion button without exposing
+            # it to UI Automation. It sits at the same dialog-relative position
+            # as the export button in this build; click it only while the exact
+            # completion dialog is still open.
+            $noticeBounds = $notice.Current.BoundingRectangle
+            if ($noticeBounds.IsEmpty) { throw "$Code 导出完成提示没有可用位置" }
+            Invoke-ClientClick ([int]($noticeBounds.X + 532)) ([int]($noticeBounds.Y + 680))
+            Start-Sleep -Milliseconds 250
+            $noticeStillOpen = @([PingAnWindowActivation]::FindWindows([uint32]$script:PingAnProcessId) |
+                Where-Object { $_ -eq $noticeHandle }).Count -gt 0
+        }
+        if ($noticeStillOpen) {
+            $dialogException = [InvalidOperationException]::new("$Code 平安导出完成提示未关闭")
+            $dialogException.Data['PinganCompletionDialogOpen'] = $true
+            throw $dialogException
+        }
+    }
+    if ($valid.code -ne $Code) {
+        $identityException = [InvalidOperationException]::new(
+            "$Code 导出身份不匹配，终端文件内容对应 $($valid.code) $($valid.name)")
+        $identityException.Data['PinganStockCodeMismatch'] = $true
+        $identityException.Data['PinganRequestedCode'] = $Code
+        $identityException.Data['PinganExportedCode'] = $valid.code
+        throw $identityException
     }
     return $valid
 }
@@ -777,6 +913,16 @@ function Process-TradeDate([string]$Date, [bool]$NoUi, [string[]]$RequestedCodes
     if ($codes.Count -eq 0) {
         return [pscustomobject]@{ status = 'rejected'; trade_date = $Date; reason = 'request_has_no_sh_sz_mainboard_codes' }
     }
+    # A missing or ambiguous terminal window is a batch-level prerequisite,
+    # not a per-stock export failure. Let the watcher keep the request and
+    # retry after the user opens the single licensed terminal window.
+    $clientWindows = @(Get-PinganClientWindows)
+    if ($clientWindows.Count -ne 1) {
+        $windowException = [InvalidOperationException]::new(
+            "平安终端窗口数量不是 1，暂不处理采集请求：$($clientWindows.Count)")
+        $windowException.Data['PinganWindowCount'] = $clientWindows.Count
+        throw $windowException
+    }
     $exports = @()
     $exportFailures = @()
     $anchorDate = [datetime]::ParseExact($Date, 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
@@ -784,24 +930,28 @@ function Process-TradeDate([string]$Date, [bool]$NoUi, [string[]]$RequestedCodes
     if ($expectedStart -lt [datetime]'2024-01-01') { $expectedStart = [datetime]'2024-01-01' }
     $startText = $expectedStart.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
     $verifiedByCode = @{}
-    $conflictingExistingCodes = @{}
     $existingCandidates = @(Get-ChildItem -LiteralPath (Get-PinganQfqExportRoot) -Filter '*.txt' -File -ErrorAction SilentlyContinue |
         ForEach-Object { Test-PinganQfqExport $_ $Date $startText } | Where-Object { $null -ne $_ })
     foreach ($group in @($existingCandidates | Group-Object code)) {
-        $hashes = @($group.Group | Select-Object -ExpandProperty sha256 -Unique)
-        if ($hashes.Count -gt 1) { $conflictingExistingCodes[$group.Name] = $true }
-        elseif ($group.Group.Count -gt 0) { $verifiedByCode[$group.Name] = $group.Group[0] }
+        $latest = @($group.Group | Sort-Object last_write_time_utc -Descending | Select-Object -First 1)
+        if ($latest.Count -gt 0) { $verifiedByCode[$group.Name] = $latest[0] }
+    }
+    if ($existingCandidates.Count -gt 0) {
+        # The terminal remembers the two visible calendar months between
+        # exports. Seed that state from the newest verified UI export so the
+        # first new symbol navigates from the month that the terminal actually
+        # last used, rather than assuming the current month.
+        $calendarSeed = @($existingCandidates | Sort-Object last_write_time_utc -Descending | Select-Object -First 1)[0]
+        try {
+            $seedStart = [datetime]::ParseExact([string]$calendarSeed.first_trade_date,
+                'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+            $seedEnd = [datetime]::ParseExact($Date, 'yyyyMMdd', [Globalization.CultureInfo]::InvariantCulture)
+            $script:PingAnStartCalendarMonth = [datetime]::new($seedStart.Year, $seedStart.Month, 1)
+            $script:PingAnEndCalendarMonth = [datetime]::new($seedEnd.Year, $seedEnd.Month, 1)
+        } catch { }
     }
     foreach ($code in $codes) {
         if ($null -ne $BridgeRoot) { Write-BridgeStatus $BridgeRoot 'processing' $Date '' }
-        if ($conflictingExistingCodes.ContainsKey($code)) {
-            $exportFailures += [pscustomobject]@{
-                code = $code
-                status = 'conflict'
-                error = '已有多个同锚点前复权文件且内容不同，需人工核验'
-            }
-            continue
-        }
         if ($verifiedByCode.ContainsKey($code)) {
             $existing = $verifiedByCode[$code]
             $exports += [pscustomobject]@{
@@ -815,6 +965,9 @@ function Process-TradeDate([string]$Date, [bool]$NoUi, [string[]]$RequestedCodes
         } catch {
             # One stock without a usable K-line export window must not abort
             # the whole roster. Record the exact failure and continue.
+            if ($_.Exception.Data.Contains('PinganCompletionDialogOpen') -or
+                $_.Exception.Data.Contains('PinganStockCodeMismatch') -or
+                $_.Exception.Message -match '导出完成提示未关闭|导出身份不匹配') { throw }
             $exportFailures += [pscustomobject]@{
                 code = $code
                 status = 'error'
@@ -897,6 +1050,17 @@ if ($Watch) {
                     $nextWindowCheck[$request.FullName] = [DateTimeOffset]::UtcNow.AddSeconds(30)
                     $result = [pscustomobject]@{ status = 'waiting_for_pingan_window'; trade_date = $date
                         window_count = $_.Exception.Data['PinganWindowCount']; error = $lastError }
+                } elseif ($_.Exception.Data.Contains('PinganCompletionDialogOpen') -or
+                    $_.Exception.Message -match '导出完成提示未关闭') {
+                    $keepRequest = -not [bool]$DryRun
+                    $nextWindowCheck[$request.FullName] = [DateTimeOffset]::UtcNow.AddSeconds(30)
+                    $result = [pscustomobject]@{ status = 'waiting_for_completion_dialog'; trade_date = $date; error = $lastError }
+                } elseif ($_.Exception.Data.Contains('PinganStockCodeMismatch') -or
+                    $_.Exception.Message -match '导出身份不匹配') {
+                    $keepRequest = -not [bool]$DryRun
+                    $nextWindowCheck[$request.FullName] = [DateTimeOffset]::UtcNow.AddSeconds(30)
+                    $result = [pscustomobject]@{ status = 'waiting_for_stock_identity'; trade_date = $date; error = $lastError
+                        requested_code = $_.Exception.Data['PinganRequestedCode']; exported_code = $_.Exception.Data['PinganExportedCode'] }
                 } else {
                     $result = [pscustomobject]@{ status = 'error'; trade_date = $date; error = $lastError }
                 }

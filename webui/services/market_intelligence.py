@@ -135,6 +135,10 @@ class MarketIntelligenceService:
     def __init__(self, ttl_seconds: int = DEFAULT_TTL_SECONDS):
         self.ttl_seconds = ttl_seconds
         self._cache: dict[str, Any] = {'ts': 0, 'payload': None}
+        # Repeated empty/disconnected ranking feeds should be probed with
+        # bounded backoff while healthy feeds continue to refresh normally.
+        self._clist_retry_lock = threading.Lock()
+        self._clist_retry_state: dict[str, dict[str, Any]] = {}
         # 主力净流入(元) by 6位代码：push2.eastmoney 的 f62 在本机被掐、热点榜回退人气榜时，
         # 用 Tushare moneyflow_dc(本机可达)补齐主力净流入，避免「主力 —」。整张当日榜一次取回、
         # 按 _MAIN_INFLOW_TTL 缓存（资金流向按日更新，无需频繁刷新）。
@@ -147,6 +151,16 @@ class MarketIntelligenceService:
         self._industry_lock = threading.Lock()
         self._market_cloud_cache: dict[str, Any] = {'ts': 0, 'key': '', 'payload': None}
         self._maybe_refresh_industry_map()  # 进程启动即后台预热，首个 load 多半已就绪
+
+    def cached_snapshot(self) -> dict[str, Any]:
+        """Read the current in-process cache without refreshing any provider."""
+        cache = self._cache
+        ts = cache.get('ts') or 0
+        return {
+            'payload': cache.get('payload'),
+            'age_seconds': max(0, int(time.time() - float(ts))) if ts else None,
+            'ttl_seconds': self.ttl_seconds,
+        }
 
     def _request_json(self, url: str, headers: dict[str, str] | None = None, timeout: int = 5,
                       trust_env: bool = True) -> Any:
@@ -224,7 +238,7 @@ class MarketIntelligenceService:
         return items
 
     def fetch_ths_flash(self, limit: int = 15) -> list[dict[str, Any]]:
-        """同花顺 7×24 电报（akshare stock_info_global_ths），首页「同花顺电报」面板。
+        """同花顺 7×24 电报（akshare stock_news_global_ths），首页「同花顺电报」面板。
 
         替代原富途源：富途 akshare 接口(stock_info_global_futu)实为金十同一条电报，
         与「金十快讯」内容完全重复(实测 5/5 条标题、时间一致)；用户期望的财联社
@@ -233,7 +247,7 @@ class MarketIntelligenceService:
         (title/summary/time/url/source)。失败/被限时由 load() 捕获并降级为空面板。
         """
         import akshare as ak  # 延迟导入，避免拖慢模块加载
-        df = ak.stock_info_global_ths()
+        df = ak.stock_news_global_ths()
         if df is None or getattr(df, 'empty', True):
             return []
         items: list[dict[str, Any]] = []
@@ -252,13 +266,13 @@ class MarketIntelligenceService:
         return items
 
     def fetch_sina_flash(self, limit: int = 12) -> list[dict[str, Any]]:
-        """新浪 7×24 全球财经快讯（akshare stock_info_global_sina），首页「新浪快讯」面板。
+        """新浪 7×24 全球财经快讯（akshare stock_news_global_sina），首页「新浪快讯」面板。
 
         替代原「市场快讯」绑定的金十(与「金十快讯」重复)。新浪接口只含「时间/内容」，
         无独立标题与链接，故标题取正文。失败/被限时由 load() 捕获并降级为空面板。
         """
         import akshare as ak  # 延迟导入，避免拖慢模块加载
-        df = ak.stock_info_global_sina()
+        df = ak.stock_news_global_sina()
         if df is None or getattr(df, 'empty', True):
             return []
         items: list[dict[str, Any]] = []
@@ -276,13 +290,13 @@ class MarketIntelligenceService:
         return items
 
     def fetch_eastmoney_news(self, limit: int = 15) -> list[dict[str, Any]]:
-        """东方财富 7×24 全球财经快讯（akshare stock_info_global_em），首页「东财资讯」面板。
+        """东方财富 7×24 全球财经快讯（akshare stock_news_global_em），首页「东财资讯」面板。
 
         与金十快讯并列的宏观资讯流。akshare 内部处理东财接口/系统代理，本机
         push2 clist 被掐时该接口仍可达；失败/被限时由 load() 捕获并降级为空面板。
         """
         import akshare as ak  # 延迟导入，避免拖慢模块加载
-        df = ak.stock_info_global_em()
+        df = ak.stock_news_global_em()
         if df is None or getattr(df, 'empty', True):
             return []
         items: list[dict[str, Any]] = []
@@ -301,6 +315,12 @@ class MarketIntelligenceService:
 
     def fetch_eastmoney_clist(self, fs: str, fid: str = 'f3', limit: int = 10) -> list[dict[str, Any]]:
         """Fetch Eastmoney board/stock ranking rows for display only."""
+        retry_key = f"{fs}|{fid}"
+        request_started = time.monotonic()
+        with self._clist_retry_lock:
+            previous = dict(self._clist_retry_state.get(retry_key) or {})
+            if float(previous.get('retry_after') or 0) > request_started:
+                raise RuntimeError("eastmoney_clist_retry_backoff")
         params = {
             'pn': '1',
             'pz': str(limit),
@@ -314,21 +334,31 @@ class MarketIntelligenceService:
             '_': str(int(time.time() * 1000)),
         }
         url = 'https://push2.eastmoney.com/api/qt/clist/get?' + urllib.parse.urlencode(params)
-        payload = self._request_json(
-            url,
-            headers={
-                'User-Agent': (
-                    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
-                    'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
-                ),
-                'Accept': 'application/json,text/plain,*/*',
-                'Cache-Control': 'no-cache',
-                'Pragma': 'no-cache',
-                'Referer': 'https://quote.eastmoney.com/',
-            },
-            timeout=4,
-            trust_env=False,  # push2.eastmoney 是境内接口,系统代理(Clash)转发常被对端断连→直连
-        )
+        try:
+            payload = self._request_json(
+                url,
+                headers={
+                    'User-Agent': (
+                        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+                        'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+                    ),
+                    'Accept': 'application/json,text/plain,*/*',
+                    'Cache-Control': 'no-cache',
+                    'Pragma': 'no-cache',
+                    'Referer': 'https://quote.eastmoney.com/',
+                },
+                timeout=4,
+                trust_env=False,  # push2.eastmoney 是境内接口,系统代理(Clash)转发常被对端断连→直连
+            )
+        except Exception:
+            failures = int(previous.get('failures') or 0) + 1
+            delay = min(1800, 360 * (2 ** min(failures - 1, 3)))
+            with self._clist_retry_lock:
+                self._clist_retry_state[retry_key] = {
+                    'failures': failures, 'empty_responses': 0,
+                    'retry_after': request_started + delay,
+                }
+            raise
         rows = ((payload or {}).get('data') or {}).get('diff') or []
         items = []
         for row in rows:
@@ -347,6 +377,20 @@ class MarketIntelligenceService:
                 'industry': str(row.get('f100') or '').strip(),  # 所属行业（push2 可达时直接带回）
                 'source': 'eastmoney',
             })
+        if items:
+            with self._clist_retry_lock:
+                self._clist_retry_state.pop(retry_key, None)
+        else:
+            empty_responses = int(previous.get('empty_responses') or 0) + 1
+            delay = (
+                min(1800, 360 * (2 ** min(empty_responses - 2, 3)))
+                if empty_responses >= 2 else 0
+            )
+            with self._clist_retry_lock:
+                self._clist_retry_state[retry_key] = {
+                    'failures': 0, 'empty_responses': empty_responses,
+                    'retry_after': time.monotonic() + delay,
+                }
         return items
 
     def _recent_tushare_trade_dates(self, pro: Any, max_back_days: int = 10) -> list[str]:

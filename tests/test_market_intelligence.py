@@ -113,6 +113,58 @@ def test_load_captures_source_errors():
     assert payload["errors"]["eastmoney_hot_stocks"] == "rank offline"
 
 
+def test_news_feeds_use_current_akshare_interfaces(monkeypatch):
+    monkeypatch.setattr(MarketIntelligenceService, "_maybe_refresh_industry_map", lambda _self: None)
+    fake_akshare = SimpleNamespace(
+        stock_news_global_ths=lambda: pd.DataFrame([{
+            "标题": "同花顺快讯", "内容": "正文", "发布时间": "2026-12-23 10:00:00",
+            "链接": "https://example.com/ths",
+        }]),
+        stock_news_global_sina=lambda: pd.DataFrame([{
+            "时间": "2026-12-23 10:01:00", "内容": "新浪快讯正文",
+        }]),
+        stock_news_global_em=lambda: pd.DataFrame([{
+            "标题": "东财快讯", "摘要": "东财正文", "发布时间": "2026-12-23 10:02:00",
+            "链接": "https://example.com/em",
+        }]),
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake_akshare)
+    service = MarketIntelligenceService()
+
+    assert service.fetch_ths_flash()[0]["title"] == "同花顺快讯"
+    assert service.fetch_sina_flash()[0]["title"] == "新浪快讯正文"
+    assert service.fetch_eastmoney_news()[0]["title"] == "东财快讯"
+
+
+def test_empty_eastmoney_clist_uses_exponential_retry_cooldown(monkeypatch):
+    now = [1000.0]
+    calls = []
+    monkeypatch.setattr(market_intelligence_module.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(MarketIntelligenceService, "_maybe_refresh_industry_map", lambda _self: None)
+    service = MarketIntelligenceService()
+
+    def empty_response(*_args, **_kwargs):
+        calls.append(now[0])
+        return {"data": {"diff": []}}
+
+    service._request_json = empty_response
+    assert service.fetch_eastmoney_clist("m:0+t:6", fid="f3") == []
+    now[0] += 180
+    assert service.fetch_eastmoney_clist("m:0+t:6", fid="f3") == []
+    assert len(calls) == 2
+    now[0] += 180
+    with pytest.raises(RuntimeError, match="eastmoney_clist_retry_backoff"):
+        service.fetch_eastmoney_clist("m:0+t:6", fid="f3")
+    assert len(calls) == 2
+    now[0] += 180
+    assert service.fetch_eastmoney_clist("m:0+t:6", fid="f3") == []
+    assert len(calls) == 3
+    now[0] += 180
+    with pytest.raises(RuntimeError, match="eastmoney_clist_retry_backoff"):
+        service.fetch_eastmoney_clist("m:0+t:6", fid="f3")
+    assert len(calls) == 3
+
+
 def test_hot_stocks_falls_back_to_rank_when_clist_empty():
     """clist 返回空（本机 push2 被掐）时，热点应回退到人气榜+腾讯行情。"""
     service = MarketIntelligenceService()

@@ -1471,7 +1471,8 @@ class OpportunityScorer:
         else:
             end_date = self._latest_completed_review_day_key()
         end_day = pd.to_datetime(end_date, format="%Y%m%d")
-        start_date = (end_day - pd.DateOffset(years=2) + pd.Timedelta(days=1)).strftime("%Y%m%d")
+        # Use the same inclusive window as QFQ preflight and the archived K-line input.
+        start_date = (end_day - pd.Timedelta(days=730)).strftime("%Y%m%d")
         code = str(stock_code).zfill(6)
         local_reason = "本地前复权日线缺少最新已完成交易日"
         local_read_started = time.monotonic()
@@ -1557,51 +1558,7 @@ class OpportunityScorer:
                            (time.monotonic() - local_read_started) * 1000)
 
         if not allow_fetch:
-            if normalized is not None and len(normalized) >= 60:
-                try:
-                    import sqlite3
-                    db_p = Path("/data/user/data/lumo_data.sqlite")
-                    if not db_p.exists():
-                        db_p = Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"
-                    if db_p.exists() and latest_local and latest_local < end_date:
-                        with sqlite3.connect(str(db_p), timeout=5.0) as _conn:
-                            _rows = _conn.execute(
-                                "SELECT trade_date, open, high, low, close, vol, amount FROM market_daily "
-                                "WHERE (ts_code = ? OR ts_code LIKE ?) AND trade_date > ? AND trade_date <= ? "
-                                "ORDER BY trade_date ASC",
-                                (code, f"{code}.%", latest_local, end_date),
-                            ).fetchall()
-                        if _rows:
-                            last_close = float(normalized["close"].iloc[-1])
-                            appended = []
-                            for r in _rows:
-                                c_val = float(r[4] or 0)
-                                if c_val > 0 and last_close > 0 and abs(c_val / last_close - 1.0) <= 0.22:
-                                    ts_dt = pd.to_datetime(str(r[0]), format="%Y%m%d", errors="coerce")
-                                    if pd.notna(ts_dt):
-                                        appended.append({
-                                            "timestamps": ts_dt,
-                                            "open": float(r[1]),
-                                            "high": float(r[2]),
-                                            "low": float(r[3]),
-                                            "close": c_val,
-                                            "volume": float(r[5] or 0.0),
-                                            "amount": float(r[6] or 0.0),
-                                        })
-                                        last_close = c_val
-                            if appended:
-                                normalized = pd.concat([normalized, pd.DataFrame(appended)], ignore_index=True)
-                                metadata = dict(metadata or {})
-                                metadata["data_stale"] = False
-                                metadata["qfq_tail_backfilled_from_market_daily"] = True
-                                normalized.attrs["market_data"] = metadata
-                                logger.info(
-                                    "%s: backfilled %d tail bar(s) from market_daily (%s -> %s)",
-                                    code, len(appended), latest_local, end_date,
-                                )
-                                return normalized
-                except Exception as _bf_exc:
-                    logger.warning("%s: market_daily tail backfill skipped: %s", code, _bf_exc)
+            # A frozen review cannot splice raw bars or request live quotes.
             raise DailyRangeUnavailableError(
                 f"{code}: {local_reason}；本轮按盘后本地快照策略运行，未触发页面在线采集"
             )
@@ -3848,7 +3805,7 @@ class OpportunityScorer:
             if fundamental_data:
                 # 兼容嵌套结构
                 if 'financial_indicators' in fundamental_data:
-                    indicators = fundamental_data.get('financial_indicators', {})
+                    indicators = fundamental_data.get('financial_indicators') or {}
                     circ_cap = indicators.get('circulation_market_cap')
                 else:
                     circ_cap = fundamental_data.get('circulation_market_cap')
@@ -4479,7 +4436,7 @@ class OpportunityScorer:
                 if not fundamental_data:
                     return None, {'available': False, 'status': 'unavailable', 'error': '无基本面数据'}
 
-                indicators = fundamental_data.get('financial_indicators', {})
+                indicators = fundamental_data.get('financial_indicators') or {}
                 reports = fundamental_data.get('financial_reports', {})
 
             score = 50.0

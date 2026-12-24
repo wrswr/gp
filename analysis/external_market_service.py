@@ -26,7 +26,8 @@ def _save_windvane_snapshot(payload: dict[str, Any]) -> None:
     try:
         items = payload.get("items") or {}
         trade_date = str(payload.get("updated_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
-        with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+        with sqlite3.connect(str(db_path), timeout=15.0) as conn:
+            conn.execute("PRAGMA busy_timeout=15000")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS external_windvane_history (

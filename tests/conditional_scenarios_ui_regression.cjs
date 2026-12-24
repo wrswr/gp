@@ -39,7 +39,7 @@ const stock={code:'600171',risk:65,market_observation_cutoff_at:cut,
     market_data_provenance:{data_as_of:day,observation_batch_refs:[ref]},
     review_context:{short_heat:{available:true,level:'未触发组合',block_recommendation:false}},
     short_term_rank_percentile:99};
-const panel={innerHTML:''}, calls=[];
+const panel={innerHTML:'',querySelector:()=>({})}, calls=[];
 const context={window:{LumoConditionalScenarios:api,crypto:nodeCrypto.webcrypto,lumoC6LoadTargetForecasts:async()=>({success:true,forecasts:[]})},
     $:()=>({value:'daily'}),quickHistoryDateRange:r=>r||({start:null,end:null}),URLSearchParams,Date,Number,Map,TextEncoder,
     escapeHtml:s=>String(s),formatPrice:n=>Number(n).toFixed(2),formatChange:n=>Number(n).toFixed(2)+'%',

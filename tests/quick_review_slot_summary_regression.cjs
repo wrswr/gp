@@ -3,14 +3,18 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const html = fs.readFileSync('webui/templates/stock_analysis_home.html', 'utf8');
+const redlineStart = html.indexOf('        function reviewRedlineStatusText(');
+const redlineEnd = html.indexOf('\n        function ', redlineStart + 20);
 const slotRendererStart = html.indexOf('        function renderDailyCandidateSlotRow(');
 const quickReviewStart = html.indexOf('        function renderQuickReviewJob(', slotRendererStart);
 const quickReviewEnd = html.indexOf('\n        function ', quickReviewStart + 20);
-assert.ok(slotRendererStart >= 0 && quickReviewStart > slotRendererStart && quickReviewEnd > quickReviewStart,
+assert.ok(redlineStart >= 0 && redlineEnd > redlineStart
+        && slotRendererStart >= 0 && quickReviewStart > slotRendererStart && quickReviewEnd > quickReviewStart,
     'daily slot and quick-review renderers must exist in the template');
 
 const context = {
     console,
+    window: { __marketTurnoverGate: null },
     $: () => ({}),
     quickReviewBoardUpdatedFor: null,
     loadStockPushBoard: () => Promise.resolve(),
@@ -20,7 +24,9 @@ const context = {
 };
 vm.createContext(context);
 vm.runInContext(
-    html.slice(slotRendererStart, quickReviewStart) + html.slice(quickReviewStart, quickReviewEnd),
+    html.slice(redlineStart, redlineEnd)
+        + html.slice(slotRendererStart, quickReviewStart)
+        + html.slice(quickReviewStart, quickReviewEnd),
     context,
 );
 

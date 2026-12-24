@@ -12,6 +12,7 @@ from analysis.quant_contracts import build_kline_input_contract
 from analysis.short_term_data_driven_engine import _calibrate_horizon, _compute_pit_features
 from data_store.official_calendar import (
     calendar_rows, latest_completed_session, prospective_target_session,
+    reviewed_calendar_window,
 )
 from scripts import eod_collector_scheduler as eod
 
@@ -42,6 +43,20 @@ def test_completed_and_next_session(day, clock, completed, next_target):
     assert latest_completed_session(at) == completed
     assert eod._latest_completed_session(at) == completed
     assert prospective_target_session(at) == next_target
+
+
+def test_review_window_keeps_supported_year_data_at_year_boundary():
+    window = reviewed_calendar_window("2026-12-23", before_days=7, after_days=14)
+    assert window is not None
+    start, end, schedule = window
+    assert start == "2026-12-16"
+    assert end == "2026-12-31"
+    rows, _ = calendar_rows(start, end, schedule=schedule)
+    open_dates = [f"{day[:4]}-{day[4:6]}-{day[6:]}" for day, is_open in rows if is_open]
+    assert [day for day in open_dates if day > "2026-12-23"][:3] == [
+        "2026-12-24", "2026-12-25", "2026-12-28",
+    ]
+    assert reviewed_calendar_window("2027-01-01") is None
 
 
 @pytest.mark.parametrize("day,clock,expected", [

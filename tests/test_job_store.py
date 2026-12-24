@@ -109,6 +109,28 @@ def test_progress_roundtrip_and_migration(tmp_path):
     assert store.get("j2")["progress"] is None
 
 
+def test_watchlist_batches_returns_compact_formal_prediction_progress(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite")
+    store.create({
+        "id": "watchlist-progress",
+        "type": "batch_analysis",
+        "status": "running",
+        "scope_id": "anonymous",
+        "params": {"_eod_review": {"day": "20261223", "codes": ["600000"]}},
+        "progress": {
+            "kind": "watchlist_daily_forecast", "phase": "formal_prediction",
+            "processed_stock_count": 1, "total_stock_count": 1, "last_code": "600000",
+        },
+        "result": None,
+    })
+
+    rows = store.watchlist_batches("20261223", "anonymous")
+
+    assert rows[0]["progress"]["processed_stock_count"] == 1
+    assert rows[0]["progress"]["last_code"] == "600000"
+    assert rows[0]["receipts"] == {}
+
+
 def test_recent_summaries_keep_compact_terminal_market_scan_state(tmp_path):
     store = JobStore(tmp_path / "jobs.sqlite")
     store.create({
@@ -149,3 +171,39 @@ def test_recent_summaries_keep_compact_terminal_market_scan_state(tmp_path):
     assert summary["params"]["market_scan"]["status"] == "unavailable"
     assert summary["progress"]["processed_stock_count"] == 2
     assert "stock_codes" not in summary["params"]
+
+
+def test_recent_summary_queries_use_covering_indexes_around_large_results(tmp_path):
+    import sqlite3
+
+    db = tmp_path / "jobs.sqlite"
+    store = JobStore(db)
+    large_payload = "x" * (256 * 1024)
+    for index in range(20):
+        store.create({
+            "id": f"job-{index:02d}",
+            "type": "batch_analysis",
+            "status": "finished",
+            "created_at": f"2026-12-24T03:{index:02d}:00",
+            "scope_id": "anonymous",
+            "params": {"stock_codes": ["600596", "600699"]},
+            "logs": [f"log-{index}"],
+            "result": {"payload": large_payload},
+        })
+
+    summaries = store.list_recent_summaries(limit=20, scope_id="anonymous")
+    assert len(summaries) == 20
+    assert summaries[0]["logs"] == ["log-19"]
+
+    query = (
+        "SELECT id, type, status, created_at, started_at, finished_at, "
+        "params_json, progress_json, logs_json FROM webui_jobs "
+        "WHERE scope_id = ? ORDER BY created_at DESC LIMIT ?"
+    )
+    with sqlite3.connect(db) as connection:
+        plan = connection.execute("EXPLAIN QUERY PLAN " + query, ("anonymous", 20)).fetchall()
+    details = [str(row[3]) for row in plan]
+    assert any(
+        "COVERING INDEX idx_webui_jobs_scope_recent_summary" in detail
+        for detail in details
+    ), details

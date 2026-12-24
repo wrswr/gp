@@ -24,6 +24,224 @@ def test_retired_discovery_routes_fail_closed(robyn_module, monkeypatch, endpoin
     assert body["error"] and not calls
 
 
+def test_data_integrity_repair_refresh_flags_bypass_market_caches(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+    import time
+
+    intelligence_calls = []
+    pulse_calls = []
+    monkeypatch.setattr(
+        robyn_module.webui_core.MARKET_INTELLIGENCE_SERVICE,
+        "load",
+        lambda force_refresh=False: intelligence_calls.append(force_refresh) or {"refreshed": force_refresh},
+    )
+    monkeypatch.setattr(
+        robyn_module.webui_core.MARKET_INTELLIGENCE_SERVICE,
+        "cached_snapshot",
+        lambda: {"payload": {"refreshed": False}, "age_seconds": 0, "ttl_seconds": 180},
+    )
+    monkeypatch.setattr(
+        robyn_module.webui_core.MARKET_PULSE_SERVICE,
+        "payload",
+        lambda as_of=None, force=False: pulse_calls.append((as_of, force)) or {"refreshed": force},
+    )
+
+    with TestClient(robyn_module.app) as client:
+        assert client.get("/api/market/hotspots").json() == {"refreshed": False}
+        refresh = client.get("/api/market/hotspots", query_params={"refresh": "1"})
+        assert refresh.status_code == 202
+        refresh_job = refresh.json()
+        assert refresh_job["state"] in {"running", "completed"}
+        assert refresh_job["job_id"]
+        final_status = refresh_job
+        for _ in range(100):
+            status_response = client.get(
+                "/api/market/hotspots/refresh-status",
+                query_params={"job_id": refresh_job["job_id"]},
+            )
+            assert status_response.status_code == 200
+            final_status = status_response.json()
+            if final_status["state"] != "running":
+                break
+            time.sleep(0.01)
+        assert final_status["state"] == "completed"
+        assert client.get("/api/market-pulse", query_params={"refresh": "1"}).json() == {"refreshed": True}
+
+    assert intelligence_calls == [True]
+    assert pulse_calls == [(None, True)]
+
+
+def test_eod_manual_run_reaps_child_and_returns_previous_status(robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    from threading import Event
+    import subprocess
+    import data_store.eod_control_state as control_state
+    import data_store.official_calendar as calendar
+
+    reaped = Event()
+    class SlowChild:
+        pid = 74123
+
+        def wait(self, timeout=None):
+            if timeout is not None:
+                raise subprocess.TimeoutExpired("eod test child", timeout)
+            reaped.set()
+            return 0
+
+    monkeypatch.setattr(robyn_module.eod_collection_control, "get_settings", lambda: {
+        "enabled": True, "last_run_at": "2026-12-23T16:00:00+00:00",
+    })
+    monkeypatch.setattr(calendar, "latest_completed_session", lambda: "2026-12-23")
+    monkeypatch.setattr(control_state, "status_path", lambda: tmp_path / "eod_status.json")
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: SlowChild())
+
+    with TestClient(robyn_module.app) as client:
+        response = client.post("/api/settings/eod-collector/run-now", json_data={})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["state"] == "running"
+    assert body["previous_last_run_at"] == "2026-12-23T16:00:00+00:00"
+    assert reaped.wait(timeout=1)
+
+
+def test_eod_run_status_endpoint_returns_compact_receipt(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+    monkeypatch.setattr(robyn_module.eod_collection_control, "get_settings", lambda: {
+        "worker_state": "blocked_data", "last_attempt_trade_date": "20261223",
+        "last_run_at": "2026-12-23T17:04:59+00:00", "last_result": "blocked_data",
+        "last_error": None, "last_result_detail": {"large": "omitted"}, "stock_codes": ["000001"],
+    })
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/settings/eod-collector/run-status")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "worker_state": "blocked_data", "last_attempt_trade_date": "20261223",
+        "last_run_at": "2026-12-23T17:04:59+00:00", "last_result": "blocked_data",
+        "last_error": None,
+    }
+
+
+def test_eod_run_status_reports_live_worker_lock(robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    from data_store.eod_run_lock import eod_run_lock
+    import data_store.eod_control_state as control_state
+
+    monkeypatch.setattr(robyn_module.eod_collection_control, "get_settings", lambda: {
+        "worker_state": "blocked_data", "last_attempt_trade_date": "20261223",
+        "last_run_at": "2026-12-23T17:04:59+00:00", "last_result": "blocked_data",
+        "last_error": None,
+    })
+    monkeypatch.setattr(control_state, "status_path", lambda: tmp_path / "eod_status.json")
+
+    with eod_run_lock(tmp_path / "eod_status.run.lock") as acquired:
+        assert acquired
+        with TestClient(robyn_module.app) as client:
+            response = client.get("/api/settings/eod-collector/run-status")
+
+    assert response.status_code == 200
+    assert response.json()["worker_state"] == "running"
+    assert response.json()["last_result"] == "blocked_data"
+
+
+def test_eod_manual_run_does_not_spawn_when_worker_lock_is_busy(robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    from data_store.eod_run_lock import eod_run_lock
+    import data_store.eod_control_state as control_state
+    import data_store.official_calendar as calendar
+    import subprocess
+
+    monkeypatch.setattr(robyn_module.eod_collection_control, "get_settings", lambda: {"enabled": True})
+    monkeypatch.setattr(calendar, "latest_completed_session", lambda: "2026-12-23")
+    monkeypatch.setattr(control_state, "status_path", lambda: tmp_path / "eod_status.json")
+    monkeypatch.setattr(
+        subprocess, "Popen",
+        lambda *args, **kwargs: pytest.fail("duplicate EOD child must not be spawned while the worker lock is held"),
+    )
+
+    with eod_run_lock(tmp_path / "eod_status.run.lock") as acquired:
+        assert acquired
+        with TestClient(robyn_module.app) as client:
+            response = client.post("/api/settings/eod-collector/run-now", json_data={})
+
+    assert response.status_code == 200
+    assert response.json()["success"] is True
+    assert response.json()["state"] == "running"
+    assert "没有重复启动" in response.json()["message"]
+
+
+def test_ui_action_trigger_api_persists_only_allowed_actions(robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    from webui.services.job_store import JobStore
+
+    store = JobStore(tmp_path / "trigger-events.sqlite")
+    monkeypatch.setattr(robyn_module.webui_core, "JOB_STORE", store)
+    monkeypatch.setattr(robyn_module.webui_core.JOB_SERVICE, "_scope_id", lambda: "account-a")
+
+    with TestClient(robyn_module.app) as client:
+        recorded = client.post(
+            "/api/ui-action-triggers/trigger",
+            json_data={"action_key": "data_integrity", "target": "audit"},
+        )
+        listing = client.get("/api/ui-action-triggers")
+        rejected = client.post(
+            "/api/ui-action-triggers/trigger",
+            json_data={"action_key": "unknown_script"},
+        )
+
+    assert recorded.status_code == 200
+    event = recorded.json()["event"]
+    assert event["action_key"] == "data_integrity"
+    assert event["trigger_source"] == "button"
+    assert listing.status_code == 200
+    assert listing.json()["today"] == event["trigger_day"]
+    assert any(row["id"] == event["id"] for row in listing.json()["events"])
+    assert rejected.status_code == 400
+
+
+def test_market_hotspots_cold_cache_returns_before_remote_refresh_finishes(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+    from threading import Event
+    import time
+
+    started = Event()
+    release = Event()
+    service = robyn_module.webui_core.MARKET_INTELLIGENCE_SERVICE
+    monkeypatch.setattr(service, "cached_snapshot", lambda: {
+        "payload": None, "age_seconds": None, "ttl_seconds": 180,
+    })
+
+    def slow_refresh(force_refresh=False):
+        started.set()
+        release.wait(timeout=3)
+        return {"updated_at": "2026-12-23 22:00:00", "jinshi": ["ready"], "errors": {}}
+
+    monkeypatch.setattr(service, "load", slow_refresh)
+    with TestClient(robyn_module.app) as client:
+        before = time.monotonic()
+        response = client.get("/api/market/hotspots")
+        elapsed = time.monotonic() - before
+        body = response.json()
+        assert response.status_code == 200
+        assert elapsed < 1.0
+        assert body["refresh_state"]["state"] == "running"
+        assert body["jinshi"] == []
+        assert started.wait(timeout=1)
+        release.set()
+        job_id = body["refresh_state"]["job_id"]
+        for _ in range(100):
+            result = client.get(
+                "/api/market/hotspots/refresh-status", query_params={"job_id": job_id}
+            ).json()
+            if result["state"] != "running":
+                break
+            time.sleep(0.01)
+        assert result["state"] == "completed"
+        assert result["row_counts"]["jinshi"] == 1
+
+
 @pytest.fixture()
 def robyn_module(tmp_path, monkeypatch):
     monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path))
@@ -39,6 +257,7 @@ def test_customer_review_session_isolates_accounts(robyn_module, tmp_path, monke
     from robyn.testing import TestClient
     from webui.services.user_context import user_scope
 
+    monkeypatch.setenv('LUMO_REQUIRE_LOGIN', '1')
     monkeypatch.setenv('KRONOS_OFFLINE_TEST_MODE', '1')
     auth = robyn_module._c6_auth_service()
     first, _ = auth.register('customer_one', 'fixture-password-one')
@@ -107,6 +326,7 @@ def test_eod_job_preflights_once(robyn_module, monkeypatch):
 def test_watchlist_auto_archive_is_personal(robyn_module, monkeypatch, tmp_path):
     from robyn.testing import TestClient
     from data_store.eod_control_state import write_control
+    monkeypatch.setenv('LUMO_REQUIRE_LOGIN', '1')
     monkeypatch.setenv('KRONOS_OFFLINE_TEST_MODE', '1')
     monkeypatch.setenv('LUMO_EOD_PORTFOLIO_REVIEW', '1')
     monkeypatch.setenv('EOD_CONTROL_STATE_PATH', str(tmp_path / 'control.json'))
@@ -134,6 +354,39 @@ def test_watchlist_auto_archive_is_personal(robyn_module, monkeypatch, tmp_path)
         assert client.post(endpoint, json_data={'enabled': True}, headers=two).status_code == 401
 
 
+def test_manual_stock_push_scan_route_is_account_scoped_and_calls_core(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    monkeypatch.setenv("LUMO_REQUIRE_LOGIN", "1")
+    monkeypatch.setenv("KRONOS_OFFLINE_TEST_MODE", "1")
+    calls = []
+    monkeypatch.setattr(
+        robyn_module.webui_core,
+        "start_stock_push_scan",
+        lambda *, manual=True: calls.append(manual) or {"success": True, "job": {
+            "id": "manual-scan-test", "status": "queued",
+            "params": {"manual_scan": manual},
+        }},
+    )
+    auth = robyn_module._c6_auth_service()
+    auth.register("scan_owner", "fixture-password-scan")
+
+    with TestClient(robyn_module.app) as client:
+        assert client.post("/api/push/scan-now", json_data={}).status_code == 401
+        login = client.post("/api/c6/auth/login", json_data={
+            "username": "scan_owner", "password": "fixture-password-scan",
+        })
+        assert login.status_code == 200
+        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
+        response = client.post("/api/push/scan-now", json_data={}, headers=headers)
+        page = client.get("/")
+
+    assert response.status_code == 200
+    assert response.json()["job"]["id"] == "manual-scan-test"
+    assert response.json()["job"]["params"]["manual_scan"] is True
+    assert calls == [True]
+    assert b'id="stockPushStatus"' in page.content
+
 def test_robyn_route_manifest_contains_native_routes(robyn_module):
     manifest = {
         (route["method"], route["route"])
@@ -152,6 +405,7 @@ def test_robyn_route_manifest_contains_native_routes(robyn_module):
         ("GET", "/api/stock-context/:stock_code"),
         ("POST", "/api/opportunity-discovery/start"),
         ("POST", "/api/batch-analysis/start"),
+        ("POST", "/api/push/scan-now"),
         ("POST", "/api/quick-review/start"),
         ("POST", "/api/pattern-search/match"),
         ("POST", "/api/pattern-search/refresh"),
@@ -890,11 +1144,11 @@ def test_daily_forecast_preview_rejects_intraday_payload(robyn_module):
     assert response.json()["success"] is False
 
 
-def test_stock_analysis_page_exposes_read_only_daily_forecast_preview(robyn_module):
+def test_c6_research_page_exposes_read_only_daily_forecast_preview(robyn_module):
     from robyn.testing import TestClient
 
     with TestClient(robyn_module.app) as client:
-        response = client.get("/")
+        response = client.get("/research/c6")
     assert response.status_code == 200
     assert 'id="c6DailyForecastRun"' in response.text
     assert '<option value="KRONOS">Kronos' in response.text
@@ -1030,6 +1284,64 @@ def test_robyn_native_job_start_validation(robyn_module):
     assert "stock code" in bad_batch_response.json()["error"]
     assert bad_trading_response.status_code == 400
     assert bad_trading_response.json() == {"success": False, "error": "参数不完整"}
+
+
+def test_watchlist_codes_endpoint_reads_local_items_without_quote_fetch(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    monkeypatch.setenv("LUMO_REQUIRE_LOGIN", "0")
+    monkeypatch.setattr(robyn_module.webui_core.WATCHLIST_SERVICE, "list_items", lambda: [
+        {"code": "600460", "name": "士兰微", "added_at": "2026-12-23T20:00:00", "pinned": True},
+        {"code": "000001", "name": "平安银行", "added_at": "2026-12-23T20:01:00", "pinned": False},
+    ])
+    monkeypatch.setattr(
+        robyn_module.webui_core.WATCHLIST_SERVICE, "list_with_quotes",
+        lambda: pytest.fail("quick selection must not wait for remote quotes"),
+    )
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/watchlist/codes")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [
+            {"code": "600460", "name": "士兰微", "added_at": "2026-12-23T20:00:00", "pinned": True},
+            {"code": "000001", "name": "平安银行", "added_at": "2026-12-23T20:01:00", "pinned": False},
+        ],
+        "count": 2,
+        "quotes_requested": False,
+    }
+
+
+def test_watchlist_quick_endpoint_returns_batched_quote_fields(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    monkeypatch.setenv("LUMO_REQUIRE_LOGIN", "0")
+    payload = {
+        "items": [{
+            "code": "600460", "name": "士兰微", "price": 28.45,
+            "change_pct": 1.23, "quote_date": "2026-12-23", "source": "tencent",
+        }],
+        "count": 1,
+        "quoted": True,
+        "quoted_count": 1,
+    }
+    monkeypatch.setattr(
+        robyn_module.webui_core.WATCHLIST_SERVICE,
+        "list_with_quotes_quick",
+        lambda: payload,
+    )
+    monkeypatch.setattr(
+        robyn_module.webui_core.WATCHLIST_SERVICE,
+        "list_with_quotes",
+        lambda: pytest.fail("quick endpoint must skip sector-enriched list loading"),
+    )
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/watchlist/quick")
+
+    assert response.status_code == 200
+    assert response.json() == payload
 
 
 def test_single_quick_review_mode_is_server_owned_and_batch_stays_batch(robyn_module, monkeypatch):
@@ -1481,9 +1793,10 @@ def test_robyn_ai_brief_routes_are_blocked_before_vendor_or_cache_use(robyn_modu
 
     assert len(_PIT_PORTFOLIO_51_CODES) == 51
     assert b"/api/ai-brief/news-events" not in home.content
-    assert b"/api/ai-brief/analyze" not in home.content
-    for response in responses:
-        assert response.status_code == 410
+    assert b'id="aiBriefRunBtn"' not in home.content
+    assert b'id="aiBriefRefreshBtn"' not in home.content
+    for index, response in enumerate(responses):
+        assert response.status_code == 410, f"blocked AI response {index}: {response.status_code} {response.text}"
         body = response.json()
         assert body["status"] == "disabled"
         assert body["reason"] == "third_party_ai_judgment_disabled"
@@ -1516,6 +1829,64 @@ def test_diagnostics_data_sources_returns_summary(robyn_module, tmp_path, monkey
         assert body["hsgt"]["failed"] == 1
     finally:
         connection.reset_for_testing()
+
+
+def test_diagnostics_data_integrity_uses_saved_receipts_and_cached_pages_only(robyn_module, monkeypatch):
+    """Project audit returns explainable coverage without triggering upstream providers."""
+    from robyn.testing import TestClient
+    import data_store.eod_control_state as eod_state
+    from data_store import sync_log_repo
+    import time
+
+    monkeypatch.setattr(eod_state, "read_worker_status", lambda: {})
+    monkeypatch.setattr(sync_log_repo, "summary_last_24h", lambda: {})
+    monkeypatch.setitem(robyn_module._WATCHLIST_SAMPLE_AUDIT_CACHE, "local_default", (time.monotonic(), {
+        "success": True, "day": "20261223", "target_date": "2026-12-24", "total": 1,
+        "single_forecast_count": 1, "track_forecast_count": 1,
+        "chart_sample_count": 1, "composite_count": 1, "reasons": {},
+    }))
+    for service in (robyn_module.webui_core.MARKET_INTELLIGENCE_SERVICE,
+                    robyn_module.webui_core.MARKET_PULSE_SERVICE,
+                    robyn_module.webui_core.OFFICIAL_POLICY_SERVICE):
+        monkeypatch.setattr(service, "cached_snapshot", lambda: {"payload": None})
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/diagnostics/data-integrity")
+
+    assert response.status_code == 200
+    assert response.headers.get("cache-control") == "no-store"
+    body = response.json()
+    assert body["success"] is True
+    assert body["read_only"] is True
+    assert body["summary"]["status_counts"]["complete"] >= 4
+    assert any(item["id"] == "watchlist-formal" and item["state"] == "complete" for item in body["items"])
+    assert any(item["state"] == "unverified" for item in body["items"])
+    assert body["watchlist_status_pending"] is False
+
+
+def test_data_integrity_audit_returns_fast_when_watchlist_receipt_is_not_cached(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+    import time
+    from webui.services import eod_portfolio_review
+    from data_store import sync_log_repo
+    import data_store.eod_control_state as eod_state
+
+    monkeypatch.setattr(eod_state, "read_worker_status", lambda: {})
+    monkeypatch.setattr(sync_log_repo, "summary_last_24h", lambda: {})
+    monkeypatch.setattr(eod_portfolio_review, "dispatch", lambda *_a, **_kw: pytest.fail("audit must not start a duplicate archive scan"))
+    for service in (robyn_module.webui_core.MARKET_INTELLIGENCE_SERVICE,
+                    robyn_module.webui_core.MARKET_PULSE_SERVICE,
+                    robyn_module.webui_core.OFFICIAL_POLICY_SERVICE):
+        monkeypatch.setattr(service, "cached_snapshot", lambda: {"payload": None})
+    monkeypatch.setitem(robyn_module._WATCHLIST_SAMPLE_AUDIT_CACHE, "local_default", (time.monotonic() - 120, {}))
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/diagnostics/data-integrity")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["watchlist_status_pending"] is True
+    assert any(item["id"] == "watchlist-status" and item["state"] == "unverified" for item in body["items"])
 
 
 def test_panel_overlay_endpoint_is_disabled_without_triggering_external_judgment(robyn_module, monkeypatch):
@@ -1627,3 +1998,81 @@ def test_default_startup_preserves_background_services(robyn_module, monkeypatch
     next(iter(robyn_module.app.event_handlers.values())).handler()
 
     assert calls == ["reconcile", "stock_push", "market", "pattern", "paper", "quant_radar", "sector"]
+
+
+def test_stock_dashboard_can_skip_job_summaries_for_initial_page_load(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    core = robyn_module.webui_core
+    summary_calls = []
+    monkeypatch.setattr(
+        core,
+        "_build_market_dashboard",
+        lambda force_market_refresh=False, intelligence_snapshot=None: {},
+    )
+    monkeypatch.setattr(core, "_load_latest_opportunities", lambda: {})
+    monkeypatch.setattr(core, "_load_batch_summary", lambda: {})
+    monkeypatch.setattr(core, "_load_report_history", lambda: [])
+    monkeypatch.setattr(core, "_module_health", lambda: {})
+    monkeypatch.setattr(core.CONFIGURATION_SERVICE, "settings_payload", lambda: {})
+    monkeypatch.setattr(
+        core,
+        "_get_job_summary_snapshot",
+        lambda: summary_calls.append(True) or [],
+    )
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/stock-dashboard", query_params={"include_jobs": "0"})
+
+    assert response.status_code == 200
+    assert response.json()["jobs"] is None
+    assert summary_calls == []
+
+
+def test_stock_dashboard_cold_market_cache_refreshes_in_background(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+    from threading import Event
+    import time
+
+    core = robyn_module.webui_core
+    started = Event()
+    release = Event()
+    monkeypatch.setattr(robyn_module, "_MARKET_INTELLIGENCE_REPAIR_STATE", {})
+    monkeypatch.setattr(core.MARKET_INTELLIGENCE_SERVICE, "cached_snapshot", lambda: {
+        "payload": None, "age_seconds": None, "ttl_seconds": 180,
+    })
+
+    def slow_refresh(force_refresh=False):
+        started.set()
+        release.wait(timeout=3)
+        return {"jinshi": [], "eastmoney": {"industry_boards": []}, "errors": {}}
+
+    market_arguments = []
+    monkeypatch.setattr(core.MARKET_INTELLIGENCE_SERVICE, "load", slow_refresh)
+    monkeypatch.setattr(
+        core,
+        "_build_market_dashboard",
+        lambda force_market_refresh=False, intelligence_snapshot=None: market_arguments.append(
+            intelligence_snapshot
+        ) or {"intelligence": intelligence_snapshot},
+    )
+    monkeypatch.setattr(core, "_load_latest_opportunities", lambda: {})
+    monkeypatch.setattr(core, "_load_batch_summary", lambda: {})
+    monkeypatch.setattr(core, "_load_report_history", lambda: [])
+    monkeypatch.setattr(core, "_module_health", lambda: {})
+    monkeypatch.setattr(core.CONFIGURATION_SERVICE, "settings_payload", lambda: {})
+    monkeypatch.setattr(core, "_get_job_summary_snapshot", lambda: pytest.fail("job history must not block initial load"))
+
+    with TestClient(robyn_module.app) as client:
+        before = time.monotonic()
+        response = client.get("/api/stock-dashboard", query_params={"include_jobs": "0"})
+        elapsed = time.monotonic() - before
+        body = response.json()
+        assert response.status_code == 200
+        assert elapsed < 1.0
+        assert body["market"]["intelligence_refresh_state"]["state"] == "running"
+        assert body["jobs"] is None
+        assert started.wait(timeout=1)
+        release.set()
+
+    assert market_arguments and market_arguments[0]["jinshi"] == []

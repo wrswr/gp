@@ -55,6 +55,7 @@ async function run() {
   const window = {
     __lumoC6KlineContext: { code: "600000.SH", payload: dailyPayload },
     lumoC6RenderQuoteSnapshot: (payload) => quoteSnapshotInputs.push(payload),
+    dispatchEvent: () => true,
   };
   const sent = [];
   const successPayload = {
@@ -125,7 +126,9 @@ async function run() {
   };
   const fetch = (...args) => fetchImpl(...args);
   const document = { getElementById: (id) => nodes[id] || null, createElement: () => node() };
-  vm.runInNewContext(source, { document, window, fetch, URLSearchParams }, { filename: sourcePath });
+  vm.runInNewContext(source, { document, window, fetch, URLSearchParams,
+    Event: class Event { constructor(type) { this.type = type; } },
+  }, { filename: sourcePath });
   assert.equal(nodes.c6DailyForecastRun.disabled, false);
   await nodes.c6DailyForecastRun.listeners.click();
   assert.equal(sent.length, 1);

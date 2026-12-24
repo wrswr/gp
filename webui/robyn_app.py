@@ -11,7 +11,10 @@ import mimetypes
 import os
 import re
 import re
+import secrets
 import sys
+import threading
+import time as monotonic_time
 from pathlib import Path
 from typing import Any, Mapping
 from datetime import date, datetime, timezone
@@ -80,6 +83,10 @@ TEMPLATE_ENV = Environment(
 # /static/lumo_desktop_app.js 后用 ?v=<mtime> 做强缓存——内容不变则 WKWebView 复用已解析的脚本，
 # 切换左侧菜单不再每次重新下载+解析整份 JS；文件一改 mtime 变化，URL 即自动失效。
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_WATCHLIST_SAMPLE_AUDIT_LOCK = threading.Lock()
+_WATCHLIST_SAMPLE_AUDIT_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_MARKET_INTELLIGENCE_REPAIR_LOCK = threading.Lock()
+_MARKET_INTELLIGENCE_REPAIR_STATE: dict[str, Any] = {}
 
 
 def _asset_version(filename: str) -> str:
@@ -92,12 +99,44 @@ def _asset_version(filename: str) -> str:
 TEMPLATE_ENV.globals["asset_v"] = _asset_version
 NATIVE_ROUTE_KEYS: set[tuple[str, str]] = set()
 _ACCOUNT_REVIEW_ROUTES = {
-    "/api/quick-review/start", "/api/batch-analysis/start", "/api/watchlist/samples",
-    "/api/watchlist/auto-archive",
-    "/api/watchlist", "/api/watchlist/alerts", "/api/watchlist/add", "/api/watchlist/remove",
+    "/api/quick-review/start", "/api/batch-analysis/start", "/api/push/scan-now", "/api/watchlist/samples",
+    "/api/watchlist/auto-archive", "/api/diagnostics/data-integrity",
+    "/api/watchlist", "/api/watchlist/codes", "/api/watchlist/alerts", "/api/watchlist/add", "/api/watchlist/remove",
     "/api/watchlist/pin", "/api/jobs", "/api/jobs/:job_id", "/api/quick-review-llm",
-    "/api/quick-review-llm/:job_id",
+    "/api/quick-review-llm/:job_id", "/api/ui-action-triggers", "/api/ui-action-triggers/trigger",
 }
+
+UI_ACTION_TRIGGER_CATALOG = [
+    {"key": "single_review", "label": "个股研判", "group": "研判与样本"},
+    {"key": "batch_review", "label": "自定义批量研判", "group": "研判与样本"},
+    {"key": "watchlist_batch_review", "label": "自选批量研判", "group": "研判与样本"},
+    {"key": "prediction_history", "label": "预测历史", "group": "研判与样本"},
+    {"key": "watch_samples", "label": "批量生成样本", "group": "研判与样本"},
+    {"key": "full_market_scan", "label": "全市场筛股", "group": "研判与样本"},
+    {"key": "data_integrity", "label": "数据检查", "group": "数据获取"},
+    {"key": "data_repair", "label": "数据修复", "group": "数据获取"},
+    {"key": "dashboard_refresh", "label": "市场总览刷新", "group": "数据获取"},
+    {"key": "watchlist_refresh", "label": "自选行情刷新", "group": "数据获取"},
+    {"key": "policy_refresh", "label": "政策信息刷新", "group": "数据获取"},
+    {"key": "flow_radar_refresh", "label": "资金流雷达刷新", "group": "数据获取"},
+    {"key": "catalyst_refresh", "label": "隔夜催化刷新", "group": "数据获取"},
+    {"key": "kline_refresh", "label": "K 线刷新", "group": "数据获取"},
+    {"key": "research_chain", "label": "研判链查看", "group": "单股详情"},
+    {"key": "fundamentals", "label": "基本面查看", "group": "单股详情"},
+    {"key": "stock_report", "label": "个股报告", "group": "单股详情"},
+    {"key": "platform_rating", "label": "平台观点查看", "group": "单股详情"},
+    {"key": "logic_support", "label": "研判依据查看", "group": "单股详情"},
+    {"key": "three_day_track", "label": "三日走势查看", "group": "单股详情"},
+    {"key": "history_open", "label": "历史轨迹查看", "group": "单股详情"},
+    {"key": "watchlist_freeze_manual", "label": "自选预测线补跑", "group": "手动触发"},
+    {"key": "eod_manual", "label": "盘后行情补跑", "group": "手动触发"},
+    {"key": "eod_scheduled", "label": "盘后定时采集", "group": "定时任务"},
+    {"key": "watchlist_freeze_scheduled", "label": "自选定时冻结", "group": "定时任务"},
+    {"key": "pattern_refresh", "label": "形态库刷新", "group": "数据获取"},
+    {"key": "ai_brief", "label": "生成自选简报", "group": "研判与样本"},
+    {"key": "ai_digest", "label": "生成自选日报", "group": "研判与样本"},
+]
+UI_ACTION_TRIGGER_KEYS = {item["key"] for item in UI_ACTION_TRIGGER_CATALOG}
 
 
 def _login_required_enabled() -> bool:
@@ -1001,9 +1040,31 @@ def save_jvquant_settings(request: Request) -> Response:
 @_native_get("/api/stock-dashboard")
 def get_stock_dashboard(request: Request) -> Response:
     refresh_market = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
+    include_jobs = str(_query_value(request, "include_jobs", "1") or "").lower() not in {"0", "false", "no"}
+    if include_jobs:
+        market_dashboard = webui_core._build_market_dashboard(force_market_refresh=refresh_market)
+    else:
+        service = webui_core.MARKET_INTELLIGENCE_SERVICE
+        snapshot = service.cached_snapshot()
+        payload = snapshot.get("payload") if isinstance(snapshot, dict) else None
+        age = snapshot.get("age_seconds") if isinstance(snapshot, dict) else None
+        ttl = snapshot.get("ttl_seconds") if isinstance(snapshot, dict) else None
+        fresh = payload is not None and isinstance(age, (int, float)) and isinstance(ttl, (int, float)) and age < ttl
+        refresh_state = None
+        if refresh_market or not fresh:
+            refresh_state = _start_market_intelligence_refresh(manual=refresh_market)
+        market_dashboard = webui_core._build_market_dashboard(
+            intelligence_snapshot=payload if isinstance(payload, dict) else _empty_market_intelligence_payload(),
+        )
+        if refresh_state is not None:
+            market_dashboard["intelligence_refresh_state"] = {
+                "state": refresh_state.get("state", "running"),
+                "job_id": refresh_state.get("job_id"),
+                "message": refresh_state.get("message") or "市场资讯正在后台刷新。",
+            }
     dashboard = {
         "generated_at": webui_core.datetime.datetime.now().isoformat(),
-        "market": webui_core._build_market_dashboard(force_market_refresh=refresh_market),
+        "market": market_dashboard,
         "opportunity": webui_core._load_latest_opportunities(),
         "batch": webui_core._load_batch_summary(),
         "reports": webui_core._load_report_history(),
@@ -1014,7 +1075,7 @@ def get_stock_dashboard(request: Request) -> Response:
             "available_models": webui_core.AVAILABLE_MODELS,
         },
         "settings": webui_core.CONFIGURATION_SERVICE.settings_payload(),
-        "jobs": webui_core._get_job_summary_snapshot(),
+        "jobs": webui_core._get_job_summary_snapshot() if include_jobs else None,
     }
     return _json_response(dashboard)
 
@@ -2117,6 +2178,39 @@ def get_diagnostics_data_sources(request: Request) -> Response:
     return _json_response(summary)
 
 
+@_native_get("/api/diagnostics/data-integrity")
+def get_diagnostics_data_integrity(request: Request) -> Response:
+    """Read-only project data audit assembled from saved receipts and caches."""
+    from data_store import sync_log_repo
+    from data_store.eod_control_state import read_worker_status
+    from webui.services.data_integrity_audit import build_data_integrity_audit
+
+    from webui.services.user_context import current_user_id
+    user_id = current_user_id() or "local_default"
+    with _WATCHLIST_SAMPLE_AUDIT_LOCK:
+        cached = _WATCHLIST_SAMPLE_AUDIT_CACHE.get(user_id)
+    watchlist_status = cached[1] if cached and monotonic_time.monotonic() - cached[0] <= 60 else None
+
+    try:
+        sync_summary = sync_log_repo.summary_last_24h()
+    except Exception:  # noqa: BLE001 - report as unverified in the shared builder
+        webui_core.logger.exception("通用同步回执读取失败")
+        sync_summary = None
+
+    payload = build_data_integrity_audit(
+        worker_status=read_worker_status(),
+        watchlist_status=watchlist_status,
+        market_intelligence_snapshot=webui_core.MARKET_INTELLIGENCE_SERVICE.cached_snapshot(),
+        market_pulse_snapshot=webui_core.MARKET_PULSE_SERVICE.cached_snapshot(),
+        policy_snapshot=webui_core.OFFICIAL_POLICY_SERVICE.cached_snapshot(),
+        sync_summary=sync_summary,
+    )
+    payload["watchlist_status_pending"] = watchlist_status is None
+    response = _json_response(payload)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @_native_get("/api/diagnostics/factor-inventory")
 def get_diagnostics_factor_inventory(request: Request) -> Response:
     """Return the read-only factor/source inventory used by the dev review path.
@@ -2252,6 +2346,11 @@ def start_batch_analysis(request: Request) -> Response:
     return _json_response({"success": True, "job": webui_core._get_job_snapshot(job["id"])})
 
 
+@_native_post("/api/push/scan-now")
+def start_manual_stock_push_scan(request: Request) -> Response:
+    """Start one manual, fail-closed watchlist/full-market screening job."""
+    return _json_response(webui_core.start_stock_push_scan(manual=True))
+
 @_native_post("/api/quick-review/start")
 def start_explicit_single_quick_review(request: Request) -> Response:
     """Start the dedicated, one-symbol quick-review flow with trusted context."""
@@ -2380,13 +2479,20 @@ def get_prediction_history_detail(request: Request, history_id=None) -> Response
     if record is None:
         return _json_response({"success": False, "error": "预测历史记录不存在"}, status_code=404)
     decorated = _hydrate_history_stock_names(webui_core.STOCK_FEEDBACK_SERVICE.decorate_history([record]))
+    from analysis.health_indicator_hydrator import hydrate_stocks_health_indicators
+    for entry in decorated:
+        res = entry.get("result") if isinstance(entry, dict) else None
+        if isinstance(res, dict) and isinstance(res.get("stocks"), list):
+            hydrate_stocks_health_indicators(res["stocks"])
     from webui.services.stock_review_presentation import review_display_copy
     return _json_response({"success": True, "item": review_display_copy(decorated[0] if decorated else record)})
 
 
 @_native_get("/api/stock/forecast-track")
 def get_stock_forecast_track_api(request: Request) -> Response:
-    code = str(_query_value(request, "code", "") or "").strip()
+    raw_code = str(_query_value(request, "code", "") or "").strip()
+    digits = "".join(ch for ch in raw_code if ch.isdigit())
+    code = digits.zfill(6) if digits else raw_code
     anchor_date = str(_query_value(request, "anchor_date", "") or "").strip() or None
     days = webui_core._safe_int(_query_value(request, "days", "15"), 15, minimum=5, maximum=60)
     from analysis.forecast_track_service import get_stock_forecast_track
@@ -2424,6 +2530,50 @@ def update_market_turnover_gate_api(request: Request) -> Response:
 def get_external_windvane_api(request: Request) -> Response:
     from analysis.external_market_service import fetch_external_windvane
     return _json_response(fetch_external_windvane())
+
+
+@_native_get("/api/market/overnight-catalysts")
+def get_overnight_catalysts_api(request: Request) -> Response:
+    refresh = str(_query_value(request, "refresh", "0") or "").strip().lower() in {"1", "true", "yes"}
+    from analysis.overnight_catalyst_service import scan_overnight_catalysts
+    return _json_response(scan_overnight_catalysts(force_refresh=refresh))
+
+
+@_native_get("/api/market/watchlist-freeze-status")
+def get_watchlist_freeze_status_api(request: Request) -> Response:
+    from analysis.forecast_track_service import get_watchlist_freeze_status
+    return _json_response(get_watchlist_freeze_status())
+
+
+_WATCHLIST_FREEZE_LOCK = threading.Lock()
+_WATCHLIST_FREEZE_RUNNING = False
+
+
+@_native_post("/api/market/watchlist-freeze-run")
+def run_watchlist_freeze_api(request: Request) -> Response:
+    global _WATCHLIST_FREEZE_RUNNING
+    from analysis.forecast_track_service import batch_freeze_watchlist_tracks, get_watchlist_freeze_status
+    with _WATCHLIST_FREEZE_LOCK:
+        if _WATCHLIST_FREEZE_RUNNING:
+            st = get_watchlist_freeze_status()
+            st["running"] = True
+            st["message"] = "已有自选冻结任务正在后台运行中，请勿重复触发。"
+            return _json_response(st)
+        _WATCHLIST_FREEZE_RUNNING = True
+
+    def _bg():
+        global _WATCHLIST_FREEZE_RUNNING
+        try:
+            batch_freeze_watchlist_tracks()
+        finally:
+            with _WATCHLIST_FREEZE_LOCK:
+                _WATCHLIST_FREEZE_RUNNING = False
+
+    threading.Thread(target=_bg, name="watchlist-freeze-bg", daemon=True).start()
+    st = get_watchlist_freeze_status()
+    st["running"] = True
+    st["message"] = "已启动后台自选冻结任务，完成后自动更新状态。"
+    return _json_response(st)
 
 
 @_native_post("/api/prediction-history/:history_id/score")
@@ -2488,6 +2638,47 @@ def remove_prediction_history(request: Request, history_id=None) -> Response:
     return _json_response({"success": True, "removed": True})
 
 
+@_native_get("/api/ui-action-triggers")
+def list_ui_action_triggers(request: Request) -> Response:
+    import sqlite3
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    scope_id = webui_core.JOB_SERVICE._scope_id()
+    try:
+        events = webui_core.JOB_STORE.list_ui_action_triggers(scope_id=scope_id, limit=100)
+        events.extend(webui_core.JOB_STORE.list_ui_action_triggers(scope_id="system", limit=30))
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        return _json_response({"success": False, "error": "trigger_history_unavailable", "detail": str(exc)}, status_code=503)
+    events.sort(key=lambda item: str(item.get("triggered_at") or ""), reverse=True)
+    return _json_response({
+        "success": True,
+        "today": datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat(),
+        "catalog": UI_ACTION_TRIGGER_CATALOG,
+        "events": events[:120],
+    })
+
+
+@_native_post("/api/ui-action-triggers/trigger")
+def record_ui_action_trigger(request: Request) -> Response:
+    import sqlite3
+    payload = _request_json(request)
+    action_key = str(payload.get("action_key") or "").strip()
+    if action_key not in UI_ACTION_TRIGGER_KEYS:
+        return _json_response({"success": False, "error": "unknown_action_key"}, status_code=400)
+    target = str(payload.get("target") or "").strip()[:48] or None
+    try:
+        event = webui_core.JOB_STORE.record_ui_action_trigger(
+            action_key,
+            scope_id=webui_core.JOB_SERVICE._scope_id(),
+            trigger_source="button",
+            target=target,
+        )
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        return _json_response({"success": False, "error": "trigger_history_write_failed", "detail": str(exc)}, status_code=503)
+    return _json_response({"success": True, "event": event})
+
+
 @_native_get("/api/jobs")
 def list_jobs(request: Request) -> Response:
     return _json_response({"jobs": webui_core._get_job_summary_snapshot()})
@@ -2501,6 +2692,8 @@ def get_job(request: Request, job_id=None) -> Response:
     result = job.get("result") if isinstance(job, dict) else None
     stocks = result.get("stocks") if isinstance(result, dict) else None
     if isinstance(stocks, list):
+        from analysis.health_indicator_hydrator import hydrate_stocks_health_indicators
+        hydrate_stocks_health_indicators(stocks)
         from webui.services.short_term_replay_service import load_latest_short_term_replay
 
         for stock in stocks:
@@ -3510,7 +3703,8 @@ def command_center_recompute(request: Request) -> Response:
 def market_pulse(request: Request) -> Response:
     """指数风向 + 板块机会与拐点(总览页两个分区;盘中 30s 一拍独立刷新)。"""
     as_of = (_query_value(request, "as_of") or "").strip() or None
-    return _json_response(webui_core.market_pulse_payload(as_of=as_of))
+    force = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
+    return _json_response(webui_core.MARKET_PULSE_SERVICE.payload(as_of=as_of, force=force))
 
 
 # ----------------------------- 模拟盘 paper trading -----------------------------
@@ -3824,10 +4018,111 @@ def get_snapshot(request: Request) -> Response:
     return _json_response(webui_core.market_state)
 
 
+def _start_market_intelligence_refresh(*, manual: bool) -> dict[str, Any]:
+    with _MARKET_INTELLIGENCE_REPAIR_LOCK:
+        state = dict(_MARKET_INTELLIGENCE_REPAIR_STATE)
+        if state.get("state") == "running":
+            state["reused"] = True
+            return state
+        if state.get("state") == "failed" and not manual:
+            # A cold page load must not create an automatic retry loop after a
+            # terminal refresh failure. The user may explicitly retry from the
+            # data-integrity repair dialog.
+            return state
+
+        job_id = secrets.token_hex(8)
+        started_at = datetime.now(timezone.utc).isoformat()
+        _MARKET_INTELLIGENCE_REPAIR_STATE.clear()
+        _MARKET_INTELLIGENCE_REPAIR_STATE.update({
+            "success": True, "job_id": job_id, "state": "running",
+            "started_at": started_at, "message": "资讯与热点单次刷新已提交，正在后台处理。",
+        })
+
+        def _refresh_market_intelligence_once():
+            try:
+                payload = webui_core.MARKET_INTELLIGENCE_SERVICE.load(force_refresh=True)
+                counts = {
+                    "jinshi": len(payload.get("jinshi") or []),
+                    "ths_news": len(payload.get("ths_news") or []),
+                    "sina_news": len(payload.get("sina_news") or []),
+                    "eastmoney_news": len(payload.get("eastmoney_news") or []),
+                }
+                with _MARKET_INTELLIGENCE_REPAIR_LOCK:
+                    if _MARKET_INTELLIGENCE_REPAIR_STATE.get("job_id") == job_id:
+                        _MARKET_INTELLIGENCE_REPAIR_STATE.update({
+                            "success": True, "state": "completed",
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                            "updated_at": payload.get("updated_at"), "row_counts": counts,
+                            "error_count": len(payload.get("errors") or {}),
+                            "message": "资讯与热点单次刷新完成，可重新检查缓存与来源回执。",
+                        })
+            except Exception as exc:  # noqa: BLE001 - repair task reports a terminal receipt
+                webui_core.logger.exception("数据检查触发的资讯单次刷新失败")
+                with _MARKET_INTELLIGENCE_REPAIR_LOCK:
+                    if _MARKET_INTELLIGENCE_REPAIR_STATE.get("job_id") == job_id:
+                        _MARKET_INTELLIGENCE_REPAIR_STATE.update({
+                            "success": False, "state": "failed",
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                            "error_code": type(exc).__name__,
+                            "message": f"资讯与热点刷新失败（{type(exc).__name__}），可查看明细后手动再试。",
+                        })
+
+        threading.Thread(
+            target=_refresh_market_intelligence_once,
+            name=f"market-intelligence-repair-{job_id}", daemon=True,
+        ).start()
+        return dict(_MARKET_INTELLIGENCE_REPAIR_STATE)
+
+
+def _empty_market_intelligence_payload() -> dict[str, Any]:
+    return {
+        "updated_at": None,
+        "jinshi": [], "ths_news": [], "sina_news": [], "eastmoney_news": [],
+        "eastmoney": {
+            "industry_boards": [], "concept_boards": [], "money_boards": [],
+            "hot_stocks": [], "top_gainers": [], "changes": [], "updated_at": None,
+        },
+        "errors": {},
+    }
+
+
 @_native_get("/api/market/hotspots")
 def market_hotspots(request: Request) -> Response:
-    """实时热点 / 异动 / 快讯（东方财富 + 金十 + 雪球），通知栏数据源。"""
-    return _json_response(webui_core.MARKET_INTELLIGENCE_SERVICE.load())
+    """Return cached data immediately and warm a cold/stale cache in the background."""
+    force_refresh = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
+    service = webui_core.MARKET_INTELLIGENCE_SERVICE
+    if force_refresh:
+        state = _start_market_intelligence_refresh(manual=True)
+        return _json_response({"success": state.get("success") is not False, **state}, status_code=202 if state.get("state") == "running" else 200)
+
+    snapshot = service.cached_snapshot()
+    payload = snapshot.get("payload") if isinstance(snapshot, dict) else None
+    age = snapshot.get("age_seconds") if isinstance(snapshot, dict) else None
+    ttl = snapshot.get("ttl_seconds") if isinstance(snapshot, dict) else None
+    fresh = payload is not None and isinstance(age, (int, float)) and isinstance(ttl, (int, float)) and age < ttl
+    if fresh:
+        return _json_response(payload)
+
+    state = _start_market_intelligence_refresh(manual=False)
+    response_payload = dict(payload) if isinstance(payload, dict) else _empty_market_intelligence_payload()
+    response_payload["refresh_state"] = {
+        "state": state.get("state", "running"),
+        "job_id": state.get("job_id"),
+        "message": state.get("message") or "市场资讯正在后台刷新。",
+    }
+    return _json_response(response_payload)
+
+
+@_native_get("/api/market/hotspots/refresh-status")
+def market_hotspots_refresh_status(request: Request) -> Response:
+    job_id = str(_query_value(request, "job_id", "") or "").strip()
+    if not job_id:
+        return _json_response({"success": False, "error": "缺少刷新任务编号"}, status_code=400)
+    with _MARKET_INTELLIGENCE_REPAIR_LOCK:
+        state = dict(_MARKET_INTELLIGENCE_REPAIR_STATE)
+    if not state or state.get("job_id") != job_id:
+        return _json_response({"success": False, "error": "刷新任务不存在或已被后续任务替换"}, status_code=404)
+    return _json_response(state)
 
 
 @_native_get("/api/market/board-stocks")
@@ -4483,6 +4778,21 @@ def get_eod_collector_settings(request: Request) -> Response:
     return _json_response(eod_collection_control.get_settings())
 
 
+@_native_get("/api/settings/eod-collector/run-status")
+def get_eod_collector_run_status(request: Request) -> Response:
+    """Return a small status receipt for a manually started EOD process."""
+    from data_store.eod_control_state import status_path
+    from data_store.eod_run_lock import eod_run_lock
+
+    status = eod_collection_control.get_settings()
+    with eod_run_lock(status_path().with_suffix(".run.lock")) as idle:
+        if not idle:
+            status = {**status, "worker_state": "running"}
+    return _json_response({key: status.get(key) for key in (
+        "worker_state", "last_attempt_trade_date", "last_run_at", "last_result", "last_error",
+    )})
+
+
 @_native_post("/api/settings/eod-collector")
 def save_eod_collector_settings(request: Request) -> Response:
     enabled = _request_json(request).get("enabled")
@@ -4507,73 +4817,106 @@ def save_eod_collector_roster(request: Request) -> Response:
         return _json_response({"success": False, "error": str(exc)}, status_code=503)
 
 
-@_native_get("/api/settings/stock-push")
-def get_stock_push_settings(request: Request) -> Response:
-    scheduler_enabled = not _env_enabled("KRONOS_OFFLINE_TEST_MODE")
-    stock_push = webui_core.STOCK_PUSH_SERVICE.config()
-    if scheduler_enabled and stock_push.get("enabled"):
-        webui_core.start_stock_push_scheduler()
-    next_run = (
-        webui_core.next_stock_push_schedule_at()
-        if scheduler_enabled and stock_push.get("enabled")
-        else None
-    )
-    return _json_response({
-        "stock_push": stock_push,
-        "scheduler_enabled": scheduler_enabled,
-        "next_run_at": next_run.strftime("%Y-%m-%d %H:%M") if next_run else None,
-        "timezone": "Asia/Shanghai",
-    })
+@_native_post("/api/settings/eod-collector/run-now")
+def run_eod_collector_now(request: Request) -> Response:
+    import subprocess
+    import threading
+    from data_store.eod_control_state import status_path
+    from data_store.eod_run_lock import eod_run_lock
+    from data_store.official_calendar import latest_completed_session
 
-
-@_native_get("/api/push/top5")
-def get_stock_push_top5(request: Request) -> Response:
-    return _json_response(webui_core.STOCK_PUSH_SERVICE.snapshot())
-
-
-@_native_post("/api/push/scan-now")
-def start_stock_push_scan_now(request: Request) -> Response:
-    result = webui_core.start_stock_push_scan(manual=True)
-    return _json_response(result, status_code=200 if result.get("success") else 409)
-
-
-@_native_post("/api/push/refresh-page-candidates")
-def refresh_stock_push_page_candidates(request: Request) -> Response:
-    result = webui_core.start_existing_page_candidate_refresh()
-    return _json_response(result, status_code=200 if result.get("success") else 409)
-
-
-@_native_post("/api/push/top5/decision")
-def decide_stock_push_top5(request: Request) -> Response:
-    payload = _request_json(request)
-    result = webui_core.STOCK_PUSH_SERVICE.decide_replacement(
-        payload.get("candidate_code", ""),
-        payload.get("replace_code", ""),
-        keep=bool(payload.get("keep", False)),
-    )
-    return _json_response(result, status_code=200 if result.get("success") else 400)
-
-
-@_native_post("/api/settings/stock-push")
-def save_stock_push_settings(request: Request) -> Response:
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "eod_collector_scheduler.py"
+    if not script_path.exists():
+        return _json_response({"success": False, "error": "采集脚本不存在"}, status_code=404)
     try:
-        config = webui_core.STOCK_PUSH_SERVICE.save_config(_request_json(request))
-        scheduler_enabled = not _env_enabled("KRONOS_OFFLINE_TEST_MODE")
-        if scheduler_enabled and config.get("enabled"):
-            webui_core.start_stock_push_scheduler()
-        next_run = (
-            webui_core.next_stock_push_schedule_at()
-            if scheduler_enabled and config.get("enabled")
-            else None
-        )
-        return _json_response({
-            "success": True,
-            "stock_push": config,
-            "scheduler_enabled": scheduler_enabled,
-            "next_run_at": next_run.strftime("%Y-%m-%d %H:%M") if next_run else None,
-            "timezone": "Asia/Shanghai",
-        })
-    except Exception as exc:  # noqa: BLE001
+        before = eod_collection_control.get_settings()
+        if not before.get("enabled"):
+            return _json_response(
+                {"success": False, "error": "后台盘后采集配置已关闭，未启动补跑。"},
+                status_code=409,
+            )
+        trade_date = latest_completed_session()
+        if not trade_date:
+            return _json_response(
+                {"success": False, "error": "官方交易日历没有可补跑的已完成交易日。"},
+                status_code=409,
+            )
+        trade_date_key = trade_date.replace("-", "")
+        run_lock_path = status_path().with_suffix(".run.lock")
+        request_lock_path = status_path().with_suffix(".manual-request.lock")
+
+        def launch_manual_run() -> Response:
+            log_path = status_path().with_name("eod_collector_manual.log")
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as log_stream:
+                log_stream.write(
+                    f"\n--- manual EOD run for {trade_date_key} requested at "
+                    f"{datetime.now(timezone.utc).isoformat()} ---\n"
+                )
+                log_stream.flush()
+                process = subprocess.Popen(
+                    [sys.executable, str(script_path), "--once", "--fresh-session", "--trade-date", trade_date_key],
+                    cwd=str(script_path.parent.parent),
+                    stdout=log_stream,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+
+            try:
+                return_code = process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                # Reap the detached worker without keeping the launch request open.
+                threading.Thread(
+                    target=process.wait,
+                    name=f"eod-manual-reaper-{process.pid}",
+                    daemon=True,
+                ).start()
+                return _json_response({
+                    "success": True,
+                    "state": "running",
+                    "process_id": process.pid,
+                    "previous_last_run_at": before.get("last_run_at"),
+                    "message": f"基准日 {trade_date} 补跑进程已启动（PID {process.pid}），尚未完成；完成状态会写回采集页面。",
+                })
+
+            if return_code == 0:
+                return _json_response({
+                    "success": True,
+                    "state": "completed",
+                    "message": f"基准日 {trade_date} 补跑进程已完成；请以页面显示的最近运行状态和写入行数为准。",
+                })
+
+            try:
+                detail = log_path.read_text(encoding="utf-8", errors="replace")[-1600:].strip()
+            except OSError:
+                detail = ""
+            message = f"基准日 {trade_date} 的补跑进程启动后退出，退出码 {return_code}。"
+            if detail:
+                message += f" 最近日志：{detail}"
+            return _json_response(
+                {"success": False, "error": message, "process_id": process.pid},
+                status_code=409 if return_code == 2 else 500,
+            )
+
+        # The request lock closes the small gap between two HTTP clicks while
+        # the child is starting. The worker lock also excludes scheduled runs.
+        with eod_run_lock(request_lock_path) as launch_slot:
+            if not launch_slot:
+                return _json_response({
+                    "success": True,
+                    "state": "running",
+                    "message": "补跑启动请求正在处理，本次没有重复启动采集进程。",
+                })
+            with eod_run_lock(run_lock_path) as run_idle:
+                if not run_idle:
+                    return _json_response({
+                        "success": True,
+                        "state": "running",
+                        "previous_last_run_at": before.get("last_run_at"),
+                        "message": "盘后采集任务已经运行中，本次没有重复启动。",
+                    })
+            return launch_manual_run()
+    except Exception as exc:
         return _json_response({"success": False, "error": str(exc)}, status_code=500)
 
 
@@ -4638,7 +4981,15 @@ def watchlist_samples(request: Request) -> Response:
 def _watchlist_samples_response(run: bool) -> Response:
     from webui.services.eod_portfolio_review import dispatch
     try:
-        return _json_response(dispatch(webui_core, run=run))
+        result = dispatch(webui_core, run=run)
+        from webui.services.user_context import current_user_id
+        user_id = current_user_id() or "local_default"
+        with _WATCHLIST_SAMPLE_AUDIT_LOCK:
+            _WATCHLIST_SAMPLE_AUDIT_CACHE[user_id] = (monotonic_time.monotonic(), result)
+            if len(_WATCHLIST_SAMPLE_AUDIT_CACHE) > 128:
+                oldest = min(_WATCHLIST_SAMPLE_AUDIT_CACHE, key=lambda key: _WATCHLIST_SAMPLE_AUDIT_CACHE[key][0])
+                _WATCHLIST_SAMPLE_AUDIT_CACHE.pop(oldest, None)
+        return _json_response(result)
     except Exception as exc:
         import logging
         logging.exception("Watchlist samples unavailable")
@@ -4648,6 +4999,29 @@ def _watchlist_samples_response(run: bool) -> Response:
 @_native_get("/api/watchlist")
 def watchlist_list(request: Request) -> Response:
     return _watchlist_response(webui_core.WATCHLIST_SERVICE.list_with_quotes)
+
+
+@_native_get("/api/watchlist/codes")
+def watchlist_codes(request: Request) -> Response:
+    """Return the local watchlist without waiting for remote quote sources."""
+    def _local_codes():
+        items = webui_core.WATCHLIST_SERVICE.list_items()
+        return {
+            "items": [
+                {"code": item["code"], "name": item.get("name") or item["code"],
+                 "added_at": item.get("added_at"), "pinned": bool(item.get("pinned"))}
+                for item in items
+            ],
+            "count": len(items),
+            "quotes_requested": False,
+        }
+    return _watchlist_response(_local_codes)
+
+
+@_native_get("/api/watchlist/quick")
+def watchlist_quick_quotes(request: Request) -> Response:
+    """Return batched quotes for the quick-review selector without sector lookups."""
+    return _watchlist_response(webui_core.WATCHLIST_SERVICE.list_with_quotes_quick)
 
 
 @_native_get("/api/watchlist/alerts")

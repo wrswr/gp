@@ -1467,7 +1467,7 @@ def _stock_push_scheduler_loop():
                     slot = now.strftime("%Y-%m-%d") + f" {now.hour:02d}:{minute:02d}"
                     config = STOCK_PUSH_SERVICE.config()
                     if config.get("enabled") and STOCK_PUSH_SERVICE.claim_schedule_slot(slot):
-                        result = start_stock_push_scan(manual=False)
+                        result = _scheduled_watchlist_scan()
                         if result.get("success"):
                             logger.info("自选股半小时研判已启动：slot=%s stocks=%s job=%s",
                                         slot, len(result.get("job", {}).get("params", {}).get("stock_codes", [])),
@@ -1565,6 +1565,29 @@ def start_stock_push_scan(*, manual: bool = True) -> dict:
         _stock_push_start_lock.release()
 
 
+def _scheduled_watchlist_scan():
+    # An intraday timer must never expand into a full-market EOD job.
+    with _stock_push_start_lock:
+        if any(j.get("type") in {"stock_push_scan", "batch_analysis"}
+               and j.get("status") in {"queued", "running"} for j in JOB_SERVICE.list_recent_summaries(50)):
+            return {"success": False, "error": "已有研判任务运行中"}
+        items = WATCHLIST_SERVICE.list_items()
+        from data_store.stock_universe import is_current_stock_universe_member
+        names = {i["code"]: i.get("name") or "" for i in items
+                 if is_current_stock_universe_member(i.get("code"), i.get("name") or "")}
+        if not names:
+            return {"success": False, "error": "没有可研判的自选股"}
+        params, error = ANALYSIS_JOB_PARSER.batch_params({
+            "stock_codes": list(names)[:100], "data_types": ["comprehensive"],
+            "filter_strategy": "balanced", "max_concurrent": 2, "skip_scoring": False})
+        if error or not params:
+            return {"success": False, "error": error or "自选任务参数无效"}
+        params.update(stock_names=names, manual_scan=False, scan_scope="submitted_batch",
+                      market_expansion_codes=list(names)[100:], update_recommendations=True)
+        job = JOB_SERVICE.start("stock_push_scan", params, _run_batch_analysis_job)
+        return {"success": True, "job": JOB_SERVICE.get(job["id"])}
+
+
 def _start_stock_push_scan(*, manual: bool = True) -> dict:
     """Review Shanghai/Shenzhen watchlist first, then screen the full SH/SZ market."""
     active = next((job for job in JOB_SERVICE.list_recent(50)
@@ -1645,6 +1668,12 @@ def _start_stock_push_scan(*, manual: bool = True) -> dict:
             market_scan['local_snapshot_id'] = cloud.get('snapshot_id')
             market_scan['local_roster_snapshot_id'] = cloud.get('roster_snapshot_id')
             market_scan['local_identity_snapshot_id'] = cloud.get('identity_snapshot_id')
+            # Bind the independent EOD evidence separately from the roster master.
+            from data_store.frozen_review_identity import read_frozen_review_identity
+            evidence = read_frozen_review_identity(completed_session, market_scan['observation_cutoff_at'])
+            market_scan['review_identity_snapshot_id'] = (
+                evidence.get('snapshot_id') if evidence.get('status') == 'ready'
+                and evidence.get('snapshot_status') == 'ready' else None)
             market_scan['quote_snapshot_status'] = cloud.get('quote_status')
             roster_state = cloud.get('universe_coverage') or {}
             market_scan['local_roster_status'] = roster_state.get('status')
@@ -2319,10 +2348,14 @@ def _real_sector_rows(intelligence):
     return rows
 
 
-def _build_market_dashboard(force_market_refresh=False):
+def _build_market_dashboard(force_market_refresh=False, intelligence_snapshot=None):
     """Build the dashboard from current quote state and live-source intelligence."""
     stocks = market_state.get('stocks', [])
-    intelligence = _load_market_intelligence(force_refresh=force_market_refresh)
+    intelligence = (
+        intelligence_snapshot
+        if isinstance(intelligence_snapshot, dict)
+        else _load_market_intelligence(force_refresh=force_market_refresh)
+    )
     index_last_update = market_state.get('index_last_update')
     index_is_fresh = bool(index_last_update and time.time() - index_last_update <= 600)
     raw_indices = market_state.get('indices', {}) if index_is_fresh else {}
@@ -3612,7 +3645,9 @@ def _run_batch_analysis_job(job_id, params):
                          or identity_read.get('status') != 'ready'):
                 raise ValueError('eod_review_snapshot_mismatch')
             if (market_scan.get('status') == 'complete'
-                    and identity_read.get('snapshot_id') != market_scan.get('local_identity_snapshot_id')):
+                    and (not market_scan.get('review_identity_snapshot_id')
+                         or identity_read.get('snapshot_status') != 'ready'
+                         or identity_read.get('snapshot_id') != market_scan['review_identity_snapshot_id'])):
                 identity_read = {'status': 'unavailable', 'rows': [], 'reason': 'roster_identity_snapshot_mismatch'}
             identity_evidence_by_code, identity_acquisition_summary = normalize_security_identity_batch(
                 {"status": "partial" if identity_read.get("status") == "ready" else "unavailable",
@@ -3636,6 +3671,18 @@ def _run_batch_analysis_job(job_id, params):
                 f"冲突 {identity_acquisition_summary.get('conflict_count', 0)}；"
                 '缺失项保持未核验，不用交易状态或名称缓存代替。',
             )
+    if (params.get("scan_scope") == "full_market" and market_scan.get("status") == "complete"
+            and not params.get("skip_scoring") and not historical_review
+            and not identity_acquisition_summary.get("verified_non_st_count")):
+        reason = identity_acquisition_summary.get("reason") or "missing_verified_same_day_identity"
+        _append_job_log(job_id, f"全市场身份核验为零，停止评分，保留推荐榜。原因 {reason}")
+        scan_progress.update(phase="finished", review_status="partial_or_failed",
+                             recommendation_snapshot_replaced=False, reason_code=reason,
+                             blocked_count=len(all_codes))
+        _update_job(job_id, status="finished", finished_at=datetime.datetime.now().isoformat(),
+                    progress=scan_progress, result={"market_scan": scan_progress, "rows": 0,
+                    "stocks": [], "passed_count": 0, "requested_count": len(all_codes)})
+        return
     market_pulse = {}
     sector_triage = []
     assessments = {}
@@ -3658,6 +3705,15 @@ def _run_batch_analysis_job(job_id, params):
             or identity_acquisition_summary.get('local_snapshot_cutoff_at')
             or datetime.datetime.now(datetime.timezone.utc).isoformat()
         ) if current_review else None
+        if current_review and params.get("_eod_review"):
+            plan = params["_eod_review"]
+            selected = plan.get("review_cutoff") or review_cutoff
+            start = datetime.datetime.fromisoformat(review_cutoff.replace("Z", "+00:00"))
+            end = datetime.datetime.fromisoformat(selected.replace("Z", "+00:00"))
+            if not (start <= end <= datetime.datetime.now(datetime.timezone.utc)
+                    and end.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat() == review_as_of):
+                raise ValueError("invalid_watchlist_review_cutoff")
+            review_cutoff = selected
         qfq_preflight = None
         if current_review and params.get('stock_codes'):
             try:
@@ -3681,12 +3737,28 @@ def _run_batch_analysis_job(job_id, params):
                            if row.get('status') != 'already_complete'}
             if len(eod_blocked) == len(params['_eod_review']['codes']):
                 _update_job(job_id, status='finished', finished_at=datetime.datetime.now().isoformat(),
-                            result={'stocks': [], 'sample_receipts': {
+                            progress={**scan_progress, "phase":"finished", "blocked_count":len(eod_blocked)},
+                            result={'stocks': [], "qfq_preflight": qfq_preflight, 'sample_receipts': {
                                 code: {'reason': reason} for code, reason in eod_blocked.items()}})
                 return
         processor = _build_batch_review_processor(BatchProcessor, params, job_id,
                                                   cutoff_at=review_cutoff, trade_date=review_as_of if current_review else None)
-        processor.set_progress_callback(lambda message: _append_job_log(job_id, message))
+
+        def _publish_batch_progress(message):
+            _append_job_log(job_id, message)
+            if not params.get('_eod_review') or not isinstance(message, str):
+                return
+            match = re.fullmatch(r'自选评分进度：(\d+)/(\d+)(?: · (\d{6}))?', message.strip())
+            if not match:
+                return
+            _update_job(job_id, progress={
+                'kind': 'watchlist_daily_forecast', 'phase': 'scoring',
+                'processed_stock_count': int(match.group(1)),
+                'total_stock_count': int(match.group(2)),
+                **({'last_code': match.group(3)} if match.group(3) else {}),
+            })
+
+        processor.set_progress_callback(_publish_batch_progress)
 
         processor_requested_codes = [code for code in params['stock_codes'] if code not in eod_blocked]
         result_df, details, stats = asyncio.run(processor.process_batch(
@@ -3822,6 +3894,7 @@ def _run_batch_analysis_job(job_id, params):
             expansion_codes = [str(code).strip() for code in params.get('market_expansion_codes') or []
                                if str(code).strip()]
             batch_size = 50
+            scan_completed_count = int(getattr(stats, 'completed_stocks', 0) or 0)
             for offset in range(0, len(expansion_codes), batch_size):
                 batch_codes = expansion_codes[offset:offset + batch_size]
                 if not batch_codes:
@@ -3853,6 +3926,12 @@ def _run_batch_analysis_job(job_id, params):
                     filter_strategy=params['filter_strategy'],
                     skip_scoring=params['skip_scoring'],
                 ))
+                if market_scan:
+                    scan_completed_count += int(getattr(expanded_stats, 'completed_stocks', 0) or 0)
+                    candidate_count = int(market_scan.get('candidate_count') or scan_completed_count)
+                    scan_progress['processed_stock_count'] = min(scan_completed_count, candidate_count)
+                    scan_progress['phase'] = 'analysis_running'
+                    _update_job(job_id, progress=scan_progress)
                 if expanded_df is None or expanded_df.empty:
                     _append_job_log(job_id, "本批沪深候选未返回可分析结果")
                     continue
@@ -3909,6 +3988,21 @@ def _run_batch_analysis_job(job_id, params):
         )
         try:
             daily_service = build_review_orchestration_service()
+
+            def _publish_daily_review_progress(value):
+                if not isinstance(value, dict):
+                    return
+                progress = {
+                    "kind": "watchlist_daily_forecast",
+                    "phase": str(value.get("phase") or "formal_prediction"),
+                    "processed_stock_count": int(value.get("processed_stock_count") or 0),
+                    "total_stock_count": int(value.get("total_stock_count") or len(requested_daily_codes)),
+                }
+                for key in ("last_code", "last_status", "last_reason"):
+                    if isinstance(value.get(key), str) and value[key]:
+                        progress[key] = value[key]
+                _update_job(job_id, progress=progress)
+
             daily_reviews = DailyReviewBatchService(
                 daily_service.repository, daily_service.run_review,
                 candidate_model_snapshot_id=daily_service.candidate_model_snapshot_id,
@@ -3920,6 +4014,7 @@ def _run_batch_analysis_job(job_id, params):
                 blocked_reason=blocked_daily_reason,
                 market_input_refs=_batch_market_input_refs(details),
                 enforce_market_input_freeze=not bool(blocked_daily_reason),
+                progress_callback=_publish_daily_review_progress,
             )
             details['daily_reviews'] = daily_reviews
             _append_job_log(job_id, '日线候选逐只归档完成：' + json.dumps(daily_reviews['counts'], ensure_ascii=False))
@@ -4054,7 +4149,8 @@ def _run_batch_analysis_job(job_id, params):
             market_scan.get('local_snapshot_id') and market_scan.get('local_roster_snapshot_id')
             and market_scan.get('observation_cutoff_at')
             and market_scan.get('local_identity_snapshot_id')
-            and identity_acquisition_summary.get('local_snapshot_id') == market_scan.get('local_identity_snapshot_id')
+            and market_scan.get('review_identity_snapshot_id')
+            and identity_acquisition_summary.get('local_snapshot_id') == market_scan['review_identity_snapshot_id']
         ):
             publish_scan = False
         if params.get('update_recommendations') and publish_scan:
@@ -4073,7 +4169,7 @@ def _run_batch_analysis_job(job_id, params):
                         'full_market' if params.get('market_expansion_codes') else 'submitted_batch'
                     )),
                     review_mode=review_mode,
-                    config=push_config,
+                    config=STOCK_PUSH_SERVICE.get_config() if hasattr(STOCK_PUSH_SERVICE, "get_config") else None,
                 )
                 if push_result.get('enabled'):
                     if params.get('market_expansion_codes'):
@@ -5209,11 +5305,13 @@ def build_review_orchestration_service(
 
     if calendar_supplier is None:
         def calendar_supplier(*, code, exchange, anchor_date, generated_at):
-            from data_store.official_calendar import SCHEDULE, calendar_rows
+            from data_store.official_calendar import calendar_rows, reviewed_calendar_window
 
-            start = (datetime.date.fromisoformat(anchor_date) - datetime.timedelta(days=7)).isoformat()
-            end = (datetime.date.fromisoformat(anchor_date) + datetime.timedelta(days=14)).isoformat()
-            rows, schedule = calendar_rows(start, end)
+            window = reviewed_calendar_window(anchor_date, before_days=7, after_days=14)
+            if window is None:
+                return None
+            start, end, schedule = window
+            rows, schedule = calendar_rows(start, end, schedule=schedule)
             if not rows:
                 return None
             open_dates = [

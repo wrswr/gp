@@ -145,6 +145,7 @@ def generate_stock_ai_brief(
     db_path: str | Path = DEFAULT_DB_PATH,
     config_path: str | Path = DEFAULT_LLM_CONFIG_PATH,
 ) -> dict[str, Any]:
+    _blocked_stock_research_ai()
     norm = _normalize_code(code)
     if not norm or not norm.isdigit() or len(norm) != 6:
         raise ValueError("请输入 6 位有效 A 股代码")
@@ -316,6 +317,7 @@ def classify_stock_news_events(
     config_path: str | Path = DEFAULT_LLM_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Semantic classification of recent stock news into bullish/bearish/noise for Tactical Defense Cards."""
+    _blocked_stock_research_ai()
     norm = _normalize_code(code)
     if not norm or not norm.isdigit() or len(norm) != 6:
         raise ValueError("请输入 6 位有效 A 股代码")
@@ -419,6 +421,7 @@ def generate_watchlist_daily_digest(
     config_path: str | Path = DEFAULT_LLM_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Generate a compact post-market AI daily digest for the user's watchlist (focusing only on alerts & top leaders)."""
+    _blocked_stock_research_ai()
     cfg = load_llm_config(config_path)
     if not cfg["configured"]:
         raise RuntimeError("尚未配置大模型 API Key")

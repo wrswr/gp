@@ -18,8 +18,14 @@ def test_batch_processor_captures_one_cutoff_after_collection(monkeypatch):
         def __init__(self, **kwargs):
             captured.update(kwargs)
             self.collected_data = {}
+            self.progress_callback = kwargs.get("progress_callback")
 
         async def score_batch_stocks(self, *_args, **_kwargs):
+            if self.progress_callback:
+                self.progress_callback({
+                    "phase": "scoring", "processed_stock_count": 1,
+                    "total_stock_count": 1, "last_code": "600460",
+                })
             return {}, {}, []
 
         def get_scoring_error_details(self, _codes):
@@ -41,6 +47,8 @@ def test_batch_processor_captures_one_cutoff_after_collection(monkeypatch):
         allow_market_fetch=False,
         scoring_run_id="freeze-test",
     )
+    progress_messages = []
+    processor.set_progress_callback(progress_messages.append)
     monkeypatch.setattr(processor, "_collect_data_phase", collect_empty.__get__(processor))
 
     asyncio.run(processor.process_batch(["600460"], data_types=["comprehensive"]))
@@ -50,6 +58,7 @@ def test_batch_processor_captures_one_cutoff_after_collection(monkeypatch):
     assert parsed.tzinfo is not None
     assert captured["allow_market_fetch"] is False
     assert captured["scoring_run_id"] == "freeze-test"
+    assert "自选评分进度：1/1 · 600460" in progress_messages
 
 
 def test_expansion_processor_reuses_parent_batch_cutoff_and_trade_date(monkeypatch):

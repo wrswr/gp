@@ -130,7 +130,8 @@ class DailyReviewBatchService:
     def run(self, *, cohort_id: str, codes: list[str], executable_codes: list[str],
             submitted_codes: list[str], blocked_reason: str | None = None,
             market_input_refs: dict[str, dict[str, Any]] | None = None,
-            enforce_market_input_freeze: bool = False) -> dict[str, Any]:
+            enforce_market_input_freeze: bool = False,
+            progress_callback: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         # No silent deduplication here: the caller freezes unique execution units
         # and retains every submitted token separately for denominator auditing.
         if len(set(executable_codes)) != len(executable_codes) or not set(executable_codes).issubset(codes):
@@ -189,9 +190,18 @@ class DailyReviewBatchService:
             "blocked_reason": blocked_reason,
             "effect_status": "not_confirmed",
         })
+        if progress_callback is not None:
+            try:
+                progress_callback({
+                    "phase": "formal_prediction", "processed_stock_count": 0,
+                    "total_stock_count": len(codes),
+                })
+            except Exception:
+                logger.exception("Batch daily diagnostics initial progress callback failed")
         results = {}
         statuses = Counter()
         executable = set(executable_codes)
+        total_units = len(codes)
         for code in codes:
             attempt_id = uuid.uuid4().hex
             market_input_ref = market_input_refs.get(code)
@@ -261,6 +271,18 @@ class DailyReviewBatchService:
                 "event_sha256": event["event_sha256"],
             }}
             statuses[status] += 1
+            if progress_callback is not None:
+                try:
+                    progress_callback({
+                        "phase": "formal_prediction",
+                        "processed_stock_count": len(results),
+                        "total_stock_count": total_units,
+                        "last_code": code,
+                        "last_status": status,
+                        "last_reason": reason,
+                    })
+                except Exception:
+                    logger.exception("Batch daily diagnostics progress callback failed for %s", code)
         counts = {
             "requested_units": len(codes),
             "submitted_tokens": len(submitted_codes),

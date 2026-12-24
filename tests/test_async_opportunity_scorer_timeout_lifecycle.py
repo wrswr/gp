@@ -3,8 +3,29 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
+from types import SimpleNamespace
 
 from analysis.async_opportunity_scorer import AsyncOpportunityScorer
+
+
+def test_score_batch_reports_each_completed_stock():
+    scorer = AsyncOpportunityScorer.__new__(AsyncOpportunityScorer)
+    scorer._error_lock = threading.Lock()
+    scorer._scoring_error_details = {}
+    scorer.filter = SimpleNamespace(set_strategy=lambda _strategy: None)
+    progress = []
+    scorer.progress_callback = progress.append
+
+    async def empty_score(_code, _market_data):
+        return None
+
+    scorer._score_stock_with_timeout = empty_score
+    asyncio.run(scorer.score_batch_stocks(["600460", "600699"], show_progress=False))
+
+    assert [(item["processed_stock_count"], item["last_code"]) for item in progress] == [
+        (1, "600460"), (2, "600699"),
+    ]
+    assert all(item["total_stock_count"] == 2 for item in progress)
 
 
 def _scorer(run_id, worker, timeout=0.04):

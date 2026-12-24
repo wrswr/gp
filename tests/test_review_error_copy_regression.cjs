@@ -9,7 +9,7 @@ const template = fs.readFileSync(
 );
 
 test('review page maps internal scoring failures before rendering customer reasons', () => {
-  assert.ok(template.includes('const customerReviewReason = (raw) =>'));
+  assert.match(template, /function customerReviewReason\(raw\)/);
   assert.ok(template.includes('/TimeoutError|评分超过\\s*\\d+s|计算超时/i'));
   assert.ok(template.includes('(admission.reasons || []).map(customerReviewReason)'));
   assert.ok(template.includes('admission.reasons.map(customerReviewReason).join'));

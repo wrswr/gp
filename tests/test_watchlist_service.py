@@ -26,23 +26,36 @@ def test_eastmoney_quote_retains_exchange_date(tmp_path, monkeypatch):
     import webui.services.watchlist_service as module
     source_time = datetime.datetime(2026, 9, 30, 14, 59, 12, tzinfo=ZoneInfo("Asia/Shanghai"))
     timestamp = source_time.timestamp()
-    monkeypatch.setattr(module, "request_json", lambda *a, **k: {"data": {"diff": [
-        {"f12": "000001", "f2": 10.5, "f124": timestamp}]}})
+    calls = []
+
+    def fake_request_json(*args, **kwargs):
+        calls.append(kwargs)
+        return {"data": {"diff": [{"f12": "000001", "f2": 10.5, "f124": timestamp}]}}
+
+    monkeypatch.setattr(module, "request_json", fake_request_json)
     quote = WatchlistService(tmp_path / "watch.json")._quotes_eastmoney(["000001"])["000001"]
     assert quote["quote_date"] == "2026-09-30"
     assert quote["quote_time"] == "2026-09-30T14:59:12+08:00"
     assert quote["provider_published_at"] == quote["quote_time"]
+    assert calls[0]["trust_env"] is False
 
 
 def test_tencent_quote_retains_exchange_date(tmp_path, monkeypatch):
     import webui.services.watchlist_service as module
     fields = [""] * 33
     fields[2], fields[3], fields[30] = "000001", "10.5", "20260930145900"
-    monkeypatch.setattr(module, "request_text", lambda *a, **k: 'v_sz000001="' + "~".join(fields) + '";')
+    calls = []
+
+    def fake_request_text(*args, **kwargs):
+        calls.append(kwargs)
+        return 'v_sz000001="' + "~".join(fields) + '";'
+
+    monkeypatch.setattr(module, "request_text", fake_request_text)
     quote = WatchlistService(tmp_path / "watch.json")._quotes_tencent(["000001"])["000001"]
     assert quote["quote_date"] == "2026-09-30"
     assert quote["quote_time"] == "2026-09-30T14:59:00+08:00"
     assert quote["provider_published_at"] == quote["quote_time"]
+    assert calls[0]["trust_env"] is False
 
 
 def test_quotes_fallbacks_missing_codes_to_tencent(tmp_path, monkeypatch):
@@ -174,6 +187,32 @@ def test_list_with_quotes_includes_sector_and_return_summary(tmp_path, monkeypat
     assert ret["main_net_inflow"] == 80000000.0
     sectors = out["summary"]["sector_summary"]["top_sectors"]
     assert {s["name"] for s in sectors} == {"白酒", "银行"}
+
+
+def test_list_with_quotes_quick_skips_sector_lookups(tmp_path, monkeypatch):
+    svc = WatchlistService(tmp_path / "watchlist.json")
+    svc.add("600519", "贵州茅台")
+    svc.add("000001", "平安银行")
+    monkeypatch.setattr(svc, "quotes", lambda codes: {
+        "600519": {
+            "name": "贵州茅台", "price": 1800.0, "change_pct": 2.5,
+            "change_amount": 44.0, "quote_date": "2026-12-23", "source": "tencent",
+        },
+        "000001": {
+            "name": "平安银行", "price": 12.0, "change_pct": -1.0,
+            "change_amount": -0.12, "quote_date": "2026-12-23", "source": "tencent",
+        },
+    })
+    monkeypatch.setattr(svc, "_sector_info", lambda code: pytest.fail("quick quotes must not resolve sectors"))
+
+    out = svc.list_with_quotes_quick()
+
+    assert out["count"] == 2
+    assert out["quoted_count"] == 2
+    assert out["items"][0]["price"] == 12.0
+    assert out["items"][0]["change_pct"] == -1.0
+    assert out["items"][0]["quote_date"] == "2026-12-23"
+    assert out["items"][0]["source"] == "tencent"
 
 
 def test_new_add_goes_after_pinned_items(tmp_path):

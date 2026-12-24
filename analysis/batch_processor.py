@@ -497,6 +497,15 @@ class BatchProcessor:
         self, stock_codes: List[str], market_data: Optional[Dict], filter_strategy: str
     ) -> Tuple[Dict[str, Dict], Dict[str, Dict], List[str], List[Dict[str, str]]]:
         """阶段2：并发评分和过滤"""
+
+        def report_scoring_progress(value):
+            if not isinstance(value, dict) or not self.progress_callback:
+                return
+            processed = int(value.get("processed_stock_count") or 0)
+            total = int(value.get("total_stock_count") or len(stock_codes))
+            code = str(value.get("last_code") or "").strip()
+            self._log(f"自选评分进度：{processed}/{total}" + (f" · {code}" if code else ""))
+
         scorer = AsyncOpportunityScorer(
             max_concurrent=self.max_concurrent,
             timeout_per_stock=self.scoring_timeout,
@@ -506,6 +515,7 @@ class BatchProcessor:
             market_observation_cutoff_at=getattr(self, "market_observation_cutoff_at", None),
             market_observation_trade_date=getattr(self, "market_observation_trade_date", None),
             local_snapshot_only=self.local_snapshot_only,
+            progress_callback=report_scoring_progress,
         )
         scorer.collected_data = {
             code: {'comprehensive': {}} for code in stock_codes

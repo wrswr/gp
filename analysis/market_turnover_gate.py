@@ -145,7 +145,8 @@ def _read_local_sqlite_turnover() -> tuple[float | None, str | None, str]:
     if not db.exists():
         return None, None, "sqlite_missing"
     try:
-        with sqlite3.connect(str(db), timeout=5.0) as conn:
+        with sqlite3.connect(str(db), timeout=15.0) as conn:
+            conn.execute("PRAGMA busy_timeout=15000")
             row = conn.execute(
                 """
                 SELECT trade_date, COUNT(*), SUM(amount)

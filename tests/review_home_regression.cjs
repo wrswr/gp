@@ -95,7 +95,7 @@ assert.equal(six.filter((day) => day.type === 'scenario').length, 3);
 assert.equal(six[3].label, '预测第1根有效日线'); // Do not fabricate future trading-calendar dates.
 assert.equal(six[2].label, '2026-10-16');
 assert.equal(six[3].close, 33); // Forecast anchor must not become an extra seventh day.
-const panel = {hidden: true, innerHTML: ''};
+const panel = {hidden: true, innerHTML: '', querySelector: () => ({})};
 const stockContext = {code: '000001', price_adjustment: 'qfq', data_stale: false,
   forecast_target_session: '2026-10-19', next_session_after_data: '2026-10-19',
   data_received_at: '2026-10-16T08:00:00+08:00', market_observation_cutoff_at: '2026-10-16T16:00:00+08:00',
@@ -178,7 +178,7 @@ const job = {id: 'fixture-job', status: 'finished', result: {rows: 1, passed_cou
 context.renderQuickReviewJob([job]);
 assert.ok(host.innerHTML.includes('研判未达标'));
 assert.ok(host.innerHTML.includes('短线模块只负责风险红线、资金流与板块强弱观察'));
-assert.ok(host.innerHTML.includes('旧综合分不参与排序、截断或准入'));
+assert.ok(host.innerHTML.includes('单股因子统计不参与方向和推荐'));
 assert.ok(host.innerHTML.includes('本批三日基线情景与候选状态 · 返回槽位 1 个'));
 assert.ok(host.innerHTML.includes('data-forecast-status="no_output"'));
 assert.ok(host.innerHTML.includes('复权口径未知'));
@@ -321,10 +321,11 @@ Object.assign(job.result.stocks[0], {
   },
 });
 job.result.stocks[0].admission = {eligible: false, label: '研判未达标', reasons: ['样本外验证未通过']};
+delete host.dataset.finishedJob;
 context.renderQuickReviewJob([job]);
 assert.ok(host.innerHTML.includes('样本外规律失效（观望）'));
 assert.ok(host.innerHTML.includes('Rank IC -0.3360'));
-assert.ok(host.innerHTML.includes('历史分位不可用'));
+assert.ok(host.innerHTML.includes('单股研究分位（非横截面排名） 不可用 · 5日'));
 assert.ok(!host.innerHTML.includes('历史分位 0.0%'));
 
 job.result.stocks[0].short_term_data_driven.calibration['5d'].walk_forward_oos = {};

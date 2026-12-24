@@ -49,6 +49,7 @@ def test_receipts_and_retry(tmp_path, monkeypatch):
     assert first["job_id"] == run()["job_id"]
     assert "300001" in first["skipped"]
     assert store.get(first["job_id"])["params"]["stock_codes"] == ["002617", "600460"]
+    assert store.get(first["job_id"])["params"]["save_prediction_history"] is False
     r=receipts(["600460"],dict(zip(["600460"],[dict(code="600460",success=True,
         persistence={"status":"saved"},daily_forecast={"forecast_id":"id1"})])))
     store.update(first["job_id"],status="finished",result={"sample_receipts":r})
@@ -71,6 +72,8 @@ def test_standalone_forecast_does_not_complete_composite(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr('webui.services.eod_portfolio_review._saved_forecasts',
                         lambda *a, **kw: ({'600460': 'standalone'}, {'standalone': '600460'}))
+    monkeypatch.setattr('analysis.forecast_track_service.saved_forecast_track_codes',
+                        lambda *a, **kw: [])
     monkeypatch.setattr('data_store.official_calendar.latest_completed_session', lambda t: '2026-12-16')
     monkeypatch.setattr('data_store.official_calendar.prospective_target_session', lambda *a, **kw: '2026-12-17')
     def frozen(*args):
@@ -82,10 +85,101 @@ def test_standalone_forecast_does_not_complete_composite(tmp_path, monkeypatch):
         ANALYSIS_JOB_PARSER=SimpleNamespace(batch_params=lambda p: (p, None)))
     status = dispatch(core, now=now)
     assert status['single_forecast_count'] == 1 and status['composite_count'] == 0
+    assert status['track_forecast_count'] == 0
+    assert status['track_forecast_status'] == 'available'
     assert not calls
     submitted = dispatch(core, run=True, now=now)
     assert submitted['running'] and len(calls) == 1
     assert dispatch(core, run=True, now=now)['job_id'] == submitted['job_id']
+
+
+def test_saved_track_codes_are_read_separately_from_formal_forecast_archive(tmp_path, monkeypatch):
+    import sqlite3
+    from analysis.forecast_track_service import saved_forecast_track_codes
+
+    database = tmp_path / 'lumo.sqlite'
+    conn = sqlite3.connect(database)
+    try:
+        conn.execute('CREATE TABLE stock_forecast_tracks (code TEXT, anchor_date TEXT)')
+        conn.executemany('INSERT INTO stock_forecast_tracks VALUES (?, ?)', [
+            ('002617', '2026-12-22'),
+            ('600460', '2026-12-22'),
+            ('002617', '2026-12-23'),
+        ])
+        conn.commit()
+    finally:
+        conn.close()
+    monkeypatch.setenv('LUMO_DB_PATH', str(database))
+
+    assert saved_forecast_track_codes(['002617.SZ', '600460'], '2026-12-22') == ['002617', '600460']
+    assert saved_forecast_track_codes(['002617.SZ'], '2026-12-23') == ['002617']
+    assert saved_forecast_track_codes(['600576'], '2026-12-22') == []
+
+
+def test_running_watchlist_poll_reuses_archive_cache_until_batch_finishes(tmp_path, monkeypatch):
+    from data_store.daily_forecast_repo import DailyForecastRepository
+    from webui.services import eod_portfolio_review as review_module
+
+    root = tmp_path / 'results'
+    namespace = root / 'daily-forecast-v1'
+    namespace.mkdir(parents=True)
+    monkeypatch.setattr('webui.services.paths.results_dir', lambda: root)
+    review_module._ARCHIVE_CACHE.clear()
+    key = (str(root), ('600460',), '2026-12-23', '2026-12-24', None)
+    cached = ({'600460': 'previously-verified'}, {'previously-verified': '600460'})
+    review_module._ARCHIVE_CACHE[key] = (namespace.stat().st_mtime_ns, cached)
+    (namespace / 'new-forecast-folder').mkdir()
+    stat = namespace.stat()
+    import os
+    os.utime(namespace, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+    calls = []
+
+    def full_scan(_repository, _codes, _targets, **_kwargs):
+        calls.append(True)
+        return {'status': 'available', 'forecasts': [], 'verified_ids': {}}
+
+    monkeypatch.setattr(DailyForecastRepository, 'target_forecasts_for_codes', full_scan)
+
+    running = review_module._saved_forecasts(
+        ['600460'], '2026-12-23', '2026-12-24', prefer_cached_during_write=True,
+    )
+    finished = review_module._saved_forecasts(
+        ['600460'], '2026-12-23', '2026-12-24', prefer_cached_during_write=False,
+    )
+
+    assert running == cached
+    assert finished == ({}, {})
+    assert len(calls) == 1
+
+
+def test_after_target_open_status_still_reports_archive_counts_without_submitting(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 23, 10, 0, tzinfo=SH)
+    store = JobStore(tmp_path / 'jobs.sqlite')
+    jobs = BackgroundJobService(store)
+    monkeypatch.setattr(jobs, '_launch_worker', lambda *a: None)
+    monkeypatch.setattr('data_store.official_calendar.latest_completed_session',
+                        lambda _now: '2026-12-22')
+    monkeypatch.setattr('data_store.official_calendar.prospective_target_session',
+                        lambda *a, **kw: '2026-12-23')
+    monkeypatch.setattr('webui.services.eod_portfolio_review._saved_forecasts',
+                        lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr('analysis.forecast_track_service.saved_forecast_track_codes',
+                        lambda *a, **kw: ['600460'])
+    monkeypatch.setattr('data_store.frozen_review_identity.read_frozen_review_identity',
+                        lambda *a: (_ for _ in ()).throw(AssertionError('late sample must not be submitted')))
+    core = SimpleNamespace(JOB_STORE=store, JOB_SERVICE=jobs,
+        WATCHLIST_SERVICE=SimpleNamespace(list_items=lambda: [dict(code='600460')]),
+        ANALYSIS_JOB_PARSER=SimpleNamespace(batch_params=lambda p: (p, None)))
+
+    status = dispatch(core, run=True, now=now)
+
+    assert status['target_date'] == '2026-12-23'
+    assert status['single_forecast_count'] == 0
+    assert status['composite_count'] == 0
+    assert status['track_forecast_count'] == 1
+    assert status['pending'] == ['600460']
+    assert status['message'] == '当日已开盘，不能补建当日预测样本'
+    assert not store.watchlist_batches('20261222', jobs._scope_id())
 
 
 def test_background_dispatch_requires_explicit_account_scope(tmp_path, monkeypatch):

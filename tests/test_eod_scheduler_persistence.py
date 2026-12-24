@@ -925,6 +925,19 @@ def test_fetch_completion_freeze_is_only_for_today_after_official_close(monkeypa
     assert not scheduler._should_freeze_scheduled_fetch_completion("2026-12-18", weekend)
 
 
+def test_scheduled_ui_trigger_is_written_to_shared_job_store(tmp_path, monkeypatch):
+    from webui.services.job_store import JobStore
+
+    monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path))
+    scheduler._record_scheduled_ui_action("eod_scheduled", "20261224")
+
+    events = JobStore(tmp_path / "data" / "webui_jobs.sqlite").list_ui_action_triggers(scope_id="system")
+    assert len(events) == 1
+    assert events[0]["action_key"] == "eod_scheduled"
+    assert events[0]["trigger_source"] == "scheduled"
+    assert events[0]["target"] == "20261224"
+
+
 def test_market_daily_mapping_keeps_only_known_raw_prices_and_converts_units():
     raw = {
         "ts_code": "600001.SH", "trade_date": "20261112", "source_id": "sina",
@@ -1000,7 +1013,7 @@ def test_invalid_optional_fields_do_not_erase_valid_bar():
 
 def test_pingan_qfq_receipt_reuses_ready_and_retries_partial_after_throttle():
     now = dt.datetime(2026, 12, 3, 18, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
-    signature = [["600460.txt", 1024, 123456789]]
+    signature = [["600460.txt", 1024, 123456789, 123456789]]
     ready = {"status": "ready", "signature": signature}
     assert scheduler._can_reuse_pingan_qfq_receipt(ready, signature, now=now)
 
@@ -1022,6 +1035,74 @@ def test_pingan_qfq_receipt_reuses_ready_and_retries_partial_after_throttle():
     )
 
 
+def test_pingan_qfq_poll_does_not_enumerate_unbounded_root(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    root = tmp_path / "inbox"
+    root.mkdir()
+    monkeypatch.setattr(scheduler, "_pingan_qfq_inbox_root", lambda: root)
+    original_iterdir = Path.iterdir
+
+    def guarded_iterdir(path):
+        if path == root:
+            raise AssertionError("poll must probe known dates instead of listing inbox root")
+        yield from original_iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", guarded_iterdir)
+    days = []
+    monkeypatch.setattr(scheduler, "_collect_pingan_qfq", lambda day, previous=None: (
+        days.append(day) or {"status": "missing_export", "trade_date": day}
+    ))
+
+    now = dt.datetime(2026, 12, 24, 16, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    result = scheduler._poll_pingan_qfq_inbox(now, {})
+
+    assert len(days) == 16
+    assert len(result) == 16
+    assert days[0] == "20261209"
+    assert days[-1] == "20261224"
+
+
+def test_pingan_qfq_missing_receipt_is_reused_until_directory_changes(tmp_path, monkeypatch):
+    root = tmp_path / "inbox"
+    root.mkdir()
+    monkeypatch.setattr(scheduler, "_pingan_qfq_inbox_root", lambda: root)
+
+    first = scheduler._collect_pingan_qfq("2026-12-24")
+    second = scheduler._collect_pingan_qfq("2026-12-24", first)
+
+    assert first["status"] == second["status"] == "missing_export"
+    assert first["checked_at"] == second["checked_at"]
+    (root / "20261224" / "qfq").mkdir(parents=True)
+    third = scheduler._collect_pingan_qfq("2026-12-24", second)
+    assert third["directory_signature"] != second["directory_signature"]
+
+
+def test_pingan_qfq_rejected_file_retries_only_after_input_changes(tmp_path, monkeypatch):
+    from scripts import import_pingan_qfq_export
+
+    root = tmp_path / "inbox"
+    export_dir = root / "20261224" / "qfq"
+    export_dir.mkdir(parents=True)
+    export = export_dir / "600460.txt"
+    export.write_text("real export placeholder", encoding="utf-8")
+    monkeypatch.setattr(scheduler, "_pingan_qfq_inbox_root", lambda: root)
+    calls = []
+    monkeypatch.setattr(import_pingan_qfq_export, "import_exports", lambda *args, **kwargs: (
+        calls.append((args, kwargs)) or {"status": "rejected", "rows_written": 0}
+    ))
+
+    first = scheduler._collect_pingan_qfq("20261224")
+    repeated = scheduler._collect_pingan_qfq("20261224", first)
+    assert len(calls) == 1
+    assert repeated["checked_at"] == first["checked_at"]
+
+    export.write_text("changed real export placeholder", encoding="utf-8")
+    retried = scheduler._collect_pingan_qfq("20261224", repeated)
+    assert len(calls) == 2
+    assert retried["signature"] != first["signature"]
+
+
 def test_pingan_qfq_partial_receipt_expiry_reaches_importer(tmp_path, monkeypatch):
     from scripts import import_pingan_qfq_export
 
@@ -1031,7 +1112,7 @@ def test_pingan_qfq_partial_receipt_expiry_reaches_importer(tmp_path, monkeypatc
     export = export_dir / "600460.txt"
     export.write_text("export-placeholder", encoding="utf-8")
     stat = export.stat()
-    signature = [[export.name, stat.st_size, stat.st_mtime_ns]]
+    signature = [[export.name, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]]
     now = dt.datetime.now(ZoneInfo("Asia/Shanghai"))
     previous = {
         "status": "partial", "signature": signature,
@@ -1055,7 +1136,7 @@ def test_eod_cyq_collection_is_scoped_and_rejects_old_source_dates(monkeypatch):
     from data_store import sentiment_repo, sync_log_repo
     from scripts import sync_institutional_data
 
-    monkeypatch.setenv("EOD_CYQ_COLLECTION_ENABLED", "1")
+    monkeypatch.setenv("EOD_CYQ_FORCE_ENABLE", "1")
     monkeypatch.setenv("EOD_CYQ_CODES", "600460")
     monkeypatch.setattr(scheduler, "_latest_completed_session", lambda _now: "2026-12-07")
     monkeypatch.setattr(scheduler, "read_worker_status", lambda: {})
@@ -1080,7 +1161,7 @@ def test_eod_cyq_collection_is_scoped_and_rejects_old_source_dates(monkeypatch):
 
 
 def test_eod_cyq_collection_skips_non_latest_session_without_fetch(monkeypatch):
-    monkeypatch.setenv("EOD_CYQ_COLLECTION_ENABLED", "1")
+    monkeypatch.setenv("EOD_CYQ_FORCE_ENABLE", "1")
     monkeypatch.setattr(scheduler, "_latest_completed_session", lambda _now: "2026-12-07")
     called = []
 

@@ -1451,6 +1451,7 @@ class StockKlineService:
         contract_payload = dict(enriched)
         if observation_cutoff_at is not None and isinstance(enriched.get("market_input_ref"), dict):
             try:
+                import pandas as pd
                 from data_store.data_coverage_repo import payload_sha256
                 frame = pd.DataFrame(enriched.get("records") or [])
                 if "date" in frame.columns and "timestamps" not in frame.columns:
