@@ -1859,9 +1859,10 @@
         .quick-result-table .summary-cell small { display:block; margin-top:5px; color:#64748b; font-size:11.5px; line-height:1.5; }
         .quick-result-table .candidate-direction-summary { display:block; margin-top:6px; padding:4px 8px; border-radius:6px; background:#f8fafc; border:1px solid #e2e8f0; color:#475569; font-size:11.5px; white-space:normal; }
         .quick-result-table .table-code { white-space:normal; word-break:keep-all; font-weight:750; font-size:13.5px; color:#0f172a; letter-spacing:.01em; }
+        .quick-result-table .table-code small { white-space:nowrap; display:inline-block; }
         .quick-review-stock-table { min-width: 0; }
-        .quick-review-stock-table th:nth-child(1) { width: 8%; }
-        .quick-review-stock-table th:nth-child(2) { width: 14%; }
+        .quick-review-stock-table th:nth-child(1) { width: 10%; }
+        .quick-review-stock-table th:nth-child(2) { width: 12%; }
         .quick-review-stock-table th:nth-child(3) { width: 14%; }
         .quick-review-stock-table th:nth-child(4) { width: 12%; }
         .quick-review-stock-table th:nth-child(5) { width: 11%; }
@@ -2264,12 +2265,29 @@
         <section id="marketTrafficLightStrip" style="margin:0 0 12px;padding:10px 14px;border:1px solid #cbd5e1;border-radius:12px;background:#ffffff;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;box-shadow:0 2px 8px rgba(15,23,42,.04);">
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13px;">
                 <strong style="color:#0f172a;">市场总览</strong>
+                <span id="tlHealthPill" class="pill" style="cursor:pointer;" title="点击展开全局研判逻辑定时巡检与处理建议">研判巡检：检查中…</span>
                 <span id="tlTurnoverPill" class="pill" style="cursor:pointer;" title="点击展开/调整 1.5 万亿红线">大盘量能：读取中…</span>
                 <span id="tlWindvanePill" class="pill" style="cursor:pointer;" title="点击展开外围详情">外围：读取中…</span>
                 <span id="tlCatalystPill" class="pill" style="cursor:pointer;" title="点击展开隔夜催化卡片">隔夜催化：读取中…</span>
                 <span id="tlFreezePill" class="pill" style="cursor:pointer;" title="点击展开 22:00 自动冻结详情">22:00 冻结：读取中…</span>
             </div>
             <button id="toggleMarketDetailsBtn" type="button" class="button secondary compact">展开大盘与催化详情 ▾</button>
+        </section>
+
+        <section id="researchHealthWatchdogPanel" hidden style="margin:0 0 12px;padding:14px 16px;border:1px solid #cbd5e1;border-radius:12px;background:#ffffff;box-shadow:0 2px 10px rgba(15,23,42,.05);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong style="font-size:14px;color:#0f172a;">全局研判逻辑定时巡检（每 15 分钟自动核验）</strong>
+                    <span id="healthSessionBadge" class="pill">时段识别中…</span>
+                    <span id="healthCheckedAt" style="font-size:12px;color:#64748b;"></span>
+                </div>
+                <div style="display:flex;gap:8px;align-items:center;">
+                    <button id="researchHealthRunBtn" type="button" class="button compact">立即全面自检</button>
+                    <button id="researchHealthCloseBtn" type="button" class="button secondary compact">收起</button>
+                </div>
+            </div>
+            <p id="researchHealthSummary" style="margin:0 0 10px;font-size:12.5px;color:#334155;"></p>
+            <div id="researchHealthChecksGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:10px;"></div>
         </section>
 
         <div id="marketDetailsDrawer" hidden>
@@ -5963,8 +5981,14 @@
                 ? `<ul>${processingErrors.map(item => `<li>${escapeHtml(item?.code || '股票未知')} · ${escapeHtml(item?.stage || '处理阶段未知')} · ${escapeHtml(item?.message || '未记录原因')}</li>`).join('')}</ul>`
                 : '';
             if (!stocks.length && (legacyScoringErrorCount || processingErrors.length)) {
-                host.innerHTML = `<div class="quick-result-heading"><h3>本次研判未完成</h3><span class="pill warn">处理异常</span></div><p>本轮没有返回可展示的个股结果。</p>${errorDetail}`;
+                const reqCodes = getQuickReviewCodes();
+                const fallbackCode = reqCodes[0] || String(processingErrors[0]?.code || '').trim();
+                host.innerHTML = `<div class="quick-result-heading"><h3>本次评分出现异常（已展示本地已冻结结论卡）</h3><span class="pill warn">评分异常</span></div><p class="quick-result-note">部分实时评分步骤未完成，可稍后点击“研判个股”重试；下方保留该股已冻结的三日预测结论卡供核对。</p>${errorDetail}<div id="quickReviewFallbackTrack" style="margin-top:10px;"></div>`;
                 host.dataset.finishedJob = resultRevision;
+                if (/^\d{6}$/.test(fallbackCode)) {
+                    const fbPanel = host.querySelector('#quickReviewFallbackTrack');
+                    if (fbPanel) mountCompositeForecastTrack(fbPanel, fallbackCode, '');
+                }
                 return;
             }
             const collectionTotal = Number(stats.total_stocks ?? result.requested_count ?? stocks.length);
@@ -5978,7 +6002,7 @@
                 stock.short_term_data_driven?.input_data?.status === 'available'
             ).length;
             const inputAvailabilityNote = stocks.length
-                ? ` · 短线行情输入状态 available ${usableReviewInputs}/${stocks.length} 只`
+                ? ` · 短线行情输入状态 可用 ${usableReviewInputs}/${stocks.length} 只`
                 : '';
             const collectionByTypeDetails = (job.logs || [])
                 .flatMap((line) => String(line || '').split(/\r?\n/))
@@ -6120,7 +6144,9 @@
                         const oos = primary.walk_forward_oos || {};
                         const input = review.input_data || {};
                         const admission = stock.admission || {};
-                        const reasons = Array.isArray(admission.reasons) ? admission.reasons.map(_formatReviewReason).join('；') : '';
+                        const reasons = Array.isArray(admission.reasons)
+                            ? admission.reasons.map((r) => _formatReviewReason(r).replace(/[。；;]+$/, '')).filter(Boolean).join('；')
+                            : '';
                         const evidence = stock.evidence || {};
                         const support = Number(evidence.support_count || 0);
                         const oppose = Number(evidence.oppose_count || 0);
@@ -6307,8 +6333,9 @@
                     '</td><td>' + escapeHtml(factor.status === 'active' ? '有效' : (factor.status === 'noise_dropped' ? '噪声剔除' : customerReviewReason(valueText(factor.status)))) + '</td><td>' + escapeHtml(numberText(factor.rank_ic, 4)) +
                     '</td><td>' + escapeHtml(numberText(factor.t_stat, 2)) + '</td><td>' + escapeHtml(factor.weight_pct == null ? '未分配' : numberText(factor.weight_pct, 1) + '%') +
                     '</td><td>' + escapeHtml(valueText(factor.sample_n)) + '</td></tr>').join('');
+                const gateStatusLabel = (v) => ({ pass: '通过', warn: '提醒', block: '拦截', blocked: '拦截', unknown: '未知', unavailable: '不可用' }[String(v || '').toLowerCase()] || valueText(v));
                 const gateRows = gates.map((gate) => '<li><b>' + escapeHtml(valueText(gate.label || gate.name || gate.key)) +
-                    '</b> · ' + escapeHtml(valueText(gate.status || gate.result)) +
+                    '</b> · ' + escapeHtml(gateStatusLabel(gate.status || gate.result)) +
                     (gate.reason || gate.reason_code || gate.message ? ' · ' + escapeHtml(valueText(gate.reason || gate.reason_code || gate.message)) : '') +
                     '</li>').join('');
                 const signalRows = Object.entries(signals).map(([key, signal]) => '<li><b>' + escapeHtml(valueText(signal.label || key)) +
@@ -6316,7 +6343,7 @@
                     (signal.source || signal.as_of || signal.data_as_of ? ' · 来源/日期：' + escapeHtml([signal.source, signal.as_of || signal.data_as_of].filter(Boolean).join(' / ')) : '') +
                     '</li>').join('');
                 const action = review.action_summary || {};
-                const dailySource = input.source || provenance.source;
+                const dailySource = String(input.source || provenance.source || '').replace(/\binput_daily_bars\b/g, '本地日线');
                 const dailyDate = input.data_as_of || provenance.data_as_of;
                 panel.innerHTML = '<div class="research-chain-grid">' +
                     '<section class="research-chain-card"><h4>研判输入与时点</h4><p>行情来源：' + escapeHtml(valueText(dailySource)) +
@@ -6462,6 +6489,7 @@
                     const kline = response.data || {};
                     if (!kline.available || !(kline.records || []).length) {
                         panel.innerHTML = `<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3><span class="pill warn">暂无行情</span></div><p>${escapeHtml(kline.message || '当前没有可用于估算的日线数据。')}</p>`;
+                        await mountCompositeForecastTrack(panel, code, '');
                     } else {
                         const savedRange = button.hasAttribute('data-history-start')
                             ? { start: button.dataset.historyStart, end: button.dataset.historyEnd, label: `${button.dataset.historyStart || ''} 至 ${button.dataset.historyEnd || button.dataset.historyStart || ''}` }
@@ -6893,7 +6921,11 @@
             const oppositionHtml = visibleOpposition.length ? `<div class="review-evidence-other"><b>已核验的反向风险线索</b><ol class="review-evidence-list">${visibleOpposition.map(itemHtml).join('')}</ol></div>` : '';
             const othersHtml = otherItems.length ? `<details class="review-evidence-more"><summary>查看另外 ${otherItems.length} 条支持、反驳或待核验材料</summary><ol class="review-evidence-list">${otherItems.map(itemHtml).join('')}</ol></details>` : '';
             const status = eligible ? `至少 ${required} 条支持依据已核验` : gap ? `支持依据不足，尚缺 ${gap} 条` : '依据包未通过推荐规则复核';
-            return `<section class="review-evidence"><div class="review-evidence-head"><div><div class="review-evidence-title">${escapeHtml(stock.name || '')} ${escapeHtml(stock.code || bundle.stock_code || '')} · ${status}</div><span class="review-evidence-count">正向支持 ${supports}/${required} · 有效反驳 ${opposes} · 有效依据合计 ${valid} · 待核验/未计入 ${Number(bundle.excluded_count || 0)}</span></div><span class="pill ${eligible ? 'ok' : 'warn'}">${eligible ? '依据达标' : '不得推荐'}</span></div><ol class="review-evidence-list">${evidenceRows}</ol>${gapHtml}${oppositionHtml}${othersHtml}<p class="quick-result-note">每条支持依据展示日期、来源链接和个股关联。推荐只接受至少 ${required} 条去重、可追溯的正向依据；量价特征只能作为形态线索，不能据此断言“庄家潜伏”或“洗盘”。</p></section>`;
+            const evCode = String(stock.code || bundle.stock_code || '').trim();
+            const evNameRaw = String(stock.name || '').trim();
+            const evName = (evNameRaw && evNameRaw !== evCode) ? evNameRaw : ((window.__watchlistNameMap && window.__watchlistNameMap[evCode]) || '');
+            const evHeading = evName ? `${evName} ${evCode}` : evCode;
+            return `<section class="review-evidence"><div class="review-evidence-head"><div><div class="review-evidence-title">${escapeHtml(evHeading)} · ${status}</div><span class="review-evidence-count">正向支持 ${supports}/${required} · 有效反驳 ${opposes} · 有效依据合计 ${valid} · 待核验/未计入 ${Number(bundle.excluded_count || 0)}</span></div><span class="pill ${eligible ? 'ok' : 'warn'}">${eligible ? '依据达标' : '不得推荐'}</span></div><ol class="review-evidence-list">${evidenceRows}</ol>${gapHtml}${oppositionHtml}${othersHtml}<p class="quick-result-note">每条支持依据展示日期、来源链接和个股关联。推荐只接受至少 ${required} 条去重、可追溯的正向依据；量价特征只能作为形态线索，不能据此断言“庄家潜伏”或“洗盘”。</p></section>`;
         }
 
         function formatCny(value) {
@@ -6988,7 +7020,11 @@
             const statusLabels = {observed:'已观察', review:'需核查', data_limited:'数据不足', not_structured:'未结构化核验'};
             const qualityChecks = Array.isArray(quality.checks) ? quality.checks : [];
             const qualityHtml = `<section class="company-quality-review"><h5>经营质量与公司尽调 <small>辅助核查 · 不计入研判分</small></h5>${quality.report_date ? `<p class="muted">财报期末：${escapeHtml(quality.report_date)}</p>` : ''}<div class="company-quality-checks">${qualityChecks.map((check) => `<article class="company-quality-check"><b>${escapeHtml(check.label || '核查项')} · ${escapeHtml(statusLabels[check.status] || '待核验')}</b><p>${escapeHtml(check.summary || '')}</p><p><b>下一步：</b>${escapeHtml(check.follow_up || '')}</p></article>`).join('')}</div><p class="muted">${escapeHtml(quality.disclaimer || '缺少数据时保持待核验；这组定性与单期指标不作为独立涨跌信号。')}</p></section>`;
-            return `<p><b>${escapeHtml(stock.name || stock.code)} ${escapeHtml(stock.code)} · 指标覆盖 ${completeness}</b></p><div class="health-metric-grid">${metrics.map(([label, value]) => `<div class="health-metric"><small>${escapeHtml(label)}</small><strong>${escapeHtml(String(value))}</strong></div>`).join('')}</div><p class="health-explain">${notes.length ? notes.map(escapeHtml).join(' ') : '当前财务/交易指标覆盖不足，暂不做健康结论。'}</p><p class="muted">${escapeHtml(meta || '未返回来源或数据时点')}。这些是估值、财务和交易状态参考，不构成单独的买卖结论；缺失项显示为 --，不会按 0 处理。</p>${renderSentimentProxy(stock)}${qualityHtml}`;
+            const hCode = String(stock.code || '').trim();
+            const hNameRaw = String(stock.name || '').trim();
+            const hName = (hNameRaw && hNameRaw !== hCode) ? hNameRaw : ((window.__watchlistNameMap && window.__watchlistNameMap[hCode]) || '');
+            const hHeading = hName ? `${hName} ${hCode}` : hCode;
+            return `<p><b>${escapeHtml(hHeading)} · 指标覆盖 ${completeness}</b></p><div class="health-metric-grid">${metrics.map(([label, value]) => `<div class="health-metric"><small>${escapeHtml(label)}</small><strong>${escapeHtml(String(value))}</strong></div>`).join('')}</div><p class="health-explain">${notes.length ? notes.map(escapeHtml).join(' ') : '当前财务/交易指标覆盖不足，暂不做健康结论。'}</p><p class="muted">${escapeHtml(meta || '未返回来源或数据时点')}。这些是估值、财务和交易状态参考，不构成单独的买卖结论；缺失项显示为 --，不会按 0 处理。</p>${renderSentimentProxy(stock)}${qualityHtml}`;
         }
 
         async function loadOverseasExposure(code, panel) {
@@ -10252,7 +10288,138 @@
             loadSummary();
         }
         loadBlacklist();
+        async function loadResearchHealthWatchdog(forceRun = false) {
+            const pill = document.getElementById('tlHealthPill');
+            const panel = document.getElementById('researchHealthWatchdogPanel');
+            const sessionBadge = document.getElementById('healthSessionBadge');
+            const checkedAtEl = document.getElementById('healthCheckedAt');
+            const summaryEl = document.getElementById('researchHealthSummary');
+            const grid = document.getElementById('researchHealthChecksGrid');
+            const runBtn = document.getElementById('researchHealthRunBtn');
+            if (runBtn && forceRun) {
+                runBtn.disabled = true;
+                runBtn.textContent = '全面自检中…';
+            }
+            try {
+                const resp = await fetch(
+                    forceRun ? '/api/system/research-health/run' : '/api/system/research-health',
+                    forceRun ? { method: 'POST' } : {}
+                );
+                const d = await resp.json();
+                window.__researchHealth = d;
+                const st = String(d.overall_status || 'warn');
+                if (pill) {
+                    if (st === 'ok') {
+                        pill.className = 'pill ok';
+                        pill.style.cssText = 'cursor:pointer;';
+                        pill.textContent = `研判巡检：正常（${d.counts?.ok || 0}/6）`;
+                    } else if (st === 'error') {
+                        pill.className = 'pill warn';
+                        pill.style.cssText = 'cursor:pointer;color:#b91c1c;border-color:#fca5a5;background:#fef2f2;font-weight:700;';
+                        pill.textContent = `研判巡检：${d.counts?.error || 1} 项异常`;
+                    } else if (st === 'pending') {
+                        pill.className = 'pill';
+                        pill.style.cssText = 'cursor:pointer;color:#1d4ed8;border-color:#93c5fd;background:#eff6ff;font-weight:600;';
+                        pill.textContent = `研判巡检：待盘后落库`;
+                    } else {
+                        pill.className = 'pill warn';
+                        pill.style.cssText = 'cursor:pointer;color:#b45309;border-color:#fcd34d;background:#fffbeb;font-weight:600;';
+                        pill.textContent = `研判巡检：${d.counts?.warn || 1} 项提醒`;
+                    }
+                }
+                if (sessionBadge) {
+                    sessionBadge.textContent = d.session?.label || '时段未知';
+                    sessionBadge.className = st === 'ok' ? 'pill ok' : (st === 'error' ? 'pill warn' : 'pill');
+                }
+                if (checkedAtEl && d.checked_at) {
+                    checkedAtEl.textContent = `最近巡检：${String(d.checked_at).replace('T', ' ').slice(0, 19)}`;
+                }
+                if (summaryEl) {
+                    summaryEl.textContent = `${d.overall_summary || ''} ${d.session?.note || ''}`.trim();
+                }
+                if (grid) {
+                    const checks = Array.isArray(d.checks) ? d.checks : [];
+                    const toneMap = {
+                        ok: { bd: '#bbf7d0', bg: '#f0fdf4', col: '#15803d', lbl: '正常' },
+                        pending: { bd: '#bfdbfe', bg: '#eff6ff', col: '#1d4ed8', lbl: '待采集窗口' },
+                        warn: { bd: '#fcd34d', bg: '#fffbeb', col: '#b45309', lbl: '需关注' },
+                        error: { bd: '#fca5a5', bg: '#fef2f2', col: '#b91c1c', lbl: '异常' },
+                    };
+                    grid.innerHTML = checks.map((c) => {
+                        const t = toneMap[c.status] || toneMap.warn;
+                        const actBtn = c.action_key
+                            ? `<button type="button" class="button secondary compact" data-health-action="${escapeHtml(c.action_key)}" style="margin-top:6px;font-size:11.5px;border-color:${t.bd};color:${t.col};">${escapeHtml(c.action_label || '立即处理')}</button>`
+                            : '';
+                        const remHtml = c.remediation
+                            ? `<div style="margin-top:4px;font-size:11.5px;color:#475569;"><strong>处理建议：</strong>${escapeHtml(c.remediation)}</div>`
+                            : '';
+                        return `<article style="padding:10px 12px;border:1px solid ${t.bd};border-radius:10px;background:${t.bg};">
+                            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                                <strong style="font-size:13px;color:#0f172a;">${escapeHtml(c.name)}</strong>
+                                <span style="font-size:11px;font-weight:700;color:${t.col};">${t.lbl}</span>
+                            </div>
+                            <p style="margin:5px 0 0;font-size:12px;color:#334155;line-height:1.5;">${escapeHtml(c.summary || '')}</p>
+                            ${remHtml}${actBtn}
+                        </article>`;
+                    }).join('');
+                    grid.querySelectorAll('[data-health-action]').forEach((btn) => {
+                        btn.addEventListener('click', async () => {
+                            const act = btn.dataset.healthAction;
+                            btn.disabled = true;
+                            const origTxt = btn.textContent;
+                            btn.textContent = '执行中…';
+                            try {
+                                if (act === 'run_eod') {
+                                    await fetch('/api/settings/eod-collector/run-now', { method: 'POST', body: '{}' });
+                                    setToast('已触发盘后采集补跑，完成后可点击「立即全面自检」确认');
+                                } else if (act === 'run_freeze') {
+                                    await fetch('/api/market/watchlist-freeze-run', { method: 'POST' });
+                                    await loadWatchlistFreezeStatus();
+                                    setToast('已触发自选预测线冻结');
+                                } else if (act === 'refresh_catalyst') {
+                                    await loadOvernightCatalysts(true);
+                                    setToast('已刷新隔夜催化扫描');
+                                }
+                                await loadResearchHealthWatchdog(true);
+                            } catch (err) {
+                                setToast('巡检修复执行失败：' + (err?.message || err), 'error');
+                            } finally {
+                                btn.disabled = false;
+                                btn.textContent = origTxt;
+                            }
+                        });
+                    });
+                }
+            } catch (e) {
+                if (pill) {
+                    pill.className = 'pill warn';
+                    pill.textContent = '研判巡检：读取失败';
+                }
+            } finally {
+                if (runBtn && forceRun) {
+                    runBtn.disabled = false;
+                    runBtn.textContent = '立即全面自检';
+                }
+            }
+        }
+        const tlHealthPillEl = document.getElementById('tlHealthPill');
+        const healthPanelEl = document.getElementById('researchHealthWatchdogPanel');
+        if (tlHealthPillEl && healthPanelEl) {
+            tlHealthPillEl.addEventListener('click', () => {
+                healthPanelEl.hidden = !healthPanelEl.hidden;
+                if (!healthPanelEl.hidden && !window.__researchHealth) loadResearchHealthWatchdog(false);
+            });
+        }
+        document.getElementById('researchHealthCloseBtn')?.addEventListener('click', () => {
+            if (healthPanelEl) healthPanelEl.hidden = true;
+        });
+        document.getElementById('researchHealthRunBtn')?.addEventListener('click', () => {
+            loadResearchHealthWatchdog(true);
+        });
+        setInterval(() => loadResearchHealthWatchdog(false), 300_000);
+
         Promise.allSettled([
+            loadResearchHealthWatchdog(false),
             loadMarketTurnoverGate(),
             loadExternalWindvane(),
             loadOvernightCatalysts(false),

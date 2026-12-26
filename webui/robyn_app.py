@@ -4773,6 +4773,48 @@ def get_pingan_terminal_bridge_status(request: Request) -> Response:
     return _json_response(read_status())
 
 
+@_native_get("/api/system/research-health")
+def get_system_research_health(request: Request) -> Response:
+    """Return latest condition-aware research-logic watchdog snapshot (auto-run if stale)."""
+    from analysis.research_health_watchdog import (
+        read_cached_research_health,
+        run_research_health_check,
+    )
+
+    cached = read_cached_research_health()
+    if cached and cached.get("checked_at"):
+        try:
+            ts = datetime.fromisoformat(str(cached["checked_at"]).replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - ts.astimezone(timezone.utc)).total_seconds()
+            if 0 <= age <= 900:
+                return _json_response(cached, headers={"Cache-Control": "no-store"})
+        except Exception:
+            pass
+    try:
+        report = run_research_health_check(trigger="api_refresh", persist=True)
+        return _json_response(report, headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        return _json_response(
+            {"success": False, "overall_status": "error", "error": f"{type(exc).__name__}: {exc}"},
+            status_code=500,
+        )
+
+
+@_native_post("/api/system/research-health/run")
+def run_system_research_health_now(request: Request) -> Response:
+    """Manually trigger an immediate full research-logic health inspection."""
+    from analysis.research_health_watchdog import run_research_health_check
+
+    try:
+        report = run_research_health_check(trigger="manual", persist=True)
+        return _json_response(report, headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        return _json_response(
+            {"success": False, "overall_status": "error", "error": f"{type(exc).__name__}: {exc}"},
+            status_code=500,
+        )
+
+
 @_native_get("/api/settings/eod-collector")
 def get_eod_collector_settings(request: Request) -> Response:
     return _json_response(eod_collection_control.get_settings())
@@ -4979,21 +5021,39 @@ def watchlist_samples(request: Request) -> Response:
 
 
 def _watchlist_samples_response(run: bool) -> Response:
+    import sqlite3
     from webui.services.eod_portfolio_review import dispatch
-    try:
-        result = dispatch(webui_core, run=run)
-        from webui.services.user_context import current_user_id
-        user_id = current_user_id() or "local_default"
+    from webui.services.user_context import current_user_id
+
+    user_id = current_user_id() or "local_default"
+    delays = (0.0,) if run else (0.0, 0.3, 0.8)
+    last_exc: Exception | None = None
+    for delay in delays:
+        if delay > 0:
+            monotonic_time.sleep(delay)
+        try:
+            result = dispatch(webui_core, run=run)
+            with _WATCHLIST_SAMPLE_AUDIT_LOCK:
+                _WATCHLIST_SAMPLE_AUDIT_CACHE[user_id] = (monotonic_time.monotonic(), result)
+                if len(_WATCHLIST_SAMPLE_AUDIT_CACHE) > 128:
+                    oldest = min(_WATCHLIST_SAMPLE_AUDIT_CACHE, key=lambda key: _WATCHLIST_SAMPLE_AUDIT_CACHE[key][0])
+                    _WATCHLIST_SAMPLE_AUDIT_CACHE.pop(oldest, None)
+            return _json_response(result)
+        except (OSError, sqlite3.Error) as exc:
+            last_exc = exc
+            continue
+        except Exception as exc:
+            last_exc = exc
+            break
+    if not run:
         with _WATCHLIST_SAMPLE_AUDIT_LOCK:
-            _WATCHLIST_SAMPLE_AUDIT_CACHE[user_id] = (monotonic_time.monotonic(), result)
-            if len(_WATCHLIST_SAMPLE_AUDIT_CACHE) > 128:
-                oldest = min(_WATCHLIST_SAMPLE_AUDIT_CACHE, key=lambda key: _WATCHLIST_SAMPLE_AUDIT_CACHE[key][0])
-                _WATCHLIST_SAMPLE_AUDIT_CACHE.pop(oldest, None)
-        return _json_response(result)
-    except Exception as exc:
-        import logging
-        logging.exception("Watchlist samples unavailable")
-        return _json_response({"error": "自选样本检查失败 · " + type(exc).__name__}, status_code=503)
+            cached = _WATCHLIST_SAMPLE_AUDIT_CACHE.get(user_id)
+        if cached and monotonic_time.monotonic() - cached[0] <= 300:
+            return _json_response({**cached[1], "cached_fallback": True})
+    import logging
+    logging.exception("Watchlist samples unavailable", exc_info=last_exc)
+    err_name = type(last_exc).__name__ if last_exc is not None else "RuntimeError"
+    return _json_response({"error": "自选样本检查失败 · " + err_name}, status_code=503)
 
 
 @_native_get("/api/watchlist")
@@ -5090,6 +5150,20 @@ def startup() -> None:
         threading.Thread(target=_auto_load_pinned_kronos, name="kronos-autoload", daemon=True).start()
     if not _env_enabled("KRONOS_OFFLINE_TEST_MODE"):
         webui_core.start_stock_push_scheduler()
+        import threading
+
+        def _warm_research_health_watchdog() -> None:
+            try:
+                from analysis.research_health_watchdog import run_research_health_check
+                run_research_health_check(trigger="startup", persist=True)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[startup] research_health_watchdog skipped: {type(exc).__name__}: {exc}")
+
+        threading.Thread(
+            target=_warm_research_health_watchdog,
+            name="research-health-warmup",
+            daemon=True,
+        ).start()
     if _env_enabled("KRONOS_DISABLE_BACKGROUND_SCHEDULERS"):
         print("[startup] KRONOS_DISABLE_BACKGROUND_SCHEDULERS enabled; other legacy pollers paused, stock-push scheduler remains page-controllable")
         return

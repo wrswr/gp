@@ -31,7 +31,10 @@ services:
       EOD_INCLUDE_WATCHLIST: ${EOD_INCLUDE_WATCHLIST:-1}
       EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
       EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
-      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,tushare_batch,pingan_terminal}
+      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-sina,tushare_batch}
+      EOD_PINGAN_TERMINAL_ENABLED: ${EOD_PINGAN_TERMINAL_ENABLED:-0}
+      PINGAN_AUTO_EXPORT_ENABLED: ${PINGAN_AUTO_EXPORT_ENABLED:-0}
+      EOD_UNLOCK_SCHEDULE_ENABLED: ${EOD_UNLOCK_SCHEDULE_ENABLED:-0}
       EOD_RUN_AT: ${EOD_RUN_AT:-16:30}
       EOD_TIMEZONE: ${EOD_TIMEZONE:-Asia/Shanghai}
       EOD_CANDIDATE_LIMIT: ${EOD_CANDIDATE_LIMIT:-10}
@@ -128,10 +131,10 @@ services:
       EOD_ROSTER_PATH: ${EOD_ROSTER_PATH:-/data/user/research/eod_roster/expected.json}
       # Empty host value intentionally disables auxiliary flow collection;
       # unset preserves the scheduler's active-roster default.
-      EOD_AUXILIARY_FLOW_CODES:
+      EOD_AUXILIARY_FLOW_CODES: "${EOD_AUXILIARY_FLOW_CODES:-}"
       EOD_OUTPUT_ROOT: ${EOD_OUTPUT_ROOT:-/data/user/research/eod_snapshots}
       EOD_REQUEST_LEDGER_PATH: ${EOD_REQUEST_LEDGER_PATH:-/data/user/research/eod_request_log.jsonl}
-      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-eastmoney,sina,tushare_batch,pingan_terminal}
+      EOD_COLLECTION_SOURCES: ${EOD_COLLECTION_SOURCES:-sina,tushare_batch}
       EOD_RUN_AT: ${EOD_RUN_AT:-16:30}
       EOD_TIMEZONE: ${EOD_TIMEZONE:-Asia/Shanghai}
       EOD_CANDIDATE_LIMIT: ${EOD_CANDIDATE_LIMIT:-10}
@@ -145,9 +148,10 @@ services:
       EOD_RETRY_POLL_SECONDS: ${EOD_RETRY_POLL_SECONDS:-30}
       PINGAN_TERMINAL_BATCH_ROOT: /data/user/research/pingan_terminal_batches/eod
       PINGAN_TERMINAL_INBOX_ROOT: ${PINGAN_TERMINAL_INBOX_ROOT:-/data/user/research/pingan_terminal_inbox}
-      PINGAN_AUTO_EXPORT_ENABLED: ${PINGAN_AUTO_EXPORT_ENABLED:-1}
+      PINGAN_AUTO_EXPORT_ENABLED: ${PINGAN_AUTO_EXPORT_ENABLED:-0}
       PINGAN_AUTO_EXPORT_REQUEST_ROOT: ${PINGAN_AUTO_EXPORT_REQUEST_ROOT:-/data/user/research/pingan_terminal_requests}
-      EOD_PINGAN_TERMINAL_ENABLED: ${EOD_PINGAN_TERMINAL_ENABLED:-1}
+      EOD_PINGAN_TERMINAL_ENABLED: ${EOD_PINGAN_TERMINAL_ENABLED:-0}
+      EOD_UNLOCK_SCHEDULE_ENABLED: ${EOD_UNLOCK_SCHEDULE_ENABLED:-0}
       KRONOS_USER_DIR: /data/user
       KRONOS_CONFIG_DIR: /data/user/config
       EOD_SOURCE_ID: ${EOD_SOURCE_ID:-multi_source}

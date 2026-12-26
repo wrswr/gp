@@ -198,17 +198,40 @@ def readonly_db_path() -> Path:
 @contextmanager
 def readonly_conn():
     """Yield a SQLite connection opened with ``mode=ro`` or ``None`` if absent."""
+    import time
+
     path = readonly_db_path()
     if not path.is_file():
         yield None
         return
     uri = path.resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, isolation_level=None,
-                           check_same_thread=False)
+    conn = None
+    last_exc: BaseException | None = None
+    for delay in (0.0, 0.25, 0.6, 1.2):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            candidate = sqlite3.connect(
+                uri, uri=True, timeout=30.0, isolation_level=None,
+                check_same_thread=False,
+            )
+            candidate.row_factory = sqlite3.Row
+            candidate.execute("PRAGMA busy_timeout=30000")
+            candidate.execute("PRAGMA query_only=ON")
+            conn = candidate
+            break
+        except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as exc:
+            last_exc = exc
+            try:
+                candidate.close()  # type: ignore[PossiblyUnboundVariable]
+            except Exception:
+                pass
+    if conn is None:
+        if last_exc is not None:
+            raise last_exc
+        yield None
+        return
     try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA busy_timeout=30000")
         yield conn
     finally:
         conn.close()
@@ -216,6 +239,8 @@ def readonly_conn():
 
 def get_conn() -> sqlite3.Connection:
     """Return a thread-local connection for the current account database."""
+    import time
+
     path = db_path()
     connections: dict[str, sqlite3.Connection] = getattr(_local, "connections", {})
     key = str(path.resolve())
@@ -223,41 +248,59 @@ def get_conn() -> sqlite3.Connection:
     if conn is not None:
         return conn
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
-    try:
-        conn.row_factory = sqlite3.Row
-        # Set the timeout before journal-mode negotiation; Docker Desktop bind
-        # mounts on Windows may not support SQLite WAL sidecars reliably. In that
-        # case deployments can select DELETE mode without changing native installs.
-        conn.execute("PRAGMA busy_timeout=30000")
-        requested_mode = os.environ.get("KRONOS_SQLITE_JOURNAL_MODE", "WAL").strip().upper()
-        if requested_mode not in {"WAL", "DELETE"}:
-            requested_mode = "WAL"
+    last_exc: BaseException | None = None
+    for delay in (0.0, 0.25, 0.6, 1.2):
+        if delay > 0:
+            time.sleep(delay)
+        candidate = None
         try:
-            conn.execute(f"PRAGMA journal_mode={requested_mode}")
-        except sqlite3.OperationalError:
-            if requested_mode != "WAL":
-                conn.close()
-                raise
-            # Safe compatibility fallback: SQLite's rollback journal works on
-            # filesystems where WAL/shared-memory sidecars cannot be opened.
-            conn.execute("PRAGMA journal_mode=DELETE")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA foreign_keys=ON")
+            candidate = sqlite3.connect(
+                str(path), timeout=30.0, isolation_level=None, check_same_thread=False,
+            )
+            candidate.row_factory = sqlite3.Row
+            # Set the timeout before journal-mode negotiation; Docker Desktop bind
+            # mounts on Windows may not support SQLite WAL sidecars reliably. In that
+            # case deployments can select DELETE mode without changing native installs.
+            candidate.execute("PRAGMA busy_timeout=30000")
+            requested_mode = os.environ.get("KRONOS_SQLITE_JOURNAL_MODE", "WAL").strip().upper()
+            if requested_mode not in {"WAL", "DELETE"}:
+                requested_mode = "WAL"
+            try:
+                candidate.execute(f"PRAGMA journal_mode={requested_mode}")
+            except sqlite3.OperationalError:
+                if requested_mode != "WAL":
+                    candidate.close()
+                    raise
+                # Safe compatibility fallback: SQLite's rollback journal works on
+                # filesystems where WAL/shared-memory sidecars cannot be opened.
+                candidate.execute("PRAGMA journal_mode=DELETE")
+            candidate.execute("PRAGMA synchronous=NORMAL")
+            candidate.execute("PRAGMA foreign_keys=ON")
 
-        # Lazy one-shot schema migration. Re-entrant safe.
-        global _schema_applied
-        if key not in _schema_applied:
-            with _schema_lock:
-                if key not in _schema_applied:
-                    from data_store.schema import migrate
-                    migrate(conn)
-                    _schema_applied.add(key)
-    except BaseException:
-        # Never publish a partially initialized connection. Closing rolls back
-        # any failed migration transaction before a worker can reuse it.
-        conn.close()
-        raise
+            # Lazy one-shot schema migration. Re-entrant safe.
+            global _schema_applied
+            if key not in _schema_applied:
+                with _schema_lock:
+                    if key not in _schema_applied:
+                        from data_store.schema import migrate
+                        migrate(candidate)
+                        _schema_applied.add(key)
+            conn = candidate
+            break
+        except (sqlite3.OperationalError, OSError) as exc:
+            last_exc = exc
+            if candidate is not None:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+        except BaseException:
+            if candidate is not None:
+                candidate.close()
+            raise
+    if conn is None:
+        assert last_exc is not None
+        raise last_exc
     connections[key] = conn
     _local.connections = connections
     return conn

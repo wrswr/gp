@@ -433,11 +433,22 @@ def _collect_stock(code, day, *, verified_non_st=False, identity_reference=None,
         if "baostock" in _skip_sources:
             baostock_frame, baostock_meta = pd.DataFrame(), {"status": "previously_rejected"}
         else:
-            try:
-                baostock_frame, baostock_meta = fetch_baostock_qfq(code, start, day)
-            except Exception as exc:  # keep the failure visible to the next source
-                baostock_frame, baostock_meta = pd.DataFrame(), {
-                    "status": "request_error", "error_type": type(exc).__name__}
+            baostock_frame, baostock_meta = pd.DataFrame(), {}
+            for bs_try in range(2):
+                if bs_try > 0:
+                    time.sleep(1.0)
+                try:
+                    baostock_frame, baostock_meta = fetch_baostock_qfq(code, start, day)
+                except Exception as exc:  # keep the failure visible to the next source
+                    baostock_frame, baostock_meta = pd.DataFrame(), {
+                        "status": "request_error", "error_type": type(exc).__name__}
+                if not baostock_frame.empty and baostock_meta.get("status") == "returned":
+                    break
+                bs_status = str(baostock_meta.get("status") or "")
+                bs_reason = str(baostock_meta.get("reason") or baostock_meta.get("error_type") or "")
+                if not any(tok in f"{bs_status} {bs_reason}".lower()
+                           for tok in ("timeout", "request_error", "worker", "busy", "socket", "eof")):
+                    break
         attempts.append({key: value for key, value in baostock_meta.items() if key != "received_at"})
         baostock_valid = (
             not baostock_frame.empty and baostock_meta.get("status") == "returned"
@@ -750,14 +761,21 @@ def collect_verified_qfq_fallback(day, eod_result):
     for code, check in st_checks.items():
         if not check["eligible"]:
             continue
-        try:
-            results[code] = _collect_stock(
-                code, anchor, verified_non_st=True,
-                identity_reference=check["identity_reference"],
-                listing_date=listing_dates.get(code), identity_cutoff=cutoff,
-            )
-        except Exception as exc:
-            results[code] = {"status": getattr(exc, "reason_code", type(exc).__name__)}
+        outcome = {"status": "unavailable"}
+        for db_try, delay in enumerate((0.0, 0.4, 1.0)):
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                outcome = _collect_stock(
+                    code, anchor, verified_non_st=True,
+                    identity_reference=check["identity_reference"],
+                    listing_date=listing_dates.get(code), identity_cutoff=cutoff,
+                )
+            except Exception as exc:
+                outcome = {"status": getattr(exc, "reason_code", type(exc).__name__)}
+            if outcome.get("status") not in {"OperationalError", "DatabaseError", "OSError", "local_read_error"}:
+                break
+        results[code] = outcome
     ready = sum(item["status"] in {"already_complete", "written"} for item in results.values())
     return {
         "status": "ready" if ready and ready == len(results) else "partial" if ready else "unavailable",
@@ -793,8 +811,22 @@ def preflight_verified_qfq_for_review(stock_codes, day, *, identity_by_code=None
         item["identity_status"] = "verified_non_st" if identity_ok else "unverified"
         start = (pd.Timestamp(anchor) - pd.Timedelta(days=730)).date().isoformat()
         try:
-            local = _local(code, start, anchor, "current_review", "qfq", as_of=anchor,
-                           observation_cutoff_at=observation_cutoff_at)
+            local = None
+            last_read_exc: Exception | None = None
+            for delay in (0.0, 0.3, 0.8):
+                if delay > 0:
+                    time.sleep(delay)
+                try:
+                    local = _local(code, start, anchor, "current_review", "qfq", as_of=anchor,
+                                   observation_cutoff_at=observation_cutoff_at)
+                    last_read_exc = None
+                    break
+                except Exception as read_exc:
+                    last_read_exc = read_exc
+                    if type(read_exc).__name__ not in {"OperationalError", "DatabaseError", "OSError"}:
+                        raise
+            if last_read_exc is not None:
+                raise last_read_exc
             if not local or local[0] is None or local[0].empty or not local[1]:
                 item["market_status"] = "missing_local_qfq_or_calendar"
             else:

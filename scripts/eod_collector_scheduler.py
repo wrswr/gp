@@ -34,6 +34,12 @@ def _enabled() -> bool:
     return read_control()["enabled"]
 
 
+def _pingan_terminal_enabled() -> bool:
+    return os.getenv("EOD_PINGAN_TERMINAL_ENABLED", "1").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def _tz() -> ZoneInfo:
     try:
         return ZoneInfo(os.getenv("EOD_TIMEZONE", "Asia/Shanghai"))
@@ -645,6 +651,9 @@ def _collect_unlock_schedule_eod(
     except ValueError:
         return {"status": "blocked", "trade_date": str(day),
                 "reason_codes": ["unlock_trade_date_invalid"], "provider_requests": 0}
+    if os.getenv("EOD_UNLOCK_SCHEDULE_ENABLED", "1").strip().lower() not in {"1", "true", "yes", "on"}:
+        return {"status": "disabled", "trade_date": target.isoformat(),
+                "reason": "unlock_schedule_disabled", "provider_requests": 0}
     reason = _completed_session_error(target, dt.datetime.now(_tz()))
     if reason:
         return {"status": "not_due", "trade_date": target.isoformat(),
@@ -725,6 +734,9 @@ def _collect_unlock_schedule_eod(
 def _collect_verified_sector_metrics(day: str) -> dict:
     """Publish sector metrics only when same-day source inputs reconcile."""
     normalized_day = day.replace("-", "")
+    if not _pingan_terminal_enabled():
+        return {"status": "disabled", "trade_date": normalized_day,
+                "reason": "pingan_terminal_disabled"}
     try:
         from scripts import backfill_verified_sector_metrics
 
@@ -1048,6 +1060,8 @@ def _should_freeze_scheduled_fetch_completion(day: str, now: dt.datetime) -> boo
 
 def _collect_pingan_flow(day: str) -> dict:
     """Import local PingAn flow records via the shared source adapter."""
+    if not _pingan_terminal_enabled():
+        return {"status": "disabled", "trade_date": day, "reason": "pingan_terminal_disabled"}
     try:
         from data_store import market_data_service, market_flow_service
         from data_store.pingan_terminal_adapter import PingAnTerminalDataAdapter
@@ -2501,6 +2515,8 @@ def _freeze_roster_codes(roster: list[dict]) -> list[dict]:
 
 def _collect_recent_pingan_exports(day: str, previous: dict) -> dict:
     """Discover files staged late for completed sessions in the rolling window."""
+    if not _pingan_terminal_enabled():
+        return {"status": "disabled", "reason": "pingan_terminal_disabled", "sessions": {}}
     from data_store.official_calendar import calendar_rows
     from data_store.pingan_terminal_adapter import PingAnTerminalDataAdapter
 
@@ -2578,7 +2594,7 @@ def _queue_pingan_terminal_export(day: str) -> dict:
     exports into the adapter inbox; native .盘后 files are not accepted as QFQ.
     """
     enabled = str(os.getenv("PINGAN_AUTO_EXPORT_ENABLED", "1")).strip().lower()
-    if enabled not in {"1", "true", "yes", "on"}:
+    if not _pingan_terminal_enabled() or enabled not in {"1", "true", "yes", "on"}:
         return {"status": "disabled", "trade_date": day, "reason": "host_bridge_disabled"}
     root = Path(os.getenv("PINGAN_AUTO_EXPORT_REQUEST_ROOT") or
                 (Path(os.getenv("KRONOS_USER_DIR", "runtime")) /
@@ -2716,6 +2732,11 @@ def _can_reuse_pingan_qfq_receipt(
 
 def _collect_pingan_qfq(day: str, previous: dict | None = None) -> dict:
     day = day.replace("-", "")
+    if os.getenv("EOD_PINGAN_TERMINAL_ENABLED", "1").strip().lower() not in {"1", "true", "yes", "on"}:
+        return {
+            "status": "disabled", "trade_date": day, "reason": "pingan_terminal_disabled",
+            "rows_written": 0, "signature": [],
+        }
     inbox = _pingan_qfq_inbox_root() / day / "qfq"
     now = dt.datetime.now(_tz())
     directory_signature = _pingan_qfq_directory_signature(inbox)
@@ -3514,6 +3535,61 @@ def _record_scheduled_ui_action(action_key: str, target: str) -> None:
         logger.exception("Scheduled UI trigger history write failed for %s", action_key)
 
 
+
+def _manual_post_backfill_refreeze(day: str, result: dict, tz) -> dict:
+    """After a manual run backfilled verified QFQ bars, freeze once more with a new cutoff.
+
+    Uses the same immutable refreeze path as the scheduled late-QFQ recovery;
+    nothing is promoted unless every roster member is verified at the new cutoff.
+    """
+    qfq_cov = result.get("qfq_coverage") if isinstance(result.get("qfq_coverage"), dict) else {}
+    if (result.get("status") != "ready" or qfq_cov.get("status") == "complete"
+            or not qfq_cov.get("available_for_next_freeze_codes")):
+        return result
+    now_refreeze = dt.datetime.now(tz)
+    saved_status = read_worker_status()
+    receipt = _late_qfq_local_receipt(saved_status, now_refreeze)
+    if not isinstance(receipt, dict) or receipt.get("status") != "ready":
+        return result
+    prior_manifest = result.get("manifest") if isinstance(result.get("manifest"), dict) else {}
+    signature = receipt.get("signature") or []
+    sig_hash = hashlib.sha256(json.dumps(
+        signature, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    plan = {
+        "trade_date": day,
+        "refreeze_key": f"{day}:{sig_hash}",
+        "qfq_signature_sha256": sig_hash,
+        "prior_snapshot_id": str(prior_manifest.get("snapshot_id") or ""),
+        "prior_cutoff_at": str(prior_manifest.get("batch_cutoff_at") or ""),
+        "qfq_checked_at": str(receipt.get("checked_at") or ""),
+        "qfq_receipt_source": str(receipt.get("source") or "verified_local_qfq_observations"),
+        "same_pool_codes": list(receipt.get("verified_codes") or []),
+        "verified_codes": list(receipt.get("verified_codes") or []),
+        "verified_late_codes": list(receipt.get("verified_late_codes") or []),
+        "trigger": "manual_run_once_post_qfq_backfill_refreeze",
+    }
+    refrozen = _run_late_qfq_refreeze(day, saved_status, plan)
+    if refrozen.get("status") != "ready" or not refrozen.get("manifest"):
+        return result
+    for keep_key in ("auxiliary_datasets", "market_wide_daily", "knowledge_graph",
+                     "label_maturity", "forward_ledger_maturity", "calendar_coverage"):
+        if result.get(keep_key) is not None:
+            refrozen[keep_key] = result.get(keep_key)
+    refrozen["retry_assessment"] = _eod_retry_assessment(refrozen)
+    refrozen["stage_summary"] = _eod_stage_summary(refrozen)
+    write_worker_status(
+        state=refrozen.get("status", "unknown"),
+        last_attempt_trade_date=day,
+        last_run_at=dt.datetime.now(dt.timezone.utc).isoformat(),
+        last_result=refrozen.get("status"),
+        last_error=refrozen.get("error"),
+        last_result_detail={**_worker_result_detail(refrozen),
+                            "late_qfq_refreeze": refrozen.get("late_qfq_refreeze")},
+    )
+    return refrozen
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the page-controlled close-after EOD collector")
     parser.add_argument("--fresh-session", action="store_true")
@@ -3536,35 +3612,26 @@ def main() -> int:
                 last_run_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                 last_result=result.get("status"),
                 last_error=result.get("error"),
-                last_result_detail={
-                    "eod_status": result.get("status"),
-                    "trade_date": result.get("trade_date"),
-                    "trade_date_binding": result.get("trade_date_binding"),
-                    "manifest": result.get("manifest"),
-                    "request_record": _persisted_request_record(result),
-                    "target_roster": result.get("target_roster"),
-                    "forward_ledger": result.get("forward_ledger"),
-                    "source_details": result.get("source_details"),
-                    "cache_write": result.get("cache_write"),
-                    "knowledge_graph": result.get("knowledge_graph"),
-                    "label_maturity": result.get("label_maturity"),
-                    "forward_ledger_maturity": result.get("forward_ledger_maturity"),
-                    "reasons": result.get("reasons"),
-                    "roster_source": result.get("roster_source"),
-                    "market_wide_daily": result.get("market_wide_daily"),
-                    "calendar_coverage": result.get("calendar_coverage"),
-                    "auxiliary_datasets": result.get("auxiliary_datasets"),
-                    "stage_summary": result.get("stage_summary"),
-                    "qfq_coverage": result.get("qfq_coverage"),
-                    "retry_assessment": result.get("retry_assessment"),
-                },
+                last_result_detail=_worker_result_detail(result),
             )
+            try:
+                result = _manual_post_backfill_refreeze(day, result, tz)
+            except Exception:  # noqa: BLE001 - refreeze is best effort; first freeze stays saved
+                logger.exception("Manual post-backfill QFQ refreeze failed for %s", day)
             return 0 if result.get("status") in {"ready", "partial", "not_ready", "waiting_for_candidate_list"} else 1
     logger.info("EOD worker started; collection is controlled by the persistent page setting")
     next_qfq_poll = 0.0
     next_track_check = 0.0
+    next_health_check = 0.0
     while True:
         now = dt.datetime.now(tz)
+        if time.monotonic() >= next_health_check:
+            next_health_check = time.monotonic() + 900
+            try:
+                from analysis.research_health_watchdog import run_research_health_check
+                run_research_health_check(now=now, trigger="scheduled", persist=True)
+            except Exception:  # noqa: BLE001 - watchdog must never disrupt EOD collection
+                logger.exception("Scheduled research health watchdog failed")
         status = read_worker_status()
         # Keep standby visible without replacing the last run or its retry plan.
         if time.monotonic() >= next_qfq_poll:
