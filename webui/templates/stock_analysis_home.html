@@ -2374,10 +2374,8 @@
                         <button id="predictionHistoryBtn" class="button secondary quick-review-secondary" type="button">预测历史</button>
                         <button id="generateWatchSamples" class="button secondary compact" type="button" style="font-size:12px;opacity:.82;" title="从我的自选读取，已归档的当日样本自动跳过">批量生成样本</button>
                         <button id="dataIntegrityOpenBtn" class="button secondary compact" type="button" title="只读检查已加载数据、盘后回执和自选样本完整度">数据检查</button>
-                        <button id="runStockPushNow" class="button secondary compact" type="button" style="font-size:12px;opacity:.82;" title="自动扫描全市场候选股票并筛选，不使用上方输入框的代码">全市场筛股</button>
                     </div>
                 </div>
-                <div id="stockPushStatus" class="muted" role="status" aria-live="polite" style="overflow-wrap:anywhere;margin-bottom:8px"></div>
                 <div class="muted" id="watchSampleStatus" role="status" style="overflow-wrap:anywhere;margin-bottom:8px">批量生成默认使用我的自选，盘后核验通过后归档。</div>
                 <div class="quick-review-secondary">
                     <label><input id="watchAutoArchive" type="checkbox" disabled> 本账户盘后自动归档自选样本</label>
@@ -7856,8 +7854,7 @@
             $('#watchAutoArchive')?.addEventListener('change', saveWatchAutoArchive);
             loadWatchAutoArchive();
             watchSamples(false);
-            $('#runStockPushNow')?.addEventListener('click', runStockPushNow);
-            loadStockPushBoard().catch((error) => { $('#stockPushBoardMeta').textContent = `读取失败：${error.message}`; });
+            loadStockPushBoard().catch((error) => { if ($('#stockPushBoardMeta')) $('#stockPushBoardMeta').textContent = `读取失败：${error.message}`; });
             const advancedTools = document.querySelector('.advanced-tools');
             const optionalCapitalFlow = document.querySelector('.capital-flow-optional');
             optionalCapitalFlow?.addEventListener('toggle', () => {
@@ -7909,7 +7906,7 @@
             }
             refreshJobs().catch(() => {});
             loadStockPushSettings().catch((error) => {
-            $('#stockPushStatus').textContent = `设置读取失败：${error.message}`;
+            if ($('#stockPushStatus')) $('#stockPushStatus').textContent = `设置读取失败：${error.message}`;
             const badge = $('#stockPushRunBadge');
             if (badge) { badge.className = 'sched-badge is-error'; badge.textContent = '连接异常'; }
         });
@@ -10052,7 +10049,7 @@
         const pillTargetMap = {
             tlTurnoverPill: 'marketTurnoverGateBar',
             tlWindvanePill: 'externalWindvaneBar',
-            tlCatalystPill: 'overnightCatalystPanel',
+            tlCatalystPill: 'overnightCatalystBar',
             tlFreezePill: 'watchlistFreezeStatusBar',
         };
         Object.entries(pillTargetMap).forEach(([pillId, targetId]) => {
@@ -10168,7 +10165,6 @@
             generateWatchSamples: 'watch_samples',
             dataIntegrityOpenBtn: 'data_integrity',
             dataIntegrityRefreshBtn: 'data_integrity',
-            runStockPushNow: 'full_market_scan',
             refreshBtn: 'dashboard_refresh',
             quickWatchlistRefresh: 'watchlist_refresh',
             refreshOfficialPolicyBtn: 'policy_refresh',

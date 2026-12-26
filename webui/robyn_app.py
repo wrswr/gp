@@ -2348,8 +2348,11 @@ def start_batch_analysis(request: Request) -> Response:
 
 @_native_post("/api/push/scan-now")
 def start_manual_stock_push_scan(request: Request) -> Response:
-    """Start one manual, fail-closed watchlist/full-market screening job."""
-    return _json_response(webui_core.start_stock_push_scan(manual=True))
+    """Full-market scan has been retired."""
+    return _json_response(
+        {"success": False, "status": "disabled", "error": "全市场筛股功能已下线。"},
+        status_code=410,
+    )
 
 @_native_post("/api/quick-review/start")
 def start_explicit_single_quick_review(request: Request) -> Response:
