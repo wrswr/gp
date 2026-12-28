@@ -2274,7 +2274,7 @@
             <button id="toggleMarketDetailsBtn" type="button" class="button secondary compact">展开大盘与催化详情 ▾</button>
         </section>
 
-        <section id="researchHealthWatchdogPanel" hidden style="margin:0 0 12px;padding:14px 16px;border:1px solid #cbd5e1;border-radius:12px;background:#ffffff;box-shadow:0 2px 10px rgba(15,23,42,.05);">
+        <section id="researchHealthWatchdogPanel" hidden style="margin:0 0 12px;padding:14px 16px;border:1px solid #cbd5e1;border-radius:12px;background:#ffffff;box-shadow:0 2px 10px rgba(15,23,42,.05);overflow-wrap:anywhere;word-break:break-word;">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                     <strong style="font-size:14px;color:#0f172a;">全局研判逻辑定时巡检（每 15 分钟自动核验）</strong>
@@ -2319,6 +2319,7 @@
                 <strong style="font-size:13px;color:#0f172a;">全市场成交额闸门</strong>
                 <span id="turnoverGateBadge" class="pill">读取中…</span>
                 <span id="turnoverGateSummary" style="font-size:12px;color:#475569;">正在读取沪深京全市场成交额…</span>
+                <span id="turnoverGateBoundaryNote" style="font-size:11px;color:#64748b;background:#e2e8f0;padding:2px 8px;border-radius:999px;">口径边界：页面阈值可调仅用于日常看盘（生产兼容视图），不等价于正式前瞻 1.50 万亿冻结闸门，结论不互背书</span>
             </div>
             <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:#334155;">
                 <label for="turnoverGateInput">低迷期红线：</label>

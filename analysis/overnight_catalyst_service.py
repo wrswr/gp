@@ -10,6 +10,91 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+CATALYST_SCHEMA_VERSION = "overnight-catalyst-v2"
+CATALYST_STRENGTH_BOOST = {"强": 0.025, "中": 0.015, "弱": 0.008}
+
+def normalize_catalyst_strength(raw: Any) -> str:
+    """Normalize catalyst strength into canonical tier: 强 / 中 / 弱."""
+    text = str(raw or "").strip().lower()
+    if any(k in text for k in ("强", "重", "高", "high", "strong")):
+        return "强"
+    if any(k in text for k in ("弱", "轻", "低", "low", "weak")):
+        return "弱"
+    return "中"
+
+def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
+    """Shared P0-1 contract reader used by forecast_track_service.
+
+    Never silently returns 0 on malformed/missing contract fields: returns
+    status="unknown" with an explicit warning reason instead.
+    """
+    clean = re.sub(r"\D", "", str(code or "")).zfill(6)
+    if not isinstance(payload, dict):
+        return {
+            "status": "unknown",
+            "catalyst_boost": 0.0,
+            "catalyst_label": "催化未知(负载非对象)",
+            "catalyst_strength": None,
+            "warning": "catalyst_payload_not_dict",
+        }
+    items = None
+    for key in ("matches", "catalysts", "items"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            items = val
+            break
+    if items is None:
+        return {
+            "status": "unknown",
+            "catalyst_boost": 0.0,
+            "catalyst_label": "催化未知(缺少合同字段)",
+            "catalyst_strength": None,
+            "warning": "catalyst_payload_missing_matches_list",
+        }
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        it_code = re.sub(r"\D", "", str(it.get("code") or "")).zfill(6)
+        if it_code != clean:
+            continue
+        impact = str(it.get("impact") or it.get("direction") or "").strip()
+        raw_strength = it.get("strength") if it.get("strength") is not None else it.get("level")
+        strength = normalize_catalyst_strength(raw_strength)
+        mag = CATALYST_STRENGTH_BOOST[strength]
+        if "利好" in impact or "正" in impact:
+            label = "强利好" if strength == "强" else ("偏利好" if strength == "弱" else "利好")
+            return {
+                "status": "ok",
+                "catalyst_boost": mag,
+                "catalyst_label": label,
+                "catalyst_strength": strength,
+                "warning": None,
+            }
+        if "利空" in impact or "负" in impact:
+            label = "强利空" if strength == "强" else ("偏利空" if strength == "弱" else "利空")
+            return {
+                "status": "ok",
+                "catalyst_boost": -mag,
+                "catalyst_label": label,
+                "catalyst_strength": strength,
+                "warning": None,
+            }
+        return {
+            "status": "ok",
+            "catalyst_boost": 0.0,
+            "catalyst_label": impact or "中性观察",
+            "catalyst_strength": strength,
+            "warning": None,
+        }
+    return {
+        "status": "ok",
+        "catalyst_boost": 0.0,
+        "catalyst_label": "无",
+        "catalyst_strength": None,
+        "warning": None,
+    }
+
+
 
 def _db_path() -> Path:
     from data_store.connection import db_path
@@ -162,7 +247,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
             "{\n"
             '  "market_headline": "1句话总结当前快讯里最值得A股关注的海外/宏观/行业主线",\n'
             '  "matches": [\n'
-            '    {"code": "6位代码", "name": "股票简称", "impact": "利好"或"利空"或"中性观察", '
+            '    {"code": "6位代码", "name": "股票简称", "impact": "利好"或"利空"或"中性观察", "strength": "强"或"中"或"弱", '
             '"catalyst": "简短新闻催化点(<=25字)", "logic": "产业链映射逻辑(<=35字)", "time": "快讯时间"}\n'
             "  ]\n"
             "}\n"
@@ -209,12 +294,17 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
                 "code": code,
                 "name": str(m.get("name") or code).strip(),
                 "impact": str(m.get("impact") or "中性观察").strip(),
+                "strength": normalize_catalyst_strength(m.get("strength") or m.get("level")),
                 "catalyst": str(m.get("catalyst") or "").strip(),
                 "logic": str(m.get("logic") or "").strip(),
                 "time": str(m.get("time") or "").strip(),
             })
 
         payload = {
+            "schema_version": CATALYST_SCHEMA_VERSION,
+            "source": "jin10_deepseek",
+            "model": str(cfg.get("model") or ""),
+            "generated_at": now_str,
             "success": True,
             "trade_date": today,
             "updated_at": now_str,

@@ -223,7 +223,7 @@ def readonly_conn():
             candidate.row_factory = sqlite3.Row
             candidate.execute("PRAGMA busy_timeout=30000")
             candidate.execute("PRAGMA query_only=ON")
-            candidate.execute("PRAGMA cache_size=-32768")
+            candidate.execute("PRAGMA cache_size=-8192")
             candidate.execute("PRAGMA temp_store=MEMORY")
             conn = candidate
             break
@@ -283,7 +283,7 @@ def get_conn() -> sqlite3.Connection:
                 candidate.execute("PRAGMA journal_mode=DELETE")
             candidate.execute("PRAGMA synchronous=NORMAL")
             candidate.execute("PRAGMA foreign_keys=ON")
-            candidate.execute("PRAGMA cache_size=-32768")
+            candidate.execute("PRAGMA cache_size=-8192")
             candidate.execute("PRAGMA temp_store=MEMORY")
 
             # Lazy one-shot schema migration. Re-entrant safe.

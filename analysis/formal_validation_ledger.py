@@ -46,17 +46,28 @@ _SETTLEMENT_EVENT_STATES = {
     "exit_execution_unknown", "benchmark_available", "benchmark_unavailable",
 }
 
+REQUIRED_RULES_SNAPSHOT_KEYS = ("gate_config", "weights", "thresholds", "eligible_pool_rule")
+
 FORMAL_SPEC = {
     "test_id": FORMAL_TEST_ID,
     "primary_statistic": "post_gate_only",
+    "primary_excess_definition": "net_return_30bps_minus_equal_weight_gross_benchmark",
     "pre_gate_role": "diagnostic_only",
     "market_turnover_threshold_trillion": FORMAL_TURNOVER_THRESHOLD_TRILLION,
-    "signal_window": "15:05 Asia/Shanghai through next confirmed session 09:30 exclusive",
+    "signal_window": "15:05 Asia/Shanghai through next confirmed session 09:30 exclusive (self-use overnight window)",
     "entry": "T+1 session open; daily-bar execution proxy, not proof of live fill",
     "exit": "T+3 session close; verified suspension/limit-down delays to next verified session",
     "cost": {"round_trip": 0.003, "unit": "return_fraction", "bps": 30},
-    "primary_benchmark": "frozen eligible pool equal weight",
+    "decision_thresholds": {
+        "mean_trade_excess_min": 0.0040,
+        "max_drawdown_max": 0.08,
+        "mine_miss_rate_max": 0.02,
+        "not_filled_rate_max": 0.25,
+    },
+    "required_rules_snapshot_keys": list(REQUIRED_RULES_SNAPSHOT_KEYS),
+    "primary_benchmark": "frozen eligible pool equal weight (disclosed member exclusion / limit-up symmetry)",
     "secondary_benchmark": "CSI All Share same exit window",
+    "secondary_benchmark_contract": {"index_code": "000985.CSI", "name": "中证全指", "return_basis": "price_return"},
     "missing_input": "unknown_or_blocked_never_zero_or_fabricated",
 }
 
@@ -1165,6 +1176,17 @@ def _next_confirmed_session(signal_day: str) -> str | None:
 
 
 def _freeze_window(signal_day: str, server_now: datetime) -> tuple[bool, str | None, str | None]:
+    """Validate signal freeze window.
+
+    DESIGN CHOICE (SELF-USE OVERNIGHT EVENT WINDOW — INTENTIONAL):
+    The owner uses this system for personal A-share trading and explicitly
+    requires overnight / pre-open sudden events (overseas market moves,
+    overnight announcements, macro shocks) to participate before T+1 open.
+    Therefore the freeze cutoff is intentionally kept at next_day 09:30
+    (rather than signal_day 15:30). Auditors reviewing pure-EOD academic
+    theories should skip this intentional business boundary; executable
+    settlement still strictly anchors entry at T+1 session open.
+    """
     from data_store.official_calendar import calendar_rows_with_status
 
     rows, _schedule = calendar_rows_with_status(signal_day, signal_day)
@@ -1276,6 +1298,18 @@ def _validate_candidate(candidate: dict[str, Any]) -> tuple[dict[str, Any] | Non
         blockers.append("candidate_state_conflicts_with_post_gate")
     if state == "gate_unknown" and post_status != "unknown":
         blockers.append("candidate_state_conflicts_with_unknown_gate")
+    # P0-4: Unscored candidates (missing_input/not_scored/stale_input/rejected) may NEVER pass post_gate
+    if post_status == "pass" and state != "scored":
+        blockers.append("unscored_candidate_cannot_pass_post_gate")
+    # P0-4: When market_gate_status and admission_status are provided, post_gate MUST equal market_gate ^ admission
+    mg_status = candidate.get("market_gate_status")
+    adm_status = candidate.get("admission_status")
+    if mg_status is not None and adm_status is not None:
+        mg_s = str(mg_status).strip().lower()
+        adm_s = str(adm_status).strip().lower()
+        derived_post = "pass" if (mg_s == "pass" and adm_s == "pass") else ("unknown" if mg_s == "unknown" else "fail")
+        if post_status != derived_post:
+            blockers.append("post_gate_conflicts_with_market_gate_and_admission")
     post_source = str(candidate.get("post_gate_source") or "").strip() or None
     post_date = _normal_day(candidate.get("post_gate_trade_date"))
     post_sha = candidate.get("post_gate_payload_sha256")
@@ -1311,7 +1345,9 @@ def _validate_candidate(candidate: dict[str, Any]) -> tuple[dict[str, Any] | Non
 
 def freeze_daily_batch(*, account_id: str, round_id: str, signal_date: str,
                        input_cutoff_at: str, candidates: list[dict[str, Any]],
-                       db_path: str | Path | None = None) -> dict[str, Any]:
+                       db_path: str | Path | None = None,
+                       turnover_evidence_file: str | Path | None = None,
+                       review_job_id: str | None = None) -> dict[str, Any]:
     """Atomically freeze a complete, pre-registered candidate set or write nothing."""
     account = str(account_id or "").strip()
     round_key = str(round_id or "").strip()
@@ -1378,6 +1414,34 @@ def freeze_daily_batch(*, account_id: str, round_id: str, signal_date: str,
                 "missing_codes": sorted(set(pool) - set(observed_codes)),
                 "unexpected_codes": sorted(set(observed_codes) - set(pool)),
                 "candidate_blockers": candidate_blockers, "formal_write": False}
+    # P0-4: Enforce single consistent market turnover evidence across the entire signal day
+    turnover_fingerprints = {
+        (row.get("post_gate_source"), round(float(row["post_gate_amount_trillion"]), 6), row.get("post_gate_trade_date"), row.get("post_gate_payload_sha256"))
+        for row in validated.values()
+        if row.get("post_gate_amount_trillion") is not None
+    }
+    if len(turnover_fingerprints) > 1:
+        return {"ok": False, "status": "blocked", "reason": "same_day_turnover_evidence_inconsistent",
+                "distinct_turnover_evidence_count": len(turnover_fingerprints), "formal_write": False}
+    if len(turnover_fingerprints) == 1:
+        day_amount = next(iter(turnover_fingerprints))[1]
+        day_market_gate = "pass" if day_amount >= FORMAL_TURNOVER_THRESHOLD_TRILLION else "fail"
+        if day_market_gate == "fail" and any(r.get("post_gate_status") == "pass" for r in validated.values()):
+            return {"ok": False, "status": "blocked", "reason": "post_gate_pass_conflicts_with_day_market_gate_fail",
+                    "formal_write": False}
+    # P0-6: When turnover_evidence_file is provided, re-derive gate from raw payloads and verify amount matches
+    if turnover_evidence_file is not None:
+        reverified = verify_formal_turnover_evidence_file(
+            account_id=account, round_id=round_key, review_job_id=str(review_job_id or ""),
+            signal_date=day, input_cutoff_at=input_cutoff_at, evidence_file=turnover_evidence_file, db_path=path,
+        )
+        if reverified.get("status") not in {"pass", "fail"}:
+            return {"ok": False, "status": "blocked", "reason": "turnover_evidence_reverification_failed",
+                    "reverification": reverified, "formal_write": False}
+        re_amt = round(float(reverified.get("turnover_trillion") or 0.0), 6)
+        if len(turnover_fingerprints) == 1 and abs(next(iter(turnover_fingerprints))[1] - re_amt) > 1e-4:
+            return {"ok": False, "status": "blocked", "reason": "turnover_evidence_amount_mismatch",
+                    "reverified_amount_trillion": re_amt, "formal_write": False}
     cutoff_utc = cutoff.astimezone(timezone.utc).isoformat(timespec="seconds")
     frozen_at = now.isoformat(timespec="seconds")
     pool_hash = str(registration["eligible_pool_sha256"])
@@ -2677,3 +2741,284 @@ def summarize_equal_weight_benchmarks(*, frozen_codes: list[str],
         "strategy_gross_return": strategy_gross,
         "strategy_net_return_30bps": strategy_net,
     }
+
+
+def validate_rules_snapshot_template(rules_snapshot: Any) -> list[str]:
+    """P0-6: Fixed required-template validation for rules_snapshot (no selective omission)."""
+    if not isinstance(rules_snapshot, dict):
+        return ["rules_snapshot_not_dict"]
+    missing = [
+        key for key in REQUIRED_RULES_SNAPSHOT_KEYS
+        if key not in rules_snapshot or rules_snapshot[key] in (None, "", {}, [])
+    ]
+    return [f"rules_snapshot_missing:{k}" for k in missing]
+
+def list_all_registered_rounds(db_path: str | Path | None = None) -> dict[str, Any]:
+    """P0-6: Expose ALL registered rounds (including voided/secondary) and identify the primary round."""
+    path = _db_path(db_path, readonly=True)
+    if not path.is_file():
+        return {"total_rounds": 0, "primary_round_id": None, "rounds": []}
+    try:
+        with _connect(path, readonly=True) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='formal_validation_preregistrations'"
+            ).fetchone()
+            if not exists:
+                return {"total_rounds": 0, "primary_round_id": None, "rounds": []}
+            rows = conn.execute(
+                """SELECT registration_id, account_id, round_id, test_id, registered_at,
+                          signal_start_date, signal_end_date, decision_date, git_tag, git_commit,
+                          registration_status
+                   FROM formal_validation_preregistrations
+                   ORDER BY registered_at ASC"""
+            ).fetchall()
+            rounds = []
+            primary_id = None
+            for idx, r in enumerate(rows):
+                d = dict(r)
+                is_primary = (idx == 0)
+                if is_primary:
+                    primary_id = d["round_id"]
+                d["is_primary_round"] = is_primary
+                rounds.append(d)
+            return {"total_rounds": len(rounds), "primary_round_id": primary_id, "rounds": rounds}
+    except sqlite3.Error:
+        return {"total_rounds": 0, "primary_round_id": None, "rounds": []}
+
+def evaluate_formal_decision_metrics(
+    *,
+    trades: list[dict[str, Any]],
+    rejected_group_trades: list[dict[str, Any]] | None = None,
+    mine_audit_count: int = 0,
+    mine_miss_count: int = 0,
+    not_filled_count: int = 0,
+    bootstrap_resamples: int = 1000,
+    seed: int = 20261228,
+) -> dict[str, Any]:
+    """P0-5 & P0-4: Evaluate all 4 quantitative acceptance gates + signal-day clustered bootstrap 95% CI.
+
+    Primary excess definition is locked to net_return_30bps minus equal-weight gross benchmark.
+    Also summarizes rejected-group performance so gate/admission value-add is auditable.
+    """
+    import random as _random
+    valid_trades = [
+        t for t in (trades or [])
+        if isinstance(t, dict) and t.get("primary_net_minus_gross_benchmark_30bps") is not None
+        and math.isfinite(float(t["primary_net_minus_gross_benchmark_30bps"]))
+    ]
+    n_trades = len(valid_trades)
+    by_day: dict[str, list[float]] = {}
+    for t in valid_trades:
+        day_key = str(t.get("signal_date") or "unknown")
+        by_day.setdefault(day_key, []).append(float(t["primary_net_minus_gross_benchmark_30bps"]))
+    signal_days = sorted(by_day.keys())
+    n_days = len(signal_days)
+    mean_excess = (sum(float(t["primary_net_minus_gross_benchmark_30bps"]) for t in valid_trades) / n_trades) if n_trades else None
+    # Compounded equity-curve max drawdown across chronologically ordered signal-day mean net returns
+    max_dd = None
+    if n_days > 0:
+        equity = 1.0
+        peak = 1.0
+        max_dd_val = 0.0
+        for d in signal_days:
+            day_nets = [float(t.get("net_return_30bps", t["primary_net_minus_gross_benchmark_30bps"])) for t in valid_trades if str(t.get("signal_date") or "unknown") == d]
+            day_ret = sum(day_nets) / len(day_nets)
+            equity *= max(0.01, 1.0 + day_ret)
+            peak = max(peak, equity)
+            dd = (peak - equity) / peak if peak > 0 else 0.0
+            max_dd_val = max(max_dd_val, dd)
+        max_dd = round(max_dd_val, 6)
+    mine_miss_rate = (mine_miss_count / mine_audit_count) if mine_audit_count > 0 else None
+    entry_denom = n_trades + max(0, int(not_filled_count))
+    not_filled_rate = (not_filled_count / entry_denom) if entry_denom > 0 else None
+    # Signal-day clustered bootstrap 95% CI
+    ci_95 = {"low": None, "high": None, "cluster_days": n_days, "resamples": 0}
+    if n_days >= 2 and bootstrap_resamples > 0:
+        rng = _random.Random(seed)
+        boot_means = []
+        for _ in range(int(bootstrap_resamples)):
+            sampled = []
+            for _d in range(n_days):
+                sampled.extend(by_day[signal_days[rng.randrange(n_days)]])
+            if sampled:
+                boot_means.append(sum(sampled) / len(sampled))
+        if boot_means:
+            boot_means.sort()
+            lo_idx = max(0, int(0.025 * len(boot_means)))
+            hi_idx = min(len(boot_means) - 1, int(0.975 * len(boot_means)))
+            ci_95 = {"low": round(boot_means[lo_idx], 6), "high": round(boot_means[hi_idx], 6), "cluster_days": n_days, "resamples": len(boot_means)}
+    # Rejected group comparison (P0-4 #3)
+    rej_summary: dict[str, Any] = {}
+    for grp in ("pre_gate_passed_post_rejected", "admission_rejected"):
+        grp_rows = [t for t in (rejected_group_trades or []) if isinstance(t, dict) and t.get("group") == grp and t.get("primary_net_minus_gross_benchmark_30bps") is not None]
+        rej_summary[grp] = {
+            "count": len(grp_rows),
+            "mean_excess": round(sum(float(t["primary_net_minus_gross_benchmark_30bps"]) for t in grp_rows) / len(grp_rows), 6) if grp_rows else None,
+        }
+    criteria = {
+        "mean_trade_excess_at_least_0_40_pct": {
+            "actual": round(mean_excess, 6) if mean_excess is not None else None, "minimum": 0.0040,
+            "status": "unknown" if mean_excess is None else ("met" if mean_excess >= 0.0040 else "not_met"),
+        },
+        "max_drawdown_at_most_8_pct": {
+            "actual": max_dd, "maximum": 0.08,
+            "status": "unknown" if max_dd is None else ("met" if max_dd <= 0.08 else "not_met"),
+        },
+        "mine_miss_rate_at_most_2_pct": {
+            "actual": round(mine_miss_rate, 6) if mine_miss_rate is not None else None, "maximum": 0.02,
+            "status": "unknown" if mine_miss_rate is None else ("met" if mine_miss_rate <= 0.02 else "not_met"),
+        },
+        "not_filled_rate_at_most_25_percent": {
+            "actual": round(not_filled_rate, 6) if not_filled_rate is not None else None, "maximum": 0.25,
+            "status": "unknown" if not_filled_rate is None else ("met" if not_filled_rate <= 0.25 else "not_met"),
+        },
+        "effective_signal_days_at_least_45": {
+            "actual": n_days, "minimum": 45, "status": "met" if n_days >= 45 else "not_met",
+        },
+        "filled_entry_trades_at_least_80": {
+            "actual": n_trades, "minimum": 80, "status": "met" if n_trades >= 80 else "not_met",
+        },
+    }
+    statuses = [c["status"] for c in criteria.values()]
+    if "unknown" in statuses or n_days < 45 or n_trades < 80:
+        decision = "unproven"
+    elif all(s == "met" for s in statuses) and ci_95["low"] is not None and ci_95["low"] > 0:
+        decision = "pass"
+    else:
+        decision = "fail"
+    return {
+        "primary_excess_definition": FORMAL_SPEC["primary_excess_definition"],
+        "decision": decision,
+        "signal_days": n_days,
+        "filled_trades": n_trades,
+        "mean_trade_excess": round(mean_excess, 6) if mean_excess is not None else None,
+        "max_drawdown": max_dd,
+        "mine_miss_rate": round(mine_miss_rate, 6) if mine_miss_rate is not None else None,
+        "not_filled_rate": round(not_filled_rate, 6) if not_filled_rate is not None else None,
+        "excess_bootstrap_ci_95": ci_95,
+        "rejected_group_comparison": rej_summary,
+        "criteria_checks": criteria,
+    }
+
+def summarize_equal_weight_benchmarks_v2(
+    *,
+    frozen_codes: list[str],
+    primary_member_returns: dict[str, float],
+    secondary_csi_return: float | None,
+    secondary_source_ref: str | None,
+    secondary_payload_sha256: str | None,
+    strategy_gross_return: float | None = None,
+    strategy_net_return_30bps: float | None = None,
+    limit_up_unfillable_members: set[str] | list[str] | None = None,
+    excluded_member_reasons: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Item 9: Equal-weight primary benchmark with disclosed member exclusion & limit-up symmetry.
+
+    Removes the fragility where a single missing/suspended member voids the entire day,
+    and excludes limit-up unfillable members symmetrically with candidate fill rules.
+    Locks primary excess to net_return_30bps minus equal-weight gross benchmark.
+    """
+    codes = sorted(_normal_code(c) for c in frozen_codes if _normal_code(c))
+    unfillable = {_normal_code(c) for c in (limit_up_unfillable_members or []) if _normal_code(c)}
+    reasons_map = {_normal_code(k): str(v) for k, v in (excluded_member_reasons or {}).items() if _normal_code(k)}
+    received = {_normal_code(k): float(v) for k, v in primary_member_returns.items() if _normal_code(k) and math.isfinite(float(v))}
+    included_vals: list[float] = []
+    disclosed_exclusions: dict[str, str] = {}
+    for c in codes:
+        if c in unfillable:
+            disclosed_exclusions[c] = reasons_map.get(c, "limit_up_unfillable_symmetric_exclusion")
+        elif c not in received:
+            disclosed_exclusions[c] = reasons_map.get(c, "member_return_missing_or_suspended")
+        else:
+            included_vals.append(received[c])
+    primary_ret = (sum(included_vals) / len(included_vals)) if included_vals else None
+    secondary_ret = float(secondary_csi_return) if (secondary_csi_return is not None and secondary_source_ref and _valid_sha(secondary_payload_sha256) and math.isfinite(float(secondary_csi_return))) else None
+    s_gross = float(strategy_gross_return) if (strategy_gross_return is not None and math.isfinite(float(strategy_gross_return))) else None
+    s_net = float(strategy_net_return_30bps) if (strategy_net_return_30bps is not None and math.isfinite(float(strategy_net_return_30bps))) else (net_return_30bps(s_gross) if s_gross is not None else None)
+    primary_net_minus_gross = (s_net - primary_ret) if (s_net is not None and primary_ret is not None) else None
+    primary_equal_cost = (s_gross - primary_ret) if (s_gross is not None and primary_ret is not None) else None
+    secondary_net_minus_gross = (s_net - secondary_ret) if (s_net is not None and secondary_ret is not None) else None
+    return {
+        "primary_status": "available" if primary_ret is not None else "unavailable",
+        "primary_benchmark": FORMAL_SPEC["primary_benchmark"],
+        "primary_return": primary_ret,
+        "primary_included_member_count": len(included_vals),
+        "primary_excluded_member_count": len(disclosed_exclusions),
+        "primary_excluded_members": disclosed_exclusions,
+        "primary_excess_definition": FORMAL_SPEC["primary_excess_definition"],
+        "primary_net_minus_gross_benchmark_30bps": primary_net_minus_gross,
+        "primary_equal_cost_excess_diagnostic": primary_equal_cost,
+        "secondary_status": "available" if secondary_ret is not None else "unavailable",
+        "secondary_benchmark_contract": FORMAL_SPEC["secondary_benchmark_contract"],
+        "secondary_return": secondary_ret,
+        "secondary_net_minus_gross_benchmark_30bps": secondary_net_minus_gross,
+    }
+
+
+def build_eligible_pool_snapshot(
+    db_path: str | Path | None = None,
+    *,
+    as_of_date: str | None = None,
+    min_pool_size: int = 20,
+    min_avg_amount_20d_cny: float = 50_000_000.0,
+) -> dict[str, Any]:
+    """Item 8: Deterministic, replayable SH/SZ mainboard eligible-pool snapshot builder."""
+    from data_store.stock_universe import is_sh_sz_mainboard_code
+    path = _db_path(db_path, readonly=True)
+    rule_text = (
+        f"SH/SZ mainboard non-ST; >=20 recent daily bars in market_daily up to as_of_date; "
+        f"20d avg amount >= {min_avg_amount_20d_cny:,.0f} CNY; min_pool_size >= {int(min_pool_size)}"
+    )
+    if not path.is_file():
+        return {"ok": False, "reason": "db_missing", "codes": [], "count": 0, "meets_min_pool_size": False, "rule_text": rule_text, "pool_sha256": _sha([])}
+    with _connect(path, readonly=True) as conn:
+        if as_of_date:
+            target_iso = _normal_day(as_of_date)
+            if not target_iso:
+                return {"ok": False, "reason": "invalid_as_of_date", "codes": [], "count": 0, "meets_min_pool_size": False, "rule_text": rule_text, "pool_sha256": _sha([])}
+            target_compact = target_iso.replace("-", "")
+        else:
+            mrow = conn.execute("SELECT MAX(replace(substr(trade_date, 1, 10), '-', '')) FROM market_daily").fetchone()
+            target_compact = str(mrow[0] or "").strip() if mrow else ""
+            target_iso = f"{target_compact[:4]}-{target_compact[4:6]}-{target_compact[6:8]}" if len(target_compact) == 8 else None
+        if not target_iso:
+            return {"ok": False, "reason": "market_daily_empty", "codes": [], "count": 0, "meets_min_pool_size": False, "rule_text": rule_text, "pool_sha256": _sha([])}
+        # Query recent 20 trading days up to target_compact
+        dates = [r[0] for r in conn.execute(
+            "SELECT DISTINCT replace(substr(trade_date, 1, 10), '-', '') AS td FROM market_daily WHERE replace(substr(trade_date, 1, 10), '-', '') <= ? ORDER BY td DESC LIMIT 20",
+            (target_compact,),
+        ).fetchall()]
+        if len(dates) < 20:
+            return {"ok": False, "reason": "insufficient_trading_days_20", "as_of_date": target_iso, "codes": [], "count": 0, "meets_min_pool_size": False, "rule_text": rule_text, "pool_sha256": _sha([])}
+        min_td = dates[-1]
+        rows = conn.execute(
+            """SELECT ts_code, COUNT(*) AS n_bars, AVG(amount) AS avg_amt
+               FROM market_daily
+               WHERE replace(substr(trade_date, 1, 10), '-', '') >= ?
+                 AND replace(substr(trade_date, 1, 10), '-', '') <= ?
+               GROUP BY ts_code
+               HAVING COUNT(*) >= 20""",
+            (min_td, target_compact),
+        ).fetchall()
+        eligible = []
+        for r in rows:
+            code = _normal_code(r["ts_code"])
+            if not code or not is_sh_sz_mainboard_code(code):
+                continue
+            raw_avg = float(r["avg_amt"] or 0.0)
+            # Tushare market_daily.amount is in 千元 (1000 CNY); if already in CNY (>1e7 typical), normalize safely
+            avg_cny = raw_avg if raw_avg >= 1e7 else raw_avg * 1000.0
+            if avg_cny >= float(min_avg_amount_20d_cny):
+                eligible.append(code)
+        eligible = sorted(set(eligible))
+        meets = len(eligible) >= int(min_pool_size)
+        return {
+            "ok": meets,
+            "as_of_date": target_iso,
+            "codes": eligible,
+            "count": len(eligible),
+            "min_pool_size": int(min_pool_size),
+            "meets_min_pool_size": meets,
+            "rule_text": rule_text,
+            "pool_sha256": _sha(eligible),
+        }

@@ -79,7 +79,9 @@ def ensure_blacklist_table(db_path: str | Path | None = None) -> None:
     conn.close()
 
 
-_NAME_CACHE: dict[str, dict[str, str]] = {}
+import time as _time
+_NAME_CACHE_TTL_SEC = 6 * 3600
+_NAME_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
 
 
 def _load_stock_name_map(
@@ -95,7 +97,13 @@ def _load_stock_name_map(
     """
     resolved_db_path = _resolve_db_path(db_path)
     key = str(resolved_db_path.resolve())
-    mapping = _NAME_CACHE.setdefault(key, {})
+    now_ts = _time.monotonic()
+    cached_entry = _NAME_CACHE.get(key)
+    if cached_entry is None or (now_ts - cached_entry[0]) > _NAME_CACHE_TTL_SEC:
+        mapping: dict[str, str] = {}
+        _NAME_CACHE[key] = (now_ts, mapping)
+    else:
+        mapping = cached_entry[1]
     requested = list(dict.fromkeys(
         code for raw in requested_codes
         if (code := _normalize_code(raw)).isdigit() and len(code) == 6
@@ -307,7 +315,7 @@ def _load_recent_bars(
                 }
                 for bar in verified_bars[-20:]
             ]
-    if not bars and cutoff is None and _table_exists(conn, "ohlcv"):
+    if not bars and cutoff is None and target_day is None and _table_exists(conn, "ohlcv"):
         rows = conn.execute(
             """
             SELECT ts, close, volume, amount
@@ -348,6 +356,59 @@ def _valid_price_volume_amount_bar(item: dict[str, Any]) -> bool:
     )
 
 
+def _blacklist_effective_at(
+    bl_entry: dict[str, Any] | None,
+    *,
+    cutoff: datetime | None,
+    target_day: date | None,
+) -> bool:
+    """P0-7 #3: Blacklist only takes effect at/after its created_at timestamp."""
+    if not bl_entry:
+        return False
+    if cutoff is None and target_day is None:
+        return True
+    created_raw = bl_entry.get("created_at")
+    if cutoff is not None:
+        created_dt = _parse_cutoff(created_raw)
+        if created_dt is None:
+            created_d = _parse_day(created_raw)
+            return bool(created_d is not None and created_d <= cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date())
+        return created_dt <= cutoff
+    created_d = _parse_day(created_raw)
+    return bool(created_d is not None and target_day is not None and created_d <= target_day)
+
+def _resolve_raw_close_for_face_value(
+    conn: sqlite3.Connection,
+    norm_code: str,
+    bar: dict[str, Any],
+) -> tuple[float, str]:
+    """Item 10: Prefer unadjusted RAW close for statutory face-value delisting (< 3.00 CNY)."""
+    if bar.get("raw_close") is not None:
+        try:
+            rc = float(bar["raw_close"])
+            if math.isfinite(rc) and rc > 0:
+                return rc, "raw_bar"
+        except (TypeError, ValueError):
+            pass
+    if str(bar.get("price_basis") or "").lower() == "raw":
+        return float(bar["close"]), "raw_bar"
+    bar_day = str(bar.get("date") or "")[:10]
+    if bar_day and _table_exists(conn, "market_daily"):
+        compact = bar_day.replace("-", "")
+        try:
+            row = conn.execute(
+                "SELECT close FROM market_daily WHERE ts_code IN (?, ?, ?, ?) AND trade_date IN (?, ?) LIMIT 1",
+                (norm_code, f"{norm_code}.SH", f"{norm_code}.SZ", f"{norm_code}.BJ", bar_day, compact),
+            ).fetchone()
+            if row and row[0] is not None:
+                rc = float(row[0])
+                if math.isfinite(rc) and rc > 0:
+                    return rc, "raw_market_daily"
+        except sqlite3.Error:
+            pass
+    return float(bar["close"]), "qfq_fallback"
+
+
 def evaluate_stock_mines(
     code: str,
     bars: list[dict[str, Any]] | None = None,
@@ -359,18 +420,51 @@ def evaluate_stock_mines(
     observation_cutoff_at: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate hard mine-sweeping rules & warnings for a single A-share code."""
+    # P0-7 #4: Reject malformed as_of_date immediately instead of silently treating as latest
+    if as_of_date is not None and str(as_of_date).strip() != "":
+        if _parse_day(as_of_date) is None:
+            raise ValueError(f"invalid_as_of_date:{as_of_date}")
+    cutoff = _parse_cutoff(observation_cutoff_at)
+    target_day = _parse_day(as_of_date)
+    is_historical_pit = bool(observation_cutoff_at or target_day is not None)
+    requested_pit = bool(observation_cutoff_at)
+
     norm = _normalize_code(code)
-    if not str(name or "").strip():
-        name = resolve_stock_names([norm], db_path=db_path).get(norm, "")
     ts_code_prefix = f"{norm}."
     blocked_reasons: list[str] = []
     warning_reasons: list[str] = []
     flags: list[str] = []
-    metrics: dict[str, Any] = {}
+    metrics: dict[str, Any] = {"pit_mode": is_historical_pit}
+
+    # P0-7 #2: Never leak current stock name/ST status into historical PIT evaluation
+    explicit_name = str(name or "").strip()
+    if explicit_name:
+        name = explicit_name
+        metrics["identity_evidence_status"] = "available"
+    elif not is_historical_pit:
+        name = resolve_stock_names([norm], db_path=db_path).get(norm, "")
+        metrics["identity_evidence_status"] = "available" if name else "unavailable"
+    else:
+        name = ""
+        metrics["identity_evidence_status"] = "unavailable"
+        if target_day is not None and observation_cutoff_at and cutoff is not None:
+            try:
+                from data_store.frozen_review_identity import read_frozen_review_identity
+                ident = read_frozen_review_identity(target_day.isoformat(), observation_cutoff_at)
+                if ident.get("status") == "ready":
+                    for irow in (ident.get("rows") or []):
+                        if _normalize_code(str(irow.get("code") or "")) == norm:
+                            name = str(irow.get("name") or "").strip()
+                            metrics["identity_evidence_status"] = "available"
+                            break
+            except Exception:
+                pass
+        if metrics["identity_evidence_status"] != "available":
+            warning_reasons.append("历史时点证券名称/ST 状态未知，跳过当前名称匹配")
 
     conn = _read_connect(db_path)
     try:
-        # 1. Manual permanent blacklist
+        # 1. Manual permanent blacklist (P0-7 #3: effective only at/after created_at)
         bl_entry = None
         if blacklist_map is not None:
             bl_entry = blacklist_map.get(norm)
@@ -382,22 +476,19 @@ def evaluate_stock_mines(
             bl_entry = dict(row) if row else None
         else:
             warning_reasons.append("手工黑名单表缺失，状态待核")
-        if bl_entry:
+        if _blacklist_effective_at(bl_entry, cutoff=cutoff, target_day=target_day):
             flags.append("manual_blacklist")
             blocked_reasons.append(f"永久黑名单：{bl_entry.get('reason') or '手动拉黑'}")
-            if not name and bl_entry.get("name"):
+            if not name and not is_historical_pit and bl_entry.get("name"):
                 name = str(bl_entry["name"])
 
-        # 2. ST / Delisting name check
+        # 2. ST / Delisting name check (uses point-in-time name under PIT mode)
         upper_name = str(name or "").upper()
-        if "ST" in upper_name or "退" in upper_name:
+        if upper_name and ("ST" in upper_name or "退" in upper_name):
             flags.append("st_or_delisting")
             blocked_reasons.append(f"ST/退市警示标的（{name}）")
 
-        # 3 & 4. Price (< 3.0) & 20d Liquidity (< 50M CNY or >= 3 zero-vol days)
-        cutoff = _parse_cutoff(observation_cutoff_at)
-        requested_pit = bool(observation_cutoff_at)
-        target_day = _parse_day(as_of_date)
+        # 3 & 4. Price (< 3.0 RAW) & 20d Liquidity (< 50M CNY or >= 3 zero-vol days)
         if bars is None or requested_pit:
             # PIT calls always resolve through the local immutable batch
             # verifier; caller-supplied dictionaries are not provenance.
@@ -431,9 +522,13 @@ def evaluate_stock_mines(
             recent = use_bars[-20:]
             last_close = float(recent[-1]["close"])
             metrics["last_close"] = round(last_close, 2)
-            if 0 < last_close < 3.0:
+            raw_close, price_basis = _resolve_raw_close_for_face_value(conn, norm, recent[-1])
+            metrics["face_value_price"] = round(raw_close, 2)
+            metrics["face_value_price_basis"] = price_basis
+            if 0 < raw_close < 3.0:
                 flags.append("low_price_lt_3")
-                blocked_reasons.append(f"低价面值退市高危（最新收盘 {last_close:.2f} 元 < 3.00 元）")
+                basis_note = "未复权" if price_basis.startswith("raw") else "前复权回退"
+                blocked_reasons.append(f"低价面值退市高危（{basis_note}收盘 {raw_close:.2f} 元 < 3.00 元）")
 
             metrics["liquidity_evidence_status"] = "available" if len(recent) == 20 else "unavailable"
             if len(recent) == 20:
@@ -461,7 +556,7 @@ def evaluate_stock_mines(
         # 5. Financial health from daily_basic (PB < 0 => negative equity; PE_TTM < 0 => TTM loss)
         if _table_exists(conn, "daily_basic"):
             basic_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(daily_basic)")}
-            if requested_pit and (cutoff is None or "received_at" not in basic_columns):
+            if is_historical_pit and (cutoff is None or "received_at" not in basic_columns):
                 db_row = None
                 metrics["financial_evidence_status"] = "unavailable"
                 metrics["financial_evidence_reason"] = "daily_basic_missing_receive_time_provenance"
@@ -512,7 +607,7 @@ def evaluate_stock_mines(
             news_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(stock_related_news)")}
             evaluation_day = target_day or _parse_day(bars_as_of) or datetime.now(timezone.utc).date()
             news_start = (evaluation_day - timedelta(days=90)).isoformat()
-            if requested_pit and cutoff is None:
+            if is_historical_pit and cutoff is None:
                 news_rows = []
                 metrics["news_evidence_status"] = "unavailable"
                 metrics["news_evidence_reason"] = "invalid_observation_cutoff"
@@ -624,11 +719,27 @@ def evaluate_stock_mines(
         conn.close()
 
     blocked = len(blocked_reasons) > 0
-    severity = "blocked" if blocked else ("warning" if warning_reasons else "clean")
+    core_keys = ["price_evidence_status", "liquidity_evidence_status", "financial_evidence_status"]
+    if is_historical_pit:
+        core_keys.append("identity_evidence_status")
+    missing_core_evidence = [k for k in core_keys if metrics.get(k) != "available"]
+    evidence_complete = len(missing_core_evidence) == 0
+    admissible = (not blocked) and evidence_complete
+    if blocked:
+        severity = "blocked"
+    elif is_historical_pit and not evidence_complete:
+        severity = "unknown"
+    elif warning_reasons:
+        severity = "warning"
+    else:
+        severity = "clean"
     return {
         "code": norm,
         "name": name,
         "blocked": blocked,
+        "admissible": admissible,
+        "evidence_complete": evidence_complete,
+        "missing_core_evidence": missing_core_evidence,
         "severity": severity,
         "flags": list(dict.fromkeys(flags)),
         "blocked_reasons": blocked_reasons,

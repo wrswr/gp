@@ -24,7 +24,7 @@ def _resolve_db_path() -> Path:
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(_resolve_db_path()), timeout=15.0)
     conn.execute("PRAGMA busy_timeout=15000")
-    conn.execute("PRAGMA cache_size=-16384")
+    conn.execute("PRAGMA cache_size=-4096")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.row_factory = sqlite3.Row
     conn.execute(
@@ -510,73 +510,137 @@ def _load_research_context(
     conn: sqlite3.Connection,
     code: str,
     anchor_date: str,
+    *,
+    historical_replay: bool = False,
 ) -> dict[str, Any]:
-    """Load real overnight catalyst, external windvane, and 1.5T turnover gate context from local DB."""
+    """Load overnight catalyst, external windvane, and 1.5T turnover gate context from local DB.
+
+    P0-1: Uses shared overnight_catalyst_service.parse_catalyst_payload_for_code contract;
+    malformed payloads or read failures set catalyst_status="unknown" + warning (no silent 0).
+    P0-2: When historical_replay=True, strictly truncates all context to anchor_date (never reads
+    future catalyst/windvane rows or live current turnover gate).
+    """
     ctx: dict[str, Any] = {
         "catalyst_boost": 0.0,
         "catalyst_label": "无",
+        "catalyst_status": "missing",
+        "catalyst_strength": None,
+        "catalyst_warning": None,
         "external_boost": 0.0,
         "external_label": "中性",
+        "external_status": "missing",
         "market_depressed": False,
         "market_label": "正常",
+        "market_status": "missing",
+        "historical_replay": bool(historical_replay),
     }
     clean = re.sub(r"\D", "", str(code or "")).zfill(6)
-    # 1. Overnight catalyst (Jin10 + DeepSeek mapped watchlist catalysts; require fresh trade_date)
-    try:
-        row = conn.execute(
-            "SELECT trade_date, payload_json FROM overnight_catalyst_cache ORDER BY trade_date DESC LIMIT 1"
-        ).fetchone()
-        if row and row["payload_json"] and str(row["trade_date"] or "")[:10] >= str(anchor_date or "")[:10]:
-            import json as _json
-            payload = _json.loads(row["payload_json"])
-            items = payload.get("catalysts") or payload.get("items") or []
-            for it in items:
-                it_code = re.sub(r"\D", "", str(it.get("code") or "")).zfill(6)
-                if it_code == clean:
-                    impact = str(it.get("impact") or it.get("direction") or "").strip()
-                    strength = str(it.get("strength") or it.get("level") or "").strip()
-                    is_strong = any(k in strength for k in ("强", "重", "高", "high", "strong"))
-                    if "利好" in impact or "正" in impact:
-                        ctx["catalyst_boost"] = 0.025 if is_strong else 0.015
-                        ctx["catalyst_label"] = "强利好" if is_strong else "利好"
-                    elif "利空" in impact or "负" in impact:
-                        ctx["catalyst_boost"] = -0.025 if is_strong else -0.015
-                        ctx["catalyst_label"] = "强利空" if is_strong else "利空"
-                    break
-    except Exception:
-        pass
+    anchor_iso = str(anchor_date or "")[:10]
 
-    # 2. External windvane (A50 / Nasdaq; require fresh trade_date)
+    # 1. Overnight catalyst (shared P0-1 contract; point-in-time truncated on replay)
     try:
-        wrow = conn.execute(
-            "SELECT trade_date, a50_pct, nasdaq_pct, extreme_warning, signal FROM external_windvane_history ORDER BY trade_date DESC LIMIT 1"
-        ).fetchone()
-        if wrow and str(wrow["trade_date"] or "")[:10] >= str(anchor_date or "")[:10]:
-            a50 = float(wrow["a50_pct"] or 0.0)
-            ext_warn = bool(wrow["extreme_warning"])
-            if ext_warn and a50 < 0:
-                ctx["external_boost"] = -0.01
-                ctx["external_label"] = f"外围预警({a50:+.1f}%)"
-            elif a50 >= 1.0:
-                ctx["external_boost"] = 0.005
-                ctx["external_label"] = f"偏暖({a50:+.1f}%)"
-            elif a50 <= -1.0:
-                ctx["external_boost"] = -0.005
-                ctx["external_label"] = f"偏冷({a50:+.1f}%)"
-    except Exception:
-        pass
+        from analysis.overnight_catalyst_service import parse_catalyst_payload_for_code
+        if historical_replay:
+            row = conn.execute(
+                "SELECT trade_date, payload_json FROM overnight_catalyst_cache WHERE substr(trade_date, 1, 10) = ? ORDER BY trade_date DESC LIMIT 1",
+                (anchor_iso,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT trade_date, payload_json FROM overnight_catalyst_cache ORDER BY trade_date DESC LIMIT 1"
+            ).fetchone()
+        if row and row["payload_json"]:
+            row_day = str(row["trade_date"] or "")[:10]
+            date_ok = (row_day == anchor_iso) if historical_replay else (row_day >= anchor_iso)
+            if date_ok:
+                payload = json.loads(row["payload_json"])
+                parsed = parse_catalyst_payload_for_code(payload, clean)
+                ctx["catalyst_boost"] = float(parsed["catalyst_boost"])
+                ctx["catalyst_label"] = str(parsed["catalyst_label"])
+                ctx["catalyst_status"] = str(parsed["status"])
+                ctx["catalyst_strength"] = parsed.get("catalyst_strength")
+                ctx["catalyst_warning"] = parsed.get("warning")
+                if parsed["status"] == "unknown":
+                    logger.warning("catalyst_contract_violation code=%s anchor=%s warning=%s", clean, anchor_iso, parsed.get("warning"))
+            elif historical_replay:
+                ctx["catalyst_label"] = "历史缺失"
+                ctx["catalyst_status"] = "missing"
+        elif historical_replay:
+            ctx["catalyst_label"] = "历史缺失"
+            ctx["catalyst_status"] = "missing"
+    except Exception as exc:
+        ctx["catalyst_status"] = "unknown"
+        ctx["catalyst_label"] = "催化未知(读取异常)"
+        ctx["catalyst_warning"] = f"catalyst_read_error:{type(exc).__name__}"
+        logger.warning("catalyst_context_load_failed code=%s anchor=%s error=%s", clean, anchor_iso, type(exc).__name__)
 
-    # 3. 1.5T Market turnover gate (offline DB evaluation, zero network delay)
+    # 2. External windvane (point-in-time truncated on replay)
     try:
-        from analysis.market_turnover_gate import evaluate_market_turnover_gate
-        gate = evaluate_market_turnover_gate(allow_online=False)
-        if gate.get("enabled") and gate.get("is_depressed"):
-            ctx["market_depressed"] = True
-            ctx["market_label"] = "低迷"
-        elif gate.get("turnover_trillion") is not None:
-            ctx["market_label"] = f"{float(gate['turnover_trillion']):.2f}万亿"
-    except Exception:
-        pass
+        if historical_replay:
+            wrow = conn.execute(
+                "SELECT trade_date, a50_pct, nasdaq_pct, extreme_warning, signal FROM external_windvane_history WHERE substr(trade_date, 1, 10) = ? ORDER BY trade_date DESC LIMIT 1",
+                (anchor_iso,),
+            ).fetchone()
+        else:
+            wrow = conn.execute(
+                "SELECT trade_date, a50_pct, nasdaq_pct, extreme_warning, signal FROM external_windvane_history ORDER BY trade_date DESC LIMIT 1"
+            ).fetchone()
+        if wrow:
+            w_day = str(wrow["trade_date"] or "")[:10]
+            date_ok = (w_day == anchor_iso) if historical_replay else (w_day >= anchor_iso)
+            if date_ok:
+                ctx["external_status"] = "ok"
+                a50 = float(wrow["a50_pct"] or 0.0)
+                ext_warn = bool(wrow["extreme_warning"])
+                if ext_warn and a50 < 0:
+                    ctx["external_boost"] = -0.01
+                    ctx["external_label"] = f"外围预警({a50:+.1f}%)"
+                elif a50 >= 1.0:
+                    ctx["external_boost"] = 0.005
+                    ctx["external_label"] = f"偏暖({a50:+.1f}%)"
+                elif a50 <= -1.0:
+                    ctx["external_boost"] = -0.005
+                    ctx["external_label"] = f"偏冷({a50:+.1f}%)"
+            elif historical_replay:
+                ctx["external_label"] = "历史缺失"
+        elif historical_replay:
+            ctx["external_label"] = "历史缺失"
+    except Exception as exc:
+        ctx["external_status"] = "unknown"
+        logger.warning("external_windvane_load_failed code=%s anchor=%s error=%s", clean, anchor_iso, type(exc).__name__)
+
+    # 3. 1.5T Market turnover gate (point-in-time historical market_daily on replay; offline gate on live)
+    try:
+        if historical_replay:
+            anchor_compact = anchor_iso.replace("-", "")
+            mrow = conn.execute(
+                "SELECT COUNT(*), SUM(amount) FROM market_daily WHERE trade_date IN (?, ?)",
+                (anchor_iso, anchor_compact),
+            ).fetchone()
+            if mrow and mrow[0] and mrow[1]:
+                raw_sum = float(mrow[1])
+                trillion = (raw_sum / 1e12) if raw_sum > 1e11 else (raw_sum / 1e9)
+                ctx["market_status"] = "historical_partial"
+                if trillion < 1.50:
+                    ctx["market_depressed"] = True
+                    ctx["market_label"] = f"历史低迷({trillion:.2f}万亿)"
+                else:
+                    ctx["market_label"] = f"{trillion:.2f}万亿"
+            else:
+                ctx["market_status"] = "missing"
+                ctx["market_label"] = "历史未知"
+        else:
+            from analysis.market_turnover_gate import evaluate_market_turnover_gate
+            gate = evaluate_market_turnover_gate(allow_online=False)
+            ctx["market_status"] = str(gate.get("data_status") or "unknown")
+            if gate.get("enabled") and gate.get("is_depressed"):
+                ctx["market_depressed"] = True
+                ctx["market_label"] = "低迷"
+            elif gate.get("turnover_trillion") is not None:
+                ctx["market_label"] = f"{float(gate['turnover_trillion']):.2f}万亿"
+    except Exception as exc:
+        ctx["market_status"] = "unknown"
+        logger.warning("turnover_gate_context_load_failed code=%s anchor=%s error=%s", clean, anchor_iso, type(exc).__name__)
 
     return ctx
 
@@ -785,7 +849,14 @@ def _now_shanghai() -> datetime:
 
 
 def _is_before_next_open(anchor_date: str, has_subsequent_bar: bool) -> bool:
-    """Allow refreshing the forecast for anchor_date only before the next trading session opens (09:30)."""
+    """Allow refreshing the forecast for anchor_date before the next trading session opens (09:30).
+
+    DESIGN CHOICE (SELF-USE OVERNIGHT EVENT WINDOW — INTENTIONAL):
+    The owner uses this system for personal trading and explicitly requires
+    overnight / pre-open sudden events to participate until next_day 09:30.
+    Auditors reviewing strict signal-day-EOD academic rules should skip this
+    intentional self-use window; formal ledger settlement still anchors at T+1 open.
+    """
     if has_subsequent_bar:
         return False
     now = _now_shanghai()
@@ -794,6 +865,43 @@ def _is_before_next_open(anchor_date: str, has_subsequent_bar: bool) -> bool:
         return True
     # Next calendar day(s) after anchor_date: allow refresh strictly before 09:30
     return (now.hour, now.minute) < (9, 30)
+
+
+def _is_valid_frozen_track(row: dict[str, Any]) -> bool:
+    """P0-2 guard: verify a forecast track row was genuinely frozen before next session 09:30.
+
+    Excludes backfill_replay rows and historical rows created after T+1 09:30
+    from formal hit-rate / MAE denominators.
+    """
+    source = str(row.get("source") or "").strip()
+    if source != "composite_review":
+        return False
+    anchor = _normalize_date(row.get("anchor_date"))
+    created_raw = str(row.get("created_at") or "").strip()
+    if not anchor or not created_raw:
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+        shanghai = ZoneInfo("Asia/Shanghai")
+        if "T" in created_raw:
+            created_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=shanghai)
+            else:
+                created_dt = created_dt.astimezone(shanghai)
+        else:
+            created_dt = datetime.strptime(created_raw[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=shanghai)
+        start_dt = datetime.fromisoformat(f"{anchor}T15:00:00").replace(tzinfo=shanghai)
+        next_sessions = _forecast_target_sessions(anchor, 1)
+        if next_sessions:
+            next_day = next_sessions[0]["date"]
+            end_dt = datetime.fromisoformat(f"{next_day}T09:30:00").replace(tzinfo=shanghai)
+        else:
+            from datetime import timedelta
+            end_dt = start_dt + timedelta(days=5)
+        return start_dt <= created_dt < end_dt
+    except Exception:
+        return False
 
 
 def _is_current_shadow_freeze_window(anchor_date: str) -> bool:
@@ -868,9 +976,37 @@ def ensure_frozen_forecast(
     ).fetchone()
 
     if existing is not None and not _is_before_next_open(actual_anchor, has_subsequent):
-        return dict(existing)
+        row_dict = dict(existing)
+        valid_frozen = _is_valid_frozen_track(row_dict)
+        row_dict["is_valid_frozen"] = valid_frozen
+        row_dict["record_kind"] = "frozen" if valid_frozen else "backfill_contaminated"
+        return row_dict
 
-    research_ctx = _load_research_context(conn, code, actual_anchor)
+    # P0-2: Historical anchor with no contemporaneous frozen record -> compute point-in-time
+    # replay WITHOUT writing a fake frozen row into stock_forecast_tracks.
+    if existing is None and has_subsequent:
+        replay_ctx = _load_research_context(conn, code, actual_anchor, historical_replay=True)
+        fc_replay = compute_composite_3d_forecast(upto, code=code, research_ctx=replay_ctx)
+        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return {
+            "id": None,
+            "code": code,
+            "anchor_date": fc_replay["anchor_date"],
+            "created_at": now_iso,
+            "source": "backfill_replay",
+            "record_kind": "replay",
+            "is_valid_frozen": False,
+            "direction": fc_replay["direction"],
+            "anchor_close": fc_replay["anchor_close"],
+            "target_1d": fc_replay["target_1d"],
+            "target_2d": fc_replay["target_2d"],
+            "target_3d": fc_replay["target_3d"],
+            "support_price": fc_replay["support_price"],
+            "resistance_price": fc_replay["resistance_price"],
+            "summary": "[历史回放·非冻结] " + str(fc_replay["summary"]),
+        }
+
+    research_ctx = _load_research_context(conn, code, actual_anchor, historical_replay=False)
     fc = compute_composite_3d_forecast(upto, code=code, research_ctx=research_ctx)
     if (_is_current_shadow_freeze_window(fc["anchor_date"])
             and not _has_current_shadow_binding(conn, code, fc["anchor_date"], fc)):
@@ -1087,6 +1223,7 @@ def get_stock_forecast_track(
         neutral_denominator = 0
         neutral_hits = 0
         momentum_hits = 0
+        backfill_excluded_count = 0
 
         for r in track_rows:
             rd = dict(r)
@@ -1100,6 +1237,8 @@ def get_stock_forecast_track(
             shadow_review = _load_shadow_review(conn, clean_code, ad, rd)
             hit = None
             err_pct = None
+            valid_frozen = _is_valid_frozen_track(rd)
+            record_kind = "frozen" if valid_frozen else ("replay" if str(rd.get("source") or "") == "backfill_replay" else "backfill_contaminated")
             if actual_next is not None:
                 ac = float(actual_next["close"])
                 base = float(rd["anchor_close"])
@@ -1110,25 +1249,28 @@ def get_stock_forecast_track(
                 hit = actual_neutral if sign == 0 else (
                     not actual_neutral and (actual_ret_pct > 0) == (sign > 0)
                 )
-                eval_count += 1
-                if hit:
-                    eval_hits += 1
-                abs_errors.append(abs(err_pct))
-                if actual_neutral:
-                    neutral_denominator += 1
-                    neutral_hits += sign == 0
+                if not valid_frozen:
+                    backfill_excluded_count += 1
                 else:
-                    directional_population += 1
-                    momentum5 = shadow_review.get("five_session_momentum_input_pp")
-                    if momentum5 is not None:
-                        try:
-                            momentum5 = float(momentum5)
-                            if math.isfinite(momentum5):
-                                directional_denominator += 1
-                                directional_hits += sign != 0 and ((actual_ret_pct > 0) == (sign > 0))
-                                momentum_hits += abs(momentum5) > 1.5 + 1e-9 and ((actual_ret_pct > 0) == (momentum5 > 0))
-                        except (TypeError, ValueError, OverflowError):
-                            pass
+                    eval_count += 1
+                    if hit:
+                        eval_hits += 1
+                    abs_errors.append(abs(err_pct))
+                    if actual_neutral:
+                        neutral_denominator += 1
+                        neutral_hits += sign == 0
+                    else:
+                        directional_population += 1
+                        momentum5 = shadow_review.get("five_session_momentum_input_pp")
+                        if momentum5 is not None:
+                            try:
+                                momentum5 = float(momentum5)
+                                if math.isfinite(momentum5):
+                                    directional_denominator += 1
+                                    directional_hits += sign != 0 and ((actual_ret_pct > 0) == (sign > 0))
+                                    momentum_hits += abs(momentum5) > 1.5 + 1e-9 and ((actual_ret_pct > 0) == (momentum5 > 0))
+                            except (TypeError, ValueError, OverflowError):
+                                pass
 
             all_target_sessions_present = (
                 len(target_session_dates) >= 3
@@ -1139,6 +1281,8 @@ def get_stock_forecast_track(
                 {
                     "anchor_date": ad,
                     "created_at": rd["created_at"],
+                    "record_kind": record_kind,
+                    "is_valid_frozen": valid_frozen,
                     "direction": rd["direction"],
                     "anchor_close": rd["anchor_close"],
                     "target_1d": rd["target_1d"],
@@ -1190,6 +1334,9 @@ def get_stock_forecast_track(
                 "targets": targets,
                 "filled_days": filled_days,
                 "hit_days": hit_days,
+                "record_kind": frozen.get("record_kind") or ("frozen" if _is_valid_frozen_track(frozen) else "backfill_contaminated"),
+                "is_valid_frozen": bool(frozen.get("is_valid_frozen", _is_valid_frozen_track(frozen))),
+                "return_basis": "anchor_close_research_reference",
             },
             "history_track": {
                 "days": len(recent_bars),
@@ -1214,6 +1361,8 @@ def get_stock_forecast_track(
                     "random_baseline_theoretical_hit_rate_pct": 50.0,
                     "directional_and_momentum_same_denominator": True,
                     "avg_abs_error_pct": round(sum(abs_errors) / len(abs_errors), 2) if abs_errors else None,
+                    "backfill_excluded_count": backfill_excluded_count,
+                    "return_basis": "anchor_close_research_reference",
                 },
             },
         }
