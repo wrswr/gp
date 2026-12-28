@@ -26,6 +26,9 @@
     .forecast-results { line-height:1.8; }
     #c6QuoteSnapshot { border-left:3px solid #7594d8; margin-top:12px; }
     ul { line-height:1.7; padding-left:22px; } [hidden] { display:none !important; }
+    .c6-nav { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+    .c6-nav a { display:inline-flex; align-items:center; padding:5px 11px; border:1px solid #cbd5e1; border-radius:8px; text-decoration:none; color:#334155; font-size:13px; background:#f8fafc; }
+    .c6-nav a.active,.c6-nav a:hover { border-color:#93c5fd; background:#eff6ff; color:#1d4ed8; font-weight:600; }
     @media(max-width:700px){
       main { width:auto; max-width:100%; box-sizing:border-box; margin-top:12px; }
       header,.card,.table-wrap,.controls { box-sizing:border-box; min-width:0; max-width:100%; }
@@ -43,8 +46,18 @@
 <body>
 <main>
   <header>
-    <div><p class="small"><a href="/">返回分析首页</a></p><h1>C6 历史研究摘要</h1><p class="small">上方历史摘要只读；下方预测与归档操作使用本机单用户数据目录并执行独立数据准入，预测效果未确认。</p></div>
-    <span id="effectStatus" class="status">预测效果：未确认</span>
+    <div>
+      <nav class="c6-nav" aria-label="主导航">
+        <a href="/">分析首页</a>
+        <a href="/desktop/overview">市场总览</a>
+        <a href="/research/c6" class="active">C6 历史研究</a>
+        <a href="/desktop/workbench#quantModels">量化模型</a>
+        <a href="/desktop/reports">报告库</a>
+      </nav>
+      <h1>C6 历史研究实验室（离线对照）</h1>
+      <p class="small">本页为离线历史回放与研究基准对照（非实盘推荐）；日常选股与明日预测请以「分析首页」为准。</p>
+    </div>
+    <span id="effectStatus" class="status">研究状态：历史回放待验证</span>
   </header>
   <section class="card" aria-labelledby="dailyForecastHeading">
     <h2 id="dailyForecastHeading">日线预测研究</h2>
@@ -69,7 +82,7 @@
     <p id="c6DailyForecastEvaluationStatus" class="meta" role="status" aria-live="polite">只读档案描述统计；不产生正式有效分母，不参与生产准入。</p>
   </section>
   <section class="card warning" role="note">
-    历史回放，不是当时保存的 Lumo 预测；数据点时股票池及复权/公司行动口径未独立确认。指标是横截面相对排序诊断，不是上涨概率、原始收益误差或交易信号。预测效果保持 <strong>not_confirmed</strong>。
+    说明：本页展示的是离线历史模型回放（非实盘保存的 Lumo 预测，不构成交易信号）。指标仅用于横截面相对排序研究，当前处于<strong>历史回放待验证</strong>阶段。
   </section>
   <section class="card" aria-labelledby="c6F3EvidenceHeading">
     <h2 id="c6F3EvidenceHeading">F3 数据源证据状态</h2>
@@ -121,7 +134,8 @@
       });
       const list = document.getElementById('limitations'); (data.limitations || []).forEach(text => { const li = document.createElement('li'); li.textContent = limitationLabels.get(text) || text; list.appendChild(li); });
       setText('summaryHash', data.summary_sha256 || '由 API 返回');
-      setText('effectStatus', `预测效果：${data.effect_status}`);
+      const statusText = data.effect_status === 'not_confirmed' ? '历史回放待验证（仅供参考）' : (data.effect_status || '未确认');
+      setText('effectStatus', `研究状态：${statusText}`);
     })
     .catch(error => {
       setText('sampleMeta', summaryErrorLabels.get(error.message) || '研究摘要暂不可用；尚未展示未经核验的数据。');

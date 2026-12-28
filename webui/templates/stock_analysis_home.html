@@ -1270,17 +1270,19 @@
         .pattern-body {
             flex: 1; display: grid;
             grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
-            gap: 16px; padding: 16px 20px; overflow: hidden;
+            gap: 16px; padding: 16px 20px; overflow: hidden; min-height: 0;
         }
-        .pattern-canvas-pane { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+        .pattern-canvas-pane { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; padding-right: 4px; }
         .pattern-input-panel {
             border: 1px solid var(--line); border-radius: 8px;
             padding: 12px; background: var(--surface-soft);
+            flex-shrink: 0;
         }
         .pattern-canvas-wrap {
             position: relative;
             width: 100%;
             height: 320px;
+            flex-shrink: 0;
             border: 1px dashed #cbd5e1;
             border-radius: 6px;
             background:
@@ -1497,7 +1499,10 @@
         .pattern-result-actions .soft-button { padding: 4px 8px; font-size: 12px; }
 
         @media (max-width: 1100px) {
-            .pattern-body { grid-template-columns: 1fr; }
+            .pattern-body { display: flex; flex-direction: column; overflow-y: auto; gap: 16px; }
+            .pattern-canvas-pane { overflow-y: visible; padding-right: 0; flex-shrink: 0; }
+            .pattern-canvas-wrap { height: 240px; }
+            .pattern-result-pane { min-height: 260px; flex-shrink: 0; }
             .pattern-insight-grid { grid-template-columns: 1fr; }
             .pattern-analysis-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         }
@@ -2258,7 +2263,7 @@
                     形态搜股
                 </button>
                 <button id="refreshBtn" class="button secondary" type="button">刷新</button>
-                <a id="latestReportLink" class="button secondary" href="#" target="_blank" rel="noreferrer">最新报告</a>
+                <a id="latestReportLink" class="button secondary" href="/desktop/reports" style="display:none;">最新报告</a>
             </div>
         </section>
 
@@ -2887,8 +2892,10 @@
                 : '暂无报告';
             $('#quantModelMeta').textContent = `${opportunity.quant_models?.length || 0} 个模型在本期触发`;
 
-            if (opportunity.latest_report?.url) {
+            if (opportunity.latest_report?.url && opportunity.latest_report.url !== '#') {
                 $('#latestReportLink').href = opportunity.latest_report.url;
+                $('#latestReportLink').target = '_blank';
+                $('#latestReportLink').rel = 'noreferrer';
                 $('#latestReportLink').style.display = 'inline-flex';
             } else {
                 $('#latestReportLink').style.display = 'none';
@@ -4344,15 +4351,24 @@
                         svg += `<line x1="${padL}" y1="${gy}" x2="${W - padR}" y2="${gy}" stroke="#f1f5f9" stroke-width="1"/>`;
                         svg += `<text x="${padL - 6}" y="${Number(gy) + 4}" text-anchor="end" font-size="10" fill="#64748b">${gp.toFixed(2)}</text>`;
                     }
+                    const lastTarget = targets.length ? targets[targets.length - 1] : null;
+                    const lastTy = lastTarget && Number.isFinite(lastTarget.target) ? yAt(lastTarget.target) : null;
                     if (Number.isFinite(td.support_price)) {
-                        const sy = yAt(td.support_price).toFixed(1);
-                        svg += `<line x1="${padL}" y1="${sy}" x2="${W - padR}" y2="${sy}" stroke="#16a34a" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
-                        svg += `<text x="${W - padR}" y="${Number(sy) - 3}" text-anchor="end" font-size="10" fill="#15803d">支撑 ${td.support_price.toFixed(2)}</text>`;
+                        const sy = yAt(td.support_price);
+                        const sCollideRight = lastTy !== null && Math.abs(sy - lastTy) < 22;
+                        const sLabelX = sCollideRight ? (padL + 6) : (W - padR);
+                        const sAnchor = sCollideRight ? 'start' : 'end';
+                        svg += `<line x1="${padL}" y1="${sy.toFixed(1)}" x2="${W - padR}" y2="${sy.toFixed(1)}" stroke="#16a34a" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
+                        svg += `<text x="${sLabelX}" y="${(sy - 4).toFixed(1)}" text-anchor="${sAnchor}" font-size="10" fill="#15803d" paint-order="stroke" stroke="#ffffff" stroke-width="3">支撑 ${td.support_price.toFixed(2)}</text>`;
                     }
                     if (Number.isFinite(td.resistance_price)) {
-                        const ry = yAt(td.resistance_price).toFixed(1);
-                        svg += `<line x1="${padL}" y1="${ry}" x2="${W - padR}" y2="${ry}" stroke="#dc2626" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
-                        svg += `<text x="${W - padR}" y="${Number(ry) + 11}" text-anchor="end" font-size="10" fill="#b91c1c">压力 ${td.resistance_price.toFixed(2)}</text>`;
+                        const ry = yAt(td.resistance_price);
+                        const rCollideRight = lastTy !== null && Math.abs(ry - lastTy) < 22;
+                        const rLabelX = rCollideRight ? (padL + 6) : (W - padR);
+                        const rAnchor = rCollideRight ? 'start' : 'end';
+                        const rLabelY = (ry < padT + 14) ? (ry + 12) : (ry - 4);
+                        svg += `<line x1="${padL}" y1="${ry.toFixed(1)}" x2="${W - padR}" y2="${ry.toFixed(1)}" stroke="#dc2626" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
+                        svg += `<text x="${rLabelX}" y="${rLabelY.toFixed(1)}" text-anchor="${rAnchor}" font-size="10" fill="#b91c1c" paint-order="stroke" stroke="#ffffff" stroke-width="3">压力 ${td.resistance_price.toFixed(2)}</text>`;
                     }
                     const anchorX = xAt(0);
                     const anchorY = yAt(td.anchor_close);
@@ -4378,12 +4394,12 @@
                         svg += `<polyline points="${actPts.join(' ')}" fill="none" stroke="#ea580c" stroke-width="2.4"/>`;
                     }
                     svg += `<circle cx="${anchorX.toFixed(1)}" cy="${anchorY.toFixed(1)}" r="4" fill="#ea580c"/>`;
-                    svg += `<text x="${(anchorX + 6).toFixed(1)}" y="${(anchorY - 8).toFixed(1)}" text-anchor="start" font-size="10" font-weight="700" fill="#ea580c">收${td.anchor_close.toFixed(2)}</text>`;
+                    svg += `<text x="${(anchorX + 9).toFixed(1)}" y="${(anchorY - 9).toFixed(1)}" text-anchor="start" font-size="10" font-weight="700" fill="#ea580c" paint-order="stroke" stroke="#ffffff" stroke-width="3">收${td.anchor_close.toFixed(2)}</text>`;
                     targets.forEach((t, idx) => {
                         const tx = xAt(1 + idx);
                         const ty = yAt(t.target);
                         svg += `<circle cx="${tx.toFixed(1)}" cy="${ty.toFixed(1)}" r="4.5" fill="#fff" stroke="#2563eb" stroke-width="2.2"/>`;
-                        svg += `<text x="${tx.toFixed(1)}" y="${(ty - 9).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#1d4ed8">${t.target.toFixed(2)}</text>`;
+                        svg += `<text x="${tx.toFixed(1)}" y="${(ty - 9).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="700" fill="#1d4ed8" paint-order="stroke" stroke="#ffffff" stroke-width="3">${t.target.toFixed(2)}</text>`;
                         if (Number.isFinite(t.actual_close)) {
                             const ay = yAt(t.actual_close);
                             const badge = t.hit ? '✓' : '✗';
@@ -4544,8 +4560,14 @@
                     }
                     const requested = Number(summary.requested_denominator || 0);
                     const valid = Number(summary.valid_pair_denominator || 0);
+                    const reasonNameMap = {
+                        label_unmatured: '尚在3日验证期内（未到期）',
+                        unverified_source: '历史来源待核验',
+                        missing_actual: '待后续收盘补线',
+                        backfill_replay: '历史回放不计入实盘分母',
+                    };
                     const reasons = Object.entries(summary.unpaired_reason_counts || {})
-                        .map(([reason, count]) => `${reason}:${Number(count)}`).join('，') || '无';
+                        .map(([reason, count]) => `${reasonNameMap[reason] || reason}（${Number(count)}天）`).join('，') || '无';
                     if (!valid) {
                         return `<div style="margin-top:7px;padding:7px 9px;border:1px solid #e2e8f0;border-radius:7px;background:#fff;font-size:11px;color:#64748b;">${escapeHtml(title)}：请求分母 ${requested}，来源可核验且成熟的共同配对 ${valid}/${requested}；方向、震荡、五日动量和随机参考均为 —，原因：${escapeHtml(reasons)}。未计算命中率。</div>`;
                     }
@@ -7122,7 +7144,7 @@
             const health = stock.health_indicators || {};
             const evidence = stock.evidence || {};
             const platforms = new Map();
-            const providerNames = { eastmoney:'东方财富', tencent:'腾讯行情', baostock:'BaoStock', daily_basic:'TuShare daily_basic（日线基本面缓存）', tushare:'TuShare', sina:'新浪行情', cache:'本地缓存' };
+            const providerNames = { eastmoney:'东方财富', tencent:'腾讯行情', baostock:'BaoStock', daily_basic:'本地日线基本面缓存', tushare:'历史缓存', sina:'新浪行情', cache:'本地缓存' };
             const safeHref = (raw) => {
                 try { const url = new URL(String(raw || '')); return ['http:', 'https:'].includes(url.protocol) ? escapeHtml(url.href) : ''; }
                 catch (_) { return ''; }
@@ -7722,21 +7744,30 @@
                 const noOutputCount = d.kg_candidate_no_output_count == null ? '未执行/未知' : showCount(d.kg_candidate_no_output_count);
                 const formalStatus = String(formal?.registration_status || formal?.status || '未知')
                     .replace(/\bnot_registered\b/g, '未注册');
-                const statusLines = [
-                    '<b>盘后综合批次 · 自选样本归档状态</b>（与上方手动个股研判结果分开统计）',
-                    `<b>${escapeHtml(d.target_date ? `基准日 ${dayFmt} → 预测日 ${d.target_date}` : `基准日 ${dayFmt}`)}</b>`,
-                    `页面预测线：${escapeHtml(trackCount)}/${escapeHtml(total)} · 三日走势样本：${escapeHtml(chartCount)}`,
-                    `零收益日线基准（不判断涨跌方向）：已保存 ${escapeHtml(baselineSaved)} · 满足基准日当日归档条件 ${escapeHtml(baselineEligible)} · 其他生成日 ${escapeHtml(baselineOtherDay)}`,
-                    `其他单股预测归档：${escapeHtml(otherSingles)} · 正式研究轮次：${escapeHtml(formalStatus)}（准入结果见正式轮次状态）`,
-                    `${escapeHtml(compositeText)} · KG候选无方向输出 ${escapeHtml(noOutputCount)}（只统计盘后综合批次候选，与预测归档分开）`,
-                    (qfqRequested != null || marketVerified != null || identityVerified != null)
-                        ? `目标日预检：${escapeHtml(showCount(qfqRequested))}只 · QFQ行情核验 ${escapeHtml(showCount(marketVerified))} · 证券身份核验 ${escapeHtml(showCount(identityVerified))} · 综合就绪 ${escapeHtml(showCount(d.qfq_preflight_ready_count))}`
-                        : '目标日 QFQ 行情与证券身份核验：未知（尚无预检回执）',
-                    message ? escapeHtml(message) : '',
-                    dailyProgress ? escapeHtml(dailyProgress) : '',
-                    reasons.length ? `<details><summary>查看待处理、跳过或阻断原因（${reasons.length}）</summary><ul>${reasons.map(reason => `<li>${escapeHtml(reason)}</li>`).join('')}</ul></details>` : '',
-                ].filter(Boolean);
-                status.innerHTML = statusLines.map((line, index) => index === 0 || line.startsWith('<details') ? line : `<div>${line}</div>`).join('');
+                const readyCountStr = showCount(d.qfq_preflight_ready_count);
+                const headline = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:6px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#f8fafc;">
+                    <span style="color:#334155;">
+                        <b>${escapeHtml(d.target_date ? `基准日 ${dayFmt} → 预测日 ${d.target_date}` : `基准日 ${dayFmt}`)}</b>
+                        · 页面预测线 <b>${escapeHtml(trackCount)}/${escapeHtml(total)}</b>
+                        · 盘后综合就绪 <b>${escapeHtml(readyCountStr)}/${escapeHtml(total)}</b>
+                        ${d.running ? ' · <span style="color:#1d4ed8;">重跑核验中…</span>' : (message ? ` · ${escapeHtml(message)}` : '')}
+                    </span>
+                    <button id="rerunWatchSamplesInlineBtn" type="button" class="button secondary compact" style="font-size:12px;padding:3px 10px;" ${d.running ? 'disabled' : ''}>${d.running ? '核验中…' : '重新核验/重跑批次'}</button>
+                </div>`;
+                const detailLines = [
+                    `<div>页面预测线：${escapeHtml(trackCount)}/${escapeHtml(total)} · 三日走势样本：${escapeHtml(chartCount)}</div>`,
+                    `<div>零收益日线基准（不判断涨跌方向）：已保存 ${escapeHtml(baselineSaved)} · 满足基准日当日归档条件 ${escapeHtml(baselineEligible)} · 其他生成日 ${escapeHtml(baselineOtherDay)}</div>`,
+                    `<div>其他单股预测归档：${escapeHtml(otherSingles)} · 正式研究轮次：${escapeHtml(formalStatus)}（准入结果见正式轮次状态）</div>`,
+                    `<div>${escapeHtml(compositeText)} · KG候选无方向输出 ${escapeHtml(noOutputCount)}</div>`,
+                    `<div>${(qfqRequested != null || marketVerified != null || identityVerified != null)
+                        ? `目标日预检：${escapeHtml(showCount(qfqRequested))}只 · QFQ行情核验 ${escapeHtml(showCount(marketVerified))} · 证券身份核验 ${escapeHtml(showCount(identityVerified))} · 综合就绪 ${escapeHtml(readyCountStr)}`
+                        : '目标日 QFQ 行情与证券身份核验：未知（尚无预检回执）'}</div>`,
+                    dailyProgress ? `<div>${escapeHtml(dailyProgress)}</div>` : '',
+                    reasons.length ? `<details style="margin-top:4px;"><summary>查看待处理、跳过或阻断原因（${reasons.length}）</summary><ul>${reasons.map(reason => `<li>${escapeHtml(reason)}</li>`).join('')}</ul></details>` : '',
+                ].filter(Boolean).join('');
+                status.innerHTML = `${headline}<details style="margin-top:6px;"><summary style="cursor:pointer;color:#475569;font-size:12px;">展开盘后归档与核验明细</summary><div style="margin-top:6px;padding:8px 10px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;line-height:1.6;">${detailLines}</div></details>`;
+                const inlineBtn = $('#rerunWatchSamplesInlineBtn');
+                if (inlineBtn) inlineBtn.addEventListener('click', () => watchSamples(true));
                 if (d.running || (pending.length && $('#watchAutoArchive')?.checked))
                     sampleTimer = setTimeout(() => watchSamples(false), d.running ? 15000 : 120000);
                 if (run && d.job_id) await refreshJobs();
@@ -8031,7 +8062,7 @@
                     }
                 }
                 if (!total) chartParts.push('<circle class="data-integrity-empty-pie" cx="120" cy="108" r="84"></circle>');
-                svg.innerHTML = `${chartParts.join('')}<text x="120" y="103" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">${total} 项</text><text x="120" y="123" text-anchor="middle" font-size="10" fill="#64748b">点击扇区查看</text>`;
+                svg.innerHTML = `${chartParts.join('')}<circle cx="120" cy="108" r="46" fill="#ffffff" stroke="#f8fafc" stroke-width="2" pointer-events="none"></circle><text x="120" y="104" text-anchor="middle" font-size="14" font-weight="700" fill="#0f172a">${total} 项</text><text x="120" y="122" text-anchor="middle" font-size="10" fill="#64748b">点击扇区查看</text>`;
             }
             const legend = $('#dataIntegrityLegend');
             if (legend) {

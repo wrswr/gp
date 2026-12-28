@@ -3633,9 +3633,30 @@ def opportunity_canvas(request: Request) -> Response:
             run_id = int(run_id_raw)
         except (TypeError, ValueError):
             run_id = None
-    payload = webui_core.opportunity_canvas_payload(run_id=run_id, date=date or None)
+    fn = getattr(webui_core, "opportunity_canvas_payload", None)
+    if not callable(fn):
+        return _json_response({
+            "nodes": [],
+            "edges": [],
+            "run": None,
+            "meta": {"message": "全市场机会扫描已下线，请前往分析首页查看自选股研判"},
+        })
+    try:
+        payload = fn(run_id=run_id, date=date or None)
+    except Exception as exc:  # noqa: BLE001
+        return _json_response({
+            "nodes": [],
+            "edges": [],
+            "run": None,
+            "meta": {"message": f"历史快照暂不可用：{exc}"},
+        })
     if payload is None:
-        return _json_response({"error": "该日无挖掘记录"}, status_code=404)
+        return _json_response({
+            "nodes": [],
+            "edges": [],
+            "run": None,
+            "meta": {"message": "该日暂无机会画布记录"},
+        })
     return _json_response(payload)
 
 
@@ -4689,10 +4710,16 @@ def hot_sector_snapshot_export(request: Request, snapshot_id=None) -> Response:
 @_native_post("/api/opportunity-canvas/export")
 def opportunity_canvas_export(request: Request) -> Response:
     """导出当前投资机会画布为多 sheet Excel；没有热门板块快照也可用。"""
+    fn = getattr(webui_core, "export_opportunity_canvas_excel", None)
+    if not callable(fn):
+        return _json_response({
+            "success": False,
+            "message": "全市场机会画布已下线，当前无可导出快照，请前往分析首页查看自选股研判。",
+        })
     try:
-        payload = webui_core.export_opportunity_canvas_excel()
+        payload = fn()
     except Exception as exc:  # noqa: BLE001
-        return _json_response({"error": str(exc)}, status_code=500)
+        return _json_response({"success": False, "message": f"导出暂不可用：{exc}"})
     revealed = webui_core.reveal_in_file_manager(payload.get("path"))
     return _json_response({"success": True, "revealed": revealed, **payload})
 

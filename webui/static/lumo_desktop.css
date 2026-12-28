@@ -7220,3 +7220,7 @@ body[data-page="market_cloud"] .mc-empty {
   background: var(--surface-tint); color: var(--ink-2);
   font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums;
 }
+
+/* Customer UX polish: prevent sticky topbar covering #quantModels anchor and prevent bottom floating tickers covering page content */
+#quantModels, .panel { scroll-margin-top: 92px; }
+.content { padding-bottom: 112px !important; }

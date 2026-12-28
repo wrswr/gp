@@ -2379,6 +2379,29 @@ def _build_market_dashboard(force_market_refresh=False, intelligence_snapshot=No
                 'updated_at': None,
             })
     primary = next((row for row in indices if row['code'] == 'sh000001'), None)
+    if not (primary and primary.get('available')):
+        try:
+            pulse_quotes = _market_pulse_index_quotes(['sh000001']) or {}
+            pq = pulse_quotes.get('sh000001') or pulse_quotes.get('000001.SH')
+            pq_price = (pq.get('price') if pq.get('price') is not None else pq.get('close')) if isinstance(pq, dict) else None
+            pq_chg_pct = (pq.get('change_pct') if pq.get('change_pct') is not None else pq.get('pct_chg')) if isinstance(pq, dict) else None
+            if isinstance(pq, dict) and pq_price is not None:
+                primary = {
+                    'code': 'sh000001',
+                    'name': pq.get('name') or '上证指数',
+                    'price': _safe_float(pq_price, None),
+                    'change': _safe_float(pq.get('change'), None),
+                    'change_pct': _safe_float(pq_chg_pct, None),
+                    'available': True,
+                    'source': pq.get('source') or 'local_index',
+                    'updated_at': pq.get('updated_at') or pq.get('date'),
+                }
+                for idx_i, row in enumerate(indices):
+                    if row.get('code') == 'sh000001':
+                        indices[idx_i] = primary
+                        break
+        except Exception:
+            pass
     real_stocks = [item for item in stocks if isinstance(item, dict) and item.get('real_api_code')]
     top_movers = sorted(
         real_stocks,
@@ -5563,7 +5586,7 @@ DESKTOP_PAGES = {
     },
     'settings': {
         'title': '后台配置',
-        'subtitle': '配置 AI 分析模型、TuShare 数据源和模型运行状态',
+        'subtitle': '配置 AI 分析模型、免费行情数据源和模型运行状态',
     },
     'about': {
         'title': '关于',

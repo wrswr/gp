@@ -37,7 +37,6 @@
           </a>
           {% endif %}
           {% endfor %}
-          <a href="{{ research_dashboard_url }}" target="_blank" rel="noopener noreferrer" data-short="知" title="知识网研判"><span>知识网研判</span></a>
         </nav>
         <div class="sidebar-foot">市场分析 · 报告 · 配置</div>
       </aside>
@@ -49,6 +48,7 @@
             <p>{{ '历史回测表现与本地研判报告' if active_page == 'reports' else page_subtitle }}</p>
           </div>
 	          <div class="toolbar">
+	            <a class="button secondary" href="/" title="返回自选股研判首页">← 分析首页</a>
 	            <button id="sidebarToggleBtn" class="button secondary shell-button" type="button" title="收起/展开菜单">菜单</button>
 	            <button id="workspaceFullscreenBtn" class="button secondary shell-button" type="button" title="全屏显示右侧功能">全屏</button>
 	            {% if active_page != 'features' %}
@@ -56,7 +56,9 @@
 	            {% endif %}
 	            <span id="activeTaskMeta" class="task-meta">任务读取中</span>
 	            <span id="refreshMeta" class="panel-meta">--</span>
+	            {% if active_page != 'reports' %}
 	            <button id="openReportDrawerBtn" class="button secondary" type="button" title="报告库（点击弹出）">📊 报告库</button>
+	            {% endif %}
 	            <button id="openTaskDrawerBtn" class="button secondary" type="button" title="任务队列（点击弹出）">📋 任务</button>
 	            <button id="refreshBtn" class="button secondary" type="button">刷新</button>
 	          </div>
@@ -613,7 +615,8 @@
                     </label>
                   </div>
                   <div class="actions">
-                    <button class="button" type="submit">启动机会挖掘</button>
+                    <a class="button" href="/">前往分析首页研判自选股</a>
+                    <span class="panel-meta" style="margin-left:8px;">全市场扫股已下线，统一以分析首页自选股研判为准</span>
                   </div>
                 </form>
               </div>
@@ -1237,33 +1240,12 @@
           <div class="grid">
             <div class="panel">
               <div class="panel-header">
-                <h2 class="panel-title">TuShare 数据源</h2>
-                <span id="tushareConfigMeta" class="panel-meta">读取中</span>
+                <h2 class="panel-title">免费行情数据源</h2>
+                <span class="panel-meta">Baostock + 新浪 / 东财</span>
               </div>
-              <form id="tushareSettingsForm" class="panel-body">
-                <div class="form-grid">
-                  <label>Token
-                    <input name="token" type="password" placeholder="留空表示不覆盖现有 Token" autocomplete="off" />
-                  </label>
-                  <label>请求超时（秒）
-                    <input name="timeout" type="number" min="1" max="300" value="30" />
-                  </label>
-                  <label>重试次数
-                    <input name="retry_count" type="number" min="1" max="10" value="3" />
-                  </label>
-                  <label>清空 Token
-                    <select name="clear_token">
-                      <option value="0">否</option>
-                      <option value="1">是</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="actions">
-                  <button class="button" type="submit">保存 TuShare 配置</button>
-                </div>
-                <p id="tushareTokenCheck" class="item-meta" style="margin-top: 10px; display: none;"></p>
-                <p id="tushareConfigPath" class="item-meta" style="margin-top: 10px;"></p>
-              </form>
+              <div class="panel-body">
+                <p class="item-meta">系统已全面切换为免费行情与基本面数据源（Baostock 日线与 PE/PB + 新浪/东财实时行情），无需配置付费 Token。</p>
+              </div>
             </div>
 
             {% include 'jvquant_settings_panel.html' %}

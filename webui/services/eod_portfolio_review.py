@@ -278,21 +278,57 @@ def _refresh_cutoff(frozen, session, local, codes):
     from data_store.eod_control_state import read_worker_status
     base = frozen["cutoff_at"]
     try:
+        old = datetime.fromisoformat(base.replace("Z", "+00:00"))
+        if old.utcoffset() is None:
+            old = old.replace(tzinfo=SH)
+        stamps = [old]
+
+        # 1) Check EOD worker status receipt if present
         detail = read_worker_status().get("last_result_detail") or {}
         coverage = detail.get("qfq_coverage") or {}
-        if ((detail.get("manifest") or {}).get("snapshot_id") != frozen["snapshot_id"]
-                or coverage.get("trade_date") != session):
-            return base
-        old = datetime.fromisoformat(base.replace("Z", "+00:00"))
-        stamps = [old]
-        for code in set(codes).intersection(coverage.get("available_for_next_freeze_codes") or []):
-            row = (coverage.get("next_freeze_window_coverage_by_code") or {}).get(code) or {}
-            if row.get("complete") is True and row.get("end") == session.replace("-", ""):
-                stamp = datetime.fromisoformat(row["latest_batch_received_at"].replace("Z", "+00:00"))
-                if old < stamp <= local and stamp.astimezone(SH).date().isoformat() == session:
-                    stamps.append(stamp)
+        if ((detail.get("manifest") or {}).get("snapshot_id") == frozen["snapshot_id"]
+                and coverage.get("trade_date") == session):
+            for code in set(codes).intersection(coverage.get("available_for_next_freeze_codes") or []):
+                row = (coverage.get("next_freeze_window_coverage_by_code") or {}).get(code) or {}
+                if row.get("complete") is True and row.get("end") == session.replace("-", ""):
+                    stamp = datetime.fromisoformat(row["latest_batch_received_at"].replace("Z", "+00:00"))
+                    if old < stamp <= local and stamp.astimezone(SH).date().isoformat() == session:
+                        stamps.append(stamp)
+
+        # 2) Also check local verified QFQ observation batches (e.g. Baostock evening backfill)
+        clean_codes = sorted({str(c).strip() for c in (codes or []) if str(c).strip()})
+        if clean_codes:
+            import sqlite3
+            from data_store.connection import db_path
+            path = db_path()
+            if path and os.path.exists(path):
+                conn = sqlite3.connect(path, timeout=5.0)
+                try:
+                    placeholders = ",".join("?" for _ in clean_codes)
+                    compact_day = session.replace("-", "")
+                    sql = (
+                        "SELECT received_at FROM ohlcv_observation_batch "
+                        f"WHERE code IN ({placeholders}) "
+                        "AND fetch_status = 'success' "
+                        "AND adjustment_contract_status = 'known' "
+                        "AND (substr(observed_end, 1, 10) = ? OR observed_end = ?)"
+                    )
+                    for (raw_ts,) in conn.execute(sql, [*clean_codes, session, compact_day]):
+                        if not raw_ts:
+                            continue
+                        try:
+                            stamp = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                            if stamp.utcoffset() is None:
+                                stamp = stamp.replace(tzinfo=SH)
+                            if old < stamp <= local and stamp.astimezone(SH).date().isoformat() == session:
+                                stamps.append(stamp)
+                        except ValueError:
+                            continue
+                finally:
+                    conn.close()
+
         return max(stamps).isoformat() if max(stamps) > old else base
-    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, Exception):
         return base
 
 
