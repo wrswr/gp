@@ -2,33 +2,30 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
+import logging
+import math
 import re
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
+
+logger = logging.getLogger(__name__)
 
 
 def _resolve_db_path() -> Path:
-    candidates = [
-        os.environ.get("LUMO_DB_PATH", ""),
-        "/data/user/data/lumo_data.sqlite",
-        str(Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"),
-    ]
-    for raw in candidates:
-        if raw and Path(raw).exists():
-            return Path(raw)
-    fallback = Path("/data/user/data/lumo_data.sqlite")
-    if fallback.parent.exists():
-        return fallback
-    local = Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"
-    local.parent.mkdir(parents=True, exist_ok=True)
-    return local
+    from data_store.connection import db_path
+
+    return db_path()
 
 
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(_resolve_db_path()), timeout=15.0)
     conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA cache_size=-16384")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.row_factory = sqlite3.Row
     conn.execute(
         """
@@ -50,8 +47,414 @@ def _connect() -> sqlite3.Connection:
         )
         """
     )
+    conn.execute("""CREATE TABLE IF NOT EXISTS stock_forecast_shadow_v2 (
+        run_id TEXT PRIMARY KEY, code TEXT NOT NULL, anchor_date TEXT NOT NULL,
+        production_forecast_sha256 TEXT NOT NULL, report_json TEXT NOT NULL,
+        report_sha256 TEXT NOT NULL, recorded_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS stock_forecast_shadow_v2_failures (
+        code TEXT NOT NULL, anchor_date TEXT NOT NULL, reason_code TEXT NOT NULL,
+        recorded_at TEXT NOT NULL, PRIMARY KEY(code,anchor_date,reason_code))""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_stock_forecast_shadow_v2_anchor ON stock_forecast_shadow_v2(code,anchor_date,recorded_at)")
     conn.commit()
     return conn
+
+
+def _track_forecast_payload(row: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: row.get(key) for key in (
+        "anchor_date", "direction", "anchor_close", "target_1d", "target_2d", "target_3d",
+        "support_price", "resistance_price", "summary",
+    )}
+
+
+def _track_forecast_sha(row: Mapping[str, Any]) -> str:
+    payload = json.dumps(_track_forecast_payload(row), ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _read_verified_qfq_range(code: str, start: str, end: str, *, as_of: datetime | None = None) -> dict[str, Any]:
+    """Read local QFQ bars only when coverage, immutable refs, and basis all verify."""
+    from datetime import timezone
+    import math
+    import re as _re
+
+    normalized_code = re.sub(r"\D", "", str(code or "")).zfill(6)
+    cutoff = as_of or _now_shanghai()
+    if cutoff.tzinfo is None or cutoff.utcoffset() is None:
+        return {"status": "unavailable", "reason": "qfq_cutoff_timezone_missing"}
+    if not normalized_code.isdigit() or len(normalized_code) != 6 or start > end:
+        return {"status": "unavailable", "reason": "qfq_request_identity_invalid"}
+    try:
+        from data_store.market_data_service import get_daily
+        frame, metadata = get_daily(
+            normalized_code, start, end, purpose="historical_research", allow_fetch=False,
+            as_of=cutoff.isoformat(), required_adjustment_mode="qfq", allow_partial=True,
+        )
+    except Exception as exc:
+        logger.warning("five_pillar_qfq_read_unavailable error_type=%s", type(exc).__name__)
+        return {"status": "unavailable", "reason": "local_qfq_observation_read_failed"}
+    metadata = metadata if isinstance(metadata, dict) else {}
+    contract = metadata.get("adjustment_contract")
+    contract = contract if isinstance(contract, dict) else {}
+    parameters = contract.get("parameters") if isinstance(contract.get("parameters"), dict) else {}
+    source = str(contract.get("source") or metadata.get("source") or "").strip().lower()
+    adjustment_anchor = str(parameters.get("adjustment_anchor_date") or "")[:10]
+    basis = str(contract.get("basis_reference") or "")
+    contract_id = str(contract.get("_adjustment_contract_id") or "")
+    trusted = contract.get("_basis_trust") in {"verified_qfq_contract", "verified_derived_qfq_contract"}
+    if (not source or contract.get("adjustment_mode") != "qfq"
+            or contract.get("basis_reference_status") != "known" or not trusted
+            or not adjustment_anchor or basis != f"front_adjusted_as_of_{adjustment_anchor}"
+            or not contract_id):
+        return {"status": "unavailable", "reason": "qfq_source_or_adjustment_contract_unverified"}
+    if (metadata.get("coverage_status") != "complete"
+            or int(metadata.get("missing_session_count") or 0) != 0
+            or metadata.get("unresolved_ranges") or metadata.get("data_stale") is True
+            or frame is None or getattr(frame, "empty", True)):
+        return {"status": "unavailable", "reason": "qfq_range_incomplete_or_stale"}
+    refs_by_day = contract.get("_observation_ref_by_trade_date")
+    refs_by_day = refs_by_day if isinstance(refs_by_day, dict) else {}
+    records: list[dict[str, Any]] = []
+    refs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in frame.to_dict(orient="records"):
+        stamp = raw.get("timestamps")
+        day = str(stamp.date() if hasattr(stamp, "date") else stamp or "")[:10]
+        if not day or day in seen or day < start or day > end:
+            return {"status": "unavailable", "reason": "qfq_bar_date_duplicate_or_out_of_range"}
+        seen.add(day)
+        ref = refs_by_day.get(day)
+        if (not isinstance(ref, dict) or ref.get("code") != normalized_code
+                or str(ref.get("trade_date") or "")[:10] != day
+                or str(ref.get("source") or "").strip().lower() != source
+                or not str(ref.get("batch_id") or "").strip()
+                or not _re.fullmatch(r"[0-9a-f]{64}", str(ref.get("payload_sha256") or "").lower())):
+            return {"status": "unavailable", "reason": "qfq_exact_daily_observation_ref_missing"}
+        try:
+            received = datetime.fromisoformat(str(ref["received_at"]).replace("Z", "+00:00"))
+            if received.tzinfo is None or received.astimezone(timezone.utc) > cutoff.astimezone(timezone.utc):
+                return {"status": "unavailable", "reason": "qfq_observation_receipt_after_cutoff"}
+            values = {key: float(raw.get(key)) for key in ("open", "high", "low", "close")}
+            volume = float(raw.get("volume"))
+            if (not all(math.isfinite(value) and value > 0 for value in values.values())
+                    or not math.isfinite(volume) or volume < 0
+                    or values["high"] < max(values["open"], values["close"])
+                    or values["low"] > min(values["open"], values["close"])):
+                raise ValueError("ohlc_invalid")
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return {"status": "unavailable", "reason": "qfq_observation_values_invalid"}
+        records.append({"date": day, **values, "volume": volume})
+        refs.append({key: ref.get(key) for key in (
+            "code", "source", "trade_date", "batch_id", "payload_sha256", "received_at",
+        )})
+    records.sort(key=lambda row: row["date"])
+    refs.sort(key=lambda row: str(row.get("trade_date") or ""))
+    public_contract = {key: value for key, value in contract.items() if not str(key).startswith("_")}
+    return {
+        "status": "verified", "reason": None, "code": normalized_code,
+        "source": source, "price_adjustment": "qfq", "adjustment_anchor_date": adjustment_anchor,
+        "basis_reference": basis, "adjustment_contract_id": contract_id,
+        "observation_refs": refs, "records": records, "cutoff_at": cutoff.isoformat(),
+        "adjustment_contract": public_contract,
+    }
+
+
+def _match_frozen_input_to_verified_qfq(code: str, bars: list[dict[str, Any]]) -> dict[str, Any]:
+    """Bind every model input bar to one same-code/date QFQ observation contract."""
+    import math
+
+    if not bars:
+        return {"status": "unavailable", "reason": "frozen_input_bars_missing"}
+    start = str(bars[0].get("date") or "")[:10]
+    end = str(bars[-1].get("date") or "")[:10]
+    evidence = _read_verified_qfq_range(code, start, end)
+    if evidence.get("status") != "verified":
+        return {"status": "unavailable", "reason": evidence.get("reason") or "verified_qfq_input_unavailable"}
+    if (evidence.get("adjustment_anchor_date") != end
+            or evidence.get("basis_reference") != f"front_adjusted_as_of_{end}"):
+        return {"status": "unavailable", "reason": "qfq_adjustment_anchor_does_not_match_signal_date"}
+    records = evidence.get("records") if isinstance(evidence.get("records"), list) else []
+    refs = evidence.get("observation_refs") if isinstance(evidence.get("observation_refs"), list) else []
+    if [row.get("date") for row in records] != [str(row.get("date") or "")[:10] for row in bars]:
+        return {"status": "unavailable", "reason": "qfq_input_session_set_mismatch"}
+    normalized: list[dict[str, Any]] = []
+    for input_row, observed in zip(bars, records):
+        normalized_row = {"date": str(input_row["date"])[:10]}
+        for field in ("open", "high", "low", "close", "volume"):
+            try:
+                input_value = float(input_row.get(field))
+                observed_value = float(observed.get(field))
+            except (TypeError, ValueError, OverflowError):
+                return {"status": "unavailable", "reason": "qfq_input_value_missing"}
+            if (not math.isfinite(input_value) or not math.isfinite(observed_value)
+                    or not math.isclose(input_value, observed_value, rel_tol=1e-10, abs_tol=1e-8)):
+                return {"status": "unavailable", "reason": "market_daily_values_do_not_match_verified_qfq_observation"}
+            normalized_row[field] = input_value
+        normalized.append(normalized_row)
+    digest = hashlib.sha256(json.dumps(
+        normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    return {
+        **evidence, "status": "verified", "reason": None,
+        "input_bars_sha256": digest,
+        "observation_refs": refs,
+    }
+
+
+def _has_current_shadow_binding(conn: sqlite3.Connection, code: str, anchor_date: str,
+                                frozen: Mapping[str, Any]) -> bool:
+    try:
+        row = conn.execute(
+            """SELECT production_forecast_sha256,report_json,report_sha256 FROM stock_forecast_shadow_v2
+               WHERE code=? AND anchor_date=? ORDER BY recorded_at DESC,run_id DESC LIMIT 1""",
+            (code, anchor_date),
+        ).fetchone()
+        if row is None or _track_forecast_sha(frozen) != row["production_forecast_sha256"]:
+            return False
+        payload = str(row["report_json"]).encode("utf-8")
+        report = json.loads(payload.decode("utf-8"))
+        current_code_sha = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        return (
+            hashlib.sha256(payload).hexdigest() == row["report_sha256"]
+            and isinstance(report, dict)
+            and report.get("model_code_sha256") == current_code_sha
+        )
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, sqlite3.Error):
+        logger.warning("five_pillar_shadow_binding_check_unavailable reason=integrity_check_failed")
+        return False
+
+
+def _load_shadow_review(conn: sqlite3.Connection, code: str, anchor_date: str,
+                        frozen: Mapping[str, Any]) -> dict[str, Any]:
+    row = conn.execute(
+        """SELECT production_forecast_sha256,report_json,report_sha256 FROM stock_forecast_shadow_v2
+           WHERE code=? AND anchor_date=? ORDER BY recorded_at DESC,run_id DESC LIMIT 1""",
+        (code, anchor_date),
+    ).fetchone()
+    if row is None:
+        failure = conn.execute(
+            """SELECT reason_code FROM stock_forecast_shadow_v2_failures
+               WHERE code=? AND anchor_date=? ORDER BY recorded_at DESC LIMIT 1""",
+            (code, anchor_date),
+        ).fetchone()
+        if failure is not None:
+            return {"status": "failed", "momentum_comparable": False,
+                    "reason": str(failure["reason_code"])}
+        return {"status": "not_recorded_at_freeze", "momentum_comparable": False,
+                "reason": "historical_frozen_input_missing"}
+    try:
+        report_bytes = str(row["report_json"]).encode("utf-8")
+        if hashlib.sha256(report_bytes).hexdigest() != row["report_sha256"]:
+            raise ValueError("shadow_sidecar_hash_mismatch")
+        if _track_forecast_sha(frozen) != row["production_forecast_sha256"]:
+            raise ValueError("shadow_sidecar_production_forecast_mismatch")
+        report = json.loads(report_bytes.decode("utf-8"))
+        if not isinstance(report, dict) or report.get("schema_version") not in {
+            "lumo-five-pillar-shadow-ablation-v1", "lumo-five-pillar-shadow-ablation-v2",
+        }:
+            raise ValueError("shadow_sidecar_schema_invalid")
+        momentum_input = report.get("five_session_momentum_input_pp")
+        return {"status": "computed", "momentum_comparable": momentum_input is not None,
+                "momentum_comparison_status": "frozen_input_available" if momentum_input is not None else "incomparable_fewer_than_six_frozen_bars",
+                "source_provenance_status": report.get("source_provenance_status"),
+                "input_provenance_reason": report.get("input_provenance_reason"),
+                "input_adjustment_contract": report.get("input_adjustment_contract"),
+                "source_adjustment_contract_id": report.get("source_adjustment_contract_id"),
+                "input_source_observation_refs": report.get("input_source_observation_refs"),
+                "performance_metrics_status": report.get("performance_metrics_status"),
+                "paired_outcome_denominator": report.get("paired_outcome_denominator"),
+                "five_session_momentum_input_pp": momentum_input,
+                "proposal_5_6_8_reference": report.get("proposal_5_6_8_reference"),
+                "variants": report.get("variants"),
+                "paired_forecast_deltas_pp": report.get("paired_forecast_deltas_pp"),
+                "run_id": report.get("run_id"),
+                "model_code_sha256": report.get("model_code_sha256"),
+                "input_bars_sha256": report.get("input_bars_sha256"),
+                "research_context_sha256": report.get("research_context_sha256")}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {"status": "invalid", "momentum_comparable": False,
+                "reason": "shadow_sidecar_integrity_or_binding_failed"}
+
+
+def _record_shadow_failure(conn: sqlite3.Connection, code: str, anchor_date: str,
+                           reason_code: str) -> None:
+    safe_reasons = {
+        "shadow_compute_failed", "shadow_module_unavailable",
+        "shadow_input_invalid", "current_variant_output_mismatch",
+        "shadow_sidecar_write_failed",
+    }
+    safe_reason = reason_code if reason_code in safe_reasons else "shadow_compute_failed"
+    try:
+        conn.execute(
+            """INSERT OR IGNORE INTO stock_forecast_shadow_v2_failures
+               (code,anchor_date,reason_code,recorded_at) VALUES (?,?,?,?)""",
+            (code, anchor_date, safe_reason,
+             datetime.now().astimezone().isoformat(timespec="seconds")),
+        )
+    except sqlite3.Error:
+        logger.warning("five_pillar_shadow_receipt_write_failed reason=receipt_persist_failed")
+
+
+def _build_track_shadow_pair_reviews(code: str, predictions: list[dict[str, Any]],
+                                     bars: list[dict[str, Any]], date_to_idx: Mapping[str, int],
+                                     current_anchor: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    from analysis.forecast_shadow_experiment import (
+        PROPOSAL_VARIANTS, VARIANTS, build_five_pillar_shadow_paired_review,
+    )
+
+    rows: list[dict[str, Any]] = []
+    evidence_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+    page_bar_by_date = {str(item.get("date") or ""): item for item in bars}
+    page_latest_date = max(page_bar_by_date) if page_bar_by_date else ""
+    for prediction in predictions:
+        review = prediction.get("shadow_review") or {}
+        variants = review.get("variants") if isinstance(review.get("variants"), Mapping) else {}
+        proposal_bundle = review.get("proposal_5_6_8_reference")
+        proposal_variants = (proposal_bundle.get("variants")
+                             if isinstance(proposal_bundle, Mapping)
+                             and isinstance(proposal_bundle.get("variants"), Mapping) else {})
+        anchor_day = str(prediction.get("anchor_date") or "")
+        sessions = _forecast_target_sessions(anchor_day, 3)
+        contiguous_page_sessions = []
+        for session in sessions:
+            if session["date"] not in page_bar_by_date:
+                break
+            contiguous_page_sessions.append(session)
+        outcome_evidence = None
+        if (review.get("status") == "computed"
+                and review.get("source_provenance_status") == "verified_qfq_observation_batches"
+                and contiguous_page_sessions):
+            end_day = contiguous_page_sessions[-1]["date"]
+            contract_id = str(review.get("source_adjustment_contract_id") or "")
+            cache_key = (anchor_day, end_day, contract_id)
+            outcome_evidence = evidence_cache.get(cache_key)
+            if outcome_evidence is None:
+                outcome_evidence = _read_verified_qfq_range(code, anchor_day, end_day)
+                evidence_cache[cache_key] = outcome_evidence
+        for horizon in (1, 2, 3):
+            target_session = sessions[horizon - 1] if len(sessions) >= horizon else None
+            row: dict[str, Any] = {
+                "signal_date": anchor_day, "horizon": horizon,
+                "target_session_date": target_session.get("date") if target_session else None,
+                "target_session_resolution": target_session.get("resolution") if target_session else "unknown",
+                "sidecar_binding_verified": review.get("status") == "computed",
+                "shadow_input_source_verified": review.get("source_provenance_status") == "verified_qfq_observation_batches",
+                "source_verified": False,
+                "momentum_5d_pp": review.get("five_session_momentum_input_pp"),
+            }
+            predicted_by_variant: dict[str, Any] = {}
+            for variant in VARIANTS:
+                item = variants.get(variant) if isinstance(variants, Mapping) else None
+                point_returns = item.get("point_returns_pp") if isinstance(item, Mapping) else None
+                predicted_by_variant[variant] = point_returns.get(str(horizon)) if isinstance(point_returns, Mapping) else None
+            row["predicted_pp_by_variant"] = predicted_by_variant
+            proposal_predicted: dict[str, Any] = {}
+            for variant in PROPOSAL_VARIANTS:
+                item = proposal_variants.get(variant)
+                point_returns = item.get("point_returns_pp") if isinstance(item, Mapping) else None
+                proposal_predicted[variant] = (point_returns.get(str(horizon))
+                                               if isinstance(point_returns, Mapping) else None)
+            row["proposal_predicted_pp_by_variant"] = proposal_predicted
+            if review.get("status") != "computed":
+                row.update({"pair_status": "unscored", "pair_reason": (
+                    "shadow_sidecar_integrity_failed" if review.get("status") == "invalid"
+                    else "shadow_sidecar_capture_failed" if review.get("status") == "failed"
+                    else "shadow_sidecar_not_recorded_at_freeze"
+                )})
+            elif target_session is None:
+                row.update({"pair_status": "unscored", "pair_reason": "target_session_calendar_unavailable"})
+            elif target_session["date"] not in page_bar_by_date:
+                reason = ("target_session_page_bar_missing" if target_session["date"] <= page_latest_date
+                          else "label_unmatured")
+                row.update({"pair_status": "pending" if reason == "label_unmatured" else "unscored",
+                            "pair_reason": reason})
+            elif len(contiguous_page_sessions) < horizon:
+                row.update({"pair_status": "unscored", "pair_reason": "prior_target_session_bar_missing"})
+            elif review.get("source_provenance_status") != "verified_qfq_observation_batches":
+                row.update({"pair_status": "unscored", "pair_reason": "shadow_input_source_lineage_unverified"})
+            elif not isinstance(outcome_evidence, Mapping) or outcome_evidence.get("status") != "verified":
+                reason = (outcome_evidence.get("reason") if isinstance(outcome_evidence, Mapping)
+                          else "outcome_qfq_source_unverified")
+                row.update({"pair_status": "unscored", "pair_reason": str(reason)})
+            else:
+                frozen_contract = review.get("input_adjustment_contract")
+                frozen_contract = frozen_contract if isinstance(frozen_contract, Mapping) else {}
+                frozen_parameters = frozen_contract.get("parameters")
+                frozen_parameters = frozen_parameters if isinstance(frozen_parameters, Mapping) else {}
+                if (outcome_evidence.get("source") != frozen_contract.get("source")
+                        or outcome_evidence.get("adjustment_contract_id") != review.get("source_adjustment_contract_id")
+                        or outcome_evidence.get("basis_reference") != frozen_contract.get("basis_reference")
+                        or outcome_evidence.get("adjustment_anchor_date") != frozen_parameters.get("adjustment_anchor_date")):
+                    row.update({"pair_status": "unscored", "pair_reason": "outcome_adjustment_contract_mismatch"})
+                else:
+                    outcome_day = target_session["date"]
+                    by_date = {str(item.get("date") or ""): item
+                               for item in outcome_evidence.get("records", [])
+                               if isinstance(item, Mapping)}
+                    record_dates = [str(item.get("date") or "")
+                                    for item in outcome_evidence.get("records", [])
+                                    if isinstance(item, Mapping)]
+                    frozen_anchor = by_date.get(anchor_day)
+                    verified_outcome = by_date.get(outcome_day)
+                    page_outcome = page_bar_by_date.get(outcome_day)
+                    required_prior_days = [item["date"] for item in sessions[:horizon]]
+                    if len(record_dates) != len(set(record_dates)):
+                        row.update({"pair_status": "unscored", "pair_reason": "outcome_duplicate_daily_bar"})
+                    elif any(day not in by_date for day in required_prior_days):
+                        row.update({"pair_status": "unscored", "pair_reason": "outcome_prior_session_bar_missing"})
+                    elif frozen_anchor is None or verified_outcome is None:
+                        row.update({"pair_status": "unscored", "pair_reason": "outcome_exact_daily_bar_missing"})
+                    elif not math.isclose(float(frozen_anchor.get("close") or 0),
+                                          float(prediction.get("anchor_close") or 0),
+                                          rel_tol=0.0, abs_tol=0.0051):
+                        row.update({"pair_status": "unscored", "pair_reason": "frozen_anchor_close_mismatch"})
+                    elif page_outcome is None or not math.isclose(
+                        float(verified_outcome.get("close") or 0), float(page_outcome.get("close") or 0),
+                        rel_tol=0.0, abs_tol=0.0051,
+                    ):
+                        row.update({"pair_status": "unscored", "pair_reason": "verified_outcome_close_does_not_match_page"})
+                    else:
+                        actual_pp = (float(verified_outcome["close"])
+                                     / max(float(frozen_anchor["close"]), 1e-9) - 1.0) * 100.0
+                        row.update({"pair_status": "scored", "pair_reason": None,
+                                    "source_verified": True, "actual_pp": actual_pp,
+                                    "outcome_date": outcome_day})
+            rows.append(row)
+    overall = build_five_pillar_shadow_paired_review(rows, requested_denominator=len(predictions) * 3)
+    current_rows = [row for row in rows if row.get("signal_date") == current_anchor]
+    current = build_five_pillar_shadow_paired_review(current_rows, requested_denominator=3)
+    proposal_variant = PROPOSAL_VARIANTS[0]
+
+    def proposal_rows_for(source_rows):
+        return [{
+            **row,
+            "predicted_pp_by_variant": {
+                "current": (row.get("predicted_pp_by_variant") or {}).get("current"),
+                proposal_variant: (row.get("proposal_predicted_pp_by_variant") or {}).get(proposal_variant),
+            },
+        } for row in source_rows]
+
+    overall["proposal_5_6_reference_paired_review"] = build_five_pillar_shadow_paired_review(
+        proposal_rows_for(rows), requested_denominator=len(predictions) * 3,
+        variant_ids=("current", proposal_variant),
+    )
+    current["proposal_5_6_reference_paired_review"] = build_five_pillar_shadow_paired_review(
+        proposal_rows_for(current_rows), requested_denominator=3,
+        variant_ids=("current", proposal_variant),
+    )
+    return overall, current
+
+
+def _shadow_review_unavailable(requested: int) -> dict[str, Any]:
+    return {
+        "schema_version": "lumo-five-pillar-paired-outcome-review-v2",
+        "status": "insufficient_evidence", "requested_denominator": requested,
+        "valid_pair_denominator": 0, "coverage": 0.0 if requested else None,
+        "neutral_band_abs_pp": 1.5, "exact_flat_outcome_count": 0,
+        "unpaired_reason_counts": {"shadow_review_compute_failed": requested} if requested else {},
+        "variant_metrics_same_pairs": {}, "variants_share_exact_denominator": True,
+        "effect_status": "not_confirmed", "production_forecast_or_admission_changed": False,
+    }
 
 
 def _normalize_date(raw: Any) -> str:
@@ -182,8 +585,25 @@ def compute_composite_3d_forecast(
     bars_upto_anchor: list[dict[str, Any]],
     code: str = "",
     research_ctx: dict[str, Any] | None = None,
+    *,
+    shadow_ablation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compute a deterministic, leak-free 3-day forecast integrating all 5 research pillars (no artificial 2% cap)."""
+    """Compute the unchanged production forecast or one explicit shadow ablation."""
+    known_shadow_ablations = {
+        "current",
+        "remove_duplicate_ret5_keep_half_score_atr",
+        "score_times_atr_no_ret5",
+        "symmetric_market_depression",
+        "disable_market_depression_compression",
+        "remove_catalyst_keep_external",
+        "remove_external_keep_catalyst",
+        "remove_catalyst_external",
+        "combined",
+        "proposal_5_6_reference",
+    }
+    if shadow_ablation_id is not None and shadow_ablation_id not in known_shadow_ablations:
+        raise ValueError("shadow_ablation_id_unsupported")
+    shadow_variant = shadow_ablation_id or "current"
     if not bars_upto_anchor:
         raise ValueError("no_bars_available")
     last = bars_upto_anchor[-1]
@@ -288,12 +708,30 @@ def compute_composite_3d_forecast(
     ctx = research_ctx or {}
     catalyst_boost = float(ctx.get("catalyst_boost") or 0.0)
     external_boost = float(ctx.get("external_boost") or 0.0)
+    if shadow_variant in {"remove_catalyst_keep_external", "remove_catalyst_external", "combined",
+                          "proposal_5_6_reference"}:
+        catalyst_boost = 0.0
+    if shadow_variant in {"remove_external_keep_catalyst", "remove_catalyst_external", "combined"}:
+        external_boost = 0.0
     market_depressed = bool(ctx.get("market_depressed"))
 
     # Unclamped real trend drift bounded ONLY by physical A-share daily price limit (10%/20%/30%)
     limit_pct = _daily_price_limit_pct(code)
-    raw_drift = 0.5 * (score * atr_pct) + 0.5 * ret5_daily
-    if market_depressed and raw_drift > 0:
+    ret5_drift = 0.0 if shadow_variant in {
+        "remove_duplicate_ret5_keep_half_score_atr", "score_times_atr_no_ret5", "combined",
+        "proposal_5_6_reference",
+    } else ret5_daily
+    score_atr_multiplier = 1.0 if shadow_variant in {
+        "score_times_atr_no_ret5", "proposal_5_6_reference",
+    } else 0.5
+    raw_drift = (score * atr_pct if shadow_variant == "proposal_5_6_reference"
+                 else score_atr_multiplier * (score * atr_pct) + 0.5 * ret5_drift)
+    apply_market_compression = shadow_variant != "disable_market_depression_compression"
+    if market_depressed and shadow_variant == "proposal_5_6_reference":
+        raw_drift *= 0.85
+    elif market_depressed and apply_market_compression and (
+        raw_drift > 0 or shadow_variant in {"symmetric_market_depression", "combined"}
+    ):
         raw_drift *= 0.75  # Depressed market dampens upside expectation, never dampens downside
     daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
 
@@ -316,7 +754,7 @@ def compute_composite_3d_forecast(
         f"参考支撑 {support_price:.2f} / 压力 {resistance_price:.2f}。{breakdown_text}"
     )
 
-    return {
+    result = {
         "anchor_date": anchor_date,
         "direction": direction,
         "anchor_close": round(close, 2),
@@ -327,6 +765,18 @@ def compute_composite_3d_forecast(
         "resistance_price": resistance_price,
         "summary": summary,
     }
+    if shadow_variant == "proposal_5_6_reference":
+        result["shadow_reference"] = {
+            "version": "lumo-forecast-5-6-8-reference-v1",
+            "raw_drift_before_market_compression": score * atr_pct,
+            "raw_drift_after_market_compression": raw_drift,
+            "market_depressed": market_depressed,
+            "compression_factor": 0.85 if market_depressed else 1.0,
+            "catalyst_label": str(ctx.get("catalyst_label") or "无"),
+            "catalyst_boost_applied": catalyst_boost,
+            "external_boost_applied": external_boost,
+        }
+    return result
 
 
 def _now_shanghai() -> datetime:
@@ -344,6 +794,54 @@ def _is_before_next_open(anchor_date: str, has_subsequent_bar: bool) -> bool:
         return True
     # Next calendar day(s) after anchor_date: allow refresh strictly before 09:30
     return (now.hour, now.minute) < (9, 30)
+
+
+def _is_current_shadow_freeze_window(anchor_date: str) -> bool:
+    """Allow immutable shadow capture only after the latest close and before next open."""
+    try:
+        from zoneinfo import ZoneInfo
+        from data_store.official_calendar import latest_completed_session, prospective_target_session
+
+        now = _now_shanghai()
+        if latest_completed_session(now) != anchor_date:
+            return False
+        next_day = prospective_target_session(now, after_date=anchor_date)
+        if not next_day:
+            return False
+        next_open = datetime.fromisoformat(f"{next_day}T09:30:00").replace(
+            tzinfo=ZoneInfo("Asia/Shanghai"),
+        )
+        return now < next_open
+    except (OSError, ValueError, TypeError):
+        return False
+    except Exception:
+        logger.warning("five_pillar_shadow_capture_window_unavailable reason=calendar_check_failed")
+        return False
+
+
+def _forecast_target_sessions(anchor_date: str, count: int = 3) -> list[dict[str, str]]:
+    """Resolve exact T+N session dates and retain confirmed/provisional status."""
+    try:
+        from data_store.official_calendar import calendar_rows_with_status
+
+        start = (date.fromisoformat(str(anchor_date)[:10]) + timedelta(days=1)).isoformat()
+        end = (date.fromisoformat(start) + timedelta(days=max(14, int(count) * 7))).isoformat()
+        rows, _ = calendar_rows_with_status(start, end)
+        if not rows:
+            return []
+        sessions = []
+        for day, status in rows:
+            if status == "closed":
+                continue
+            sessions.append({"date": f"{day[:4]}-{day[4:6]}-{day[6:8]}", "resolution": status})
+            if len(sessions) >= max(1, int(count)):
+                break
+        return sessions
+    except (OSError, TypeError, ValueError):
+        return []
+    except Exception:
+        logger.warning("forecast_target_calendar_unavailable reason=calendar_resolution_failed")
+        return []
 
 
 def ensure_frozen_forecast(
@@ -374,6 +872,52 @@ def ensure_frozen_forecast(
 
     research_ctx = _load_research_context(conn, code, actual_anchor)
     fc = compute_composite_3d_forecast(upto, code=code, research_ctx=research_ctx)
+    if (_is_current_shadow_freeze_window(fc["anchor_date"])
+            and not _has_current_shadow_binding(conn, code, fc["anchor_date"], fc)):
+        try:
+            from analysis.forecast_shadow_experiment import run_five_pillar_shadow_ablation
+            verified_input = _match_frozen_input_to_verified_qfq(code, upto)
+            shadow = run_five_pillar_shadow_ablation(
+                code=code, bars_upto_anchor=upto, research_context=research_ctx,
+                verified_input_provenance=verified_input,
+            )
+            current_shadow = shadow["variants"]["current"]["targets"]
+            if current_shadow == {"1": fc["target_1d"], "2": fc["target_2d"], "3": fc["target_3d"]}:
+                frozen_payload = {key: fc.get(key) for key in (
+                    "anchor_date", "direction", "anchor_close", "target_1d", "target_2d", "target_3d",
+                    "support_price", "resistance_price", "summary")
+                }
+                production_sha = hashlib.sha256(json.dumps(
+                    frozen_payload, ensure_ascii=False, sort_keys=True,
+                    separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8")).hexdigest()
+                shadow["production_forecast_sha256"] = production_sha
+                report_json = json.dumps(shadow, ensure_ascii=False, sort_keys=True,
+                                          separators=(",", ":"), allow_nan=False)
+                report_sha = hashlib.sha256(report_json.encode("utf-8")).hexdigest()
+                try:
+                    conn.execute("""INSERT OR IGNORE INTO stock_forecast_shadow_v2 (
+                        run_id,code,anchor_date,production_forecast_sha256,report_json,report_sha256,recorded_at
+                    ) VALUES (?,?,?,?,?,?,?)""", (
+                        shadow["run_id"], code, fc["anchor_date"], production_sha, report_json,
+                        report_sha, datetime.now().astimezone().isoformat(timespec="seconds"),
+                    ))
+                except sqlite3.Error:
+                    _record_shadow_failure(conn, code, fc["anchor_date"], "shadow_sidecar_write_failed")
+                    logger.warning("five_pillar_shadow_sidecar_unavailable reason=shadow_sidecar_write_failed")
+            else:
+                _record_shadow_failure(conn, code, fc["anchor_date"], "current_variant_output_mismatch")
+                logger.warning("five_pillar_shadow_sidecar_unavailable reason=current_variant_output_mismatch")
+        except Exception as exc:
+            # Keep the production forecast path unchanged; persist only a bounded, redacted reason code.
+            if isinstance(exc, ImportError):
+                reason_code = "shadow_module_unavailable"
+            elif isinstance(exc, (TypeError, ValueError, OverflowError)):
+                reason_code = "shadow_input_invalid"
+            else:
+                reason_code = "shadow_compute_failed"
+            _record_shadow_failure(conn, code, fc["anchor_date"], reason_code)
+            logger.warning("five_pillar_shadow_sidecar_unavailable reason=%s", reason_code)
     now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if existing is not None:
         conn.execute(
@@ -456,9 +1000,11 @@ def get_stock_forecast_track(
             return {"success": False, "error": "无法生成综合研判冻结标注"}
 
         real_anchor = frozen["anchor_date"]
+        current_shadow_review = _load_shadow_review(conn, clean_code, real_anchor, frozen)
         # Split bars around real_anchor
         before_bars = [b for b in bars if b["date"] <= real_anchor][-3:]
-        after_bars = [b for b in bars if b["date"] > real_anchor][:3]
+        page_bar_by_date = {str(b.get("date") or ""): b for b in bars}
+        target_sessions = _forecast_target_sessions(real_anchor, 3)
 
         targets = [
             {"step": 1, "label": "第1日", "target": frozen["target_1d"]},
@@ -469,10 +1015,22 @@ def get_stock_forecast_track(
         hit_days = 0
         anchor_close = float(frozen["anchor_close"])
         pred_dir_sign = 1 if frozen["direction"] == "偏强" else (-1 if frozen["direction"] == "偏弱" else 0)
+        prior_target_bar_missing = False
 
         for idx, t in enumerate(targets):
-            if idx < len(after_bars):
-                ab = after_bars[idx]
+            target_session = target_sessions[idx] if idx < len(target_sessions) else None
+            t["target_session_date"] = target_session.get("date") if target_session else None
+            t["target_session_resolution"] = target_session.get("resolution") if target_session else "unknown"
+            ab = page_bar_by_date.get(str(t["target_session_date"] or ""))
+            if target_session is None:
+                t["outcome_status"] = "target_session_calendar_unavailable"
+                ab = None
+                prior_target_bar_missing = True
+            elif prior_target_bar_missing:
+                t["outcome_status"] = "prior_target_session_bar_missing"
+                ab = None
+            elif ab is not None:
+                t["outcome_status"] = "page_bar_present_source_not_verified"
                 actual_close = float(ab["close"])
                 t["actual_date"] = ab["date"]
                 t["actual_close"] = round(actual_close, 2)
@@ -481,16 +1039,24 @@ def get_stock_forecast_track(
                 t["actual_low"] = round(float(ab["low"]), 2)
                 err_pct = (actual_close - t["target"]) / max(anchor_close, 1e-6) * 100.0
                 t["error_pct"] = round(err_pct, 2)
-                actual_ret = actual_close - anchor_close
-                if pred_dir_sign == 0:
-                    hit = abs(actual_ret / max(anchor_close, 1e-6)) <= 0.025
-                else:
-                    hit = (actual_ret * pred_dir_sign) > 0
+                actual_ret_pct = (actual_close / max(anchor_close, 1e-6) - 1.0) * 100.0
+                actual_neutral = abs(actual_ret_pct) <= 1.5 + 1e-9
+                t["actual_return_pct"] = actual_ret_pct
+                t["actual_neutral"] = actual_neutral
+                hit = actual_neutral if pred_dir_sign == 0 else (
+                    not actual_neutral and (actual_ret_pct > 0) == (pred_dir_sign > 0)
+                )
                 t["hit"] = bool(hit)
                 filled_days += 1
                 if hit:
                     hit_days += 1
             else:
+                t["outcome_status"] = (
+                    "expected_target_session_bar_missing"
+                    if str(t["target_session_date"] or "") <= max(page_bar_by_date, default="")
+                    else "label_unmatured"
+                )
+                prior_target_bar_missing = True
                 t["actual_date"] = None
                 t["actual_close"] = None
                 t["error_pct"] = None
@@ -515,14 +1081,23 @@ def get_stock_forecast_track(
         eval_count = 0
         eval_hits = 0
         abs_errors = []
+        directional_population = 0
+        directional_denominator = 0
+        directional_hits = 0
+        neutral_denominator = 0
+        neutral_hits = 0
+        momentum_hits = 0
 
         for r in track_rows:
             rd = dict(r)
             ad = rd["anchor_date"]
             if ad < min_date:
                 continue
-            idx = date_to_idx.get(ad)
-            actual_next = bars[idx + 1] if (idx is not None and idx + 1 < len(bars)) else None
+            target_sessions = _forecast_target_sessions(ad, 3)
+            target_session_dates = [item["date"] for item in target_sessions]
+            target_session_resolutions = [item["resolution"] for item in target_sessions]
+            actual_next = page_bar_by_date.get(target_session_dates[0]) if target_session_dates else None
+            shadow_review = _load_shadow_review(conn, clean_code, ad, rd)
             hit = None
             err_pct = None
             if actual_next is not None:
@@ -530,14 +1105,36 @@ def get_stock_forecast_track(
                 base = float(rd["anchor_close"])
                 err_pct = round((ac - float(rd["target_1d"])) / max(base, 1e-6) * 100.0, 2)
                 sign = 1 if rd["direction"] == "偏强" else (-1 if rd["direction"] == "偏弱" else 0)
-                ret = ac - base
-                hit = (abs(ret / max(base, 1e-6)) <= 0.02) if sign == 0 else ((ret * sign) > 0)
+                actual_ret_pct = (ac / max(base, 1e-6) - 1.0) * 100.0
+                actual_neutral = abs(actual_ret_pct) <= 1.5 + 1e-9
+                hit = actual_neutral if sign == 0 else (
+                    not actual_neutral and (actual_ret_pct > 0) == (sign > 0)
+                )
                 eval_count += 1
                 if hit:
                     eval_hits += 1
                 abs_errors.append(abs(err_pct))
+                if actual_neutral:
+                    neutral_denominator += 1
+                    neutral_hits += sign == 0
+                else:
+                    directional_population += 1
+                    momentum5 = shadow_review.get("five_session_momentum_input_pp")
+                    if momentum5 is not None:
+                        try:
+                            momentum5 = float(momentum5)
+                            if math.isfinite(momentum5):
+                                directional_denominator += 1
+                                directional_hits += sign != 0 and ((actual_ret_pct > 0) == (sign > 0))
+                                momentum_hits += abs(momentum5) > 1.5 + 1e-9 and ((actual_ret_pct > 0) == (momentum5 > 0))
+                        except (TypeError, ValueError, OverflowError):
+                            pass
 
-            actual_3d = bars[idx + 3] if (idx is not None and idx + 3 < len(bars)) else None
+            all_target_sessions_present = (
+                len(target_session_dates) >= 3
+                and all(day in page_bar_by_date for day in target_session_dates[:3])
+            )
+            actual_3d = page_bar_by_date.get(target_session_dates[2]) if all_target_sessions_present else None
             predictions.append(
                 {
                     "anchor_date": ad,
@@ -547,14 +1144,26 @@ def get_stock_forecast_track(
                     "target_1d": rd["target_1d"],
                     "target_2d": rd["target_2d"],
                     "target_3d": rd["target_3d"],
+                    "target_session_dates": target_session_dates,
+                    "target_session_resolutions": target_session_resolutions,
                     "actual_next_date": actual_next["date"] if actual_next else None,
                     "actual_next_close": round(float(actual_next["close"]), 2) if actual_next else None,
                     "actual_3d_date": actual_3d["date"] if actual_3d else None,
                     "actual_3d_close": round(float(actual_3d["close"]), 2) if actual_3d else None,
                     "hit": hit,
                     "error_pct": err_pct,
+                    "shadow_review": shadow_review,
                 }
             )
+
+        try:
+            five_pillar_shadow_review, current_shadow_performance_review = _build_track_shadow_pair_reviews(
+                clean_code, predictions, bars, date_to_idx, real_anchor,
+            )
+        except Exception as exc:
+            logger.warning("five_pillar_shadow_review_unavailable error_type=%s", type(exc).__name__)
+            five_pillar_shadow_review = _shadow_review_unavailable(len(predictions) * 3)
+            current_shadow_performance_review = _shadow_review_unavailable(3)
 
         from analysis.mine_sweeper import resolve_stock_names
         name_map = resolve_stock_names([clean_code])
@@ -575,6 +1184,8 @@ def get_stock_forecast_track(
                 "support_price": frozen["support_price"],
                 "resistance_price": frozen["resistance_price"],
                 "summary": frozen["summary"],
+                "shadow_review": current_shadow_review,
+                "shadow_performance_review": current_shadow_performance_review,
                 "before_bars": before_bars,
                 "targets": targets,
                 "filled_days": filled_days,
@@ -584,11 +1195,24 @@ def get_stock_forecast_track(
                 "days": len(recent_bars),
                 "bars": recent_bars,
                 "predictions": predictions,
+                "five_pillar_shadow_review": five_pillar_shadow_review,
                 "stats": {
                     "total_predictions": len(predictions),
                     "evaluated_count": eval_count,
                     "hit_count": eval_hits,
                     "hit_rate_pct": round(eval_hits / eval_count * 100.0, 1) if eval_count > 0 else None,
+                    "neutral_band_abs_pct": 1.5,
+                    "directional_population_excluding_actual_neutral": directional_population,
+                    "directional_denominator_excluding_actual_neutral": directional_denominator,
+                    "directional_hit_rate_excluding_actual_neutral_pct":
+                        round(directional_hits / directional_denominator * 100.0, 1) if directional_denominator else None,
+                    "neutral_hit_rate_pct": round(neutral_hits / neutral_denominator * 100.0, 1) if neutral_denominator else None,
+                    "neutral_denominator_actual_neutral": neutral_denominator,
+                    "momentum_5d_baseline_denominator": directional_denominator,
+                    "momentum_5d_baseline_hit_rate_pct":
+                        round(momentum_hits / directional_denominator * 100.0, 1) if directional_denominator else None,
+                    "random_baseline_theoretical_hit_rate_pct": 50.0,
+                    "directional_and_momentum_same_denominator": True,
                     "avg_abs_error_pct": round(sum(abs_errors) / len(abs_errors), 2) if abs_errors else None,
                 },
             },
@@ -615,13 +1239,10 @@ def saved_forecast_track_codes(codes: list[str], anchor_date: str) -> list[str] 
     if not normalized_codes or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", anchor):
         return []
 
-    candidates = [
-        os.environ.get("LUMO_DB_PATH", ""),
-        "/data/user/data/lumo_data.sqlite",
-        str(Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"),
-    ]
-    path = next((Path(raw) for raw in candidates if raw and Path(raw).is_file()), None)
-    if path is None:
+    from data_store.connection import readonly_db_path
+
+    path = readonly_db_path()
+    if not path.is_file():
         return []
     try:
         conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5.0)
@@ -699,12 +1320,12 @@ def saved_chart_sample_codes(codes, anchor, target):
 
 
 def _freeze_status_path() -> Path:
-    for raw in (os.environ.get("LUMO_WATCHLIST_FREEZE_STATUS", ""), "/data/user/data/watchlist_freeze_status.json"):
-        if raw and Path(raw).parent.exists():
-            return Path(raw)
-    local = Path(__file__).resolve().parent.parent / "data" / "watchlist_freeze_status.json"
-    local.parent.mkdir(parents=True, exist_ok=True)
-    return local
+    configured = os.environ.get("LUMO_WATCHLIST_FREEZE_STATUS")
+    if configured:
+        return Path(configured).expanduser()
+    from webui.services.paths import user_root
+
+    return user_root() / "data" / "watchlist_freeze_status.json"
 
 
 def get_watchlist_freeze_status() -> dict[str, Any]:
@@ -778,27 +1399,14 @@ def get_watchlist_freeze_status() -> dict[str, Any]:
 
 def batch_freeze_watchlist_tracks() -> dict[str, Any]:
     """Batch-freeze latest closed-day composite 3-day forecasts for all watchlist stocks."""
-    import json
+    from webui.core import WATCHLIST_SERVICE
 
-    codes: list[str] = []
-    for p in (
-        Path("/data/user/data/watchlist.json"),
-        Path("/data/user/config/watchlist.json"),
-        Path(__file__).resolve().parent.parent / "data" / "watchlist.json",
-    ):
-        if p.exists():
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                rows = raw if isinstance(raw, list) else (raw.get("items") or raw.get("stocks") or raw.get("watchlist") or [])
-                for it in rows:
-                    c = it.strip() if isinstance(it, str) else str(it.get("code") or it.get("stock_code") or "").strip()
-                    if c and c.isdigit() and len(c) == 6:
-                        codes.append(c)
-                if codes:
-                    break
-            except Exception:
-                pass
-    codes = list(dict.fromkeys(codes))
+    codes = list(dict.fromkeys(
+        str(item.get("code") or "").strip()
+        for item in WATCHLIST_SERVICE.list_items()
+        if str(item.get("code") or "").strip().isdigit()
+        and len(str(item.get("code") or "").strip()) == 6
+    ))
     from data_store.official_calendar import latest_completed_session, prospective_target_session
     from zoneinfo import ZoneInfo
     now = _now_shanghai()

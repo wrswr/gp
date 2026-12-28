@@ -28,16 +28,9 @@ async function run() {
     c6DailyForecastLoadModel: node(),
     c6DailyForecastEvaluate: node(),
     c6DailyForecastEvaluationStatus: node(),
-    c6DailyAuthUsername: node(),
-    c6DailyAuthPassword: node(),
-    c6DailyAuthLogin: node(),
-    c6DailyAuthLogout: node(),
     c6DailyAuthStatus: node(),
   };
-  nodes.c6DailyAuthUsername.value = "alice";
-  nodes.c6DailyAuthPassword.value = "password";
   nodes.c6DailyForecastCode.value = "600000.SH";
-  nodes.c6DailyAuthLogout.hidden = true;
   const dailyPayload = { period: "daily", available: true,
     records: Array.from({ length: 21 }, (_, index) => ({
       date: `2026-10-${String(index + 1).padStart(2, "0")}`,
@@ -92,21 +85,34 @@ async function run() {
     },
     effect_status: "not_confirmed",
     acceptance_status: "not_accepted",
-    models: [{ model_version: "B1@daily-v1", horizons: {
-      "1": { requested_denominator: 2, scored_denominator: 0, coverage: 0 },
-      "2": { requested_denominator: 2, scored_denominator: 1, coverage: 0.5 },
-      "3": { requested_denominator: 2, scored_denominator: 2, coverage: 1 },
-    } }],
+    models: [{ model_version: "B1@daily-v1", horizons: Object.fromEntries([0, 1, 2].map((valid, index) => {
+      const band = {
+        neutral_band_abs_pp: 1.5,
+        valid_pair_denominator: valid,
+        category_accuracy: valid ? 1 : null,
+        predicted_category_counts: { up: valid, down: 0, neutral: 0 },
+        actual_category_counts: { up: valid, down: 0, neutral: 0 },
+        pure_directional_denominator: valid,
+        pure_directional_hits: valid,
+        exact_flat_counts: { actual_flat: 0, predicted_flat: 0, both_flat: 0, one_side_flat: 0 },
+        momentum5_paired_denominator: 0,
+        model_category_hits_on_common_pairs: 0,
+        momentum5_category_hits_on_common_pairs: 0,
+      };
+      return [String(index + 1), {
+        requested_denominator: 2,
+        scored_denominator: valid,
+        coverage: valid / 2,
+        paired_review_v2: {
+          valid_pair_denominator: valid,
+          unpaired_reason_counts: valid < 2 ? { outcome_not_mature: 2 - valid } : {},
+          neutral_band_sensitivity: [band],
+        },
+      }];
+    })) }],
   };
   let fetchImpl = async (url, options) => {
     sent.push({ url, options });
-    if (url === "/api/c6/auth/login") {
-      return { ok: true, status: 200, json: async () => ({ success: true,
-        user: { username: "alice" }, access_token: "A".repeat(54) }) };
-    }
-    if (url === "/api/c6/auth/logout") {
-      return { ok: true, status: 200, json: async () => ({ success: true }) };
-    }
     if (url === "/api/c6/model/load") {
       return { ok: true, status: 200, json: async () => ({ success: true,
         daily_archive_ready: true, model_info: { artifact_sha256: "a".repeat(64) } }) };
@@ -204,14 +210,14 @@ async function run() {
   nodes.c6DailyForecastModel.listeners.change();
   assert.equal(nodes.c6DailyForecastRun.disabled, true,
     "local Kronos preview requires an explicitly loaded local model");
-  assert.match(nodes.c6DailyForecastStatus.textContent, /先登录并加载本地 Kronos 固定权重/);
+  assert.match(nodes.c6DailyForecastStatus.textContent, /加载本地 Kronos 固定权重后可运行未归档研究预览/);
 
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "formal run requires login");
-  assert.equal(nodes.c6DailyForecastEvaluate.disabled, true, "archive evaluation requires login");
-  assert.equal(nodes.c6DailyForecastLoadModel.disabled, true, "model load requires login");
-  await nodes.c6DailyAuthLogin.listeners.click();
-  assert.equal(nodes.c6DailyAuthPassword.value, "", "password cleared after login");
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "formal run also requires server model readiness");
+  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true,
+    "Kronos remains excluded from formal output in the local no-login UI");
+  assert.equal(nodes.c6DailyForecastEvaluate.disabled, false,
+    "read-only archive evaluation is available in local mode without application login");
+  assert.equal(nodes.c6DailyForecastLoadModel.disabled, false,
+    "local research model loading is available without application login");
   nodes.c6DailyForecastModel.value = "B1";
   nodes.c6DailyForecastModel.listeners.change();
   assert.equal(nodes.c6DailyForecastFormalRun.disabled, false, "B1 must not require Kronos weights");
@@ -226,7 +232,10 @@ async function run() {
   const modelLoad = sent.find((entry) => entry.url === "/api/c6/model/load");
   assert.ok(modelLoad, "model loader endpoint called");
   assert.deepEqual(JSON.parse(modelLoad.options.body), { model_key: "kronos-mini", device: "cpu" });
-  assert.equal(modelLoad.options.headers.Authorization, `Bearer ${"A".repeat(54)}`);
+  assert.equal(modelLoad.options.headers.Authorization, undefined,
+    "local same-origin requests do not invent an application bearer token");
+  assert.equal(modelLoad.options.credentials, "same-origin",
+    "model loader uses the local same-origin request path");
   assert.match(nodes.c6DailyAuthStatus.textContent, /Kronos-mini 已加载/);
   assert.equal(nodes.c6DailyForecastFormalRun.disabled, true,
     "loading the local research model does not grant formal forecast admission");
@@ -266,12 +275,15 @@ async function run() {
   const evaluationRequest = sent.find((entry) => entry.url === "/api/daily-forecast/evaluation");
   assert.ok(evaluationRequest, "read-only archive evaluation endpoint called");
   assert.equal(evaluationRequest.options.method, "GET");
-  assert.equal(evaluationRequest.options.headers.Authorization, `Bearer ${"A".repeat(54)}`);
+  assert.equal(evaluationRequest.options.headers, undefined,
+    "archive evaluation does not attach a synthetic bearer token");
+  assert.equal(evaluationRequest.options.credentials, "same-origin");
   assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /本账户归档 2 条/);
-  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /B1@daily-v1 · 1日：已评分 0\/2，覆盖 0.0%/);
-  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /2日：已评分 1\/2，覆盖 50.0%/);
-  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /3日：已评分 2\/2，覆盖 100.0%/);
-  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /本地归档可用于开发研究/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /B1@daily-v1 · 1日：总分母 2，标签状态 无标签状态记录，成熟可计分 0，覆盖 0.0%/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /2日：总分母 2，标签状态 无标签状态记录，成熟可计分 1，覆盖 50.0%/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /3日：总分母 2，标签状态 无标签状态记录，成熟可计分 2，覆盖 100.0%/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /未配对原因 outcome_not_mature:1/);
+  assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /档案描述统计：本区只复盘已保存记录/);
   assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /预测效果：待成熟样本确认/);
   assert.match(nodes.c6DailyForecastEvaluationStatus.textContent, /不等于历史时点完整或预测效果已验证/);
   evaluationPayload.archive_scope = {
@@ -291,7 +303,10 @@ async function run() {
   await nodes.c6DailyForecastFormalRun.listeners.click();
   const formalRequest = sent.find((entry) => entry.url === "/api/daily-forecast/run");
   assert.ok(formalRequest, "formal forecast endpoint called");
-  assert.equal(formalRequest.options.headers.Authorization, `Bearer ${"A".repeat(54)}`);
+  assert.equal(formalRequest.options.headers["Content-Type"], "application/json");
+  assert.equal(formalRequest.options.headers.Authorization, undefined,
+    "formal forecast uses the local same-origin request path without an application bearer token");
+  assert.equal(formalRequest.options.credentials, "same-origin");
   const formalBody = JSON.parse(formalRequest.options.body);
   assert.deepEqual(Object.keys(formalBody).sort(), ["code", "model", "requested_end", "requested_start"]);
   assert.equal(formalBody.code, "600000.SH");
@@ -301,38 +316,6 @@ async function run() {
   assert.match(nodes.c6DailyAuthStatus.textContent, /服务器尚未安装管理员签名的数据源证据配置/);
   assert.match(nodes.c6DailyAuthStatus.textContent, /没有生成或归档预测/);
   assert.equal(nodes.c6DailyForecastResults.children.length, 0, "blocked formal run renders no forecast");
-  nodes.c6DailyForecastModel.value = "KRONOS";
-  nodes.c6DailyForecastModel.listeners.change();
-  await nodes.c6DailyAuthLogout.listeners.click();
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true, "formal run disabled after logout");
-  assert.equal(nodes.c6DailyForecastEvaluate.disabled, true, "archive evaluation disabled after logout");
-
-  let resolveLateModelLoad;
-  fetchImpl = async (url) => {
-    if (url === "/api/c6/model/load") return new Promise((resolve) => { resolveLateModelLoad = resolve; });
-    if (url === "/api/c6/auth/logout") return { ok: true, status: 200, json: async () => ({ success: true }) };
-    if (url === "/api/c6/auth/login") return { ok: true, status: 200, json: async () => ({
-      success: true, user: { username: "alice" }, access_token: "B".repeat(54),
-    }) };
-    throw new Error(`unexpected request during stale model-load test: ${url}`);
-  };
-  await nodes.c6DailyAuthLogin.listeners.click();
-  const pendingModelLoad = nodes.c6DailyForecastLoadModel.listeners.click();
-  assert.ok(resolveLateModelLoad, "deferred model load started");
-  await nodes.c6DailyAuthLogout.listeners.click();
-  resolveLateModelLoad({ ok: true, status: 200, json: async () => ({ success: true,
-    daily_archive_ready: true, model_info: { artifact_sha256: "b".repeat(64) } }) });
-  await pendingModelLoad;
-  assert.equal(nodes.c6DailyAuthStatus.textContent, "已退出；正式预测需重新登录",
-    "late response from the logged-out session must not overwrite logout state");
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true,
-    "late model-load response must not enable formal run after logout");
-  await nodes.c6DailyAuthLogin.listeners.click();
-  assert.equal(nodes.c6DailyForecastFormalRun.disabled, true,
-    "a new session must load the model again after a stale prior-session response");
-  nodes.c6DailyForecastModel.value = "B0";
-  nodes.c6DailyForecastModel.listeners.change();
-
   window.__lumoC6KlineContext = { code: "600000.SH", payload: { period: "5m", available: true, records: [] } };
   window.lumoC6DailyForecastContextChanged();
   assert.equal(nodes.c6DailyForecastRun.disabled, true);

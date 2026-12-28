@@ -344,7 +344,11 @@ def run_formal_daily_forecast(
     }
     _refresh_content_hash(forecast)
     try:
-        repository = DailyForecastRepository(Path(user_data_root) / "data")
+        # Keep the formal daily-forecast writer on the same scoped archive used
+        # by the read/history routes. The request's point-in-time inputs remain
+        # sourced separately from ``user_data_root`` above.
+        from webui.services.paths import results_dir
+        repository = DailyForecastRepository(results_dir())
         persisted = repository.create_snapshot(forecast, require_model_input_snapshot=True)
     except Exception:
         return _unavailable("daily_snapshot_persist_failed", admission=admission)

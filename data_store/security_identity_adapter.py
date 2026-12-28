@@ -18,7 +18,11 @@ import pandas as pd
 import requests
 
 from data_store.data_acquisition_adapter import AcquisitionBatch
-from data_store.stock_universe import is_sh_sz_mainboard_code, is_st_security_name
+from data_store.stock_universe import (
+    is_sh_sz_mainboard_code,
+    normalize_sh_sz_mainboard_ts_code,
+    is_st_security_name,
+)
 
 EASTMONEY_IDENTITY_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -31,15 +35,7 @@ _WEBQUOTE_IDENTITY_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 def _normalize_ts_code(value: Any) -> str:
-    text = str(value or "").strip().upper()
-    digits, dot, suffix = text.partition(".")
-    if not re.fullmatch(r"[0-9]{6}", digits):
-        return ""
-    exchange = "SH" if digits.startswith("6") else "SZ"
-    if dot and suffix != exchange:
-        return ""
-    code = f"{digits}.{exchange}"
-    return code if is_sh_sz_mainboard_code(code) else ""
+    return normalize_sh_sz_mainboard_ts_code(value)
 
 
 def _target_day(value: Any) -> str:

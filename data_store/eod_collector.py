@@ -28,15 +28,18 @@ def _rows_to_json(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [json.loads(canonical_json(dict(row))) for row in rows]
 
 
-def _calendar_fingerprint(anchor_date: str) -> tuple[str, str]:
-    """Fingerprint the exact local official-calendar row used for this batch."""
-    from data_store.official_calendar import calendar_rows
+def _calendar_fingerprint(anchor_date: str) -> tuple[str, str, str]:
+    """Fingerprint the exact parsed row and original config file used by this batch."""
+    from data_store import official_calendar
 
     day = str(anchor_date or "").strip().replace("-", "")[:8]
     if len(day) != 8 or not day.isdigit():
         raise ValueError("calendar_anchor_date_invalid")
     iso_day = f"{day[:4]}-{day[4:6]}-{day[6:8]}"
-    rows, schedule = calendar_rows(iso_day, iso_day)
+    calendar_path = Path(official_calendar.SCHEDULE)
+    raw_calendar = calendar_path.read_bytes()
+    schedule = json.loads(raw_calendar.decode("utf-8"))
+    rows, schedule = official_calendar.calendar_rows(iso_day, iso_day, schedule=schedule)
     if len(rows) != 1 or rows[0][0] != day or int(rows[0][1]) != 1:
         raise ValueError(f"official_calendar_session_unavailable:{day}")
     version = str(schedule.get("version") or "").strip()
@@ -47,7 +50,7 @@ def _calendar_fingerprint(anchor_date: str) -> tuple[str, str]:
         "exchange": str(schedule.get("exchange") or ""),
         "rows": [list(row) for row in rows],
     }).encode("utf-8")
-    return hashlib.sha256(material).hexdigest(), version
+    return hashlib.sha256(material).hexdigest(), version, hashlib.sha256(raw_calendar).hexdigest()
 
 
 def collect_eod_snapshot(
@@ -160,7 +163,7 @@ def collect_eod_snapshot(
         identity_evidence_malformed_sources=identity_resolution["malformed_sources"],
         identity_evidence_malformed_rows=identity_resolution["malformed_rows"],
     )
-    calendar_sha256, calendar_version = _calendar_fingerprint(coverage["anchor_date"])
+    calendar_sha256, calendar_version, calendar_file_sha256 = _calendar_fingerprint(coverage["anchor_date"])
     response_sha256 = sha256_json(rows)
     request_record = build_request_record(
         source_id,
@@ -199,6 +202,7 @@ def collect_eod_snapshot(
             fetch_error, *request_errors,
             "response_received_after_explicit_cutoff" if received_after_cutoff else "",
         ] if item],
+        calendar_file_sha256=calendar_file_sha256,
     )
     manifest["response_received_at"] = _iso_utc(actual_finished_at)
     manifest["response_cutoff_status"] = "after_cutoff" if received_after_cutoff else "on_time"

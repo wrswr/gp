@@ -116,14 +116,14 @@ def test_load_captures_source_errors():
 def test_news_feeds_use_current_akshare_interfaces(monkeypatch):
     monkeypatch.setattr(MarketIntelligenceService, "_maybe_refresh_industry_map", lambda _self: None)
     fake_akshare = SimpleNamespace(
-        stock_news_global_ths=lambda: pd.DataFrame([{
+        stock_info_global_ths=lambda: pd.DataFrame([{
             "标题": "同花顺快讯", "内容": "正文", "发布时间": "2026-12-23 10:00:00",
             "链接": "https://example.com/ths",
         }]),
-        stock_news_global_sina=lambda: pd.DataFrame([{
+        stock_info_global_sina=lambda: pd.DataFrame([{
             "时间": "2026-12-23 10:01:00", "内容": "新浪快讯正文",
         }]),
-        stock_news_global_em=lambda: pd.DataFrame([{
+        stock_info_global_em=lambda: pd.DataFrame([{
             "标题": "东财快讯", "摘要": "东财正文", "发布时间": "2026-12-23 10:02:00",
             "链接": "https://example.com/em",
         }]),
@@ -134,6 +134,26 @@ def test_news_feeds_use_current_akshare_interfaces(monkeypatch):
     assert service.fetch_ths_flash()[0]["title"] == "同花顺快讯"
     assert service.fetch_sina_flash()[0]["title"] == "新浪快讯正文"
     assert service.fetch_eastmoney_news()[0]["title"] == "东财快讯"
+
+
+def test_global_news_uses_legacy_akshare_names_when_new_names_are_missing(monkeypatch):
+    monkeypatch.setattr(MarketIntelligenceService, "_maybe_refresh_industry_map", lambda _self: None)
+    fake_akshare = SimpleNamespace(
+        stock_news_global_ths=lambda: pd.DataFrame([{
+            "标题": "legacy ths", "内容": "正文", "发布时间": "2026-12-23 10:00:00",
+            "链接": "https://example.com/ths",
+        }]),
+        stock_news_global_sina=lambda: pd.DataFrame([{"时间": "2026-12-23 10:01:00", "内容": "legacy sina"}]),
+        stock_news_global_em=lambda: pd.DataFrame([{
+            "标题": "legacy em", "摘要": "正文", "发布时间": "2026-12-23 10:02:00",
+            "链接": "https://example.com/em",
+        }]),
+    )
+    monkeypatch.setitem(sys.modules, "akshare", fake_akshare)
+    service = MarketIntelligenceService()
+    assert service.fetch_ths_flash()[0]["provider_api"] == "stock_news_global_ths"
+    assert service.fetch_sina_flash()[0]["provider_api"] == "stock_news_global_sina"
+    assert service.fetch_eastmoney_news()[0]["provider_api"] == "stock_news_global_em"
 
 
 def test_empty_eastmoney_clist_uses_exponential_retry_cooldown(monkeypatch):

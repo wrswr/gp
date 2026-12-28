@@ -104,6 +104,23 @@ def test_unverifiable_receipts_cannot_refreeze(isolated, corrupt):
     assert worker._late_qfq_refreeze_candidate(status(), {DAY: receipt}, NOW) is None
 
 
+def test_refreeze_rejects_roster_with_exchange_suffix_mismatch(isolated):
+    current = status()
+    current["last_result_detail"]["target_roster"][0]["ts_code"] = "600460.SZ"
+    plan = {
+        "trade_date": DAY,
+        "prior_snapshot_id": "c" * 64,
+        "prior_cutoff_at": "2026-12-14T08:40:00Z",
+        "same_pool_codes": CODES,
+    }
+
+    result = worker._run_late_qfq_refreeze(DAY, current, plan)
+
+    assert result["status"] == "blocked_data"
+    assert result["late_qfq_refreeze"]["reason"] == "late_qfq_refreeze_roster_invalid"
+    assert result["forward_ledger"]["inserted"] == 0
+
+
 def test_worker_claims_once_and_persists_new_batch_receipts(isolated, monkeypatch):
     monkeypatch.setattr(worker, "_late_qfq_local_receipt", lambda s, t: (
         worker._late_qfq_local_receipt_original(s, t, local_reader=lambda c, *_: qfq(c))
@@ -241,7 +258,7 @@ def test_new_freeze_uses_same_roster_and_never_rewrites_prior(isolated, monkeypa
     receipt = ORIGINAL_RECEIPT(old, NOW, local_reader=lambda c, *_: qfq(c))
     plan = worker._late_qfq_refreeze_candidate(old, {DAY: receipt}, NOW)
     result = worker._run_late_qfq_refreeze(DAY, old, plan)
-    assert calls == [CODES]
+    assert calls == [["600460.SH", "600576.SH"]]
     assert old == before
     assert result["manifest"]["snapshot_id"] != before["last_result_detail"]["manifest"]["snapshot_id"]
     assert result["manifest"]["batch_cutoff_at"] != before["last_result_detail"]["manifest"]["batch_cutoff_at"]

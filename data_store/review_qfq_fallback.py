@@ -1,6 +1,8 @@
 """Verify an Eastmoney or BaoStock QFQ range against local EOD evidence."""
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import time
 from datetime import datetime
@@ -786,7 +788,8 @@ def collect_verified_qfq_fallback(day, eod_result):
     }
 
 
-def preflight_verified_qfq_for_review(stock_codes, day, *, identity_by_code=None, observation_cutoff_at=None):
+def preflight_verified_qfq_for_review(stock_codes, day, *, identity_by_code=None,
+                                     observation_cutoff_at=None, progress_callback=None):
     """Read-only, cutoff-bounded QFQ and identity check. Never fetch or persist."""
     from data_store.daily_market_data_service import _aware_datetime
 
@@ -797,14 +800,50 @@ def preflight_verified_qfq_for_review(stock_codes, day, *, identity_by_code=None
     cutoff = _aware_datetime(observation_cutoff_at)
     results = {}
     identities = identity_by_code if isinstance(identity_by_code, dict) else {}
-    for raw_code in stock_codes or []:
+    submitted_codes = list(stock_codes or [])
+    requested = []
+    seen = set()
+    for raw_code in submitted_codes:
         code = normalize_stock_code(raw_code)
-        if not code or code in results or current_stock_universe_rejection(code):
+        if not code or code in seen or current_stock_universe_rejection(code):
             continue
+        seen.add(code)
+        requested.append(code)
+    total = len(requested)
+    started = time.monotonic()
+
+    def progress(completed, code, item):
+        if not callable(progress_callback):
+            return
+        event = {
+            "phase": "qfq_identity_preflight",
+            "processed_stock_count": completed,
+            "total_stock_count": total,
+            "last_code": code,
+            "market_verified_count": sum(row.get("market_status") == "verified" for row in results.values()),
+            "identity_verified_count": sum(row.get("identity_status") == "verified_non_st" for row in results.values()),
+            "ready_count": sum(row.get("status") == "already_complete" for row in results.values()),
+            "blocked_count": sum(row.get("status") != "already_complete" for row in results.values()),
+            "last_market_status": item.get("market_status", "not_checked"),
+            "last_identity_status": item.get("identity_status", "unverified"),
+            "elapsed_seconds": round(max(0.0, time.monotonic() - started), 3),
+        }
+        try:
+            progress_callback(event)
+        except Exception as exc:  # UI/logging progress must never alter the check
+            import logging
+            logging.getLogger(__name__).debug(
+                "QFQ preflight progress callback failed: %s", type(exc).__name__,
+            )
+
+    progress(0, "", {"market_status": "not_started", "identity_status": "not_started"})
+    for index, code in enumerate(requested, start=1):
         item = {"status": "blocked", "identity_status": "unverified", "market_status": "not_checked"}
         results[code] = item
         if not anchor or cutoff is None:
             item["reason"] = "missing_or_invalid_target_day_or_cutoff"
+            if index % 5 == 0 or index == total:
+                progress(index, code, item)
             continue
         identity = identities.get(code)
         identity_ok = _same_day_non_st_identity(code, anchor, identity, observation_cutoff_at)
@@ -835,6 +874,35 @@ def preflight_verified_qfq_for_review(stock_codes, day, *, identity_by_code=None
                 expected = set(map(str, expected))
                 params = contract.get("parameters") or {}
                 basis = contract.get("basis_reference")
+                batch_refs = [
+                    {"batch_id": str(ref.get("batch_id") or ""),
+                     "payload_sha256": str(ref.get("payload_sha256") or "").lower(),
+                     "received_at": ref.get("received_at")}
+                    for ref in contract.get("_observation_batches", []) if isinstance(ref, dict)
+                ]
+                anchor_ref = (contract.get("_observation_ref_by_trade_date") or {}).get(anchor)
+                anchor_ref = dict(anchor_ref) if isinstance(anchor_ref, dict) else None
+                snapshot_body = {
+                    "code": code, "trade_date": anchor,
+                    "source": contract.get("source"),
+                    "adjustment_contract_id": contract.get("_adjustment_contract_id"),
+                    "adjustment_mode": contract.get("adjustment_mode"),
+                    "basis_reference": basis, "observation_batch_refs": batch_refs,
+                    "anchor_bar_ref": anchor_ref,
+                }
+                qfq_snapshot_sha256 = hashlib.sha256(json.dumps(
+                    snapshot_body, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                ).encode("utf-8")).hexdigest()
+                item.update(
+                    source=contract.get("source"),
+                    adjustment_contract_id=contract.get("_adjustment_contract_id"),
+                    adjustment_mode=contract.get("adjustment_mode"),
+                    basis_reference=basis,
+                    adjustment_anchor_date=params.get("adjustment_anchor_date") or anchor,
+                    observation_batch_refs=batch_refs,
+                    anchor_bar_ref=anchor_ref,
+                    qfq_snapshot_sha256=qfq_snapshot_sha256,
+                )
                 valid = (not dates.isna().any() and not dates.duplicated().any()
                          and bool(expected) and expected.issubset(set(dates))
                          and anchor.replace("-", "") in set(dates)
@@ -856,10 +924,16 @@ def preflight_verified_qfq_for_review(stock_codes, day, *, identity_by_code=None
             item["reason"] = item["market_status"]
         else:
             item.update(status="already_complete", reason=None)
+        if index % 5 == 0 or index == total:
+            progress(index, code, item)
     ready = sum(item["status"] == "already_complete" for item in results.values())
     return {"status": "ready" if results and ready == len(results) else "partial" if ready else "unavailable",
             "trade_date": anchor, "observation_cutoff_at": observation_cutoff_at,
-            "ready_count": ready, "blocked_count": len(results) - ready, "stocks": results}
+            "requested_count": total, "processed_count": len(results),
+            "ready_count": ready, "blocked_count": len(results) - ready,
+            "market_verified_count": sum(row.get("market_status") == "verified" for row in results.values()),
+            "identity_verified_count": sum(row.get("identity_status") == "verified_non_st" for row in results.values()),
+            "stocks": results}
 
 
 def ensure_verified_qfq_for_review(stock_codes, day=None, *, identity_by_code=None,

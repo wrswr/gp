@@ -13,13 +13,23 @@ from analysis.quant_contracts import build_kline_input_contract
 from analysis.daily_forecast_service import DailyForecastService
 from data_store.eod_snapshot import sha256_json
 from research.knowledge_graph.forecast import build_daily_research_candidates
-from lab_tmp.p3_integration_20261027.b1_oracle import b0 as b0_oracle, b1 as b1_oracle
 
 
 GENERATED_AT = "2026-10-27T17:00:00+08:00"
 REQUEST_AT = "2026-10-27T16:59:00+08:00"
 MODEL_B0 = "zero-return-b0-v1"
 MODEL_B1 = "legacy-drift-b1-v1"
+
+
+def test_independent_b0_oracle_hand_checkable_zero_return_boundary():
+    from decimal import Decimal
+
+    from tests.p3_frozen_formula_oracle import b0 as b0_oracle
+
+    result = b0_oracle(Decimal("12.34"))
+    assert result["anchor_price"] == 12.34
+    assert [item["point_return"] for item in result["horizons"]] == [0.0, 0.0, 0.0]
+    assert [item["point_price"] for item in result["horizons"]] == [12.34, 12.34, 12.34]
 
 
 def _records(n: int = 41, *, end: date = date(2026, 10, 27), closes=None, spread=1.0):
@@ -133,6 +143,8 @@ def _calendar(anchor: str, *, exchange="SSE", complete=True, covered_through="20
 
 
 def test_f01_b0_is_three_horizon_zero_return_baseline_with_no_interval():
+    from tests.p3_frozen_formula_oracle import b0 as b0_oracle
+
     snapshot = _snapshot(_records(3))
     expected = b0_oracle(snapshot["records"][-1]["close"])
     got = _predict(snapshot, MODEL_B0)
@@ -149,6 +161,8 @@ def test_f01_b0_is_three_horizon_zero_return_baseline_with_no_interval():
 
 @pytest.mark.parametrize("count", [11, 21, 61])
 def test_f02_b1_three_horizons_match_independent_template_math_oracle(count):
+    from tests.p3_frozen_formula_oracle import b1 as b1_oracle
+
     snapshot = _snapshot(_records(count))
     expected = b1_oracle(snapshot["records"])
     got = _predict(snapshot, MODEL_B1, request_id=f"b1-oracle-{count}")
@@ -168,6 +182,8 @@ def test_f02_b1_three_horizons_match_independent_template_math_oracle(count):
 
 @pytest.mark.parametrize("sign", [1, -1])
 def test_f03_drift_is_clipped_and_range_volatility_only_changes_band(sign):
+    from tests.p3_frozen_formula_oracle import b1 as b1_oracle
+
     returns = [0.001 * (1 if index % 2 else -1) for index in range(15)] + [0.02 * sign] * 5
     closes = [100.0]
     for value in returns:
@@ -303,33 +319,44 @@ def test_f07_reconstruction_cannot_be_promoted_to_prospective_current_eligibilit
 
 def test_f08_calendar_must_be_complete_covered_exchange_matched_and_asof_valid():
     rows = _records(21, end=date(2026, 4, 30))
-    snapshot = _snapshot(rows)
+    snapshot = _snapshot(
+        rows,
+        request_at="2026-04-30T16:59:00+08:00",
+        data_status_overrides={"received_at": "2026-04-30T16:58:00+08:00"},
+    )
+    generated_at = "2026-04-30T17:00:00+08:00"
     good = _calendar(
         "2026-04-30", covered_through="2026-05-08",
         open_dates=["2026-04-30", "2026-05-06", "2026-05-07", "2026-05-08"],
         as_of="2026-04-30T16:00:00+08:00",
     )
-    got = _predict(snapshot, request_id="calendar-confirmed", calendar_ref=good)
+    got = _predict(snapshot, generated_at=generated_at,
+                   request_id="calendar-confirmed", calendar_ref=good)
     assert [item["target_date"] for item in got["horizon_results"]] == ["2026-05-06", "2026-05-07", "2026-05-08"]
     assert all(item["target_resolution"] == "confirmed" for item in got["horizon_results"])
 
-    unconfirmed = _predict(snapshot, request_id="calendar-absent")
+    unconfirmed = _predict(snapshot, generated_at=generated_at, request_id="calendar-absent")
     assert all(item["target_date"] is None and item["target_resolution"] == "unconfirmed"
                for item in unconfirmed["horizon_results"])
 
     cases = [
         _calendar("2026-04-30", complete=False,
+                  as_of="2026-04-30T16:00:00+08:00",
                   open_dates=["2026-04-30", "2026-05-06", "2026-05-07", "2026-05-08"]),
         _calendar("2026-04-30", covered_through="2026-05-07",
+                  as_of="2026-04-30T16:00:00+08:00",
                   open_dates=["2026-04-30", "2026-05-06", "2026-05-07", "2026-05-08"]),
         _calendar("2026-04-30", exchange="SZSE",
+                  as_of="2026-04-30T16:00:00+08:00",
                   open_dates=["2026-04-30", "2026-05-06", "2026-05-07", "2026-05-08"]),
         _calendar("2026-04-30", as_of="2026-10-27T18:00:00+08:00",
                   open_dates=["2026-04-30", "2026-05-06", "2026-05-07", "2026-05-08"]),
-        _calendar("2026-04-30", open_dates=["2026-04-30", "2026-05-06", "2026-05-06", "2026-05-08"]),
+        _calendar("2026-04-30", as_of="2026-04-30T16:00:00+08:00",
+                  open_dates=["2026-04-30", "2026-05-06", "2026-05-06", "2026-05-08"]),
     ]
     for index, calendar in enumerate(cases):
-        unresolved = _predict(snapshot, request_id=f"calendar-bad-{index}", calendar_ref=calendar)
+        unresolved = _predict(snapshot, generated_at=generated_at,
+                              request_id=f"calendar-bad-{index}", calendar_ref=calendar)
         assert all(item["target_date"] is None and item["target_resolution"] == "unconfirmed"
                    for item in unresolved["horizon_results"])
 

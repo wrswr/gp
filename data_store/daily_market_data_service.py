@@ -593,6 +593,7 @@ def _local_from_connection(code, start, end, purpose, conn, required_adjustment_
             is_verified_raw = known_raw(candidate_contract)
             is_verified_qfq = known_qfq(candidate_contract)
             candidate_contract['_cache_storage'] = 'immutable_observation'
+            candidate_contract['_adjustment_contract_id'] = str(contract_id)
             candidate_contract['_observation_batches'] = refs
             candidate_contract['_observation_ref_by_trade_date'] = observation_ref_by_trade_date
             last_bar = candidate.iloc[-1]

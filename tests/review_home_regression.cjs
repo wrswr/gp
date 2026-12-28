@@ -175,6 +175,14 @@ const job = {id: 'fixture-job', status: 'finished', result: {rows: 1, passed_cou
   candidate_run_status: 'completed', candidate_run_reason: 'candidate_diagnostics_saved',
   forecast_id: null, forecast_persistence_status: 'not_attempted',
 }]}};
+for (const [phase, label] of Object.entries({qfq_identity_preflight:'行情与非ST身份核验', scoring:'自选评分', formal_prediction:'逐只预测归档', short_term_review:'短线准入复核'})) {
+  context.renderQuickReviewJob([{id:job.id, status:'running', logs:['上一阶段结束'], progress:{
+    kind:'watchlist_daily_forecast', phase, processed_stock_count:12, total_stock_count:36,
+    last_code:'600460', market_verified_count:12, identity_verified_count:0
+  }}]);
+  assert.ok(host.innerHTML.includes(label + ' · 12/36 · 600460'));
+  assert.ok(!host.innerHTML.includes('上一阶段结束'));
+}
 context.renderQuickReviewJob([job]);
 assert.ok(host.innerHTML.includes('研判未达标'));
 assert.ok(host.innerHTML.includes('短线模块只负责风险红线、资金流与板块强弱观察'));

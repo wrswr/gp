@@ -11,22 +11,15 @@ from typing import Any
 
 def _save_windvane_snapshot(payload: dict[str, Any]) -> None:
     """Persist daily external wind-vane snapshot to SQLite for future pattern analysis."""
-    candidates = [
-        os.environ.get("LUMO_DB_PATH", ""),
-        "/data/user/data/lumo_data.sqlite",
-        str(Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"),
-    ]
-    db_path = None
-    for raw in candidates:
-        if raw and Path(raw).exists():
-            db_path = Path(raw)
-            break
-    if db_path is None:
+    from data_store.connection import db_path
+
+    target = db_path()
+    if not target.exists():
         return
     try:
         items = payload.get("items") or {}
         trade_date = str(payload.get("updated_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
-        with sqlite3.connect(str(db_path), timeout=15.0) as conn:
+        with sqlite3.connect(str(target), timeout=15.0) as conn:
             conn.execute("PRAGMA busy_timeout=15000")
             conn.execute(
                 """

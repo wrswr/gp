@@ -4,15 +4,7 @@
     <span class="panel-meta">个股专用</span>
   </div>
   <div class="panel-body">
-    <p class="item-meta">使用本软件账户登录后管理配置；不是 jvQuant 网站登录密码。</p>
-    <div class="form-grid">
-      <label>本软件账户<input id="jvquantAppUser" autocomplete="username" /></label>
-      <label>本软件密码<input id="jvquantAppPassword" type="password" autocomplete="current-password" /></label>
-    </div>
-    <div class="actions" style="margin-top: 10px;">
-      <button id="jvquantLogin" class="button secondary" type="button">登录并读取配置</button>
-      <button id="jvquantLogout" class="button secondary" type="button" hidden>退出配置账户</button>
-    </div>
+    <p class="item-meta">本机单用户管理配置；填写的是 jvQuant 数据源资料，不是本软件登录信息。</p>
     <form id="jvquantSettingsForm" style="margin-top: 16px;">
       <div class="form-grid">
         <label>jvQuant 账户名（备注）<input name="account_name" maxlength="100" autocomplete="off" /></label>
@@ -22,9 +14,9 @@
         <label><input name="single_stock_enabled" type="checkbox" /> 个股日线缺数时使用 jvQuant 兜底</label>
         <label><input name="clear_token" type="checkbox" /> 清空已保存 Token</label>
       </div>
-      <p class="item-meta">批量研判沿用现有来源。Level-2不启用；五分钟完整K线未接通。保存不联网、不扣费；启用后，在同一浏览器标签页打开个股且现有行情缺失或陈旧时才尝试日线兜底。每次兜底保守预留2次请求（服务器发现＋查询），失败也计入限额。本软件登录会话保存在当前标签页，退出即清除。</p>
-      <div class="actions"><button class="button" type="submit" disabled>保存 jvQuant 配置</button></div>
+      <p class="item-meta">批量研判沿用现有来源。Level-2不启用；五分钟完整K线未接通。保存不联网、不扣费；启用后，在同一浏览器标签页打开个股且现有行情缺失或陈旧时才尝试日线兜底。每次兜底保守预留2次请求（服务器发现＋查询），失败也计入限额。</p>
+      <div class="actions"><button class="button" type="submit">保存 jvQuant 配置</button></div>
     </form>
-    <p id="jvquantStatus" class="item-meta" role="status" aria-live="polite" style="margin-top: 10px;">请先登录本软件账户，Token按账户独立保存。</p>
+    <p id="jvquantStatus" class="item-meta" role="status" aria-live="polite" style="margin-top: 10px;">正在读取本机配置…</p>
   </div>
 </div>

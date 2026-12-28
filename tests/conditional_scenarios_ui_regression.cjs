@@ -4,7 +4,35 @@ const nodeCrypto=require('node:crypto');
 require('../webui/static/lumo_conditional_scenarios.js');
 const api=globalThis.LumoConditionalScenarios;
 const html=fs.readFileSync('webui/templates/stock_analysis_home.html','utf8');
+const catalystStart=html.indexOf('async function loadOvernightCatalysts(');
+const catalystEnd=html.indexOf('        const catalystRefreshBtn =',catalystStart);
+assert.ok(catalystStart >= 0 && catalystEnd > catalystStart, 'overnight catalyst loader remains available');
+const catalystFunction=html.slice(catalystStart,catalystEnd);
+const catalystElements={
+  catalystCountBadge:{textContent:'',className:''},catalystHeadline:{textContent:''},
+  catalystMatchList:{innerHTML:''},catalystUpdated:{textContent:''},catalystRefreshBtn:{disabled:false},
+};
+const catalystContext={window:{},document:{getElementById:id=>catalystElements[id]||null},
+  fetch:async()=>({ok:true,json:async()=>({success:false,reason_code:'llm_authentication_failed',
+    message:'DeepSeek 认证未通过。'})}),escapeHtml:value=>String(value)};
+vm.createContext(catalystContext); vm.runInContext(catalystFunction,catalystContext);
 const code=html.slice(html.indexOf('async function renderThreeDayScenario('),html.indexOf('        function clamp(value, min, max)'));
+const shadowStart=html.indexOf('const renderShadowReview = (review) => {');
+const shadowEnd=html.indexOf('const renderPillarOutcomeReview =',shadowStart);
+assert.ok(shadowStart >= 0 && shadowEnd > shadowStart, 'existing five-pillar helper remains present');
+const renderShadowReview=new Function('escapeHtml','details','momentum',
+    html.slice(shadowStart,shadowEnd)+'; return renderShadowReview;')(
+      value=>String(value), '', '冻结五日动量输入不可比较');
+const referenceMarkup=renderShadowReview({status:'computed',paired_outcome_denominator:null,
+  proposal_5_6_8_reference:{version:'lumo-forecast-5-6-8-reference-v1',variants:{proposal_5_6_reference:{
+    targets:{'1':10.25,'2':null,'3':10.75},point_returns_pp:{'1':0.5,'2':null,'3':0.75},
+    shadow_reference:{catalyst_label:'AI标签'}}}}});
+assert.match(referenceMarkup,/五支柱启发式趋势参考模型/);
+assert.match(referenceMarkup,/催化仅作标签，不参与正式结算/);
+assert.match(referenceMarkup,/第1日目标价 10\.25，收益 0\.500%/);
+assert.match(referenceMarkup,/第2日目标价 —，收益 —/,
+    'null target and return remain unknown rather than rendering as zero');
+assert.match(referenceMarkup,/第3日目标价 10\.75，收益 0\.750%/);
 const bars=Array.from({length:80},(_,i)=>({date:new Date(Date.UTC(2020,8,i+1)).toISOString().slice(0,10),
     open:20+i*.02,high:20.1+i*.02,low:19.9+i*.02,close:20.02+i*.02,volume:100}));
 const day=bars.at(-1).date;
@@ -48,15 +76,26 @@ const context={window:{LumoConditionalScenarios:api,crypto:nodeCrypto.webcrypto,
     classifyThreeDayPattern:()=>({label:'',evidence:[]})};
 vm.createContext(context); vm.runInContext(code,context);
 (async()=>{
+    await catalystContext.loadOvernightCatalysts();
+    assert.equal(catalystElements.catalystCountBadge.textContent,'扫描失败');
+    assert.match(catalystElements.catalystHeadline.textContent,/认证未通过/);
+    assert.match(catalystElements.catalystHeadline.textContent,/不能判断“暂无强催化”/);
+    assert.doesNotMatch(catalystElements.catalystMatchList.innerHTML,/暂无强催化/);
+    assert.equal(catalystContext.window.__overnightCatalystCodes.size,0);
+    catalystContext.fetch=async()=>({ok:true,json:async()=>({success:true,matches:[],
+      market_headline:'已完成快讯扫描。'})});
+    await catalystContext.loadOvernightCatalysts();
+    assert.equal(catalystElements.catalystCountBadge.textContent,'暂无强催化',
+        'a completed successful scan may report no strong catalysts');
     await context.renderThreeDayScenario(bars,'fixture',panel,null,stock,meta);
     assert.match(panel.innerHTML,/盘后条件路径/);
     assert.match(panel.innerHTML,/Kronos 仅供本地实验对照/);
     assert.match(panel.innerHTML,/70.00%/);
     assert.ok(calls.every(u=>u.startsWith('/api/stock/chart-rank-evidence?')));
-    context.window.lumoC6LoadTargetForecasts=async()=>({success:false,status:'unauthenticated',
-      error:'daily_forecast_archive_login_required'});
+    context.window.lumoC6LoadTargetForecasts=async()=>({success:false,status:'unavailable',
+      error:'local_archive_read_unavailable'});
     await context.renderThreeDayScenario(bars,'fixture',panel,null,stock,meta);
-    assert.match(panel.innerHTML,/C6 历史库未登录/);
+    assert.match(panel.innerHTML,/冻结预测归档未读取：local_archive_read_unavailable/);
     assert.match(panel.innerHTML,/不使用其他批次代替/);
     context.window.lumoC6LoadTargetForecasts=async()=>({success:true,forecasts:[]});
     calls.length=0;

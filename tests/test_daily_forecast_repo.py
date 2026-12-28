@@ -50,6 +50,12 @@ def test_batch_target_lookup_checks_anchor_model_and_commits_once(tmp_path, monk
         model_id='zero-return-b0-v1', include_all_ids=True)
     assert [row['code'] for row in result['forecasts']] == [CODE]
     assert result['verified_ids'] == {b0['forecast_id']: CODE}
+    assert result['verified_models'] == {
+        b0['forecast_id']: {
+            'code': CODE, 'target_date': '2026-10-28',
+            'model_id': 'zero-return-b0-v1', 'generated_at': b0['generated_at'],
+        }
+    }
     assert reads == [b0['forecast_id']]
     assert not repository.target_forecasts_for_codes(
         [CODE], ['2026-10-28'], anchor_date='2026-10-26')['forecasts']
@@ -83,6 +89,48 @@ def test_batch_target_lookup_can_verify_explicit_receipt_ids_without_archive_sca
 
     assert [row['forecast_id'] for row in result['forecasts']] == [snapshot['forecast_id']]
     assert result['verified_ids'] == {snapshot['forecast_id']: CODE}
+
+
+def test_batch_target_lookup_returns_all_verified_models_for_one_target_without_labels(tmp_path):
+    repository = DailyForecastRepository(tmp_path / 'repo')
+    inputs = _input_snapshot()
+    inputs['input_contract']['price_adjustment_evidence'] = 'front_adjusted_as_of_2026-10-27'
+    b0 = DailyForecastService().predict(
+        inputs, 'zero-return-b0-v1', request_id='model-count-b0',
+        generated_at=GENERATED_AT, calendar_ref=_calendar(),
+    )
+    b1 = DailyForecastService().predict(
+        inputs, 'legacy-drift-b1-v1', request_id='model-count-b1',
+        generated_at=GENERATED_AT, calendar_ref=_calendar(),
+    )
+    repository.create_forecast(b0)
+    repository.create_forecast(b1)
+
+    result = repository.target_forecasts_for_codes(
+        [CODE], ['2026-10-28'], anchor_date='2026-10-27', include_all_ids=True,
+        require_same_day_generation=False,
+    )
+
+    assert {item['model_id'] for item in result['verified_models'].values()} == {
+        'zero-return-b0-v1', 'legacy-drift-b1-v1',
+    }
+    assert {item['target_date'] for item in result['verified_models'].values()} == {'2026-10-28'}
+
+
+def test_list_forecasts_with_scope_reports_bounded_progress_without_changing_result(tmp_path):
+    repository = DailyForecastRepository(tmp_path / 'repo')
+    for index in range(3):
+        repository.create_forecast(_snapshot(request_id=f'progress-{index}'))
+    updates = []
+
+    window = repository.list_forecasts_with_scope(limit=2, on_progress=updates.append)
+
+    assert window['total_validated_forecasts'] == 3
+    assert len(window['entries']) == 2
+    assert updates[-1] == {
+        'phase': 'validating_archive', 'completed': 3, 'total': 3,
+        'selected_limit': 2, 'selected_so_far': 2,
+    }
 
 
 def _records(count: int = 21) -> list[dict[str, object]]:

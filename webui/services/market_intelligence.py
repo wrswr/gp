@@ -49,6 +49,23 @@ def _safe_float(value: Any, default: float | None = 0.0) -> float | None:
         return default
 
 
+def _fetch_akshare_global_news(ak_module: Any, provider: str):
+    """Select the installed AKShare global-news function without retrying data.
+
+    AKShare 1.19.x exposed ``stock_info_global_*`` while later releases use
+    ``stock_news_global_*``. Prefer the actual ``stock_info`` function when
+    present, then fall back to the legacy ``stock_news`` name.
+    """
+    suffix = str(provider or "").strip().lower()
+    if suffix not in {"ths", "sina", "em"}:
+        raise ValueError("akshare_global_news_provider_invalid")
+    for name in (f"stock_info_global_{suffix}", f"stock_news_global_{suffix}"):
+        function = getattr(ak_module, name, None)
+        if callable(function):
+            return function(), name
+    raise AttributeError(f"akshare_global_news_endpoint_unavailable:{suffix}")
+
+
 def _format_datetime(ts: datetime.datetime | float | int | None = None) -> str:
     if ts is None:
         dt = datetime.datetime.now()
@@ -247,7 +264,7 @@ class MarketIntelligenceService:
         (title/summary/time/url/source)。失败/被限时由 load() 捕获并降级为空面板。
         """
         import akshare as ak  # 延迟导入，避免拖慢模块加载
-        df = ak.stock_news_global_ths()
+        df, provider_api = _fetch_akshare_global_news(ak, "ths")
         if df is None or getattr(df, 'empty', True):
             return []
         items: list[dict[str, Any]] = []
@@ -262,6 +279,7 @@ class MarketIntelligenceService:
                 'time': _format_news_time(row.get('发布时间')),
                 'url': str(row.get('链接') or '').strip(),
                 'source': '同花顺',
+                'provider_api': provider_api,
             })
         return items
 
@@ -272,7 +290,7 @@ class MarketIntelligenceService:
         无独立标题与链接，故标题取正文。失败/被限时由 load() 捕获并降级为空面板。
         """
         import akshare as ak  # 延迟导入，避免拖慢模块加载
-        df = ak.stock_news_global_sina()
+        df, provider_api = _fetch_akshare_global_news(ak, "sina")
         if df is None or getattr(df, 'empty', True):
             return []
         items: list[dict[str, Any]] = []
@@ -286,6 +304,7 @@ class MarketIntelligenceService:
                 'time': _format_news_time(row.get('时间')),
                 'url': '',
                 'source': '新浪',
+                'provider_api': provider_api,
             })
         return items
 
@@ -296,7 +315,7 @@ class MarketIntelligenceService:
         push2 clist 被掐时该接口仍可达；失败/被限时由 load() 捕获并降级为空面板。
         """
         import akshare as ak  # 延迟导入，避免拖慢模块加载
-        df = ak.stock_news_global_em()
+        df, provider_api = _fetch_akshare_global_news(ak, "em")
         if df is None or getattr(df, 'empty', True):
             return []
         items: list[dict[str, Any]] = []
@@ -310,6 +329,7 @@ class MarketIntelligenceService:
                 'time': _format_news_time(row.get('发布时间')),
                 'url': str(row.get('链接') or '').strip(),
                 'source': '东方财富',
+                'provider_api': provider_api,
             })
         return items
 

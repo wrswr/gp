@@ -12,14 +12,18 @@ const render = new Function('result', 'host', 'escapeHtml', html.slice(start, en
 let output = '';
 const host = {insertAdjacentHTML(where, value) { assert.equal(where, 'afterbegin'); output = value; }};
 render({qfq_preflight: {ready_count: 1, trade_date: '2026-12-15', stocks: {
-  '600460': {status: 'already_complete'},
-  '600576': {status: 'blocked', reason: 'missing_verified_same_day_identity'},
+  '600460': {status: 'already_complete', market_status:'verified', identity_status:'verified_non_st'},
+  '600576': {status: 'blocked', market_status:'verified', reason: 'missing_verified_same_day_identity'},
   '<unsafe>': {status: 'blocked', reason: '<bad>'}
 }}}, host, escapeHtml);
-assert.match(output, /已核验 1 \/ 3/);
+assert.match(output, /QFQ 行情核验 2 \/ 3 · 证券身份核验 1 \/ 3 · 综合就绪 1 \/ 3/);
 assert.match(output, /600576：当日非 ST 身份证据未核验/);
 assert.match(output, /页面未触发补采/);
 assert(!output.includes('<unsafe>') && output.includes('&lt;unsafe&gt;'));
+render({identity_snapshot_reason:'selected_snapshot_not_ready', qfq_preflight:{ready_count:0, stocks:{
+  '600576':{status:'blocked', market_status:'verified', reason:'missing_verified_same_day_identity'}
+}}}, host, escapeHtml);
+assert.match(output, /当日最新冻结快照未通过验证，不能回退到较早快照/);
 output = '';
 render({}, host, escapeHtml);
 assert.equal(output, '');

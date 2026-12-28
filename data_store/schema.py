@@ -1259,6 +1259,117 @@ _MIGRATIONS: List[Tuple[int, str]] = [
           ON financial_report_observation(code, statement_type, report_date DESC, received_at DESC);
         """,
     ),
+    (
+        52,
+        """-- Append-only corporate-action observations preserve unknown coverage.
+        CREATE TABLE IF NOT EXISTS corporate_action_observation (
+          observation_id TEXT PRIMARY KEY,
+          code TEXT NOT NULL CHECK(length(code)=6 AND code NOT GLOB '*[^0-9]*'),
+          dataset TEXT NOT NULL CHECK(dataset IN ('pledge_detail','stk_holdertrade')),
+          source_id TEXT NOT NULL,
+          source_contract_version TEXT NOT NULL,
+          window_start TEXT,
+          window_end TEXT,
+          received_at TEXT NOT NULL,
+          data_status TEXT NOT NULL CHECK(data_status IN
+            ('observed','verified_empty','partial','not_covered','unavailable','unverified','invalid','stale')),
+          coverage_complete INTEGER NOT NULL CHECK(coverage_complete IN (0,1)),
+          source_row_count INTEGER,
+          payload_sha256 TEXT NOT NULL,
+          reason_code TEXT,
+          manifest_json TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_corporate_action_observation_code
+          ON corporate_action_observation(code,dataset,received_at DESC);
+        CREATE TABLE IF NOT EXISTS corporate_action_event (
+          event_sha256 TEXT PRIMARY KEY,
+          observation_id TEXT NOT NULL REFERENCES corporate_action_observation(observation_id) ON DELETE RESTRICT,
+          code TEXT NOT NULL CHECK(length(code)=6 AND code NOT GLOB '*[^0-9]*'),
+          dataset TEXT NOT NULL CHECK(dataset IN ('pledge_detail','stk_holdertrade')),
+          event_kind TEXT NOT NULL,
+          event_date TEXT,
+          source_record_id TEXT,
+          quantity_value REAL,
+          quantity_unit TEXT NOT NULL,
+          ratio_value REAL,
+          ratio_unit TEXT NOT NULL,
+          raw_payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_corporate_action_event_code_date
+          ON corporate_action_event(code,dataset,event_date DESC);
+        CREATE TRIGGER IF NOT EXISTS immutable_corporate_action_observation_update
+          BEFORE UPDATE ON corporate_action_observation BEGIN
+            SELECT RAISE(ABORT,'corporate_action_observations_are_immutable');
+          END;
+        CREATE TRIGGER IF NOT EXISTS immutable_corporate_action_observation_delete
+          BEFORE DELETE ON corporate_action_observation BEGIN
+            SELECT RAISE(ABORT,'corporate_action_observations_are_immutable');
+          END;
+        CREATE TRIGGER IF NOT EXISTS immutable_corporate_action_event_update
+          BEFORE UPDATE ON corporate_action_event BEGIN
+            SELECT RAISE(ABORT,'corporate_action_events_are_immutable');
+          END;
+        CREATE TRIGGER IF NOT EXISTS immutable_corporate_action_event_delete
+          BEFORE DELETE ON corporate_action_event BEGIN
+            SELECT RAISE(ABORT,'corporate_action_events_are_immutable');
+          END;
+        """,
+    ),
+    (
+        53,
+        """-- Independent, append-only pledge-stat snapshots. Existing event tables stay unchanged.
+        CREATE TABLE IF NOT EXISTS tushare_pledge_stat_observation (
+          observation_id TEXT PRIMARY KEY,
+          code TEXT NOT NULL CHECK(length(code)=6 AND code NOT GLOB '*[^0-9]*'),
+          query_end_date TEXT NOT NULL,
+          source_id TEXT NOT NULL,
+          source_contract_version TEXT NOT NULL,
+          received_at TEXT NOT NULL,
+          data_status TEXT NOT NULL CHECK(data_status IN ('observed','unverified','invalid','unavailable','stale')),
+          coverage_complete INTEGER NOT NULL CHECK(coverage_complete=0),
+          source_row_count INTEGER NOT NULL CHECK(source_row_count>=0),
+          payload_sha256 TEXT NOT NULL,
+          reason_code TEXT,
+          manifest_json TEXT NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_tushare_pledge_stat_observation_asof
+          ON tushare_pledge_stat_observation(code,query_end_date DESC,received_at DESC);
+
+        CREATE TABLE IF NOT EXISTS tushare_pledge_stat_row (
+          row_sha256 TEXT PRIMARY KEY,
+          observation_id TEXT NOT NULL REFERENCES tushare_pledge_stat_observation(observation_id) ON DELETE RESTRICT,
+          code TEXT NOT NULL CHECK(length(code)=6 AND code NOT GLOB '*[^0-9]*'),
+          end_date TEXT NOT NULL CHECK(length(end_date)=10),
+          pledge_count INTEGER NOT NULL CHECK(pledge_count>=0),
+          unrest_pledge REAL NOT NULL CHECK(unrest_pledge>=0),
+          rest_pledge REAL NOT NULL CHECK(rest_pledge>=0),
+          total_share REAL NOT NULL CHECK(total_share>=0),
+          pledge_ratio REAL NOT NULL CHECK(pledge_ratio>=0 AND pledge_ratio<=100),
+          raw_payload_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          UNIQUE(observation_id,end_date)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_tushare_pledge_stat_row_asof
+          ON tushare_pledge_stat_row(code,end_date DESC,observation_id);
+        CREATE TRIGGER IF NOT EXISTS immutable_tushare_pledge_stat_observation_update
+          BEFORE UPDATE ON tushare_pledge_stat_observation BEGIN
+            SELECT RAISE(ABORT,'tushare_pledge_stat_observations_are_immutable');
+          END;
+        CREATE TRIGGER IF NOT EXISTS immutable_tushare_pledge_stat_observation_delete
+          BEFORE DELETE ON tushare_pledge_stat_observation BEGIN
+            SELECT RAISE(ABORT,'tushare_pledge_stat_observations_are_immutable');
+          END;
+        CREATE TRIGGER IF NOT EXISTS immutable_tushare_pledge_stat_row_update
+          BEFORE UPDATE ON tushare_pledge_stat_row BEGIN
+            SELECT RAISE(ABORT,'tushare_pledge_stat_rows_are_immutable');
+          END;
+        CREATE TRIGGER IF NOT EXISTS immutable_tushare_pledge_stat_row_delete
+          BEFORE DELETE ON tushare_pledge_stat_row BEGIN
+            SELECT RAISE(ABORT,'tushare_pledge_stat_rows_are_immutable');
+          END;
+        """,
+    ),
 ]
 
 

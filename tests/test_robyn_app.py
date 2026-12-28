@@ -71,6 +71,58 @@ def test_data_integrity_repair_refresh_flags_bypass_market_caches(robyn_module, 
     assert pulse_calls == [(None, True)]
 
 
+def test_daily_forecast_archive_evaluation_returns_one_active_read_only_job(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+    import webui.core as core
+
+    calls = []
+
+    def start(job_type, params, worker):
+        calls.append((job_type, params, worker.__name__))
+        return ({
+            "id": "archive-review-job", "status": "running",
+            "progress": {"phase": "validating_archive", "completed": 25, "total": 2160},
+            "result": None, "error": None,
+        }, len(calls) == 1)
+
+    monkeypatch.setattr(core.JOB_SERVICE, "start_active_idempotent", start)
+    with TestClient(robyn_module.app) as client:
+        first = client.get("/api/daily-forecast/evaluation")
+        second = client.get("/api/daily-forecast/evaluation")
+
+    assert first.status_code == 202
+    assert second.status_code == 202
+    assert first.json()["job_id"] == second.json()["job_id"] == "archive-review-job"
+    assert first.json()["progress"]["total"] == 2160
+    assert second.json()["already_running"] is True
+    assert all(item[0] == "daily_forecast_archive_evaluation" for item in calls)
+    assert len(calls) == 2
+
+
+def test_daily_forecast_archive_evaluation_worker_uses_finished_terminal_and_reports_failure(robyn_module, monkeypatch, tmp_path):
+    import data_store.daily_forecast_repo as repo_module
+    core = robyn_module.webui_core
+    import webui.services.daily_forecast_evaluation_service as evaluation
+    import webui.services.paths as paths
+    app_module = robyn_module
+
+    updates = []
+    monkeypatch.setattr(core.JOB_SERVICE, "update", lambda job_id, **kwargs: updates.append((job_id, kwargs)))
+    monkeypatch.setattr(paths, "results_dir", lambda: tmp_path)
+    monkeypatch.setattr(repo_module, "DailyForecastRepository", lambda root: ("repo", root))
+    monkeypatch.setattr(evaluation, "evaluate_account_archive", lambda _repo, **kwargs: {
+        "archive_scope": {"total_validated_forecasts": 3, "evaluated_forecasts": 3},
+        "models": [],
+    })
+
+    app_module._run_daily_forecast_archive_evaluation("evaluation-ok", {"limit": 1000})
+
+    assert updates[-1][0] == "evaluation-ok"
+    assert updates[-1][1]["status"] == "finished"
+    assert updates[-1][1]["result"]["archive_scope"]["total_validated_forecasts"] == 3
+    assert updates[-1][1]["progress"]["phase"] == "completed"
+
+
 def test_eod_manual_run_reaps_child_and_returns_previous_status(robyn_module, monkeypatch, tmp_path):
     from robyn.testing import TestClient
     from threading import Event
@@ -253,48 +305,44 @@ def robyn_module(tmp_path, monkeypatch):
     sys.modules.pop("webui.core", None)
 
 
-def test_customer_review_session_isolates_accounts(robyn_module, tmp_path, monkeypatch):
+def test_customer_review_routes_use_local_scope_without_login(robyn_module, monkeypatch):
     from robyn.testing import TestClient
-    from webui.services.user_context import user_scope
+    from webui.services.user_context import current_user_id
 
-    monkeypatch.setenv('LUMO_REQUIRE_LOGIN', '1')
-    monkeypatch.setenv('KRONOS_OFFLINE_TEST_MODE', '1')
-    auth = robyn_module._c6_auth_service()
-    first, _ = auth.register('customer_one', 'fixture-password-one')
-    auth.register('customer_two', 'fixture-password-two')
-    core = robyn_module.webui_core
-    def queue_without_worker(kind, params, _worker):
-        return core.JOB_SERVICE.create(kind, params)
-    monkeypatch.setattr(core.JOB_SERVICE, 'start', queue_without_worker)
-    with user_scope(first['id'], base_root=tmp_path):
-        job = robyn_module.webui_core.JOB_SERVICE.create('batch_analysis', {'stock_codes': ['600460']})
+    monkeypatch.setenv("KRONOS_OFFLINE_TEST_MODE", "1")
+    started = []
+
+    def start_active(job_type, params, runner):
+        started.append((current_user_id(), job_type, params.get("stock_codes")))
+        job = {"id": f"local-job-{len(started)}", "status": "queued", "type": job_type}
+        return job, True
+
+    monkeypatch.setattr(robyn_module.webui_core.JOB_SERVICE, "start_active_idempotent", start_active)
+    monkeypatch.setattr(robyn_module.webui_core, "_get_job_snapshot",
+                        lambda job_id: {"id": job_id, "status": "queued"})
     with TestClient(robyn_module.app) as client:
-        for path in ('/api/watchlist/samples', '/api/jobs'):
-            assert client.get(path).status_code == 401
-        assert client.post('/api/quick-review/start', json_data={}).status_code == 401
-        assert client.post('/api/batch-analysis/start', json_data={}).status_code == 401
-        def login(name, password):
-            response = client.post('/api/c6/auth/login', json_data={'username': name, 'password': password})
-            assert response.status_code == 200
-            return {'Authorization': 'Bearer ' + response.json()['access_token']}
-        one = login('customer_one', 'fixture-password-one')
-        two = login('customer_two', 'fixture-password-two')
-        assert client.post('/api/watchlist/add', json_data={'code': '600460'}, headers=one).status_code == 200
-        for endpoint, codes in (('/api/quick-review/start', ['600460']),
-                                ('/api/batch-analysis/start', ['600460', '600576'])):
-            response = client.post(endpoint, json_data={
-                'stock_codes': codes, 'data_types': ['comprehensive'], 'max_concurrent': 2,
-                'filter_strategy': 'balanced', 'skip_scoring': False,
-            }, headers=one)
-            assert response.status_code == 200, response.text
-            queued_id = response.json()['job']['id']
-            assert client.get('/api/jobs/' + queued_id, headers=two).status_code == 404
-        assert client.get('/api/jobs/' + job['id'], headers=one).status_code == 200
-        assert client.get('/api/jobs/' + job['id'], headers=two).status_code == 404
-        assert client.post('/api/c6/auth/logout', headers=one).status_code == 200
-        assert client.get('/api/jobs', headers=one).status_code == 401
-        assert client.get('/api/jobs', headers=two).status_code == 200
+        one = client.post("/api/quick-review/start", json_data={
+            "stock_codes": ["600460"], "data_types": ["comprehensive"],
+            "max_concurrent": 1, "filter_strategy": "balanced", "skip_scoring": False,
+            "user_id": "old-tenant-must-be-ignored",
+        })
+        batch = client.post("/api/batch-analysis/start", json_data={
+            "stock_codes": ["600460", "600576"], "data_types": ["comprehensive"],
+            "max_concurrent": 2, "filter_strategy": "balanced", "skip_scoring": False,
+            "user_id": "old-tenant-must-be-ignored",
+        })
+        jobs = client.get("/api/jobs")
+        removed_login = client.post("/api/c6/auth/login", json_data={
+            "username": "old-user", "password": "old-password",
+        })
 
+    assert one.status_code == batch.status_code == 200
+    assert jobs.status_code == 200
+    assert removed_login.status_code == 404
+    assert started == [
+        ("legacy", "batch_analysis", ["600460"]),
+        ("legacy", "batch_analysis", ["600460", "600576"]),
+    ]
 
 def test_eod_job_preflights_once(robyn_module, monkeypatch):
     core = robyn_module.webui_core
@@ -323,69 +371,40 @@ def test_eod_job_preflights_once(robyn_module, monkeypatch):
     assert result == {'600460': {'reason': 'missing'}, '600576': {'reason': 'missing'}}
 
 
-def test_watchlist_auto_archive_is_personal(robyn_module, monkeypatch, tmp_path):
+def test_watchlist_auto_archive_uses_local_default_without_login(robyn_module, monkeypatch, tmp_path):
     from robyn.testing import TestClient
-    from data_store.eod_control_state import write_control
-    monkeypatch.setenv('LUMO_REQUIRE_LOGIN', '1')
-    monkeypatch.setenv('KRONOS_OFFLINE_TEST_MODE', '1')
-    monkeypatch.setenv('LUMO_EOD_PORTFOLIO_REVIEW', '1')
-    monkeypatch.setenv('EOD_CONTROL_STATE_PATH', str(tmp_path / 'control.json'))
-    write_control(True)
-    auth = robyn_module._c6_auth_service()
-    auth.register('archive_one', 'fixture-password-one')
-    auth.register('archive_two', 'fixture-password-two')
-    with TestClient(robyn_module.app) as client:
-        def login(name, password):
-            response = client.post('/api/c6/auth/login', json_data={'username': name, 'password': password})
-            return {'Authorization': 'Bearer ' + response.json()['access_token']}
-        one = login('archive_one', 'fixture-password-one')
-        two = login('archive_two', 'fixture-password-two')
-        endpoint = '/api/watchlist/auto-archive'
-        assert client.get(endpoint).status_code == 401
-        assert client.post(endpoint, json_data={'enabled': True}).status_code == 401
-        assert client.get(endpoint, headers=one).json()['enabled'] is False
-        assert client.post(endpoint, json_data={'enabled': 'true'}, headers=one).status_code == 400
-        assert client.post(endpoint, json_data={'enabled': True, 'user_id': 'legacy'}, headers=two).status_code == 200
-        assert client.get(endpoint, headers=one).json()['enabled'] is False
-        assert client.get(endpoint, headers=two).json()['enabled'] is True
-        assert client.post(endpoint, json_data={'enabled': False}, headers=two).status_code == 200
-        assert client.get(endpoint, headers=two).json()['enabled'] is False
-        client.post('/api/c6/auth/logout', headers=two)
-        assert client.post(endpoint, json_data={'enabled': True}, headers=two).status_code == 401
+    from webui.services.eod_portfolio_review import account_preference
 
-
-def test_manual_stock_push_scan_route_is_account_scoped_and_calls_core(robyn_module, monkeypatch):
-    from robyn.testing import TestClient
-
-    monkeypatch.setenv("LUMO_REQUIRE_LOGIN", "1")
     monkeypatch.setenv("KRONOS_OFFLINE_TEST_MODE", "1")
-    calls = []
-    monkeypatch.setattr(
-        robyn_module.webui_core,
-        "start_stock_push_scan",
-        lambda *, manual=True: calls.append(manual) or {"success": True, "job": {
-            "id": "manual-scan-test", "status": "queued",
-            "params": {"manual_scan": manual},
-        }},
-    )
-    auth = robyn_module._c6_auth_service()
-    auth.register("scan_owner", "fixture-password-scan")
-
+    monkeypatch.setenv("LUMO_EOD_PORTFOLIO_REVIEW", "1")
+    monkeypatch.setenv("EOD_CONTROL_STATE_PATH", str(tmp_path / "control.json"))
     with TestClient(robyn_module.app) as client:
-        assert client.post("/api/push/scan-now", json_data={}).status_code == 401
-        login = client.post("/api/c6/auth/login", json_data={
-            "username": "scan_owner", "password": "fixture-password-scan",
+        initial = client.get("/api/watchlist/auto-archive")
+        invalid = client.post("/api/watchlist/auto-archive", json_data={"enabled": "true"})
+        saved = client.post("/api/watchlist/auto-archive", json_data={
+            "enabled": True, "user_id": "old-account-must-be-ignored",
         })
-        assert login.status_code == 200
-        headers = {"Authorization": "Bearer " + login.json()["access_token"]}
-        response = client.post("/api/push/scan-now", json_data={}, headers=headers)
-        page = client.get("/")
+        restored = client.get("/api/watchlist/auto-archive")
 
-    assert response.status_code == 200
-    assert response.json()["job"]["id"] == "manual-scan-test"
-    assert response.json()["job"]["params"]["manual_scan"] is True
-    assert calls == [True]
-    assert b'id="stockPushStatus"' in page.content
+    assert initial.status_code == 200 and initial.json()["enabled"] is False
+    assert invalid.status_code == 400
+    assert saved.status_code == 200 and saved.json()["enabled"] is True
+    assert restored.status_code == 200 and restored.json()["enabled"] is True
+    assert account_preference(robyn_module.webui_core.USER_ROOT, "a" * 32)["enabled"] is False
+
+def test_retired_manual_stock_push_scan_stays_disabled_without_login(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    calls = []
+    monkeypatch.setattr(robyn_module.webui_core, "start_stock_push_scan",
+                        lambda **kwargs: calls.append(kwargs) or {"success": True})
+    with TestClient(robyn_module.app) as client:
+        response = client.post("/api/push/scan-now", json_data={})
+
+    assert response.status_code == 410
+    assert response.json()["status"] == "disabled"
+    assert response.json()["error"] == "全市场筛股功能已下线。"
+    assert calls == []
 
 def test_robyn_route_manifest_contains_native_routes(robyn_module):
     manifest = {
@@ -459,7 +478,10 @@ def test_forward_ledger_manual_endpoint_uses_shared_frozen_writer_and_maturity_g
                             "ok": False, "reason": "after_close_cutoff_not_reached",
                         })
     monkeypatch.setattr(forward_ledger, "get_ledger_summary", lambda _db: {"status": "read_only"})
-    monkeypatch.setenv("LUMO_DB_PATH", str(tmp_path / "isolated.sqlite"))
+    isolated_db = str(tmp_path / "isolated.sqlite")
+    monkeypatch.setenv("KRONOS_SQLITE_PATH", isolated_db)
+    monkeypatch.delenv("KRONOS_DATA_DIR", raising=False)
+    monkeypatch.delenv("LUMO_DB_PATH", raising=False)
 
     with TestClient(robyn_module.app) as client:
         response = client.post("/api/forward-ledger/run")
@@ -467,8 +489,8 @@ def test_forward_ledger_manual_endpoint_uses_shared_frozen_writer_and_maturity_g
     assert [call[0] for call in calls] == ["cohort", "maturity"]
     assert calls[0][1]["manifest"] is frozen_detail["manifest"]
     assert calls[0][1]["qfq_coverage"] is frozen_detail["qfq_coverage"]
-    assert calls[0][2] == str(tmp_path / "isolated.sqlite")
-    assert calls[1][1] == str(tmp_path / "isolated.sqlite")
+    assert str(calls[0][2]) == isolated_db
+    assert str(calls[1][1]) == isolated_db
 
 
 
@@ -527,41 +549,156 @@ def test_source_access_and_daily_source_preferences_are_wired_to_dev_ui(robyn_mo
 def test_data_ensure_route_rejects_invalid_request_without_network_work(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
-    class Auth:
-        def user_for_token(self, token):
-            return {"id": "alice", "username": "fixture"} if token == "A" * 54 else None
-
-    monkeypatch.setattr(robyn_module, "_c6_auth_service", lambda: Auth())
-    headers = {"Authorization": "Bearer " + "A" * 54}
     with TestClient(robyn_module.app) as client:
-        invalid = client.post("/api/data/ensure", json_data={"dataset": "ohlcv", "frequency": "5m"}, headers=headers)
-        missing = client.get("/api/data/jobs/not-a-job", headers=headers)
+        invalid = client.post("/api/data/ensure", json_data={"dataset": "ohlcv", "frequency": "5m"})
+        missing = client.get("/api/data/jobs/not-a-job")
 
     assert invalid.status_code == 422
     assert invalid.json()["reason_code"] == "provider_capability_unavailable"
     assert missing.status_code == 404
     assert missing.json()["reason_code"] == "job_not_found"
 
-
-def test_portfolio_routes_fail_closed_without_auth_store_and_render_research_panel(
+def test_portfolio_routes_use_local_legacy_scope_without_c5_login_or_old_tenant_reads(
         robyn_module, monkeypatch, tmp_path):
     from robyn.testing import TestClient
 
     auth_root = tmp_path / "missing-c5-auth-root"
+    legacy_root = tmp_path / "legacy-data"
+    history_dir = legacy_root / "data"
+    history_dir.mkdir(parents=True)
+    legacy_history_id = "a" * 32
+    (history_dir / "prediction_history.json").write_text(
+        '[{"id":"' + legacy_history_id + '","job_id":"local-job","created_at":"2026-12-24T15:00:00+08:00"}]',
+        encoding="utf-8",
+    )
+    old_tenant = legacy_root / "accounts" / "alice" / "data"
+    old_tenant.mkdir(parents=True)
+    (old_tenant / "prediction_history.json").write_text(
+        '[{"id":"' + "b" * 32 + '","job_id":"alice-private-job"}]', encoding="utf-8",
+    )
+    seen_scopes = []
     monkeypatch.setenv("C5_AUTH_ROOT", str(auth_root))
+    monkeypatch.setenv("KRONOS_USER_DIR", str(legacy_root))
+    original_root_ref = robyn_module._portfolio_readonly_tenant_root_ref
+
+    def observed_root_ref(user_id, expected_identity=None):
+        seen_scopes.append(user_id)
+        return original_root_ref(user_id, expected_identity)
+
+    monkeypatch.setattr(robyn_module, "_portfolio_readonly_tenant_root_ref", observed_root_ref)
     with TestClient(robyn_module.app) as client:
-        response = client.get("/api/portfolio/query-save-history")
+        response = client.get("/api/portfolio/query-save-history",
+                              headers={"Authorization": "Bearer " + "A" * 54})
+        selected_other_user = client.get(
+            "/api/portfolio/query-save-history", query_params={"user_id": "alice"},
+        )
+        preview = client.get(
+            "/api/portfolio/query-save-history/" + legacy_history_id + "/preview",
+            query_params={"as_of": "2026-12-24T15:00:00.000000Z"},
+        )
+        build_override = client.post("/api/portfolio/build", json_data={"user_id": "alice"})
+        missing_job = client.get("/api/portfolio/jobs/missing-local-job")
+        missing_portfolio = client.get("/api/portfolio/missing-local-portfolio")
+        review_override = client.post(
+            "/api/portfolio/test-portfolio/review", json_data={"user_id": "alice"},
+        )
         page = client.get("/desktop/screener")
         static_asset = client.get("/static/lumo_portfolio.js")
 
-    assert response.status_code == 503
-    assert response.json()["reason_codes"] == ["auth_store_unavailable"]
+    assert response.status_code == 200
+    assert [item["history_id"] for item in response.json()["items"]] == [legacy_history_id]
+    assert selected_other_user.status_code == 400
+    assert preview.status_code == 200 and preview.json()["history_id"] == legacy_history_id
+    assert build_override.status_code == 400
+    assert build_override.json()["reason_codes"] == ["request_identity_override_forbidden"]
+    assert missing_job.status_code == 404
+    assert missing_portfolio.status_code == 404
+    assert review_override.status_code == 400
+    assert review_override.json()["reason_codes"] == ["request_identity_override_forbidden"]
     assert not auth_root.exists()
+    assert seen_scopes and set(seen_scopes) == {"legacy"}
     assert page.status_code == 200
     assert b"portfolioWorkbench" in page.content
     assert b"/static/lumo_portfolio.js" in page.content
     assert static_asset.status_code == 200
     assert b"portfolio-candidate-snapshot-v1" in static_asset.content
+    assert b"getAccessToken" not in static_asset.content
+    assert b"\xe7\x99\xbb\xe5\xbd\x95/\xe8\xae\xa4\xe8\xaf\x81\xe6\x9c\xaa\xe6\x8e\xa5\xe9\x80\x9a" not in static_asset.content
+
+
+def test_portfolio_history_rejects_windows_junction_reparse_points(tmp_path):
+    import os
+    import subprocess
+    import pytest
+
+    from webui.services.portfolio_local_readers import (
+        _SecureHistoryOpenError,
+        _read_history_windows,
+    )
+
+    if os.name != "nt":
+        pytest.skip("Windows reparse-point behavior")
+
+    root = tmp_path / "legacy-root"
+    outside = tmp_path / "outside-data"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "prediction_history.json").write_text("[]", encoding="utf-8")
+    junction = root / "data"
+    completed = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True, text=True, check=False,
+    )
+    if completed.returncode != 0:
+        pytest.skip("Windows junction creation unavailable")
+
+    root_info = root.lstat()
+    with pytest.raises(_SecureHistoryOpenError) as exc_info:
+        _read_history_windows(root, (int(root_info.st_dev), int(root_info.st_ino)))
+
+    assert exc_info.value.reason == "tenant_path_contains_symlink_or_reparse_point"
+
+
+def test_portfolio_proxy_mode_requires_api_token_and_rejects_cross_origin(
+        robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    monkeypatch.setenv("LUMO_TRUST_PROXY_MODE", "1")
+    monkeypatch.setenv("LUMO_REMOTE_WRITE_TOKEN", "portfolio-remote-test-token")
+    monkeypatch.delenv("LUMO_AUTH_REQUIRED", raising=False)
+    with TestClient(robyn_module.app) as client:
+        missing_token = client.post("/api/portfolio/build", json_data={})
+        cross_origin = client.post(
+            "/api/portfolio/build", json_data={},
+            headers={
+                "Authorization": "Bearer portfolio-remote-test-token",
+                "Origin": "https://evil.example",
+                "Host": "localhost",
+            },
+        )
+
+    assert missing_token.status_code == 401
+    assert missing_token.json()["error"] == "remote_write_auth_required"
+    assert cross_origin.status_code == 403
+    assert cross_origin.json()["error"] == "csrf_origin_rejected"
+
+
+def test_auth_required_mode_protects_local_get_route_and_accepts_legacy_api_token(
+        robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    monkeypatch.setenv("LUMO_AUTH_REQUIRED", "1")
+    monkeypatch.delenv("LUMO_TRUST_PROXY_MODE", raising=False)
+    monkeypatch.delenv("LUMO_REMOTE_WRITE_TOKEN", raising=False)
+    monkeypatch.setenv("LUMO_API_TOKEN", "legacy-api-token")
+    with TestClient(robyn_module.app) as client:
+        denied = client.get("/api/jobs")
+        allowed = client.get("/api/jobs", headers={"Authorization": "Bearer legacy-api-token"})
+
+    assert denied.status_code == 401
+    assert denied.json()["error"] == "remote_read_auth_required"
+    assert allowed.status_code == 200
+    assert "jobs" in allowed.json()
 
 
 def test_watchlist_storage_error_is_not_a_successful_empty_response(robyn_module):
@@ -741,26 +878,16 @@ def test_screener_query_persists_complete_matches_before_display_limit(
         }
 
     monkeypatch.setattr(robyn_module.stock_screener_service, "screen", fake_screen)
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            if token == "A" * 54:
-                return {"id": "test-user", "username": "test"}
-            return None
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     with TestClient(robyn_module.app) as client:
         response = client.post(
             "/api/screener/run",
             json_data={"market": {"exclude_st": True}, "limit": 10,
                        "persist_candidate_query": True},
-            headers={"Authorization": f"Bearer {'A' * 54}"},
         )
         assert response.status_code == 200, response.text
         query_id = response.json()["candidate_snapshot"]["query_id"]
-        listed = client.get("/api/c6/candidate-snapshots",
-                            headers={"Authorization": f"Bearer {'A' * 54}"})
-        restored = client.get(f"/api/c6/candidate-snapshots/{query_id}",
-                              headers={"Authorization": f"Bearer {'A' * 54}"})
+        listed = client.get("/api/c6/candidate-snapshots")
+        restored = client.get(f"/api/c6/candidate-snapshots/{query_id}")
 
     assert response.status_code == 200
     body = response.json()
@@ -808,16 +935,10 @@ def test_screener_does_not_persist_candidates_without_dated_target_roster(
         lambda *args, **kwargs: screen_calls.append((args, kwargs)) or pytest.fail("incomplete target roster must stop persisted screening"),
     )
 
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            return {"id": "test-user", "username": "test"} if token == "A" * 54 else None
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     with TestClient(robyn_module.app) as client:
         response = client.post(
             "/api/screener/run",
             json_data={"market": {"exclude_st": True}, "persist_candidate_query": True},
-            headers={"Authorization": f"Bearer {'A' * 54}"},
         )
 
     assert response.status_code == 409
@@ -826,127 +947,110 @@ def test_screener_does_not_persist_candidates_without_dated_target_roster(
     assert screen_calls == []
 
 
-def test_c6_candidate_snapshot_api_requires_authenticated_session(robyn_module, monkeypatch):
+def test_c6_candidate_snapshot_api_is_local_and_login_routes_are_removed(robyn_module):
     from robyn.testing import TestClient
 
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            return None
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     with TestClient(robyn_module.app) as client:
-        response = client.get("/api/c6/candidate-snapshots")
-    assert response.status_code == 401
-    assert response.json()["error"] == "authorization_required"
+        listed = client.get("/api/c6/candidate-snapshots")
+        login = client.post("/api/c6/auth/login", json_data={"username": "x", "password": "y"})
+        me = client.get("/api/c6/auth/me")
+        logout = client.post("/api/c6/auth/logout")
 
+    assert listed.status_code == 200
+    assert login.status_code == me.status_code == logout.status_code == 404
 
-def test_c6_candidate_snapshot_routes_isolate_accounts(robyn_module, monkeypatch, tmp_path):
+def test_c6_candidate_snapshot_routes_use_only_local_scope(robyn_module):
     from robyn.testing import TestClient
 
-    monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user-data"))
-
-    class FakeC6Auth:
-        users = {
-            "A" * 54: {"id": "user-a", "username": "alice"},
-            "B" * 54: {"id": "user-b", "username": "bob"},
-        }
-
-        def user_for_token(self, token):
-            return self.users.get(token)
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     payload = {
         "query": {"source": "test-fixture", "filters": {}},
         "members": [{"symbol": "600000.SH", "disposition": "included"}],
+        "user_id": "old-tenant-must-be-ignored",
     }
     with TestClient(robyn_module.app) as client:
-        saved = client.post("/api/c6/candidate-snapshots", json_data=payload,
-                            headers={"Authorization": f"Bearer {'A' * 54}"})
-        assert saved.status_code == 201
+        saved = client.post("/api/c6/candidate-snapshots", json_data=payload)
+        assert saved.status_code == 201, saved.text
         query_id = saved.json()["snapshot"]["query_id"]
+        local_list = client.get("/api/c6/candidate-snapshots")
+        restored = client.get(f"/api/c6/candidate-snapshots/{query_id}")
 
-        alice_list = client.get("/api/c6/candidate-snapshots",
-                                headers={"Authorization": f"Bearer {'A' * 54}"})
-        bob_list = client.get("/api/c6/candidate-snapshots",
-                              headers={"Authorization": f"Bearer {'B' * 54}"})
-        bob_get = client.get(f"/api/c6/candidate-snapshots/{query_id}",
-                             headers={"Authorization": f"Bearer {'B' * 54}"})
+    assert local_list.status_code == restored.status_code == 200
+    assert [item["query_id"] for item in local_list.json()["items"]] == [query_id]
+    assert restored.json()["snapshot"]["query_id"] == query_id
 
-    assert alice_list.status_code == 200
-    assert [item["query_id"] for item in alice_list.json()["items"]] == [query_id]
-    assert bob_list.status_code == 200 and bob_list.json()["items"] == []
-    assert bob_get.status_code == 404
-
-
-def test_c6_daily_forecast_evaluation_is_authenticated_and_account_scoped(robyn_module, monkeypatch, tmp_path):
+def test_c6_daily_forecast_evaluation_is_local_and_deduplicated(robyn_module, monkeypatch):
     from robyn.testing import TestClient
-    from data_store.daily_forecast_repo import DailyForecastRepository
-    from tests.test_daily_forecast_repo import _snapshot as repository_snapshot
+    from webui.services.user_context import current_user_id
 
-    monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user-data"))
+    calls = []
+    def start_active(job_type, params, runner):
+        calls.append((current_user_id(), job_type, params))
+        return ({"id": "evaluation-local-1", "status": "queued", "progress": {"phase": "queued"}},
+                len(calls) == 1)
 
-    class FakeC6Auth:
-        users = {
-            "A" * 54: {"id": "user-a", "username": "alice"},
-            "B" * 54: {"id": "user-b", "username": "bob"},
-        }
-
-        def user_for_token(self, token):
-            return self.users.get(token)
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
-    snapshot = repository_snapshot(
-        request_id="api-test-1", generated_at="2026-11-03T09:00:00+08:00"
-    )
-    alice_repo = DailyForecastRepository(tmp_path / "user-data" / "accounts" / "user-a" / "data")
-    alice_repo.create_snapshot(snapshot)
-
+    monkeypatch.setattr(robyn_module.webui_core.JOB_SERVICE, "start_active_idempotent", start_active)
     with TestClient(robyn_module.app) as client:
-        unauthenticated = client.get("/api/daily-forecast/evaluation")
-        alice = client.get("/api/daily-forecast/evaluation",
-                           headers={"Authorization": f"Bearer {'A' * 54}"})
-        bob = client.get("/api/daily-forecast/evaluation",
-                         headers={"Authorization": f"Bearer {'B' * 54}"})
+        first = client.get("/api/daily-forecast/evaluation")
+        repeated = client.get("/api/daily-forecast/evaluation")
 
-    assert unauthenticated.status_code == 401
-    assert alice.status_code == 200
-    assert alice.json()["requested_forecast_denominator"] == 1
-    assert alice.json()["models"][0]["horizons"]["1"]["label_state_counts"] == {"pending": 1}
-    assert alice.json()["effect_status"] == "not_confirmed"
-    assert alice.headers.get("cache-control") == "no-store"
-    assert bob.status_code == 200 and bob.json()["requested_forecast_denominator"] == 0
+    assert first.status_code == repeated.status_code == 202
+    assert first.json()["job_id"] == repeated.json()["job_id"] == "evaluation-local-1"
+    assert repeated.json()["already_running"] is True
+    assert calls == [("legacy", "daily_forecast_archive_evaluation", {"limit": 1000}),
+                     ("legacy", "daily_forecast_archive_evaluation", {"limit": 1000})]
 
-
-def test_c6_auth_login_me_logout_flow(robyn_module, monkeypatch):
+def test_removed_c6_login_endpoints_are_not_registered(robyn_module):
     from robyn.testing import TestClient
 
-    class FakeC6Auth:
-        logged_out = False
-
-        def login(self, username, password):
-            assert username == "alice" and password == "valid-password"
-            return {"id": "user-a", "username": "alice"}, "A" * 54
-
-        def user_for_token(self, token):
-            return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
-
-        def logout(self, token):
-            assert token == "A" * 54
-            self.logged_out = True
-
-    auth = FakeC6Auth()
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", auth)
     with TestClient(robyn_module.app) as client:
-        login = client.post("/api/c6/auth/login", json_data={
-            "username": "alice", "password": "valid-password",
+        login = client.post("/api/c6/auth/login", json_data={"username": "alice", "password": "x"})
+        me = client.get("/api/c6/auth/me")
+        logout = client.post("/api/c6/auth/logout")
+
+    assert login.status_code == me.status_code == logout.status_code == 404
+
+def test_remote_write_requires_token_and_same_origin_without_c6_cookie_auth(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    monkeypatch.setenv("LUMO_TRUST_PROXY_MODE", "1")
+    monkeypatch.setenv("LUMO_REMOTE_WRITE_TOKEN", "remote-write-secret")
+    monkeypatch.setenv("LUMO_CORS_ALLOW_ORIGINS", "https://trade.example")
+    origin = {"Origin": "https://trade.example", "Host": "internal-service:7070"}
+    with TestClient(robyn_module.app) as client:
+        no_token = client.post("/api/daily-forecast/preview", json_data={}, headers=origin)
+        valid_token = client.post("/api/daily-forecast/preview", json_data={},
+                                  headers={**origin, "Authorization": "Bearer remote-write-secret"})
+        bad_origin = client.post("/api/daily-forecast/preview", json_data={}, headers={
+            "Origin": "https://evil.example", "Host": "internal-service:7070",
+            "Authorization": "Bearer remote-write-secret",
         })
-        assert login.status_code == 200
-        assert login.json()["access_token"] == "A" * 54
-        me = client.get("/api/c6/auth/me", headers={"Authorization": f"Bearer {'A' * 54}"})
-        assert me.status_code == 200 and me.json()["user"]["id"] == "user-a"
-        logout = client.post("/api/c6/auth/logout", headers={"Authorization": f"Bearer {'A' * 54}"})
-        assert logout.status_code == 200 and auth.logged_out
+        cookie_only = client.post("/api/daily-forecast/preview", json_data={}, headers={
+            **origin, "Cookie": "lumo_c6_session=retired-cookie",
+        })
 
+    assert no_token.status_code == 401
+    assert valid_token.status_code == 400  # outer token guard passed; empty preview is invalid
+    assert bad_origin.status_code == 403
+    assert cookie_only.status_code == 401
+
+def test_remote_c6_login_is_removed_and_does_not_bypass_write_token(robyn_module, monkeypatch):
+    from robyn.testing import TestClient
+
+    monkeypatch.setenv("LUMO_TRUST_PROXY_MODE", "1")
+    monkeypatch.setenv("LUMO_REMOTE_WRITE_TOKEN", "remote-write-secret")
+    with TestClient(robyn_module.app) as client:
+        removed = client.post("/api/c6/auth/login", json_data={"username": "x", "password": "y"},
+                              headers={"Origin": "https://trade.example"})
+        remote_headers = {"Origin": "https://trade.example", "Host": "internal-service:7070"}
+        monkeypatch.setenv("LUMO_CORS_ALLOW_ORIGINS", "https://trade.example")
+        denied = client.post("/api/daily-forecast/preview", json_data={}, headers=remote_headers)
+        allowed = client.post("/api/daily-forecast/preview", json_data={}, headers={
+            **remote_headers, "Authorization": "Bearer remote-write-secret",
+        })
+
+    assert removed.status_code == 404
+    assert denied.status_code == 401
+    assert allowed.status_code == 400
 
 def test_daily_forecast_preview_is_unconfirmed_and_never_persisted(robyn_module):
     from robyn.testing import TestClient
@@ -976,118 +1080,77 @@ def test_daily_forecast_preview_is_unconfirmed_and_never_persisted(robyn_module)
     assert len(body["forecast"]["horizon_results"]) == 3
 
 
-def test_formal_daily_forecast_requires_auth_and_ignores_client_evidence(robyn_module, monkeypatch):
+def test_formal_daily_forecast_ignores_client_evidence_without_login(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     monkeypatch.setattr(robyn_module, "_C6_DAILY_EVIDENCE_RESOLVER", None)
+    payload = {
+        "code": "600000.SH", "requested_start": "2026-10-01",
+        "requested_end": "2026-10-30", "model": "B1",
+        "evidence": {"source_evidence_signature_verified": True,
+                     "identity_context_verified": True, "input_freshness_verified": True},
+        "records": [{"date": "2026-10-30", "close": 10}],
+    }
     with TestClient(robyn_module.app) as client:
-        unauthenticated = client.post("/api/daily-forecast/run", json_data={
-            "code": "600000.SH", "requested_start": "2026-10-01",
-            "requested_end": "2026-10-30", "model": "B1",
-        })
-        blocked = client.post("/api/daily-forecast/run", json_data={
-            "code": "600000.SH", "requested_start": "2026-10-01",
-            "requested_end": "2026-10-30", "model": "B1",
-            "evidence": {"source_evidence_signature_verified": True,
-                         "identity_context_verified": True,
-                         "input_freshness_verified": True},
-            "records": [{"date": "2026-10-30", "close": 10}],
-        }, headers={"Authorization": f"Bearer {'A' * 54}"})
+        response = client.post("/api/daily-forecast/run", json_data=payload)
 
-    assert unauthenticated.status_code == 401
-    assert blocked.status_code == 503
-    assert blocked.json()["status"] == "unavailable"
-    assert blocked.json()["persisted"] is False
-    assert blocked.json()["forecast"] is None
-    assert blocked.json()["reasons"] == ["trusted_daily_evidence_resolver_not_configured"]
+    assert response.status_code == 503
+    assert response.json()["status"] == "unavailable"
+    assert response.json()["persisted"] is False
+    assert response.json()["forecast"] is None
+    assert response.json()["reasons"] == ["trusted_daily_evidence_resolver_not_configured"]
 
-
-def test_formal_daily_forecast_uses_server_resolver_and_account_scope(robyn_module, monkeypatch):
+def test_formal_daily_forecast_uses_server_resolver_and_ignores_requested_user(robyn_module, monkeypatch):
     from robyn.testing import TestClient
-
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
 
     resolver_calls = []
-
     def resolver(**kwargs):
         resolver_calls.append(kwargs)
-        return {
-            "identity_context_verified": True,
-            "source_contract_version": "fixture-unverified-v1",
-        }
+        return {"identity_context_verified": True,
+                "source_contract_version": "fixture-unverified-v1"}
 
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     monkeypatch.setattr(robyn_module, "_C6_DAILY_EVIDENCE_RESOLVER", resolver)
     with TestClient(robyn_module.app) as client:
         response = client.post("/api/daily-forecast/run", json_data={
             "code": "600000.SH", "requested_start": "2026-10-01",
-            "requested_end": "2026-10-30", "model": "B1",
-            "user_id": "user-b",
+            "requested_end": "2026-10-30", "model": "B1", "user_id": "old-user",
             "evidence": {"identity_context_verified": True,
                          "source_contract_version": "client-forged-v1",
                          "source_evidence_signature_verified": True},
             "records": [{"date": "2026-10-30", "close": 10}],
-        }, headers={"Authorization": f"Bearer {'A' * 54}"})
+        })
 
     assert resolver_calls == [{
         "code": "600000.SH", "start": "2026-10-01", "end": "2026-10-30",
-        "user_id": "user-a",
+        "user_id": "legacy",
     }]
     assert response.status_code == 503
     assert response.json()["status"] == "unavailable"
     assert response.json()["persisted"] is False
     assert response.json()["reasons"] == ["exact_persisted_range_missing"]
 
-
 def test_formal_daily_forecast_maps_runtime_unavailable_to_503(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     monkeypatch.setattr(robyn_module, "_C6_DAILY_EVIDENCE_RESOLVER",
                         lambda **_kwargs: {"identity_context_verified": True})
-    monkeypatch.setattr(
-        robyn_module,
-        "run_formal_daily_forecast",
-        lambda **_kwargs: {
-            "success": False,
-            "status": "unavailable",
-            "persisted": False,
-            "forecast": None,
-            "reasons": ["daily_storage_open_failed"],
-        },
-    )
+    monkeypatch.setattr(robyn_module, "run_formal_daily_forecast", lambda **_kwargs: {
+        "success": False, "status": "unavailable", "persisted": False,
+        "forecast": None, "reasons": ["daily_storage_open_failed"],
+    })
     with TestClient(robyn_module.app) as client:
-        response = client.post(
-            "/api/daily-forecast/run",
-            json_data={"code": "600000.SH", "requested_start": "2026-10-01",
-                       "requested_end": "2026-10-30", "model": "B1"},
-            headers={"Authorization": f"Bearer {'A' * 54}"},
-        )
+        response = client.post("/api/daily-forecast/run", json_data={
+            "code": "600000.SH", "requested_start": "2026-10-01",
+            "requested_end": "2026-10-30", "model": "B1",
+        })
 
     assert response.status_code == 503
     assert response.json()["status"] == "unavailable"
     assert response.json()["reasons"] == ["daily_storage_open_failed"]
 
-
-def test_formal_kronos_route_is_blocked_until_model_admission(robyn_module, monkeypatch):
+def test_formal_kronos_route_is_blocked_until_model_admission_without_login(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
-
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     formal_calls = []
     monkeypatch.setattr(robyn_module, "run_formal_daily_forecast",
                         lambda **kwargs: formal_calls.append(kwargs))
@@ -1097,40 +1160,29 @@ def test_formal_kronos_route_is_blocked_until_model_admission(robyn_module, monk
             "requested_end": "2026-11-03", "model": "KRONOS",
             "model_ref": {"model_id": "client-forged", "weights_sha256": "0" * 64},
             "records": [{"date": "2026-11-03", "close": 999.0}],
-        }, headers={"Authorization": f"Bearer {'A' * 54}"})
+        })
 
     assert response.status_code == 422
     assert response.json()["reasons"] == ["kronos_not_admitted_for_formal_forecast"]
     assert formal_calls == []
 
-
-def test_c6_model_load_requires_auth_and_limits_profile(robyn_module, monkeypatch):
+def test_c6_model_load_has_local_no_login_and_limits_profile(robyn_module, monkeypatch):
     from types import SimpleNamespace
     from robyn.testing import TestClient
 
-    class FakeC6Auth:
-        def user_for_token(self, token):
-            return {"id": "user-a", "username": "alice"} if token == "A" * 54 else None
-
     calls = []
-    monkeypatch.setattr(robyn_module, "_C6_AUTH_SERVICE", FakeC6Auth())
     monkeypatch.setattr(robyn_module.webui_core, "_model_runtime_context", lambda: SimpleNamespace())
     monkeypatch.setattr(robyn_module, "load_c6_pinned_model_payload", lambda body, _ctx: (
         calls.append(body) or ({"success": True, "daily_archive_ready": True}, 200)
     ))
     with TestClient(robyn_module.app) as client:
-        unauthenticated = client.post("/api/c6/model/load", json_data={"model_key": "kronos-mini"})
-        unsupported = client.post("/api/c6/model/load", json_data={"model_key": "kronos-base"},
-                                  headers={"Authorization": f"Bearer {'A' * 54}"})
-        loaded = client.post("/api/c6/model/load", json_data={"model_key": "kronos-mini", "device": "cpu"},
-                             headers={"Authorization": f"Bearer {'A' * 54}"})
+        unsupported = client.post("/api/c6/model/load", json_data={"model_key": "kronos-base"})
+        loaded = client.post("/api/c6/model/load", json_data={"model_key": "kronos-mini", "device": "cpu"})
 
-    assert unauthenticated.status_code == 401
     assert unsupported.status_code == 422
     assert loaded.status_code == 200
     assert loaded.json()["daily_archive_ready"] is True
     assert calls == [{"model_key": "kronos-mini", "device": "cpu"}]
-
 
 def test_daily_forecast_preview_rejects_intraday_payload(robyn_module):
     from robyn.testing import TestClient
@@ -1344,6 +1396,32 @@ def test_watchlist_quick_endpoint_returns_batched_quote_fields(robyn_module, mon
     assert response.json() == payload
 
 
+def test_watchlist_quick_uses_local_scope_and_ignores_account_overrides(robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    from webui.services.user_context import current_user_id
+
+    monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user-data"))
+    calls = []
+    def local_quick_quotes():
+        user_id = current_user_id()
+        calls.append(user_id)
+        return {"items": [{"code": "600001", "name": "Local Watch"}], "count": 1}
+
+    monkeypatch.setattr(robyn_module.webui_core.WATCHLIST_SERVICE,
+                        "list_with_quotes_quick", local_quick_quotes)
+    with TestClient(robyn_module.app) as client:
+        plain = client.get("/api/watchlist/quick")
+        override = client.get("/api/watchlist/quick", query_params={"user_id": "alice"}, headers={
+            "Authorization": f"Bearer {'X' * 54}",
+        })
+        integrity = client.get("/api/diagnostics/data-integrity")
+        triggers = client.get("/api/ui-action-triggers")
+
+    assert plain.status_code == override.status_code == 200
+    assert plain.json()["items"][0]["name"] == override.json()["items"][0]["name"] == "Local Watch"
+    assert integrity.status_code == triggers.status_code == 200
+    assert calls == ["legacy", "legacy"]
+
 def test_single_quick_review_mode_is_server_owned_and_batch_stays_batch(robyn_module, monkeypatch):
     from robyn.testing import TestClient
 
@@ -1351,9 +1429,9 @@ def test_single_quick_review_mode_is_server_owned_and_batch_stays_batch(robyn_mo
 
     def fake_start(job_type, params, runner):
         started.append((job_type, dict(params)))
-        return {"id": f"job-{len(started)}"}
+        return {"id": f"job-{len(started)}"}, True
 
-    monkeypatch.setattr(robyn_module.webui_core.JOB_SERVICE, "start", fake_start)
+    monkeypatch.setattr(robyn_module.webui_core.JOB_SERVICE, "start_active_idempotent", fake_start)
     monkeypatch.setattr(
         robyn_module.webui_core, "_get_job_snapshot",
         lambda job_id: {"id": job_id, "status": "queued"},
@@ -1382,6 +1460,53 @@ def test_single_quick_review_mode_is_server_owned_and_batch_stays_batch(robyn_mo
     assert robyn_module.webui_core.trusted_review_mode_for_job(
         started[1][0], started[1][1], job_id="job-2",
     ) == "single"
+
+
+def test_quick_review_reuses_same_active_job_across_parser_receipt_timestamps(
+    robyn_module, monkeypatch, tmp_path,
+):
+    from threading import Event
+    import time
+    from robyn.testing import TestClient
+    from webui.services.background_jobs import BackgroundJobService
+    from webui.services.job_store import JobStore
+
+    core = robyn_module.webui_core
+    service = BackgroundJobService(JobStore(tmp_path / "jobs.sqlite"))
+    monkeypatch.setattr(core, "JOB_STORE", service.store)
+    monkeypatch.setattr(core, "JOB_SERVICE", service)
+    release = Event()
+    worker_calls = []
+
+    def worker(job_id, params):
+        worker_calls.append((job_id, params))
+        release.wait(3)
+        service.update(job_id, status="finished", result={"stocks": []})
+
+    monkeypatch.setattr(core, "_run_batch_analysis_job", worker)
+    payload = {"stock_codes": ["600292"], "data_types": ["comprehensive"]}
+    with TestClient(robyn_module.app) as client:
+        first = client.post("/api/quick-review/start", json_data=payload)
+        time.sleep(0.01)
+        second = client.post("/api/quick-review/start", json_data=payload)
+        first_body, second_body = first.json(), second.json()
+        assert first.status_code == second.status_code == 200
+        assert first_body["job"]["id"] == second_body["job"]["id"]
+        assert first_body["already_running"] is False
+        assert second_body["already_running"] is True
+        assert len(service.list_recent(limit=20)) == 1
+        assert len(worker_calls) == 1
+        assert worker_calls[0][1]["candidate_query_received_at"]
+
+        release.set()
+        for _ in range(100):
+            if service.get(first_body["job"]["id"])["status"] == "finished":
+                break
+            time.sleep(0.01)
+        third = client.post("/api/quick-review/start", json_data=payload)
+        assert third.status_code == 200
+        assert third.json()["already_running"] is False
+        assert third.json()["job"]["id"] != first_body["job"]["id"]
 
 
 def test_robyn_desktop_discovery_live_page(robyn_module):
@@ -1840,7 +1965,7 @@ def test_diagnostics_data_integrity_uses_saved_receipts_and_cached_pages_only(ro
 
     monkeypatch.setattr(eod_state, "read_worker_status", lambda: {})
     monkeypatch.setattr(sync_log_repo, "summary_last_24h", lambda: {})
-    monkeypatch.setitem(robyn_module._WATCHLIST_SAMPLE_AUDIT_CACHE, "local_default", (time.monotonic(), {
+    monkeypatch.setitem(robyn_module._WATCHLIST_SAMPLE_AUDIT_CACHE, "legacy", (time.monotonic(), {
         "success": True, "day": "20261223", "target_date": "2026-12-24", "total": 1,
         "single_forecast_count": 1, "track_forecast_count": 1,
         "chart_sample_count": 1, "composite_count": 1, "reasons": {},
@@ -1878,7 +2003,7 @@ def test_data_integrity_audit_returns_fast_when_watchlist_receipt_is_not_cached(
                     robyn_module.webui_core.MARKET_PULSE_SERVICE,
                     robyn_module.webui_core.OFFICIAL_POLICY_SERVICE):
         monkeypatch.setattr(service, "cached_snapshot", lambda: {"payload": None})
-    monkeypatch.setitem(robyn_module._WATCHLIST_SAMPLE_AUDIT_CACHE, "local_default", (time.monotonic() - 120, {}))
+    monkeypatch.setitem(robyn_module._WATCHLIST_SAMPLE_AUDIT_CACHE, "legacy", (time.monotonic() - 120, {}))
 
     with TestClient(robyn_module.app) as client:
         response = client.get("/api/diagnostics/data-integrity")
@@ -2076,3 +2201,26 @@ def test_stock_dashboard_cold_market_cache_refreshes_in_background(robyn_module,
         release.set()
 
     assert market_arguments and market_arguments[0]["jinshi"] == []
+
+
+def test_formal_validation_status_route_uses_legacy_scope_and_read_only_db(robyn_module, monkeypatch, tmp_path):
+    from robyn.testing import TestClient
+    from analysis import formal_validation_ledger
+    from data_store import connection
+
+    calls = []
+    db_path = tmp_path / "account.sqlite"
+    monkeypatch.setattr(robyn_module, "request_peer_is_local", lambda _peer, **_kwargs: True)
+    monkeypatch.setattr(connection, "readonly_db_path", lambda: db_path)
+    monkeypatch.setattr(
+        formal_validation_ledger, "get_status",
+        lambda path, *, account_id: calls.append((path, account_id))
+        or {"account_id": account_id, "registration_status": "not_registered"},
+    )
+
+    with TestClient(robyn_module.app) as client:
+        response = client.get("/api/formal-validation/status")
+    assert response.status_code == 200
+    assert response.json()["account_id"] == "legacy"
+    assert calls == [(db_path, "legacy")]
+    assert not db_path.exists()

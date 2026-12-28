@@ -113,6 +113,11 @@ examples/data/
 
 # Never publish machine-local runtime state, credentials, or datasets
 /config/llm_config.json
+/config/tushare_config.json
+**/llm_config.json
+**/tushare_config.json
+**/*secret*
+**/*.key
 .env.*
 !.env.example
 runtime/

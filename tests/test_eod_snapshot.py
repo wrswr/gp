@@ -227,6 +227,8 @@ def test_manifest_permission_and_immutable_write(tmp_path):
 
 
 def test_collector_writes_raw_manifest_and_ledger(tmp_path, historical_receipt_clock):
+    from data_store import official_calendar
+
     result = collect_eod_snapshot(
         anchor_date="20261110", batch_cutoff_at="2026-11-10T08:00:00Z",
         expected_roster=_expected(("000001.SZ", "active", "2026-11-10T07:00:00Z"), identity_as_of="20261110"),
@@ -240,7 +242,11 @@ def test_collector_writes_raw_manifest_and_ledger(tmp_path, historical_receipt_c
     manifest = read_manifest(result["manifest_path"])
     assert manifest["formal_chain_touched"] is False
     assert manifest["calendar_sha256"] != "0" * 64
-    assert manifest["calendar_version"] == "sse-announced-2024-2026-v1"
+    schedule = json.loads(official_calendar.SCHEDULE.read_text(encoding="utf-8"))
+    assert manifest["calendar_version"] == schedule["version"]
+    assert manifest["calendar_file_sha256"] == hashlib.sha256(
+        official_calendar.SCHEDULE.read_bytes()
+    ).hexdigest()
     assert manifest["persistence"]["written_rows"] == 1
     assert (tmp_path / "ledger" / "requests.jsonl").read_text(encoding="utf-8").count("\n") == 1
     assert json.loads((tmp_path / "snapshots" / "20261110" / result["manifest"]["snapshot_id"] / "raw" / "daily.json").read_text(encoding="utf-8"))[0]["ts_code"] == "000001.SZ"
@@ -248,10 +254,44 @@ def test_collector_writes_raw_manifest_and_ledger(tmp_path, historical_receipt_c
     assert loaded["read_only"] is True and loaded["rows"][0]["ts_code"] == "000001.SZ"
 
 
-def test_same_day_explicit_pit_cutoff_is_never_extended_for_late_identity(tmp_path):
+def test_current_calendar_config_does_not_rewrite_historical_manifest(tmp_path, historical_receipt_clock):
+    from data_store import official_calendar
+
+    old = build_eod_manifest(
+        "20261110", "2026-11-10T08:00:00Z", source_id="synthetic",
+        source_contract_id="synthetic-daily-v1", source_revision="test-old",
+        adjustment_version="none", calendar_sha256=hashlib.sha256(b"old-calendar-row").hexdigest(),
+        expected_roster_sha256="1" * 64, input_sha256="2" * 64,
+        coverage={"status": "ready", "expected_n": 1, "observed_n": 1},
+        request_keys=["old-request"], code_version="test-old",
+        permission_status="verified", required_fields_status="ready",
+    )
+    old["calendar_version"] = "sse-announced-2024-2027-partial-v1"
+    old_path = write_immutable_manifest(tmp_path / "old", old)
+    original_bytes = old_path.read_bytes()
+
+    current = collect_eod_snapshot(
+        anchor_date="20261110", batch_cutoff_at="2026-11-10T08:00:00Z",
+        expected_roster=_expected(("000001.SZ", "active", "2026-11-10T07:00:00Z"), identity_as_of="20261110"),
+        fetch_daily=lambda day: _rows("000001.SZ", day=day), output_root=tmp_path / "current",
+        source_id="synthetic", source_contract_id="synthetic-daily-v1", source_revision="test-new",
+        adjustment_version="none", code_version="test-new", permission_status="verified",
+    )
+
+    read_back = read_manifest(old_path)
+    current_manifest = read_manifest(current["manifest_path"])
+    assert current_manifest["calendar_version"] == json.loads(
+        official_calendar.SCHEDULE.read_text(encoding="utf-8")
+    )["version"]
+    assert read_back["calendar_version"] == "sse-announced-2024-2027-partial-v1"
+    assert read_back["calendar_sha256"] == hashlib.sha256(b"old-calendar-row").hexdigest()
+    assert old_path.read_bytes() == original_bytes
+
+
+def test_same_day_explicit_pit_cutoff_is_never_extended_for_late_identity(tmp_path, historical_receipt_clock):
     from zoneinfo import ZoneInfo
 
-    now = dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+    now = historical_receipt_clock.current.astimezone(ZoneInfo("Asia/Shanghai"))
     day = now.strftime("%Y%m%d")
     received_at = (now - dt.timedelta(seconds=1)).isoformat()
     cutoff = now - dt.timedelta(seconds=2)
@@ -372,10 +412,10 @@ def test_identity_alias_order_equivalence_is_allowed_but_duplicate_and_malformed
     assert malformed["request_record"]["params"]["st_checks"][1] == "not-an-evidence-row"
 
 
-def test_scheduler_freezes_today_at_real_fetch_completion_only_when_explicit(tmp_path):
+def test_scheduler_freezes_today_at_real_fetch_completion_only_when_explicit(tmp_path, historical_receipt_clock):
     from zoneinfo import ZoneInfo
 
-    now = dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+    now = historical_receipt_clock.current.astimezone(ZoneInfo("Asia/Shanghai"))
     day = now.strftime("%Y%m%d")
     received_at = (now - dt.timedelta(seconds=1)).isoformat()
     result = collect_eod_snapshot(

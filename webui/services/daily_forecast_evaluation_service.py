@@ -5,6 +5,8 @@ import math
 import hashlib
 import json
 import re
+from datetime import date, datetime, time
+from zoneinfo import ZoneInfo
 from collections import Counter
 from typing import Any, Mapping
 
@@ -91,7 +93,106 @@ def _model_identity(model_ref: Any) -> tuple[str, str, dict[str, Any]]:
     }
 
 
+def _frozen_five_session_momentum_pp(snapshot: Mapping[str, Any]) -> tuple[float | None, str]:
+    """Read the 5-session momentum baseline only from the hashed frozen QFQ input."""
+    input_ref = snapshot.get("input_ref") if isinstance(snapshot.get("input_ref"), Mapping) else {}
+    model_input = snapshot.get("model_input_snapshot")
+    if input_ref.get("price_adjustment") != "qfq":
+        return None, "momentum_qfq_input_missing"
+    if not isinstance(model_input, Mapping) or not isinstance(model_input.get("records"), list):
+        return None, "momentum_frozen_input_missing"
+    records = model_input["records"]
+    if len(records) < 6:
+        return None, "momentum_requires_six_frozen_closes"
+    payload = {"schema_version": model_input.get("schema_version"), "records": records}
+    digest = hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    if (model_input.get("sha256") != digest
+            or input_ref.get("model_input_snapshot_sha256") != digest):
+        return None, "momentum_frozen_input_hash_mismatch"
+    dates = []
+    closes = []
+    for row in records:
+        if not isinstance(row, Mapping):
+            return None, "momentum_frozen_bar_invalid"
+        raw_day = next((row.get(key) for key in ("date", "time", "timestamp")
+                        if row.get(key) is not None), None)
+        try:
+            day = str(raw_day)[:10]
+            parsed = date.fromisoformat(day)
+            close = float(row.get("close", row.get("c")))
+        except (TypeError, ValueError, OverflowError):
+            return None, "momentum_frozen_bar_invalid"
+        if parsed.isoformat() != day or not math.isfinite(close) or close <= 0:
+            return None, "momentum_frozen_bar_invalid"
+        dates.append(day)
+        closes.append(close)
+    anchor = snapshot.get("anchor") if isinstance(snapshot.get("anchor"), Mapping) else {}
+    if dates != sorted(set(dates)) or dates[-1] != str(anchor.get("date") or ""):
+        return None, "momentum_frozen_anchor_mismatch"
+    return (closes[-1] / closes[-6] - 1.0) * 100.0, "available"
+
 DEFAULT_ROUND_TRIP_COST_PP = 0.20  # 0.05% 印花税 + 0.05% 双边佣金 + 0.10% 冲击滑点
+_ARCHIVE_TIMEZONE = ZoneInfo("Asia/Shanghai")
+_ARCHIVE_TIMING_BUCKETS = (
+    "before_target_open",
+    "target_day_0930_to_1500",
+    "target_day_1500_or_later",
+    "after_target_day",
+    "unknown",
+)
+
+
+def _archive_generation_bucket(snapshot: Mapping[str, Any], horizon: int) -> str:
+    rows = snapshot.get("horizon_results")
+    if not isinstance(rows, list):
+        return "unknown"
+    target_row = next((row for row in rows
+                       if isinstance(row, Mapping) and row.get("horizon_sessions") == horizon), None)
+    raw_target = target_row.get("target_date") if isinstance(target_row, Mapping) else None
+    raw_generated = snapshot.get("generated_at")
+    try:
+        target = date.fromisoformat(str(raw_target or "")[:10])
+        generated = datetime.fromisoformat(str(raw_generated or "").replace("Z", "+00:00"))
+        if generated.tzinfo is None or generated.utcoffset() is None:
+            return "unknown"
+        generated = generated.astimezone(_ARCHIVE_TIMEZONE)
+    except (TypeError, ValueError, OverflowError):
+        return "unknown"
+    target_open = datetime.combine(target, time(9, 30), tzinfo=_ARCHIVE_TIMEZONE)
+    target_close = datetime.combine(target, time(15, 0), tzinfo=_ARCHIVE_TIMEZONE)
+    if generated < target_open:
+        return "before_target_open"
+    if generated < target_close:
+        return "target_day_0930_to_1500"
+    if generated.date() == target:
+        return "target_day_1500_or_later"
+    return "after_target_day"
+
+
+def _archive_generation_timing(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    by_horizon = {}
+    for horizon in (1, 2, 3):
+        counts = {bucket: 0 for bucket in _ARCHIVE_TIMING_BUCKETS}
+        for entry in entries:
+            snapshot = entry.get("snapshot") if isinstance(entry, Mapping) else None
+            if isinstance(snapshot, Mapping):
+                counts[_archive_generation_bucket(snapshot, horizon)] += 1
+            else:
+                counts["unknown"] += 1
+        by_horizon[str(horizon)] = {
+            "evaluated_forecasts": len(entries),
+            "counts": counts,
+        }
+    return {
+        "semantics": "descriptive_archive_timing_only",
+        "timezone": "Asia/Shanghai",
+        "session_clock": "09:30-15:00",
+        "official_calendar_verified": False,
+        "formal_validation_eligibility": "not_established_by_archive_timing",
+        "by_horizon": by_horizon,
+    }
 
 
 def compute_net_tradable_return(
@@ -117,7 +218,8 @@ def compute_net_tradable_return(
     }
 
 
-def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str, Any]:
+def evaluate_account_archive(repository: Any, *, limit: int = 1000,
+                             on_progress=None) -> dict[str, Any]:
     """Summarize one already-scoped repository and report its selected window.
 
     The response is descriptive only. A mature, source-validated label can be
@@ -127,7 +229,17 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
     ``archive_scope`` distinguishes that bounded evaluation window from the
     account's total validated archive size.
     """
-    window = repository.list_forecasts_with_scope(limit=limit)
+    def report_progress(payload):
+        if callable(on_progress):
+            try:
+                on_progress(dict(payload))
+            except Exception:
+                # Progress is best-effort and must not affect read-only scoring.
+                pass
+
+    report_progress({"phase": "starting", "completed": 0, "total": None,
+                     "selected_limit": limit, "selected_so_far": 0})
+    window = repository.list_forecasts_with_scope(limit=limit, on_progress=report_progress)
     entries = window["entries"]
     total = window["total_validated_forecasts"]
     if isinstance(total, bool) or not isinstance(total, int) or total < len(entries):
@@ -139,7 +251,15 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
         "evaluated_forecasts": len(entries),
         "omitted_forecasts": total - len(entries),
         "truncated": total > len(entries),
+        "label_denominator_scope": "evaluated_forecasts_per_model_horizon",
+        "statistics_kind": "descriptive_archive_replay",
+        "formal_validation_denominator": None,
+        "formal_validation_denominator_status": "not_assessed_without_frozen_registered_cohort",
     }
+    generation_timing = _archive_generation_timing(entries)
+    report_progress({"phase": "scoring_labels", "completed": total,
+                     "total": total, "selected_limit": limit,
+                     "selected_so_far": len(entries)})
     groups: dict[str, dict[str, Any]] = {}
     for entry in entries:
         snapshot = entry["snapshot"]
@@ -181,9 +301,19 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                      if row.get("horizon_sessions") == horizon), None,
                 )
                 state = str((label or {}).get("label_state") or "missing_label_state")
+                momentum5_pp, momentum5_status = _frozen_five_session_momentum_pp(snapshot)
                 audit_rows.append({
                     "slot_id": entry.get("forecast_id") or entry.get("id"),
+                    "code": snapshot.get("code"),
+                    "signal_date": (snapshot.get("anchor") or {}).get("date")
+                    if isinstance(snapshot.get("anchor"), Mapping) else None,
+                    "horizon": horizon,
                     "label_state": state,
+                    "pair_status": "unscored",
+                    "pair_reason": state,
+                    "source_verified": False,
+                    "momentum5_status": momentum5_status,
+                    "momentum5_predicted_pp": momentum5_pp,
                     "forecast_state": _first_present(
                         forecast_row or {}, "status", "forecast_state"
                     ) or "unknown",
@@ -197,6 +327,7 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                 })
                 if state != "mature":
                     states[state] += 1
+                    audit_rows[-1]["pair_reason"] = state
                     continue
                 # The same fail-closed source, calendar, input-cutoff and
                 # maturity checks used by F5 apply to this account diagnostic.
@@ -209,7 +340,13 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                 )
                 if score_state != "scored" or predicted_pp is None or actual_pp is None:
                     states[score_state] += 1
+                    audit_rows[-1]["pair_reason"] = score_state
                     continue
+                audit_rows[-1].update({
+                    "pair_status": "scored", "pair_reason": None,
+                    "source_verified": True,
+                    "predicted_pp": predicted_pp, "actual_pp": actual_pp,
+                })
                 states["scored"] += 1
                 scored.append((predicted_pp, actual_pp))
                 pred_direction = 1 if predicted_pp > 0 else (-1 if predicted_pp < 0 else 0)
@@ -261,6 +398,11 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
                     audit_rows,
                     requested_slots=requested,
                 ),
+                "paired_review_v2": __import__(
+                    "analysis.forecast_review_v2", fromlist=["build_versioned_paired_review"]
+                ).build_versioned_paired_review(
+                    audit_rows, requested_denominator=requested,
+                ),
             }
         models.append({
             "model_id": group["model_id"],
@@ -277,11 +419,12 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
 
     models.sort(key=lambda item: (item["model_id"], item["model_version"],
                                  item["model_identity_sha256"]))
-    return {
+    result = {
         "schema_version": "lumo-c6-account-daily-forecast-eval-v1",
         "success": True,
         "requested_forecast_denominator": len(entries),
         "archive_scope": archive_scope,
+        "generation_timing": generation_timing,
         "models": models,
         "effect_status": "not_confirmed",
         "acceptance_status": "not_accepted",
@@ -290,3 +433,7 @@ def evaluate_account_archive(repository: Any, *, limit: int = 1000) -> dict[str,
             "matured_contemporaneous_multi_security_confirmation_set_required",
         ],
     }
+    report_progress({"phase": "completed", "completed": total,
+                     "total": total, "selected_limit": limit,
+                     "selected_so_far": len(entries)})
+    return result

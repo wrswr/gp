@@ -9,7 +9,11 @@ class _Repository:
     def __init__(self, rows):
         self.rows = rows
 
-    def list_forecasts_with_scope(self, *, limit):
+    def list_forecasts_with_scope(self, *, limit, on_progress=None):
+        if callable(on_progress):
+            on_progress({"phase": "validating_archive", "completed": len(self.rows),
+                         "total": len(self.rows), "selected_limit": limit,
+                         "selected_so_far": min(limit, len(self.rows))})
         return {"entries": self.rows[:limit], "total_validated_forecasts": len(self.rows)}
 
 
@@ -254,10 +258,45 @@ def test_evaluation_exposes_default_1000_row_window_and_full_scanned_count():
         "selection": "newest_generated_at_then_forecast_id", "selection_limit": 1000,
         "total_validated_forecasts": 1005, "evaluated_forecasts": 1000,
         "omitted_forecasts": 5, "truncated": True,
+        "label_denominator_scope": "evaluated_forecasts_per_model_horizon",
+        "statistics_kind": "descriptive_archive_replay",
+        "formal_validation_denominator": None,
+        "formal_validation_denominator_status": "not_assessed_without_frozen_registered_cohort",
     }
     for metric in report["models"][0]["horizons"].values():
         assert metric["requested_denominator"] == 1000
         assert metric["label_state_counts"] == {"missing_label_state": 1000}
+
+
+def test_archive_timing_is_descriptive_and_does_not_create_formal_denominator():
+    entries = []
+    for generated_at in (
+        "2026-11-03T23:00:00+08:00",
+        "2026-11-04T09:30:00+08:00",
+        "2026-11-04T14:59:59+08:00",
+        "2026-11-04T15:00:00+08:00",
+        "2026-11-05T09:30:00+08:00",
+    ):
+        entry = _entry()
+        entry["snapshot"]["generated_at"] = generated_at
+        entries.append(entry)
+    report = evaluate_account_archive(_Repository(entries))
+    assert report["archive_scope"]["statistics_kind"] == "descriptive_archive_replay"
+    assert report["archive_scope"]["formal_validation_denominator"] is None
+    assert report["archive_scope"]["formal_validation_denominator_status"] == (
+        "not_assessed_without_frozen_registered_cohort"
+    )
+    timing = report["generation_timing"]
+    assert timing["semantics"] == "descriptive_archive_timing_only"
+    assert timing["official_calendar_verified"] is False
+    assert timing["formal_validation_eligibility"] == "not_established_by_archive_timing"
+    assert timing["by_horizon"]["1"]["counts"] == {
+        "before_target_open": 1,
+        "target_day_0930_to_1500": 2,
+        "target_day_1500_or_later": 1,
+        "after_target_day": 1,
+        "unknown": 0,
+    }
 
 
 def test_evaluation_empty_archive_scope_is_complete():
@@ -272,3 +311,50 @@ def test_evaluation_at_limit_is_not_reported_as_truncated():
     report = evaluate_account_archive(_Repository([entry]), limit=1)
     assert report["archive_scope"]["evaluated_forecasts"] == 1
     assert report["archive_scope"]["truncated"] is False
+
+
+def test_evaluation_reports_archive_progress_and_explicit_label_denominator_scope():
+    updates = []
+    report = evaluate_account_archive(_Repository([_entry()]), limit=1, on_progress=updates.append)
+    assert [item["phase"] for item in updates] == ["starting", "validating_archive", "scoring_labels", "completed"]
+    assert report["archive_scope"]["label_denominator_scope"] == "evaluated_forecasts_per_model_horizon"
+    assert report["models"][0]["horizons"]["1"]["requested_denominator"] == 1
+
+def test_paired_review_v2_uses_only_hash_bound_frozen_five_session_input():
+    import hashlib
+    import json
+
+    entry = _entry()
+    records = [
+        {"date": day, "open": close, "high": close, "low": close,
+         "close": close, "volume": 100}
+        for day, close in (("2026-10-27", 95.0), ("2026-10-28", 96.0),
+                           ("2026-10-29", 97.0), ("2026-10-30", 98.0),
+                           ("2026-11-02", 99.0), ("2026-11-03", 100.0))
+    ]
+    payload = {"schema_version": "daily-forecast-model-input-v1", "records": records}
+    digest = hashlib.sha256(json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    entry["snapshot"]["model_input_snapshot"] = {**payload, "sha256": digest}
+    entry["snapshot"]["input_ref"]["model_input_snapshot_sha256"] = digest
+    report = evaluate_account_archive(_Repository([entry]))
+    review = _horizon(report)["paired_review_v2"]
+    assert review["schema_version"] == "lumo-forecast-paired-review-v2"
+    assert review["valid_pair_denominator"] == 1
+    band = next(item for item in review["neutral_band_sensitivity"]
+                if item["neutral_band_abs_pp"] == 1.5)
+    assert band["momentum5_paired_denominator"] == 1
+    assert band["momentum5_category_hits_on_common_pairs"] == 1
+    assert report["effect_status"] == "not_confirmed"
+
+
+def test_paired_review_v2_marks_missing_frozen_momentum_as_non_comparable():
+    report = evaluate_account_archive(_Repository([_entry()]))
+    review = _horizon(report)["paired_review_v2"]
+    band = next(item for item in review["neutral_band_sensitivity"]
+                if item["neutral_band_abs_pp"] == 1.5)
+    assert band["valid_pair_denominator"] == 1
+    assert band["momentum5_paired_denominator"] == 0
+    assert review["momentum5_unavailable_reason_counts"] == {"momentum_frozen_input_missing": 1}
+    assert band["paired_accuracy_difference_ci95_by_signal_date"]["status"] == "no_common_momentum_pairs"

@@ -505,13 +505,8 @@
               <div class="panel-header-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                 <span class="panel-meta" id="scrResultMeta">--</span>
                 <span id="scrSaveC6SnapshotStatus" class="panel-meta" role="status" aria-live="polite">查询成功后自动归档完整命中池</span>
-                <label class="panel-meta" for="c6AuthUsername">C6 账户</label>
-                <input id="c6AuthUsername" autocomplete="username" maxlength="32" placeholder="用户名" style="width:120px;">
-                <input id="c6AuthPassword" type="password" autocomplete="current-password" maxlength="128" placeholder="密码" style="width:140px;">
-                <button class="button secondary" type="button" id="c6AuthLogin">登录归档</button>
-                <button class="button secondary" type="button" id="c6AuthLogout" hidden>退出</button>
-                <button class="button secondary" type="button" id="c6SnapshotArchives" hidden>查看历史归档</button>
-                <span id="c6AuthStatus" class="panel-meta" role="status" aria-live="polite">未登录；可选股，归档需登录</span>
+                <button class="button secondary" type="button" id="c6SnapshotArchives">查看本机历史归档</button>
+                <span id="c6AuthStatus" class="panel-meta" role="status" aria-live="polite">单用户本机归档</span>
               </div>
             </div>
             <div class="panel-body">
@@ -529,7 +524,7 @@
             </div>
             <div class="panel-body">
               <p class="status info" id="portfolioIntegrationBlocker">
-                组合只读取当前账户可追溯的查询历史和证据快照。候选分母、账户/价格输入或来源完整性不满足时会明确阻断；不会把展示列表、模拟盘余额或未经验证的预测当成完整组合依据，也不承诺收益最大化。
+                组合只读取本机单用户数据目录中的可追溯查询历史和证据快照。候选分母、账户/价格输入或来源完整性不满足时会明确阻断；不会把展示列表、模拟盘余额或未经验证的预测当成完整组合依据，也不承诺收益最大化。
               </p>
               <div id="portfolioWorkbench"></div>
             </div>
@@ -1106,6 +1101,7 @@
             <span class="panel-meta">本地生成</span>
           </div>
           <div id="reportList" class="panel-body list"></div>
+          <p class="muted" style="padding:0 16px 12px;margin:0;">此处列出本地个股分析报告文件和正式预测结果快照。首页“下载报告”生成的单次研判 HTML 由浏览器直接下载，不会自动进入此列表。</p>
         </section>
         {% endif %}
 
@@ -1795,6 +1791,7 @@
     <script src="/static/lumo_open_external.js?v={{ asset_v('lumo_open_external.js') }}"></script>
     <script src="/static/lumo_jvquant_settings.js?v={{ asset_v('lumo_jvquant_settings.js') }}"></script>
     <script src="/static/lumo_desktop_app.js?v={{ asset_v('lumo_desktop_app.js') }}"></script>
+    <script src="/static/lumo_watchlist_responsive.js?v={{ asset_v('lumo_watchlist_responsive.js') }}"></script>
     <script src="/static/lumo_c6_candidate_pool.js?v={{ asset_v('lumo_c6_candidate_pool.js') }}"></script>
     {% if active_page == 'screener' %}
     <script src="/static/lumo_portfolio.js?v={{ asset_v('lumo_portfolio.js') }}"></script>

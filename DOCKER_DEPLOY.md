@@ -66,6 +66,22 @@ docker compose stop natapp
 
 常规 `docker compose up -d --build` 不启用 Natapp；需要公网隧道时使用带 `--profile natapp` 的命令。不要把 authtoken 粘贴到聊天、提交到 Git，或写进 `compose.yaml`。
 
+### 反向代理与远程写入鉴权
+
+如果 Natapp 客户端、反向代理或其它隧道在本机回环地址前接收手机请求，请在启动 Compose 前设置：
+
+```powershell
+$env:LUMO_TRUST_PROXY_MODE = '1'
+$env:LUMO_CORS_ALLOW_ORIGINS = 'https://你的公开访问域名'
+$env:LUMO_REMOTE_WRITE_TOKEN = Read-Host '输入独立的远程写入 token'
+```
+
+项目本机版采用单用户本地数据目录，默认无需应用登录。公网或其它非本机访问的 API 读写必须携带 Bearer token。优先配置 `LUMO_REMOTE_WRITE_TOKEN`，兼容旧部署变量 `LUMO_API_TOKEN`。设置 `LUMO_AUTH_REQUIRED=1` 后，本机回环请求也必须携带 token。`LUMO_TRUST_PROXY_MODE=1` 会把经本机回环代理的请求按远程来源处理。组合研究使用本机共享数据根，不支持通过请求切换到旧账户目录。研究知识图谱接口仍保留其独立 `LUMO_RESEARCH_TOKEN` 校验。精确公开 Origin 必须列入 `LUMO_CORS_ALLOW_ORIGINS`，尤其是代理改写 Host 时。
+
+服务端不读取 `X-Forwarded-For` 或 `X-Forwarded-Proto` 来识别来源或 HTTPS。远程 API 写请求必须通过 Bearer token 校验，并执行浏览器 Origin 校验。不要把远程写 token 放进页面脚本、查询参数或截图。
+
+免费 HTTP 隧道无法加密远程请求，token 与私有数据可能被窃听。手机远程操作应使用 HTTPS 隧道/反向代理或 VPN，并保留 API token 与 Origin 校验；不要通过关闭 HTTPS 校验来绕过传输安全要求。
+
 ## 数据和配置
 
 所有可变数据挂载到 `E:\lumo-trade\runtime`，包括 SQLite 数据库、研究知识网快照/索引、报告、模型缓存、TuShare Token 和 LLM 配置。不要把 Token 放进 Dockerfile、Compose 文件或 Git。

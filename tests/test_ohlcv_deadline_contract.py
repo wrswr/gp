@@ -112,13 +112,20 @@ def test_deadline_during_persistence_rolls_back_observation_and_canonical_rows(t
             "requested_start": "20261026", "requested_end": "20261026",
         }),
     )
-    original_upsert = ohlcv_repo.upsert_df
+    from data_store import data_coverage_repo
+    original_record = data_coverage_repo.record_observation_and_merge
 
-    def delayed_upsert(*args, **kwargs):
-        original_upsert(*args, **kwargs)
-        now[0] = 102.0  # Simulate SQLite preparation crossing the request deadline.
+    def delayed_record(**kwargs):
+        original_before_commit = kwargs["before_commit"]
 
-    monkeypatch.setattr(ohlcv_repo, "upsert_df", delayed_upsert)
+        def cross_deadline():
+            now[0] = 102.0  # Simulate SQLite work crossing the request deadline.
+            original_before_commit()
+
+        kwargs["before_commit"] = cross_deadline
+        return original_record(**kwargs)
+
+    monkeypatch.setattr(data_coverage_repo, "record_observation_and_merge", delayed_record)
     with pytest.raises(ohlcv_fetch.DailyRangeUnavailableError, match="事务已回滚"):
         ohlcv_fetch.ensure_daily_with_meta(
             "000001", "2026-10-26", "2026-10-26", purpose="current_review",

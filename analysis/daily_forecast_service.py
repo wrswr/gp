@@ -188,9 +188,14 @@ def _calendar_identity_ref(calendar_ref: Any) -> dict[str, Any] | None:
     if not isinstance(calendar_ref, dict):
         return None
     projected: dict[str, Any] = {}
-    for field in ("exchange", "source", "version", "covered_from", "covered_through"):
+    for field in (
+        "exchange", "source", "version", "covered_from", "covered_through",
+        "coverage_type", "calendar_status",
+    ):
         value = calendar_ref.get(field)
         projected[field] = value if isinstance(value, str) else None
+    official_complete = calendar_ref.get("official_complete")
+    projected["official_complete"] = official_complete if isinstance(official_complete, bool) else None
     as_of = calendar_ref.get("as_of")
     if isinstance(as_of, datetime):
         projected["as_of"] = as_of.isoformat()
@@ -206,6 +211,22 @@ def _calendar_identity_ref(calendar_ref: Any) -> dict[str, Any] | None:
     )
     complete = calendar_ref.get("complete")
     projected["complete"] = complete if isinstance(complete, bool) else None
+    operational_complete = calendar_ref.get("operational_complete")
+    projected["operational_complete"] = (
+        operational_complete if isinstance(operational_complete, bool) else None
+    )
+    provisional_open_dates = calendar_ref.get("provisional_open_dates")
+    projected["provisional_open_dates"] = (
+        list(provisional_open_dates)
+        if isinstance(provisional_open_dates, list)
+        and all(isinstance(item, str) for item in provisional_open_dates)
+        else None
+    )
+    source_urls = calendar_ref.get("source_urls")
+    projected["source_urls"] = (
+        {str(key): value for key, value in sorted(source_urls.items()) if isinstance(value, str)}
+        if isinstance(source_urls, dict) else None
+    )
     return projected
 
 
@@ -557,8 +578,18 @@ def _model_input_feature_audit(model_id: str, bars: list[dict[str, Any]]) -> dic
     }
 
 
+def calendar_is_officially_complete(calendar_ref: Any) -> bool:
+    """Strict check for official full-year calendar provenance."""
+    return bool(
+        isinstance(calendar_ref, dict)
+        and calendar_ref.get("official_complete") is True
+        and calendar_ref.get("coverage_type") == "full_year_reviewed"
+    )
+
+
 def _calendar_targets(calendar_ref: Any, exchange: str, anchor_date: str,
-                      generated: datetime) -> tuple[list[str] | None, dict[str, Any] | None, str | None]:
+                      generated: datetime, *, require_official: bool = False
+                      ) -> tuple[list[str] | None, dict[str, Any] | None, str | None]:
     if calendar_ref is None:
         return None, None, "target_calendar_unconfirmed"
     if not isinstance(calendar_ref, dict):
@@ -569,7 +600,11 @@ def _calendar_targets(calendar_ref: Any, exchange: str, anchor_date: str,
         return None, None, "calendar_reference_incomplete"
     if str(calendar_ref.get("exchange") or "").strip().upper() != exchange:
         return None, None, "calendar_exchange_mismatch"
-    if calendar_ref.get("complete") is not True:
+    official_complete = calendar_ref.get("official_complete")
+    operational_complete = calendar_ref.get("operational_complete")
+    if require_official and not calendar_is_officially_complete(calendar_ref):
+        return None, None, "calendar_not_officially_complete"
+    if calendar_ref.get("complete") is not True and operational_complete is not True:
         return None, None, "calendar_not_complete"
     source = str(calendar_ref.get("source") or "").strip()
     version = str(calendar_ref.get("version") or "").strip()
@@ -603,6 +638,11 @@ def _calendar_targets(calendar_ref: Any, exchange: str, anchor_date: str,
         return None, None, "calendar_open_dates_not_unique_sorted"
     if any(day < covered_from or day > covered_through for day in open_dates):
         return None, None, "calendar_open_dates_outside_coverage"
+    provisional_dates = calendar_ref.get("provisional_open_dates", [])
+    if not isinstance(provisional_dates, list):
+        return None, None, "calendar_provisional_dates_invalid"
+    if any(item not in open_dates for item in provisional_dates):
+        return None, None, "calendar_provisional_dates_not_open"
     targets = [day for day in open_dates if day > anchor_date][:3]
     if len(targets) != 3:
         return None, None, "calendar_does_not_cover_three_sessions"
@@ -614,7 +654,13 @@ def _calendar_targets(calendar_ref: Any, exchange: str, anchor_date: str,
         "covered_from": covered_from,
         "covered_through": covered_through,
         "open_dates": open_dates,
-        "complete": True,
+        "complete": calendar_ref.get("complete") is True,
+        "operational_complete": operational_complete,
+        "official_complete": official_complete,
+        "coverage_type": calendar_ref.get("coverage_type"),
+        "calendar_status": calendar_ref.get("calendar_status"),
+        "provisional_open_dates": list(provisional_dates),
+        "source_urls": calendar_ref.get("source_urls"),
     }
     return targets, ref, None
 
@@ -819,6 +865,7 @@ class DailyForecastService:
         request_id: str,
         calendar_ref: dict[str, Any] | None = None,
         allow_unverified_adjustment: bool = False,
+        require_official_calendar: bool = False,
     ) -> dict[str, Any]:
         reasons: list[str] = []
         request = request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
@@ -909,6 +956,7 @@ class DailyForecastService:
 
         targets, normalized_calendar, calendar_reason = _calendar_targets(
             calendar_ref, context["exchange"], anchor_date, generated_dt,
+            require_official=require_official_calendar,
         )
         if calendar_reason:
             reasons.append(calendar_reason)
@@ -930,6 +978,15 @@ class DailyForecastService:
                 unavailable["content_hash"] = _sha256(unavailable)
                 return unavailable
         target_dates = targets or [None, None, None]
+        provisional_target_dates = set(
+            normalized_calendar.get("provisional_open_dates", [])
+            if isinstance(normalized_calendar, dict) else []
+        )
+        target_resolution = (
+            "unconfirmed" if not targets
+            else "provisional" if any(day in provisional_target_dates for day in target_dates)
+            else "confirmed"
+        )
         if context["origin_mode"] == "retrospective_reconstruction":
             reasons.append("retrospective_reconstruction_not_prospective")
         target_contract = {
@@ -937,7 +994,10 @@ class DailyForecastService:
             "return_definition": "C[t+h]/C[t]-1",
             "horizons_sessions": list(_HORIZONS),
             "target_dates": target_dates,
-            "target_resolution": "confirmed" if targets else "unconfirmed",
+            "target_resolution": target_resolution,
+            "provisional_target_dates": sorted(
+                day for day in target_dates if day in provisional_target_dates
+            ),
             "calendar_ref": normalized_calendar,
         }
         identity = {
@@ -982,7 +1042,10 @@ class DailyForecastService:
                 horizon_results.append({
                     "horizon_sessions": horizon,
                     "target_date": target_date,
-                    "target_resolution": "confirmed" if targets else "unconfirmed",
+                    "target_resolution": (
+                        "provisional" if target_date in provisional_target_dates else
+                        "confirmed" if targets else "unconfirmed"
+                    ),
                     "point_return": point_return,
                     "point_price": point_price,
                     "lower_scenario": lower,
@@ -998,7 +1061,10 @@ class DailyForecastService:
                 horizon_results.append({
                     "horizon_sessions": horizon,
                     "target_date": target_date,
-                    "target_resolution": "confirmed" if targets else "unconfirmed",
+                    "target_resolution": (
+                        "provisional" if target_date in provisional_target_dates else
+                        "confirmed" if targets else "unconfirmed"
+                    ),
                     "point_return": None,
                     "point_price": None,
                     "lower_scenario": None,

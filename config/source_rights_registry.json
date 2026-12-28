@@ -1164,6 +1164,57 @@
               }
             }
           }
+        },
+        "corporate_actions": {
+          "frequencies": {
+            "snapshot": {
+              "purposes": {
+                "current_review": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "current_review": "unconfirmed",
+                    "derived_output_display": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "historical_research": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "offline_research": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                },
+                "prospective_validation": {
+                  "rights_status": "pending_written_evidence",
+                  "terms_version": "unknown",
+                  "terms_document_sha256": null,
+                  "permissions": {
+                    "data_access": "unconfirmed",
+                    "local_storage": "unconfirmed",
+                    "prospective_validation": "unconfirmed",
+                    "model_training": "unconfirmed",
+                    "raw_redistribution": "unconfirmed",
+                    "external_sharing": "unconfirmed"
+                  },
+                  "evidence": null
+                }
+              }
+            }
+          }
         }
       }
     },

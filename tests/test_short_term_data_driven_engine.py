@@ -429,3 +429,55 @@ def test_verified_full_twenty_day_low_amount_still_blocks():
     gate = next(item for item in result["redline_gates"]["items"] if item["id"] == "liquidity_floor")
     assert gate["status"] == "block"
     assert gate["evidence_status"] == "verified"
+
+
+def test_fdr_bh_collinearity_is_explicit_shadow_only_and_default_is_unchanged(monkeypatch):
+    rng = np.random.default_rng(311)
+    ret3 = np.linspace(-1.0, 1.0, 100)
+    features = pd.DataFrame({
+        "ret_3d": ret3,
+        "ret_5d": ret3 + rng.normal(0.0, 0.01, size=100),
+        "ma20_dist": rng.normal(size=100),
+        "vol_ratio_5_20": rng.normal(size=100),
+        "close_pos_20d": rng.normal(size=100),
+        "atr14_ratio": rng.normal(size=100),
+    })
+    forward = rng.normal(size=100)
+    estimates = (
+        (0.10, 4.0, 100),
+        (0.08, 3.5, 100),
+        (0.06, 1.2, 100),
+        (0.04, 2.0, 100),
+        (0.02, 0.2, 100),
+        (0.03, -1.0, 100),
+    )
+    cursor = {"index": 0}
+
+    def fake_spearman(_x, _y, *, hac_lag=0):
+        index = cursor["index"] % len(estimates)
+        cursor["index"] += 1
+        return estimates[index]
+
+    monkeypatch.setattr(engine, "_spearman_ic", fake_spearman)
+    default_weights, default_stats = engine._fit_weights_on_slice(features, forward, horizon=3)
+    cursor["index"] = 0
+    explicit_default_weights, explicit_default_stats = engine._fit_weights_on_slice(
+        features, forward, horizon=3, enable_fdr_experiment=False,
+    )
+    assert explicit_default_weights == default_weights
+    assert explicit_default_stats == default_stats
+    assert all(item["multiple_testing_corrected"] is False for item in default_stats.values())
+    assert all("fdr_q_value" not in item for item in default_stats.values())
+
+    cursor["index"] = 0
+    shadow_weights, shadow_stats = engine._fit_weights_on_slice(
+        features, forward, horizon=3, enable_fdr_experiment=True,
+    )
+    assert shadow_stats["ret_3d"]["multiple_testing_corrected"] is True
+    assert shadow_stats["ret_3d"]["fdr_q_value"] <= 0.20
+    assert shadow_stats["ret_5d"]["fdr_q_value"] <= 0.20
+    assert shadow_weights["ret_3d"] != 0.0
+    assert shadow_weights["ret_5d"] == 0.0
+    assert shadow_stats["ret_5d"]["collinear_pruned"] is True
+    assert shadow_stats["ret_5d"]["status"] == "collinear_pruned"
+    assert all("fdr_q_value" in item and "collinear_pruned" in item for item in shadow_stats.values())

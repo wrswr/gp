@@ -35,6 +35,31 @@ def test_eod_stage_summary_does_not_equate_raw_rows_with_qfq_or_admission():
     assert summary["canonical_persistence"]["status"] == "ready"
 
 
+def test_formal_settlement_scheduler_is_account_scoped_and_side_channel(monkeypatch, tmp_path):
+    from analysis import formal_validation_ledger
+    from data_store import connection
+    from webui.services import user_context
+
+    original = {"status": "collector_failed", "trade_date": "2026-12-01"}
+    monkeypatch.delenv("EOD_FORMAL_VALIDATION_ACCOUNT_ID", raising=False)
+    blocked = scheduler._attach_formal_settlement_status(original)
+    assert blocked["formal_validation_settlement"]["reason"] == "scheduler_account_scope_missing"
+    assert original == {"status": "collector_failed", "trade_date": "2026-12-01"}
+
+    scoped_db = tmp_path / "accounts" / "acct-a" / "data" / "lumo_data.sqlite"
+    monkeypatch.setenv("EOD_FORMAL_VALIDATION_ACCOUNT_ID", "acct-a")
+    monkeypatch.setattr(connection, "db_path", lambda: scoped_db)
+    calls = []
+    def settle(*, account_id, db_path):
+        calls.append((account_id, db_path, user_context.current_user_id()))
+        return {"status": "not_started", "formal_write": False}
+    monkeypatch.setattr(formal_validation_ledger, "settle_matured_formal_runs", settle)
+    attached = scheduler._attach_formal_settlement_status(original)
+    assert calls == [("acct-a", scoped_db, "acct-a")]
+    assert attached["status"] == original["status"]
+    assert attached["formal_validation_settlement"]["status"] == "not_started"
+
+
 def _forward_cohort_eod_result(codes):
     cutoff = "2026-12-14T16:40:00+08:00"
     roster = [{"ts_code": code, "status": "active"} for code in codes]
@@ -403,7 +428,7 @@ def test_scheduled_eod_invokes_same_forward_cohort_writer_after_freeze(monkeypat
     }
     assert scheduler._worker_result_detail(result)["trade_date_binding"] == result["trade_date_binding"]
     assert calls[0]["manifest"] is frozen_manifest
-    assert calls[0]["target_roster"] == [{"ts_code": "600460", "status": "active"}]
+    assert calls[0]["target_roster"] == [{"ts_code": "600460.SH", "status": "active"}]
     assert result["forward_ledger"]["reason"] == "isolated"
 
     mismatched_manifest = {**frozen_manifest, "anchor_date": "20261213"}
@@ -566,13 +591,23 @@ def test_forward_ledger_maturity_requires_official_session_after_1505(monkeypatc
     non_session = scheduler.run_forward_ledger_maturity(
         db_path="isolated.sqlite", now="2026-12-12T15:10:00+08:00",
     )
-    assert non_session["reason"] == "today_not_verified_completed_session"
+    assert non_session["reason"] == "today_exchange_closed"
+    assert len(calls) == 1
+
+    not_verified = scheduler.run_forward_ledger_maturity(
+        db_path="isolated.sqlite", now="2026-12-14T15:10:00+08:00",
+    )
+    assert not_verified["reason"] == "today_not_verified_completed_session"
+    assert not_verified["latest_completed_session"] == "2026-12-11"
     assert len(calls) == 1
 
 
 def test_eod_completion_runs_forward_outcome_maturity_separately(monkeypatch):
     from data_store import official_calendar, review_index_fallback, daily_forecast_maturity
     maturity_calls = []
+    label_maturity_calls = []
+    routed_repository = object()
+    monkeypatch.setattr(scheduler, "_daily_forecast_maturity_repository", lambda: routed_repository)
     monkeypatch.setattr(official_calendar, "calendar_coverage_health", lambda *_args: {"status": "ready"})
     monkeypatch.setattr(scheduler, "_queue_pingan_terminal_export", lambda *_args: {"status": "not_due"})
     monkeypatch.setattr(scheduler, "_collect_pingan_qfq", lambda *_args: {"status": "unavailable"})
@@ -585,9 +620,10 @@ def test_eod_completion_runs_forward_outcome_maturity_separately(monkeypatch):
     monkeypatch.setattr(scheduler, "_collect_recent_pingan_exports", lambda *_args: {"status": "ready"})
     monkeypatch.setattr(scheduler, "_mature_research_five_day", lambda *_args: {"status": "ready"})
     monkeypatch.setattr(scheduler, "_collect_eod_cyq", lambda *_args: {"status": "ready"})
-    monkeypatch.setattr(daily_forecast_maturity, "mature_daily_forecast_labels", lambda *_args, **_kwargs: {
-        "status": "ready", "label_domain": "daily_forecast_kg",
-    })
+    monkeypatch.setattr(daily_forecast_maturity, "mature_daily_forecast_labels", lambda *_args, **_kwargs:
+        label_maturity_calls.append(_kwargs) or {
+            "status": "ready", "label_domain": "daily_forecast_kg",
+        })
     monkeypatch.setattr(scheduler, "_verified_qfq_roster_coverage", lambda *_args: {
         "status": "complete", "complete_codes": ["600460"],
     })
@@ -599,10 +635,26 @@ def test_eod_completion_runs_forward_outcome_maturity_separately(monkeypatch):
     })
 
     result = scheduler._with_label_maturity("2026-12-14", {"status": "ready", "trade_date": "2026-12-14"})
+    assert len(label_maturity_calls) == 1
+    assert label_maturity_calls[0]["repository"] is routed_repository
+    assert label_maturity_calls[0]["account_scope_status"] == "complete"
     assert len(maturity_calls) == 1
     assert result["label_maturity"]["label_domain"] == "daily_forecast_kg"
     assert result["forward_ledger_maturity"]["label_domain"] == "forward_prediction_outcomes"
     assert result["forward_ledger_maturity"]["kg_label_maturity_separate"] is True
+
+
+def test_daily_forecast_maturity_repository_uses_canonical_shared_results_root(monkeypatch, tmp_path):
+    from data_store.daily_forecast_repo import DailyForecastRepository
+    from webui.services import paths, user_context
+
+    resolved_scopes = []
+    monkeypatch.setattr(paths, "results_dir", lambda: resolved_scopes.append(user_context.current_user_id()) or tmp_path)
+    with user_context.user_scope("legacy", tmp_path / "legacy-account-root"):
+        repository = scheduler._daily_forecast_maturity_repository()
+    assert isinstance(repository, DailyForecastRepository)
+    assert repository.root == tmp_path
+    assert resolved_scopes == [None], "the scheduler must not inherit an account request scope"
 
 
 def _qfq_coverage_input(codes):
@@ -925,15 +977,16 @@ def test_fetch_completion_freeze_is_only_for_today_after_official_close(monkeypa
     assert not scheduler._should_freeze_scheduled_fetch_completion("2026-12-18", weekend)
 
 
-def test_scheduled_ui_trigger_is_written_to_shared_job_store(tmp_path, monkeypatch):
+@pytest.mark.parametrize("action_key", ["eod_scheduled", "watchlist_freeze_scheduled"])
+def test_scheduled_ui_trigger_is_written_as_scheduled_not_button(tmp_path, monkeypatch, action_key):
     from webui.services.job_store import JobStore
 
     monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path))
-    scheduler._record_scheduled_ui_action("eod_scheduled", "20261224")
+    scheduler._record_scheduled_ui_action(action_key, "20261224")
 
     events = JobStore(tmp_path / "data" / "webui_jobs.sqlite").list_ui_action_triggers(scope_id="system")
     assert len(events) == 1
-    assert events[0]["action_key"] == "eod_scheduled"
+    assert events[0]["action_key"] == action_key
     assert events[0]["trigger_source"] == "scheduled"
     assert events[0]["target"] == "20261224"
 

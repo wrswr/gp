@@ -130,7 +130,8 @@ def db_path() -> Path:
     1. `KRONOS_SQLITE_PATH` — explicit file path override (tests, custom installs).
     2. `KRONOS_DATA_DIR/lumo_data.sqlite` — packaged app sets this to the user's
        app-data directory, so the DB lands in a writable, persistent location.
-    3. Relative `data/lumo_data.sqlite` — dev mode default (cwd = project root).
+    3. `LUMO_DB_PATH` — compatibility fallback for older installs.
+    4. Relative `data/lumo_data.sqlite` — dev mode default (cwd = project root).
 
     On first resolution, if the target does not exist but a legacy
     `kronos_data.sqlite` does, it is copied across so existing users keep their
@@ -159,7 +160,8 @@ def db_path() -> Path:
     if data_dir:
         target = Path(data_dir).expanduser() / "lumo_data.sqlite"
     else:
-        target = _DEFAULT_REL_PATH
+        legacy_override = os.environ.get("LUMO_DB_PATH")
+        target = Path(legacy_override).expanduser() if legacy_override else _DEFAULT_REL_PATH
     _migrate_legacy_db(target)
     return target
 
@@ -192,6 +194,9 @@ def readonly_db_path() -> Path:
     data_dir = os.environ.get("KRONOS_DATA_DIR")
     if data_dir:
         return Path(data_dir).expanduser() / "lumo_data.sqlite"
+    legacy_override = os.environ.get("LUMO_DB_PATH")
+    if legacy_override:
+        return Path(legacy_override).expanduser()
     return _DEFAULT_REL_PATH
 
 
@@ -218,6 +223,8 @@ def readonly_conn():
             candidate.row_factory = sqlite3.Row
             candidate.execute("PRAGMA busy_timeout=30000")
             candidate.execute("PRAGMA query_only=ON")
+            candidate.execute("PRAGMA cache_size=-32768")
+            candidate.execute("PRAGMA temp_store=MEMORY")
             conn = candidate
             break
         except (sqlite3.OperationalError, sqlite3.DatabaseError, OSError) as exc:
@@ -276,6 +283,8 @@ def get_conn() -> sqlite3.Connection:
                 candidate.execute("PRAGMA journal_mode=DELETE")
             candidate.execute("PRAGMA synchronous=NORMAL")
             candidate.execute("PRAGMA foreign_keys=ON")
+            candidate.execute("PRAGMA cache_size=-32768")
+            candidate.execute("PRAGMA temp_store=MEMORY")
 
             # Lazy one-shot schema migration. Re-entrant safe.
             global _schema_applied

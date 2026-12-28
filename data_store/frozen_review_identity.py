@@ -5,6 +5,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from data_store.eod_snapshot import (
     REQUEST_LEDGER_SCHEMA_VERSION, read_manifest, resolve_identity_evidence, sha256_json,
@@ -17,6 +18,41 @@ def _time(value):
         return parsed.astimezone(dt.timezone.utc) if parsed.tzinfo and parsed.utcoffset() is not None else None
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def _same_day_cutoff(manifest, day_key):
+    """Identify an after-close cutoff belonging to the requested target day."""
+    observed = _time(manifest.get("batch_cutoff_at"))
+    if observed is None:
+        return False
+    shanghai = ZoneInfo("Asia/Shanghai")
+    try:
+        target = dt.date(int(day_key[:4]), int(day_key[4:6]), int(day_key[6:8]))
+    except (ValueError, TypeError):
+        return False
+    observed_local = observed.astimezone(shanghai)
+    return bool(
+        observed_local.date() == target
+        and observed_local.time().replace(tzinfo=None) >= dt.time(15, 5)
+    )
+
+
+def _same_day_after_close_freeze(manifest, day_key):
+    """Validate creation metadata after selecting the newest target-day cutoff.
+
+    Validation happens after candidate ordering so a damaged newest same-day
+    manifest cannot silently fall back to an older ready snapshot.
+    """
+    if not _same_day_cutoff(manifest, day_key):
+        return False
+    created = _time(manifest.get("created_at"))
+    if created is None:
+        return False
+    try:
+        target = dt.date(int(day_key[:4]), int(day_key[4:6]), int(day_key[6:8]))
+    except (ValueError, TypeError):
+        return False
+    return created.astimezone(ZoneInfo("Asia/Shanghai")).date() == target
 
 
 def read_frozen_review_identity(day, cutoff_at, *, snapshot_root=None, request_ledger=None):
@@ -39,7 +75,8 @@ def read_frozen_review_identity(day, cutoff_at, *, snapshot_root=None, request_l
         for path in (snapshots / day_key).glob("*/manifest.json"):
             manifest = read_manifest(path)
             observed = _time(manifest.get("batch_cutoff_at"))
-            if manifest.get("anchor_date") == day_key and observed and observed <= cutoff:
+            if (manifest.get("anchor_date") == day_key and observed and observed <= cutoff
+                    and _same_day_cutoff(manifest, day_key)):
                 candidates.append((observed, manifest))
         if not candidates:
             return blocked("no_target_day_frozen_snapshot")
@@ -47,10 +84,20 @@ def read_frozen_review_identity(day, cutoff_at, *, snapshot_root=None, request_l
         if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
             return blocked("ambiguous_frozen_snapshot")
         _, manifest = candidates[0]
+        if not _same_day_after_close_freeze(manifest, day_key):
+            return blocked("selected_snapshot_freeze_metadata_invalid")
+        if manifest.get("status") != "ready":
+            return blocked("selected_snapshot_not_ready")
         core_keys = ("anchor_date", "batch_cutoff_at", "source_id", "source_contract_id",
                      "source_revision", "adjustment_version", "calendar_sha256",
                      "expected_roster_sha256", "input_sha256", "request_keys", "code_version")
-        if sha256_json({key: manifest[key] for key in core_keys}) != manifest["snapshot_id"]:
+        core = {key: manifest[key] for key in core_keys}
+        # New snapshots bind the calendar source file as well as its parsed
+        # calendar fingerprint. Older immutable snapshots do not contain this
+        # field, so preserve their original identity calculation unchanged.
+        if "calendar_file_sha256" in manifest:
+            core["calendar_file_sha256"] = manifest["calendar_file_sha256"]
+        if sha256_json(core) != manifest["snapshot_id"]:
             return blocked("snapshot_identity_hash_mismatch")
         keys = manifest.get("request_keys") or []
         if len(keys) != 1:

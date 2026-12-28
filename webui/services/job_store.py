@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import sqlite3
 import threading
 import uuid
@@ -125,6 +126,8 @@ class JobStore:
                          "type, scope_id, json_extract(params_json, '$._eod_review.day'), created_at, id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_watch_key ON webui_jobs("
                          "type, json_extract(params_json, '$.eod_review_key'), created_at DESC)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_active_request ON webui_jobs("
+                         "type, scope_id, status, json_extract(params_json, '$._active_request_key'), created_at DESC)")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ui_action_triggers (
@@ -245,10 +248,13 @@ class JobStore:
 
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            scope_clause = "" if row["scope_id"] is None else (
-                " AND (scope_id = ? OR (scope_id IS NULL AND ? = 'anonymous'))"
-            )
-            scope_params = [] if row["scope_id"] is None else [row["scope_id"], row["scope_id"]]
+            if row["scope_id"] is None:
+                scope_clause, scope_params = "", []
+            elif row["scope_id"] == "anonymous":
+                scope_clause = " AND (scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')"
+                scope_params = [row["scope_id"]]
+            else:
+                scope_clause, scope_params = " AND scope_id = ?", [row["scope_id"]]
             existing_rows = conn.execute(
                 "SELECT * FROM webui_jobs WHERE type = ?" + scope_clause
                 + (" AND json_extract(params_json, '$.eod_review_key') = ?" if key_name == "eod_review_key" else "")
@@ -281,6 +287,99 @@ class JobStore:
             )
         return row, True
 
+    def create_or_get_active(self, job: dict[str, Any], *, key_name: str,
+                             key_value: str) -> tuple[dict[str, Any], bool]:
+        """Atomically reuse only an equivalent queued/running request.
+
+        Unlike ``create_or_get_idempotent``, a completed request is not reused:
+        an intentional later click starts a fresh run. ``BEGIN IMMEDIATE`` makes
+        the active lookup and insert one transaction across worker processes.
+        """
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,80}", str(key_name or "")):
+            raise ValueError("key_name is invalid")
+        if not isinstance(key_value, str) or not key_value.strip():
+            raise ValueError("key_value is required")
+        row = dict(job)
+        row.setdefault("created_at", self._now())
+        row.setdefault("status", "queued")
+        row.setdefault("started_at", None)
+        row.setdefault("finished_at", None)
+        row.setdefault("params", {})
+        row.setdefault("logs", [])
+        row.setdefault("result", None)
+        row.setdefault("error", None)
+        row.setdefault("progress", None)
+        row.setdefault("owner", None)
+        row.setdefault("fence", 0)
+        row.setdefault("lease_until", None)
+        row.setdefault("scope_id", None)
+        if not isinstance(row.get("params"), dict) or row["params"].get(key_name) != key_value:
+            raise ValueError("idempotency key must match the persisted job parameters")
+        json_path = f"$.{key_name}"
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if row["scope_id"] is None:
+                scope_clause, scope_params = " AND scope_id IS NULL", []
+            elif row["scope_id"] == "anonymous":
+                scope_clause = " AND (scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')"
+                scope_params = [row["scope_id"]]
+            else:
+                scope_clause, scope_params = " AND scope_id = ?", [row["scope_id"]]
+            active_rows = conn.execute(
+                f"SELECT * FROM webui_jobs WHERE type = ?{scope_clause} "
+                f"AND json_extract(params_json, '{json_path}') = ? "
+                "AND status IN ('queued','running') ORDER BY created_at DESC",
+                [row["type"], *scope_params, str(key_value)],
+            ).fetchall()
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            stale_finished_at = now_utc.isoformat(timespec="seconds")
+            stale_message = "任务租约已过期，旧任务已标记失败；可重新提交。"
+            for active_row in active_rows:
+                existing = self._row_to_job(active_row)
+                status = str(existing.get("status") or "")
+                if status == "queued":
+                    try:
+                        created = datetime.datetime.fromisoformat(
+                            str(existing.get("created_at") or "").replace("Z", "+00:00")
+                        )
+                        if created.tzinfo is None:
+                            created = created.astimezone()
+                        live = now_utc - created.astimezone(datetime.timezone.utc) < datetime.timedelta(hours=1)
+                    except (TypeError, ValueError):
+                        live = False
+                else:
+                    try:
+                        lease_until = datetime.datetime.fromisoformat(
+                            str(existing.get("lease_until") or "").replace("Z", "+00:00")
+                        )
+                        live = lease_until.tzinfo is not None and lease_until > now_utc
+                    except (TypeError, ValueError):
+                        live = False
+                if live:
+                    return existing, False
+                conn.execute(
+                    "UPDATE webui_jobs SET status='failed', finished_at=?, error=?, "
+                    "lease_until=NULL, updated_at=? WHERE id=? AND status IN ('queued','running')",
+                    (stale_finished_at, stale_message, self._now(), existing["id"]),
+                )
+            conn.execute(
+                """INSERT INTO webui_jobs (
+                    id, type, status, created_at, started_at, finished_at,
+                    params_json, logs_json, result_json, error, progress_json,
+                    owner, fence, lease_until, scope_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    row["id"], row["type"], row["status"], row["created_at"],
+                    row["started_at"], row["finished_at"], self._json_dumps(row["params"]),
+                    self._json_dumps(row["logs"]),
+                    self._json_dumps(row["result"]) if row["result"] is not None else None,
+                    row["error"],
+                    self._json_dumps(row["progress"]) if row["progress"] is not None else None,
+                    row["owner"], row["fence"], row["lease_until"], row["scope_id"], self._now(),
+                ),
+            )
+        return row, True
+
     def claim(self, job_id: str, *, owner: str, lease_seconds: int = 3600,
               scope_id: str | None = None) -> dict[str, Any] | None:
         """Claim a queued or expired-running job and increment its fence."""
@@ -290,7 +389,15 @@ class JobStore:
         lease_until = self._lease_until(lease_seconds)
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            where_scope = "" if scope_id is None else " AND (scope_id = ? OR (scope_id IS NULL AND ? = 'anonymous'))"
+            if scope_id == "anonymous":
+                where_scope, scope_params = (
+                    " AND (scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')",
+                    [scope_id],
+                )
+            elif scope_id is None:
+                where_scope, scope_params = "", []
+            else:
+                where_scope, scope_params = " AND scope_id = ?", [scope_id]
             sql = (
                 "UPDATE webui_jobs "
                 "SET status='running', owner=?, fence=fence+1, "
@@ -302,8 +409,7 @@ class JobStore:
             )
             cursor = conn.execute(
                 sql,
-                [owner, lease_until, now, now, job_id,
-                 *([scope_id, scope_id] if scope_id is not None else []), now],
+                [owner, lease_until, now, now, job_id, *scope_params, now],
             )
             if cursor.rowcount != 1:
                 return None
@@ -420,7 +526,7 @@ class JobStore:
         params: list[Any] = [job_id]
         if scope_id is not None:
             if scope_id == "anonymous":
-                where += " AND (scope_id = ? OR scope_id IS NULL)"
+                where += " AND (scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')"
                 params.append(scope_id)
             else:
                 where += " AND scope_id = ?"
@@ -434,25 +540,40 @@ class JobStore:
 
     def watchlist_batches(self, day, scope):
         # Never deserialize multi-MB review reports when checking a day's receipts.
+        scope_clause = "scope_id IS NULL"
+        params: list[Any] = [day]
+        if scope == "anonymous":
+            scope_clause = "(scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')"
+            params = [scope, day]
+        elif scope is not None:
+            scope_clause = "scope_id = ?"
+            params = [scope, day]
         with self._read_connection() as conn:
-            rows = conn.execute("""
+            rows = conn.execute(f"""
                 SELECT id, status, params_json, error,
                        json_extract(result_json, '$.sample_receipts') AS receipts,
+                       json_extract(result_json, '$.qfq_preflight') AS qfq_preflight,
+                       json_extract(result_json, '$.daily_candidate_slots') AS daily_candidate_slots,
                        progress_json
-                FROM webui_jobs WHERE type='batch_analysis' AND scope_id=?
+                FROM webui_jobs WHERE type='batch_analysis' AND {scope_clause}
                 AND json_extract(params_json, '$._eod_review.day')=?
-                ORDER BY created_at, id""", (scope, day)).fetchall()
+                ORDER BY created_at, id""", params).fetchall()
         result = []
         for row in rows:
-            try:
-                progress = json.loads(row['progress_json'] or '{}')
-            except (TypeError, ValueError):
-                progress = {}
+            progress = self._json_loads(row['progress_json'], {})
+            qfq_preflight = self._json_loads(row['qfq_preflight'], None)
+            daily_candidate_slots = self._json_loads(row['daily_candidate_slots'], None)
+            projected_result = {}
+            if qfq_preflight is not None:
+                projected_result['qfq_preflight'] = qfq_preflight
+            if daily_candidate_slots is not None:
+                projected_result['daily_candidate_slots'] = daily_candidate_slots
             result.append(dict(
                 id=row['id'], status=row['status'], error=row['error'],
-                plan=json.loads(row['params_json'])['_eod_review'],
-                receipts=json.loads(row['receipts'] or '{}'),
+                plan=(self._json_loads(row['params_json'], {}).get('_eod_review') or {}),
+                receipts=self._json_loads(row['receipts'], {}),
                 progress=progress if isinstance(progress, dict) else {},
+                result=projected_result,
             ))
         return result
 
@@ -461,7 +582,7 @@ class JobStore:
         params: list[Any] = []
         if scope_id is not None:
             if scope_id == "anonymous":
-                where = " WHERE (scope_id = ? OR scope_id IS NULL)"
+                where = " WHERE (scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')"
                 params.append(scope_id)
             else:
                 where = " WHERE scope_id = ?"
@@ -480,7 +601,7 @@ class JobStore:
         params: list[Any] = []
         if scope_id is not None:
             if scope_id == "anonymous":
-                where = " WHERE (scope_id = ? OR scope_id IS NULL)"
+                where = " WHERE (scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')"
                 params.append(scope_id)
             else:
                 where = " WHERE scope_id = ?"
@@ -574,12 +695,22 @@ class JobStore:
     def list_ui_action_triggers(self, *, scope_id: str, limit: int = 100) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), 200))
         with self._lock, self._read_connection() as conn:
-            rows = conn.execute(
-                "SELECT id, action_key, trigger_source, target, triggered_at, trigger_day "
-                "FROM ui_action_triggers WHERE scope_id = ? "
-                "ORDER BY triggered_at DESC, id DESC LIMIT ?",
-                (str(scope_id), safe_limit),
-            ).fetchall()
+            if str(scope_id) == "anonymous":
+                # The local single-user UI shares the legacy root. Keep named
+                # account records isolated while reading old local aliases.
+                rows = conn.execute(
+                    "SELECT id, action_key, trigger_source, target, triggered_at, trigger_day "
+                    "FROM ui_action_triggers WHERE scope_id IN ('anonymous','legacy') "
+                    "OR scope_id IS NULL ORDER BY triggered_at DESC, id DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, action_key, trigger_source, target, triggered_at, trigger_day "
+                    "FROM ui_action_triggers WHERE scope_id = ? "
+                    "ORDER BY triggered_at DESC, id DESC LIMIT ?",
+                    (str(scope_id), safe_limit),
+                ).fetchall()
         return [dict(row) for row in rows]
 
     def list_by_status(self, statuses: list[str] | tuple[str, ...], limit: int = 100,
@@ -592,7 +723,7 @@ class JobStore:
         scope_params: list[Any] = []
         if scope_id is not None:
             if scope_id == "anonymous":
-                scope_sql = " AND (scope_id = ? OR scope_id IS NULL)"
+                scope_sql = " AND (scope_id = ? OR scope_id IS NULL OR scope_id = 'legacy')"
                 scope_params.append(scope_id)
             else:
                 scope_sql = " AND scope_id = ?"

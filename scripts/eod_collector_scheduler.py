@@ -1003,6 +1003,11 @@ def run_forward_ledger_maturity(*, db_path: str | None = None,
     local = instant.astimezone(_tz())
     if local.time().replace(tzinfo=None) < dt.time(15, 5):
         return {"ok": False, "reason": "after_close_cutoff_not_reached", "checked": 0, "matured": 0}
+    from data_store.official_calendar import calendar_rows
+    today_rows, _ = calendar_rows(local.date().isoformat(), local.date().isoformat())
+    if today_rows and not today_rows[0][1]:
+        return {"ok": False, "reason": "today_exchange_closed", "checked": 0, "matured": 0,
+                "latest_completed_session": _latest_completed_session(local)}
     try:
         latest = _latest_completed_session(local)
     except (OSError, ValueError):
@@ -1034,10 +1039,11 @@ def run_forward_ledger_maturity(*, db_path: str | None = None,
             "label_domain": "forward_prediction_outcomes", "kg_label_maturity_separate": True}
 
 
-def _should_freeze_scheduled_fetch_completion(day: str, now: dt.datetime) -> bool:
-    """Only a newly scheduled batch for today's completed session may freeze late.
+def _should_freeze_same_session_fetch_completion(day: str, now: dt.datetime) -> bool:
+    """Allow a new same-day after-close run to freeze at its real response time.
 
-    Historical/catch-up runs and weekend reruns must retain their caller cutoff.
+    Historical/cross-day diagnostics and weekend reruns must retain their caller
+    cutoff and cannot replace a formal same-session snapshot.
     """
     if now.tzinfo is None or now.utcoffset() is None:
         return False
@@ -1057,6 +1063,11 @@ def _should_freeze_scheduled_fetch_completion(day: str, now: dt.datetime) -> boo
         and local.time() >= dt.time(15, 5)
         and _latest_completed_session(now) == target
     )
+
+
+def _should_freeze_scheduled_fetch_completion(day: str, now: dt.datetime) -> bool:
+    """Backward-compatible name for the same-session freeze eligibility check."""
+    return _should_freeze_same_session_fetch_completion(day, now)
 
 def _collect_pingan_flow(day: str) -> dict:
     """Import local PingAn flow records via the shared source adapter."""
@@ -1649,12 +1660,19 @@ def _late_qfq_refreeze_candidate(status: dict, receipts: dict, now: dt.datetime)
     roster = detail.get("target_roster")
     if not isinstance(roster, list) or not roster:
         return None
-    from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+    from data_store.stock_universe import (
+        is_sh_sz_mainboard_code,
+        normalize_sh_sz_mainboard_ts_code,
+        normalize_stock_code,
+    )
     roster_codes = []
     for item in roster:
         row = item if isinstance(item, dict) else {"ts_code": item}
-        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
-        if not code or not is_sh_sz_mainboard_code(code):
+        ts_code = normalize_sh_sz_mainboard_ts_code(
+            row.get("ts_code") or row.get("code") or row.get("symbol")
+        )
+        code = normalize_stock_code(ts_code)
+        if not ts_code or not code or not is_sh_sz_mainboard_code(code):
             return None
         roster_codes.append(code)
     try:
@@ -1783,19 +1801,29 @@ def _run_late_qfq_refreeze(day: str, status: dict, plan: dict) -> dict:
     roster = detail.get("target_roster")
     if not isinstance(roster, list) or not roster:
         return blocked("late_qfq_refreeze_roster_missing")
-    from data_store.stock_universe import normalize_stock_code, is_sh_sz_mainboard_code
+    from data_store.stock_universe import (
+        is_sh_sz_mainboard_code,
+        normalize_sh_sz_mainboard_ts_code,
+        normalize_stock_code,
+    )
     roster_codes = []
     for item in roster:
         row = item if isinstance(item, dict) else {"ts_code": item}
-        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
-        if not code or not is_sh_sz_mainboard_code(code):
+        ts_code = normalize_sh_sz_mainboard_ts_code(
+            row.get("ts_code") or row.get("code") or row.get("symbol")
+        )
+        code = normalize_stock_code(ts_code)
+        if not ts_code or not code or not is_sh_sz_mainboard_code(code):
             return blocked("late_qfq_refreeze_roster_invalid")
         roster_codes.append(code)
     if (len(roster_codes) != len(set(roster_codes))
             or sorted(roster_codes) != sorted(plan.get("same_pool_codes") or [])):
         return blocked("late_qfq_refreeze_pool_changed",
                        expected_codes=plan.get("same_pool_codes"), actual_codes=sorted(roster_codes))
-    frozen_roster = _freeze_roster_codes(roster)
+    try:
+        frozen_roster = _freeze_roster_codes(roster)
+    except ValueError as exc:
+        return blocked(str(exc))
     if len(frozen_roster) != len(roster_codes):
         return blocked("late_qfq_refreeze_roster_normalization_mismatch")
 
@@ -1931,6 +1959,7 @@ def _worker_result_detail(result: dict) -> dict:
         "stage_summary": result.get("stage_summary"),
         "qfq_coverage": result.get("qfq_coverage"),
         "retry_assessment": result.get("retry_assessment"),
+        "formal_validation_settlement": result.get("formal_validation_settlement"),
     }
 
 
@@ -2496,20 +2525,31 @@ def _verified_qfq_roster_coverage(result: dict, day: str, *, local_reader=None) 
 
 
 def _freeze_roster_codes(roster: list[dict]) -> list[dict]:
-    from data_store.stock_universe import normalize_stock_code
+    from data_store.stock_universe import (
+        is_sh_sz_mainboard_code,
+        normalize_sh_sz_mainboard_ts_code,
+        normalize_stock_code,
+    )
 
     frozen = []
     seen = set()
     for item in roster or []:
         row = item if isinstance(item, dict) else {"ts_code": item}
-        code = normalize_stock_code(row.get("ts_code") or row.get("code") or row.get("symbol"))
+        raw_code = row.get("ts_code") or row.get("code") or row.get("symbol")
+        ts_code = normalize_sh_sz_mainboard_ts_code(raw_code)
+        digits = normalize_stock_code(raw_code)
+        if not ts_code:
+            if digits and is_sh_sz_mainboard_code(digits):
+                raise ValueError("expected_roster_exchange_suffix_mismatch_or_invalid")
+            continue
+        code = normalize_stock_code(ts_code)
         if not code or code in seen:
             continue
         seen.add(code)
         # resolve_expected_roster has already applied scope filtering. An
         # omitted status therefore means a requested member; only an explicit
         # unknown status remains unresolved for the frozen cutoff.
-        frozen.append({"ts_code": code, "status": str(row.get("status") or "active").strip().lower()})
+        frozen.append({"ts_code": ts_code, "status": str(row.get("status") or "active").strip().lower()})
     return frozen
 
 
@@ -2951,6 +2991,19 @@ def _persisted_request_record(result: dict) -> dict:
     return saved
 
 
+def _daily_forecast_maturity_repository():
+    """Use the single-user results archive that receives daily forecast writes."""
+    from data_store.daily_forecast_repo import DailyForecastRepository
+    from webui.services.paths import results_dir
+    from webui.services.user_context import user_scope
+
+    # EOD runs outside an HTTP request. Resolve the shared local root explicitly
+    # so a stale request/account context cannot redirect the worker to a tenant.
+    with user_scope(None):
+        archive_root = results_dir()
+    return DailyForecastRepository(archive_root)
+
+
 def _with_label_maturity(day: str, result: dict) -> dict:
     """Finish independent local datasets and fail-closed labels at every EOD exit."""
     try:
@@ -3022,6 +3075,8 @@ def _with_label_maturity(day: str, result: dict) -> dict:
             result_status=str(result.get("status") or "unknown"),
             result_manifest=result.get("manifest"),
             manifest_path=result.get("manifest_path"),
+            repository=_daily_forecast_maturity_repository(),
+            account_scope_status="complete",
             snapshot_root=Path(os.getenv("EOD_OUTPUT_ROOT", "/data/user/research/eod_snapshots")),
         )
     except Exception as exc:  # maturity failure must not erase the EOD collection result
@@ -3280,10 +3335,40 @@ def should_retry_forward_ledger_only(status: dict, trade_date: str) -> bool:
 
 
 def dispatch_eod_attempt(trade_date: str, status: dict, *, scheduled: bool = False) -> dict:
-    """Retry the saved ledger write only when all persisted day keys agree."""
+    """Retry safely, then run the formal settlement scheduler as a separate best-effort stage."""
     if should_retry_forward_ledger_only(status, trade_date):
-        return retry_forward_ledger_from_worker_status(status)
-    return run_once(trade_date, scheduled=True) if scheduled else run_once(trade_date)
+        result = retry_forward_ledger_from_worker_status(status)
+    else:
+        result = run_once(trade_date, scheduled=True) if scheduled else run_once(trade_date)
+    return _attach_formal_settlement_status(result)
+
+
+def _attach_formal_settlement_status(result: dict) -> dict:
+    """Run the separate due-settlement stage and retain the collector outcome."""
+    try:
+        from analysis.formal_validation_ledger import settle_matured_formal_runs
+        account_id = str(os.getenv("EOD_FORMAL_VALIDATION_ACCOUNT_ID", "")).strip()
+        if not account_id:
+            settlement = {
+                "status": "blocked", "settled": 0, "formal_write": False,
+                "reason": "scheduler_account_scope_missing",
+            }
+        else:
+            from data_store.connection import db_path as current_scoped_db_path
+            from webui.services.user_context import user_scope
+            with user_scope(account_id):
+                settlement = settle_matured_formal_runs(
+                    account_id=account_id, db_path=current_scoped_db_path(),
+                )
+        attached = dict(result)
+        attached["formal_validation_settlement"] = settlement
+        return attached
+    except Exception as exc:  # formal research must never change the EOD collector outcome
+        logger.exception("Formal settlement scheduler hook failed")
+        return {**dict(result), "formal_validation_settlement": {
+            "status": "blocked", "settled": 0, "formal_write": False,
+            "reason": "formal_settlement_hook_exception", "error_type": type(exc).__name__,
+        }}
 
 
 def run_once(day: str, *, scheduled: bool = False) -> dict:
@@ -3304,7 +3389,14 @@ def run_once(day: str, *, scheduled: bool = False) -> dict:
             "status": "failed", "trade_date": day, "error": str(exc),
             "market_wide_daily": market_wide_result,
         })
-    frozen_roster = _freeze_roster_codes(roster)
+    try:
+        frozen_roster = _freeze_roster_codes(roster)
+    except ValueError as exc:
+        return _with_label_maturity(day, {
+            "status": "blocked_contract", "trade_date": day,
+            "error": str(exc), "target_roster": [],
+            "market_wide_daily": market_wide_result,
+        })
     turnover_result = _collect_eod_turnover_rate(day, roster)
     if not roster:
         return _with_label_maturity(day, {
@@ -3338,9 +3430,9 @@ def run_once(day: str, *, scheduled: bool = False) -> dict:
         result = collect_eod_snapshot(
             anchor_date=day,
             batch_cutoff_at=now,
-            expected_roster=roster,
+            expected_roster=frozen_roster,
             fetch_daily=lambda requested_day: _fetch_daily(
-                requested_day, roster, roster_metadata=roster_metadata,
+                requested_day, frozen_roster, roster_metadata=roster_metadata,
             ),
             output_root=output_root,
             source_id="multi_source",
@@ -3352,9 +3444,7 @@ def run_once(day: str, *, scheduled: bool = False) -> dict:
             required_fields_status="unavailable",
             request_ledger_path=ledger_path,
             request_started_at=now,
-            freeze_at_fetch_completion=(
-                scheduled and _should_freeze_scheduled_fetch_completion(day, now)
-            ),
+            freeze_at_fetch_completion=_should_freeze_same_session_fetch_completion(day, now),
             persist_daily=lambda rows, manifest: _persist_market_daily(
                 rows, manifest, day=day, output_root=output_root,
             ),
@@ -3606,6 +3696,7 @@ def main() -> int:
                 return 2
             day = (args.trade_date or dt.datetime.now(tz).strftime("%Y%m%d")).replace("-", "")
             result = run_once(day, scheduled=True) if args.fresh_session else run_once(day)
+            result = _attach_formal_settlement_status(result)
             write_worker_status(
                 state=result.get("status", "unknown"),
                 last_attempt_trade_date=day,

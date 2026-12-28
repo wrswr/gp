@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import time
 
 import pandas as pd
@@ -10,6 +11,7 @@ import pytest
 
 from data_store.akshare_adapter import (
     AkshareAdapter,
+    AkshareDeadlineExceeded,
     AkshareUnavailable,
 )
 
@@ -33,6 +35,34 @@ class _StubClient:
                 return beh
             return pd.DataFrame({"col": [1]})
         return _call
+
+
+class _FakeSocket:
+    def settimeout(self, _seconds):
+        pass
+
+    def shutdown(self, _how):
+        pass
+
+    def close(self):
+        pass
+
+
+class _FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+        self.raw = type("Raw", (), {
+            "_connection": type("Connection", (), {"sock": _FakeSocket()})(),
+        })()
+
+    def raise_for_status(self):
+        pass
+
+    def iter_content(self, chunk_size):
+        yield json.dumps(self.payload).encode("utf-8")
+
+    def close(self):
+        pass
 
 
 def test_primary_source_success_no_fallback():
@@ -62,12 +92,9 @@ def test_jgdy_stock_uses_single_stock_eastmoney_filter_without_akshare(monkeypat
 
     calls = []
 
-    class _Response:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {
+    class _Response(_FakeResponse):
+        def __init__(self):
+            super().__init__({
                 "success": True,
                 "result": {
                     "pages": 1,
@@ -76,11 +103,11 @@ def test_jgdy_stock_uses_single_stock_eastmoney_filter_without_akshare(monkeypat
                         "RECEIVE_START_DATE": "2026-12-03 00:00:00",
                     }],
                 },
-            }
+            })
 
     class _Session:
-        def get(self, url, *, params, timeout):
-            calls.append((url, params, timeout))
+        def get(self, url, *, params, timeout, stream):
+            calls.append((url, params, timeout, stream))
             return _Response()
 
         def close(self):
@@ -95,17 +122,15 @@ def test_jgdy_stock_uses_single_stock_eastmoney_filter_without_akshare(monkeypat
     assert len(calls) == 1
     assert '(SECURITY_CODE="600460")' in calls[0][1]["filter"]
     assert "(RECEIVE_START_DATE>'2026-12-02')" in calls[0][1]["filter"]
+    assert calls[0][3] is True
 
 
 def test_jgdy_stock_accepts_eastmoney_verified_empty(monkeypatch):
     import requests
 
-    class _Response:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"success": False, "code": 9201, "message": "返回数据为空", "result": None}
+    class _Response(_FakeResponse):
+        def __init__(self):
+            super().__init__({"success": False, "code": 9201, "message": "返回数据为空", "result": None})
 
     class _Session:
         def get(self, *args, **kwargs):
@@ -122,6 +147,209 @@ def test_jgdy_stock_accepts_eastmoney_verified_empty(monkeypatch):
 
     assert result.empty
     assert "jgdy_stock" not in adapter._breakers
+
+
+def test_empty_provider_response_uses_fallback_without_repeating_same_source():
+    stub = _StubClient({
+        "stock_lhb_detail_em": pd.DataFrame(),
+        "stock_lhb_detail_daily_sina": pd.DataFrame({"y": [9]}),
+    })
+    adapter = AkshareAdapter(
+        client_factory=lambda: stub, rate_limit_per_min=999, retry_per_source=3,
+    )
+
+    result = adapter.fetch("lhb_detail")
+
+    assert result["y"].tolist() == [9]
+    assert stub.call_log == ["stock_lhb_detail_em", "stock_lhb_detail_daily_sina"]
+
+
+def test_jgdy_total_budget_caps_each_page_and_stops_before_next_page(monkeypatch):
+    import requests
+
+    now = [100.0]
+    calls = []
+
+    class _Response(_FakeResponse):
+        def __init__(self):
+            super().__init__({
+                "success": True,
+                "result": {"pages": 3, "data": [{
+                    "SECURITY_CODE": "600460",
+                    "RECEIVE_START_DATE": "2026-12-03 00:00:00",
+                }]},
+            })
+
+    class _Session:
+        def get(self, url, *, params, timeout, stream):
+            calls.append((params["pageNumber"], timeout))
+            now[0] += 1.0
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("data_store.akshare_adapter.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(requests, "Session", _Session)
+    adapter = AkshareAdapter(
+        client_factory=lambda: pytest.fail("HTTP adapter must not import AkShare"),
+        rate_limit_per_min=999, retry_per_source=1,
+    )
+
+    with pytest.raises(AkshareDeadlineExceeded, match="budget exhausted"):
+        adapter.fetch("jgdy_stock", "600460", total_timeout_seconds=2.0)
+
+    assert calls == [("1", (1.0, 1.0)), ("2", (0.5, 0.5))]
+
+
+def test_jgdy_slow_drip_body_is_aborted_at_absolute_deadline(monkeypatch):
+    import http.server
+    import threading
+    from data_store import akshare_adapter as adapter_module
+
+    payload = b'{"success":true,"result":{"pages":1,"data":[]}}'
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                for byte in payload:
+                    self.wfile.write(bytes((byte,)))
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        def log_message(self, *_args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    monkeypatch.setattr(
+        adapter_module,
+        "EASTMONEY_JGDY_URL",
+        f"http://127.0.0.1:{server.server_address[1]}/slow",
+    )
+    adapter = AkshareAdapter(rate_limit_per_min=999, retry_per_source=1)
+    started = time.monotonic()
+    try:
+        with pytest.raises(AkshareDeadlineExceeded, match="budget exhausted"):
+            adapter.fetch("jgdy_stock", "600460", total_timeout_seconds=0.35)
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join(timeout=1)
+
+    assert elapsed < 0.9
+
+
+def test_default_sdk_subprocess_timeout_terminates_blocked_call_without_orphan():
+    import multiprocessing
+    from data_store.akshare_adapter import AkshareAdapter
+
+    before = {child.pid for child in multiprocessing.active_children()}
+    started = time.monotonic()
+    with pytest.raises(AkshareDeadlineExceeded, match="terminated"):
+        AkshareAdapter._call_default_provider_isolated(
+            "sleep", (5.0,), {}, time.monotonic() + 0.25, module_name="time",
+        )
+    elapsed = time.monotonic() - started
+    time.sleep(0.05)
+    after = {child.pid for child in multiprocessing.active_children()}
+
+    assert elapsed < 1.2
+    assert after <= before
+
+
+def test_default_sdk_subprocess_concurrency_is_bounded(monkeypatch):
+    import concurrent.futures
+    import multiprocessing
+    import threading
+    from data_store import akshare_adapter as adapter_module
+    from data_store.akshare_adapter import AkshareAdapter
+
+    monkeypatch.setattr(adapter_module, "_SDK_PROCESS_SEMAPHORE", threading.BoundedSemaphore(1))
+    before = {child.pid for child in multiprocessing.active_children()}
+    stop = threading.Event()
+    maximum = [0]
+
+    def observe():
+        while not stop.is_set():
+            active = {child.pid for child in multiprocessing.active_children()} - before
+            maximum[0] = max(maximum[0], len(active))
+            time.sleep(0.01)
+
+    watcher = threading.Thread(target=observe, daemon=True)
+    watcher.start()
+    # Windows spawn startup can take a few seconds in a loaded CI/workstation.
+    # Keep enough wall time to test semaphore behavior rather than startup jitter.
+    deadline = time.monotonic() + 20.0
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(
+                AkshareAdapter._call_default_provider_isolated,
+                "sleep", (0.2,), {}, deadline, module_name="time",
+            ) for _ in range(2)]
+            assert [future.result(timeout=20.0) for future in futures] == [None, None]
+    finally:
+        stop.set()
+        watcher.join(timeout=1)
+
+    assert maximum[0] <= 1
+
+
+def test_jgdy_paginated_empty_page_is_incomplete_not_verified_empty(monkeypatch):
+    import requests
+
+    class _Response(_FakeResponse):
+        def __init__(self, page):
+            self.page = page
+            if self.page == "1":
+                rows = [{"SECURITY_CODE": "600460", "RECEIVE_START_DATE": "2026-12-03"}]
+            else:
+                rows = []
+            super().__init__({"success": True, "result": {"pages": 2, "data": rows}})
+
+    class _Session:
+        def get(self, _url, *, params, timeout, stream):
+            return _Response(params["pageNumber"])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(requests, "Session", _Session)
+    adapter = AkshareAdapter(rate_limit_per_min=999, retry_per_source=1)
+
+    with pytest.raises(AkshareUnavailable, match="page 2 is empty or malformed"):
+        adapter.fetch("jgdy_stock", "600460", total_timeout_seconds=5.0)
+
+
+def test_jgdy_repeated_full_page_is_rejected_as_no_progress(monkeypatch):
+    import requests
+
+    repeated_row = {"SECURITY_CODE": "600460", "RECEIVE_START_DATE": "2026-12-03"}
+
+    class _Response(_FakeResponse):
+        def __init__(self):
+            super().__init__({"success": True, "result": {"pages": 2, "data": [repeated_row]}})
+
+    class _Session:
+        def get(self, _url, *, params, timeout, stream):
+            return _Response()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(requests, "Session", _Session)
+    adapter = AkshareAdapter(rate_limit_per_min=999, retry_per_source=1)
+
+    with pytest.raises(AkshareUnavailable, match="duplicate page 2"):
+        adapter.fetch("jgdy_stock", "600460", total_timeout_seconds=5.0)
 
 
 def test_fallback_chain_triggered_on_primary_failure():

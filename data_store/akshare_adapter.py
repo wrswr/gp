@@ -8,7 +8,16 @@ provider 层不直接 import akshare —— 通过 AkshareAdapter.fetch(key, *ar
 from __future__ import annotations
 
 import logging
+import hashlib
+import json
+import importlib
+import multiprocessing
+import os
+import pickle
 import re
+import socket
+import threading
+import tempfile
 import time
 from datetime import date, timedelta
 from collections import deque
@@ -20,10 +29,33 @@ import requests
 from data_store.network_environment import clear_invalid_sslkeylogfile
 
 logger = logging.getLogger(__name__)
+EASTMONEY_JGDY_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+DEFAULT_TOTAL_TIMEOUT_SECONDS = 45.0
+_SDK_PROCESS_LIMIT = 4
+_SDK_PROCESS_SEMAPHORE = threading.BoundedSemaphore(_SDK_PROCESS_LIMIT)
 
 
 class AkshareUnavailable(RuntimeError):
     """所有 fallback 源均失败 / 熔断窗口内。"""
+
+
+class AkshareDeadlineExceeded(AkshareUnavailable):
+    """A bounded request exhausted its absolute wall-clock budget."""
+
+
+def _isolated_provider_call(module_name, function_name, args, kwargs, result_path, error_path):
+    """Spawn target for provider calls whose SDK exposes no transport timeout."""
+    try:
+        module = importlib.import_module(module_name)
+        value = getattr(module, function_name)(*args, **kwargs)
+        with open(result_path, "wb") as stream:
+            pickle.dump(value, stream, protocol=pickle.HIGHEST_PROTOCOL)
+    except BaseException as exc:  # noqa: BLE001 - serialize child failure for parent
+        try:
+            with open(error_path, "w", encoding="utf-8") as stream:
+                stream.write(f"{type(exc).__name__}: {str(exc)[:500]}")
+        except OSError:
+            pass
 
 
 @dataclass
@@ -112,35 +144,59 @@ class AkshareAdapter:
         self._transient_threshold = max(1, transient_breaker_threshold)
         self._transient_fails: dict[str, int] = {}
 
-    def fetch(self, key: str, *args, **kwargs) -> pd.DataFrame:
+    def fetch(
+        self, key: str, *args, deadline_at: float | None = None,
+        total_timeout_seconds: float | None = None, **kwargs,
+    ) -> pd.DataFrame:
         """按 key 查找 fallback chain 并依次尝试取数。"""
         if key not in self.FALLBACK_CHAINS:
             raise KeyError(f"AkshareAdapter: unknown key '{key}'")
+
+        if total_timeout_seconds is None and deadline_at is None:
+            total_timeout_seconds = DEFAULT_TOTAL_TIMEOUT_SECONDS
+        if total_timeout_seconds is not None:
+            try:
+                budget = float(total_timeout_seconds)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("total_timeout_seconds must be positive and finite") from exc
+            if not (0 < budget < float("inf")):
+                raise ValueError("total_timeout_seconds must be positive and finite")
+            computed_deadline = time.monotonic() + budget
+            deadline_at = min(deadline_at, computed_deadline) if deadline_at is not None else computed_deadline
 
         if self._is_breaker_open(key):
             raise AkshareUnavailable(f"circuit breaker open for {key}")
 
         clear_invalid_sslkeylogfile()
 
-        self._throttle()
+        self._throttle(deadline_at=deadline_at)
 
         last_err: Exception | None = None
         for fn_name in self.FALLBACK_CHAINS[key]:
             for attempt in range(self._retries):
                 try:
+                    self._check_deadline(deadline_at, f"before {fn_name}")
                     if fn_name == "__eastmoney_jgdy_stock":
-                        df = self._fetch_eastmoney_jgdy_stock(*args, **kwargs)
+                        df = self._fetch_eastmoney_jgdy_stock(
+                            *args, deadline_at=deadline_at, **kwargs,
+                        )
                     else:
-                        if self._client is None:
-                            try:
-                                self._client = self._client_factory()
-                            except ImportError as exc:
-                                self._open_breaker(key)
-                                raise AkshareUnavailable(
-                                    f"akshare not installed: {exc}"
-                                ) from exc
-                        fn = getattr(self._client, fn_name)
-                        df = fn(*args, **kwargs)
+                        if self._client_factory is _default_client_factory:
+                            df = self._call_default_provider_isolated(
+                                fn_name, args, kwargs, deadline_at,
+                            )
+                        else:
+                            if self._client is None:
+                                try:
+                                    self._client = self._client_factory()
+                                except ImportError as exc:
+                                    self._open_breaker(key)
+                                    raise AkshareUnavailable(
+                                        f"akshare not installed: {exc}"
+                                    ) from exc
+                            fn = getattr(self._client, fn_name)
+                            df = fn(*args, **kwargs)
+                    self._check_deadline(deadline_at, f"after {fn_name}")
                     if df is None or (isinstance(df, pd.DataFrame) and df.empty):
                         if key == "jgdy_stock" and isinstance(df, pd.DataFrame):
                             # A successful, code-filtered empty response is a
@@ -148,10 +204,15 @@ class AkshareAdapter:
                             self._transient_fails[key] = 0
                             return df
                         last_err = RuntimeError(f"{fn_name} returned empty")
-                        continue
+                        # Empty means this source returned no new usable rows;
+                        # don't repeat the same empty request. Try the next
+                        # configured provider once, then fail closed.
+                        break
                     self._transient_fails[key] = 0  # 成功 -> 清零瞬时失败计数
                     return df
                 except Exception as exc:  # noqa: BLE001
+                    if isinstance(exc, AkshareDeadlineExceeded):
+                        raise
                     last_err = exc
                     logger.warning(
                         "akshare %s attempt %d failed: %s",
@@ -163,7 +224,12 @@ class AkshareAdapter:
                         # retry against the limited endpoint only adds load.
                         break
                     if attempt < self._retries - 1:
-                        _sleep(2 ** attempt)
+                        delay = float(2 ** attempt)
+                        if deadline_at is not None and time.monotonic() + delay >= deadline_at:
+                            raise AkshareDeadlineExceeded(
+                                f"request budget exhausted before retrying {fn_name}"
+                            ) from exc
+                        _sleep(delay)
 
         # 瞬时网络/代理错误：连续累计到阈值才熔断；真正的接口/数据错误立即熔断。
         if _is_transient(last_err):
@@ -178,6 +244,7 @@ class AkshareAdapter:
 
     def _fetch_eastmoney_jgdy_stock(
         self, ts_code: str, *, start_date: str | None = None,
+        deadline_at: float | None = None,
     ) -> pd.DataFrame:
         """Fetch Eastmoney institutional-survey rows for one stock, not all A shares.
 
@@ -222,13 +289,17 @@ class AkshareAdapter:
             # code/date predicates to avoid paging years of unrelated history.
             "filter": "".join(filter_parts),
         }
-        url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        url = EASTMONEY_JGDY_URL
         session = requests.Session()
         try:
-            response = session.get(url, params=params, timeout=15)
+            response = self._get_before_deadline(session, url, params, deadline_at, "page 1")
             response.raise_for_status()
-            payload = response.json()
+            payload = self._response_json(response, deadline_at, "page 1")
+            if not isinstance(payload, dict):
+                raise RuntimeError("Eastmoney jgdy response is not an object")
             result = payload.get("result") or {}
+            if not isinstance(result, dict):
+                raise RuntimeError("Eastmoney jgdy response result is not an object")
             if payload.get("success") is not True:
                 if (payload.get("code") == 9201
                         and str(payload.get("message") or "").strip() == "返回数据为空"):
@@ -239,25 +310,72 @@ class AkshareAdapter:
                 raise RuntimeError(
                     f"Eastmoney jgdy query failed: {payload.get('message') or payload.get('code') or 'unknown'}"
                 )
-            page_count = int(result.get("pages") or 0)
+            try:
+                page_count = int(result.get("pages") or 0)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise RuntimeError("Eastmoney jgdy response page count is invalid") from exc
             if page_count > 100:
                 raise RuntimeError(f"Eastmoney jgdy stock page count unreasonable: {page_count}")
-            rows = list(result.get("data") or [])
+            first_rows = result.get("data")
+            if first_rows is not None and not isinstance(first_rows, list):
+                raise RuntimeError("Eastmoney jgdy response data is not a list")
+            rows = list(first_rows or [])
+            if page_count > 1 and not rows:
+                raise RuntimeError("Eastmoney jgdy page 1 is empty before remaining pages")
+            if any(not isinstance(row, dict) for row in rows):
+                raise RuntimeError("Eastmoney jgdy page 1 contains a malformed row")
+            page_fingerprints = {
+                hashlib.sha256(json.dumps(rows, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+            } if rows else set()
+            row_fingerprints = {
+                hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+                for row in rows
+            }
             if page_count == 0 and not rows:
                 return pd.DataFrame(columns=columns.split(","))
             for page in range(2, page_count + 1):
-                self._throttle()
+                self._throttle(deadline_at=deadline_at)
                 page_params = {**params, "pageNumber": str(page)}
-                response = session.get(url, params=page_params, timeout=15)
+                response = self._get_before_deadline(
+                    session, url, page_params, deadline_at, f"page {page}",
+                )
                 response.raise_for_status()
-                page_payload = response.json()
+                page_payload = self._response_json(response, deadline_at, f"page {page}")
+                if not isinstance(page_payload, dict):
+                    raise RuntimeError(f"Eastmoney jgdy page {page} is not an object")
                 page_result = page_payload.get("result") or {}
+                if not isinstance(page_result, dict):
+                    raise RuntimeError(f"Eastmoney jgdy page {page} result is not an object")
                 if page_payload.get("success") is not True:
                     raise RuntimeError(
                         f"Eastmoney jgdy page {page} failed: "
                         f"{page_payload.get('message') or page_payload.get('code') or 'unknown'}"
                     )
-                rows.extend(page_result.get("data") or [])
+                try:
+                    page_total = int(page_result.get("pages"))
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise RuntimeError(f"Eastmoney jgdy page {page} has no valid page total") from exc
+                if page_total != page_count:
+                    raise RuntimeError(f"Eastmoney jgdy page total changed at page {page}")
+                page_rows = page_result.get("data")
+                if not isinstance(page_rows, list) or not page_rows:
+                    raise RuntimeError(f"Eastmoney jgdy page {page} is empty or malformed")
+                if any(not isinstance(row, dict) for row in page_rows):
+                    raise RuntimeError(f"Eastmoney jgdy page {page} contains a malformed row")
+                page_fingerprint = hashlib.sha256(
+                    json.dumps(page_rows, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+                ).hexdigest()
+                if page_fingerprint in page_fingerprints:
+                    raise RuntimeError(f"Eastmoney jgdy duplicate page {page}; pagination made no progress")
+                page_fingerprints.add(page_fingerprint)
+                page_row_fingerprints = [
+                    hashlib.sha256(json.dumps(row, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")).hexdigest()
+                    for row in page_rows
+                ]
+                if any(item in row_fingerprints for item in page_row_fingerprints):
+                    raise RuntimeError(f"Eastmoney jgdy duplicate record across pages at page {page}")
+                row_fingerprints.update(page_row_fingerprints)
+                rows.extend(page_rows)
         finally:
             session.close()
 
@@ -272,7 +390,168 @@ class AkshareAdapter:
             frame = frame[dates.dt.strftime("%Y%m%d") >= start_text]
         return frame.reset_index(drop=True)
 
-    def _throttle(self) -> None:
+    @staticmethod
+    def _check_deadline(deadline_at: float | None, stage: str) -> None:
+        if deadline_at is not None and time.monotonic() >= deadline_at:
+            raise AkshareDeadlineExceeded(f"request budget exhausted {stage}")
+
+    @staticmethod
+    def _call_default_provider_isolated(
+        fn_name, args, kwargs, deadline_at, *, module_name="akshare",
+    ):
+        """Run a default synchronous AkShare method in a killable child process.
+
+        AkShare's public wrappers often do not pass a timeout to requests. A
+        process boundary lets the parent terminate a truly blocked request and
+        also prevents orphan worker threads or locks after the request ends.
+        """
+        AkshareAdapter._check_deadline(deadline_at, f"before isolated provider {fn_name}")
+        remaining = deadline_at - time.monotonic() if deadline_at is not None else DEFAULT_TOTAL_TIMEOUT_SECONDS
+        if not _SDK_PROCESS_SEMAPHORE.acquire(timeout=max(0.0, remaining)):
+            raise AkshareDeadlineExceeded("request budget exhausted waiting for provider process capacity")
+        process = None
+        try:
+            with tempfile.TemporaryDirectory(prefix="lumo-akshare-call-") as tmp:
+                result_path = f"{tmp}/result.pkl"
+                error_path = f"{tmp}/error.txt"
+                context = multiprocessing.get_context("spawn")
+                process = context.Process(
+                    target=_isolated_provider_call,
+                    args=(module_name, fn_name, args, kwargs, result_path, error_path),
+                    daemon=True,
+                )
+                process.start()
+                remaining = deadline_at - time.monotonic() if deadline_at is not None else DEFAULT_TOTAL_TIMEOUT_SECONDS
+                if remaining > 0:
+                    process.join(remaining)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(0.25)
+                    if process.is_alive() and callable(getattr(process, "kill", None)):
+                        process.kill()
+                        process.join(0.25)
+                    raise AkshareDeadlineExceeded(
+                        f"request budget exhausted; isolated provider {fn_name} terminated"
+                    )
+                AkshareAdapter._check_deadline(deadline_at, f"after isolated provider {fn_name}")
+                if process.exitcode != 0 or not os.path.exists(result_path):
+                    detail = "provider subprocess exited without a result"
+                    if os.path.exists(error_path):
+                        try:
+                            detail = open(error_path, "r", encoding="utf-8").read()[:500]
+                        except OSError:
+                            pass
+                    raise RuntimeError(detail)
+                with open(result_path, "rb") as stream:
+                    return pickle.load(stream)
+        finally:
+            if process is not None and process.pid is not None and process.is_alive():
+                process.terminate()
+                process.join(0.25)
+                if process.is_alive() and callable(getattr(process, "kill", None)):
+                    process.kill()
+                    process.join(0.25)
+            if process is not None and process.pid is not None:
+                try:
+                    process.close()
+                except ValueError:
+                    pass
+            _SDK_PROCESS_SEMAPHORE.release()
+
+    def _get_before_deadline(self, session, url, params, deadline_at, stage):
+        self._check_deadline(deadline_at, f"before Eastmoney {stage}")
+        remaining = deadline_at - time.monotonic() if deadline_at is not None else 15.0
+        timeout = min(15.0, remaining)
+        if timeout <= 0:
+            raise AkshareDeadlineExceeded(f"request budget exhausted before Eastmoney {stage}")
+        # requests applies connect/read timeouts separately. Reserve at most
+        # half the remaining budget for connection setup, then tighten the
+        # active socket before each response chunk below.
+        response = session.get(
+            url, params=params, timeout=(max(0.01, min(5.0, timeout / 2.0)), timeout / 2.0),
+            stream=True,
+        )
+        self._check_deadline(deadline_at, f"after Eastmoney {stage}")
+        return response
+
+    @staticmethod
+    def _response_socket(response):
+        raw = getattr(response, "raw", None)
+        candidates = (
+            getattr(getattr(getattr(raw, "_fp", None), "fp", None), "raw", None),
+            getattr(raw, "_connection", None),
+            raw,
+        )
+        for candidate in candidates:
+            sock = getattr(candidate, "_sock", None) or getattr(candidate, "sock", None)
+            if sock is not None and callable(getattr(sock, "settimeout", None)):
+                return sock
+        return None
+
+    def _response_json(self, response, deadline_at, stage):
+        if deadline_at is None:
+            return response.json()
+        iterator_factory = getattr(response, "iter_content", None)
+        if not callable(iterator_factory):
+            raise AkshareDeadlineExceeded(
+                f"cannot enforce response read budget for Eastmoney {stage}"
+            )
+        sock = self._response_socket(response)
+        if sock is None:
+            raise AkshareDeadlineExceeded(
+                f"cannot enforce socket read budget for Eastmoney {stage}"
+            )
+        body = bytearray()
+
+        def abort_read():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+            try:
+                response.close()
+            except Exception:  # noqa: BLE001 - best effort cancellation
+                pass
+
+        timer = threading.Timer(max(0.0, deadline_at - time.monotonic()), abort_read)
+        timer.daemon = True
+        timer.start()
+        try:
+            iterator = iter(iterator_factory(chunk_size=1024))
+            while True:
+                remaining = deadline_at - time.monotonic()
+                if remaining <= 0:
+                    raise AkshareDeadlineExceeded(
+                        f"request budget exhausted while reading Eastmoney {stage}"
+                    )
+                sock.settimeout(remaining)
+                try:
+                    chunk = next(iterator)
+                except StopIteration:
+                    break
+                except (OSError, requests.RequestException) as exc:
+                    if time.monotonic() >= deadline_at:
+                        raise AkshareDeadlineExceeded(
+                            f"request budget exhausted while reading Eastmoney {stage}"
+                        ) from exc
+                    raise
+                if chunk:
+                    body.extend(chunk)
+                    if len(body) > 16 * 1024 * 1024:
+                        raise RuntimeError(f"Eastmoney {stage} response exceeds 16 MiB")
+            self._check_deadline(deadline_at, f"after reading Eastmoney {stage}")
+        finally:
+            timer.cancel()
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"Eastmoney {stage} response JSON is invalid") from exc
+
+    def _throttle(self, *, deadline_at: float | None = None) -> None:
         """滑动窗口限流：每分钟最多 rate_limit_per_min 次调用。"""
         now = _now()
         while self._call_times and now - self._call_times[0] > 60:
@@ -280,8 +559,11 @@ class AkshareAdapter:
         if len(self._call_times) >= self._rate_limit:
             wait = 60 - (now - self._call_times[0]) + 0.01
             if wait > 0:
+                if deadline_at is not None and now + wait >= deadline_at:
+                    raise AkshareDeadlineExceeded("request budget exhausted while rate limited")
                 logger.info("AkshareAdapter throttle sleep %.2fs", wait)
                 _sleep(wait)
+                self._check_deadline(deadline_at, "after rate limit wait")
         self._call_times.append(_now())
 
     def _is_breaker_open(self, key: str) -> bool:

@@ -8,12 +8,86 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 PBKDF2_ROUNDS = 310_000
 SESSION_SECONDS = 60 * 60 * 24 * 30
 _lock = threading.RLock()
+
+
+class LoginAttemptLimiter:
+    """Bound concurrent credential guesses by socket peer and normalized name."""
+
+    def __init__(self, *, attempts: int = 5, window_seconds: int = 300,
+                 cooldown_seconds: int = 60, max_keys: int = 4096,
+                 clock=time.monotonic):
+        self.attempts = max(1, int(attempts))
+        self.window_seconds = max(1, int(window_seconds))
+        self.cooldown_seconds = max(1, int(cooldown_seconds))
+        self.max_keys = max(1, int(max_keys))
+        self.clock = clock
+        self._entries: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(peer: object, username: object) -> tuple[str, str]:
+        peer_text = str(peer or "unknown").strip().casefold()[:64] or "unknown"
+        user_text = str(username or "").strip().casefold()[:128] or "<empty>"
+        return peer_text, user_text
+
+    def _entry(self, key: tuple[str, str, str], now: float) -> tuple[dict, int]:
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = {"attempt_times": [], "blocked_until": 0.0}
+        if entry["blocked_until"] > now:
+            self._entries[key] = entry
+            self._entries.move_to_end(key)
+            return entry, max(1, int(entry["blocked_until"] - now + 0.999))
+        entry["attempt_times"] = [stamp for stamp in entry["attempt_times"]
+                                  if now - stamp < self.window_seconds]
+        return entry, 0
+
+    def reserve(self, peer: object, username: object) -> tuple[bool, int]:
+        """Reserve an attempt before PBKDF2 so concurrent calls are bounded."""
+        now = float(self.clock())
+        peer_key, user_key = self._key(peer, username)
+        keys = (("peer", peer_key, ""), ("user", peer_key, user_key))
+        with self._lock:
+            entries = [(key, *self._entry(key, now)) for key in keys]
+            for key, entry, retry_after in entries:
+                if retry_after:
+                    return False, retry_after
+                if len(entry["attempt_times"]) >= self.attempts:
+                    entry["blocked_until"] = now + self.cooldown_seconds
+                    entry["attempt_times"] = []
+                    self._entries[key] = entry
+                    self._entries.move_to_end(key)
+                    return False, self.cooldown_seconds
+            for key, entry, _retry_after in entries:
+                entry["attempt_times"].append(now)
+                entry["blocked_until"] = 0.0
+                self._entries[key] = entry
+                self._entries.move_to_end(key)
+            while len(self._entries) > self.max_keys:
+                self._entries.popitem(last=False)
+            return True, 0
+
+    def clear(self, peer: object, username: object) -> None:
+        peer_text, user_text = self._key(peer, username)
+        with self._lock:
+            self._entries.pop(("user", peer_text, user_text), None)
+            peer_key = ("peer", peer_text, "")
+            peer_entry = self._entries.get(peer_key)
+            if peer_entry:
+                if peer_entry["attempt_times"]:
+                    peer_entry["attempt_times"].pop()
+                if not peer_entry["attempt_times"]:
+                    self._entries.pop(peer_key, None)
+
+
+LOGIN_ATTEMPT_LIMITER = LoginAttemptLimiter()
 
 
 class AuthService:

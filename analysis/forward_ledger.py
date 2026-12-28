@@ -24,7 +24,15 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-DEFAULT_DB_PATH = "/data/user/data/lumo_data.sqlite"
+DEFAULT_DB_PATH = None
+
+
+def _resolve_db_path(db_path: str | Path | None = None) -> Path:
+    if db_path is not None:
+        return Path(db_path).expanduser()
+    from data_store.connection import db_path as shared_db_path
+
+    return shared_db_path()
 B0_MODEL_ID = "B0"
 B0_MODEL_VERSION = "b0-zero-v1"
 M1_MODEL_ID = "M1_3f"
@@ -83,8 +91,8 @@ CREATE INDEX IF NOT EXISTS idx_fpl_fill_status
 """
 
 
-def _connect(db_path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(_resolve_db_path(db_path)), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA synchronous = NORMAL")
@@ -115,8 +123,9 @@ _LEDGER_REQUIRED_COLUMNS = {
 }
 
 
-def ensure_ledger_schema(db_path: str | Path = DEFAULT_DB_PATH) -> None:
-    key = str(Path(db_path).resolve())
+def ensure_ledger_schema(db_path: str | Path | None = None) -> None:
+    db_path = _resolve_db_path(db_path)
+    key = str(db_path.resolve())
     conn = _connect(db_path)
     try:
         existing = {str(row[1]) for row in conn.execute("PRAGMA table_info(forward_prediction_ledger)")}
@@ -644,7 +653,7 @@ def _assess_pool_market_regime(items: list[dict[str, Any]]) -> tuple[str, float]
 
 
 def record_forward_snapshot(
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     *,
     signal_date: str | None = None,
     now_iso: str | None = None,
@@ -977,7 +986,7 @@ def record_forward_snapshot(
 
 
 def backfill_matured_outcomes(
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     *,
     now_iso: str | None = None,
 ) -> dict[str, Any]:
@@ -1196,9 +1205,9 @@ def backfill_matured_outcomes(
     }
 
 
-def get_ledger_summary(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
+def get_ledger_summary(db_path: str | Path | None = None) -> dict[str, Any]:
     """Read-only summary of the forward shadow ledger for UI & diagnostics."""
-    db_file = Path(db_path).resolve()
+    db_file = _resolve_db_path(db_path).resolve()
     if not db_file.is_file():
         return {"status": "unavailable", "reason": "ledger_not_initialized"}
     conn = sqlite3.connect(db_file.as_uri() + "?mode=ro", uri=True, timeout=30.0)
@@ -1531,7 +1540,7 @@ def _holding_risk_evidence(mine, heat):
 
 def evaluate_holding_rebalance(
     raw_codes: Any,
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     *,
     as_of_date: str | None = None,
     observation_cutoff_at: str | None = None,

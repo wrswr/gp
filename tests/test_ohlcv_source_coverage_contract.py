@@ -26,12 +26,14 @@ def tmp_db(tmp_path, monkeypatch):
 
 def _rows(close: float, n: int = 2, start: str = "2026-10-20") -> pd.DataFrame:
     ts = pd.date_range(start, periods=n, freq="D")
+    opens = [close - 0.2] * n
+    closes = [close + i * 0.1 for i in range(n)]
     return pd.DataFrame({
         "timestamps": ts,
-        "open": [close - 0.2] * n,
-        "high": [close + 0.2] * n,
-        "low": [close - 0.3] * n,
-        "close": [close + i * 0.1 for i in range(n)],
+        "open": opens,
+        "high": [max(open_value, close_value) + 0.2 for open_value, close_value in zip(opens, closes)],
+        "low": [min(open_value, close_value) - 0.3 for open_value, close_value in zip(opens, closes)],
+        "close": closes,
         "volume": [1000.0 + i for i in range(n)],
         "amount": [10000.0 + i for i in range(n)],
     })
@@ -180,7 +182,11 @@ def test_adjustment_basis_exception_is_not_swallowed_by_consumers(tmp_db, monkey
 
     from analysis.stock_analysis_suite import StockAnalysisSuite
 
-    monkeypatch.setattr(ohlcv_fetch, "ensure_daily_with_meta", lambda *args, **kwargs: (_ for _ in ()).throw(err))
+    from data_store import daily_market_data_service
+    monkeypatch.setattr(
+        daily_market_data_service, "get_daily",
+        lambda *args, **kwargs: (_ for _ in ()).throw(err),
+    )
     suite = StockAnalysisSuite(auto_fetch=True)
     ohlcv_repo.upsert_df("000001", "1d", _rows(10.0, n=65, start="2025-01-01"))
     with pytest.raises(repo.AdjustmentBasisConflictError):
@@ -191,6 +197,7 @@ def test_adjustment_basis_exception_is_not_swallowed_by_consumers(tmp_db, monkey
         suite_report.get_full_payload("000001")
 
     from analysis.opportunity_scorer import OpportunityScorer
+    import analysis.opportunity_scorer as scorer_module
 
     scorer = OpportunityScorer()
     fake_cache = types.ModuleType("data.cache.data_cache")
@@ -198,6 +205,8 @@ def test_adjustment_basis_exception_is_not_swallowed_by_consumers(tmp_db, monkey
     fake_cache.fetch_and_cache_ohlcv = lambda *args, **kwargs: False
     monkeypatch.setitem(sys.modules, "data.cache.data_cache", fake_cache)
     monkeypatch.setattr(scorer, "_load_historical_from_sqlite", lambda *args, **kwargs: None)
+    monkeypatch.setattr(scorer_module, "get_daily", lambda *args, **kwargs: (_ for _ in ()).throw(err))
+    monkeypatch.setattr(scorer, "_latest_completed_review_day_key", lambda: "20261225")
     # Exercise both the real public-daily helper and the actual scoring entry.
     with pytest.raises(repo.AdjustmentBasisConflictError):
         scorer._fetch_historical_from_public_daily("000001")
@@ -208,6 +217,11 @@ def test_adjustment_basis_exception_is_not_swallowed_by_consumers(tmp_db, monkey
 def test_ordinary_network_failure_keeps_existing_fallback_contract(tmp_db, monkeypatch):
     ordinary = RuntimeError("temporary network failure")
     monkeypatch.setattr(ohlcv_fetch, "ensure_daily", lambda *args, **kwargs: (_ for _ in ()).throw(ordinary))
+    from data_store import market_data_service
+    monkeypatch.setattr(
+        market_data_service, "ensure_daily_with_meta",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ordinary),
+    )
 
     from analysis.stock_analysis_suite import StockAnalysisSuite
 
@@ -217,10 +231,12 @@ def test_ordinary_network_failure_keeps_existing_fallback_contract(tmp_db, monke
     stale = _rows(10.0, n=65, start="2025-01-01")
     ohlcv_repo.upsert_df("000002", "1d", stale)
     suite2 = StockAnalysisSuite(auto_fetch=True)
-    with pytest.raises(ohlcv_fetch.DailyRangeUnavailableError):
+    with pytest.raises(FileNotFoundError, match="没有可用的已核验前复权日线"):
         suite2._load_ohlcv("000002")
 
     from analysis.opportunity_scorer import OpportunityScorer
+    import analysis.opportunity_scorer as scorer_module
+    monkeypatch.setattr(scorer_module, "get_daily", lambda *args, **kwargs: (_ for _ in ()).throw(ordinary))
 
     scorer = OpportunityScorer()
     assert scorer._fetch_historical_from_public_daily("000001") is None

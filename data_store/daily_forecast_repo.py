@@ -610,7 +610,8 @@ class DailyForecastRepository:
     def target_forecasts_for_codes(self, codes: list[str], target_dates: list[str], *,
                                    anchor_date: str | None = None,
                                    model_id: str | None = None, include_all_ids: bool = False,
-                                   forecast_ids: list[str] | None = None) -> dict[str, Any]:
+                                   forecast_ids: list[str] | None = None,
+                                   require_same_day_generation: bool = True) -> dict[str, Any]:
         """Verify prospective forecasts by archive scan or explicit commit IDs."""
         if (not isinstance(codes, list) or not 1 <= len(codes) <= 1000
                 or any(not isinstance(c, str) or not re.fullmatch(r"[0-9]{6}", c) for c in codes)
@@ -619,6 +620,8 @@ class DailyForecastRepository:
         wanted = set(codes)
         if anchor_date is not None:
             anchor_date = _safe_date(anchor_date, "anchor_date")
+        if type(require_same_day_generation) is not bool:
+            raise ValueError("daily_forecast_same_day_generation_flag_invalid")
         if (not isinstance(target_dates, list) or not 1 <= len(target_dates) <= 6
                 or any(not isinstance(day, str) for day in target_dates)
                 or len(set(target_dates)) != len(target_dates)):
@@ -682,10 +685,12 @@ class DailyForecastRepository:
             except ValueError:
                 continue
             if anchor_date and (
-                analysis_as_of != anchor_date or generated_at.date().isoformat() != anchor_date
-                or generated_at.time() < time(15, 5)
+                analysis_as_of != anchor_date
                 or input_ref.get("data_as_of") != anchor_date or input_ref.get("last_bar_at") != anchor_date
                 or input_ref.get("price_adjustment_evidence") != f"front_adjusted_as_of_{anchor_date}"
+                or (require_same_day_generation and (
+                    generated_at.date().isoformat() != anchor_date or generated_at.time() < time(15, 5)
+                ))
             ):
                 continue
             anchor = candidate.get("anchor")
@@ -750,6 +755,7 @@ class DailyForecastRepository:
         # full archive audit; snapshot hashes and commit markers still get
         # checked before any displayed value is returned.
         verified_ids = {}
+        verified_models = {}
         eligible_entries = list(eligible_ids.items())
         with ThreadPoolExecutor(max_workers=min(8, max(1, len(eligible_entries))),
                                 thread_name_prefix="forecast-commit-verify") as pool:
@@ -764,6 +770,14 @@ class DailyForecastRepository:
                         or not isinstance(row, dict) or row.get("point_price") != price):
                     raise ValueError("daily_forecast_target_snapshot_mismatch")
                 verified_ids[fid] = expected_code
+                model_ref = committed.get("model_ref")
+                verified_models[fid] = {
+                    "code": expected_code,
+                    "target_date": target_day,
+                    "model_id": (model_ref.get("model_id") if isinstance(model_ref, dict)
+                                 else str(model_ref or "unknown")),
+                    "generated_at": committed.get("generated_at"),
+                }
         forecasts = []
         for code, day in sorted(best):
             _order_key, forecast_id, forecast = best[(code, day)]
@@ -776,6 +790,14 @@ class DailyForecastRepository:
                         or committed_row.get("point_price") != forecast["point_price"]):
                     raise ValueError("daily_forecast_target_snapshot_mismatch")
                 verified_ids[forecast_id] = code
+                model_ref = committed.get("model_ref")
+                verified_models[forecast_id] = {
+                    "code": code,
+                    "target_date": day,
+                    "model_id": (model_ref.get("model_id") if isinstance(model_ref, dict)
+                                 else str(model_ref or "unknown")),
+                    "generated_at": committed.get("generated_at"),
+                }
             forecasts.append(forecast)
 
         result = {
@@ -784,9 +806,11 @@ class DailyForecastRepository:
         }
         if include_all_ids:
             result["verified_ids"] = verified_ids
+            result["verified_models"] = verified_models
         return result
 
-    def list_forecasts_with_scope(self, *, limit: int = 1000) -> dict[str, Any]:
+    def list_forecasts_with_scope(self, *, limit: int = 1000,
+                                  on_progress=None) -> dict[str, Any]:
         """Read committed snapshots and their latest labels without creating files.
 
         This is intended for the authenticated C6 history view. It deliberately
@@ -808,9 +832,14 @@ class DailyForecastRepository:
         # are append-only and can grow for years; retaining every parsed
         # snapshot/label before slicing to ``limit`` makes a read-only history
         # request's peak memory scale with the entire archive.
+        folders = []
+        for folder in namespace.iterdir():
+            if folder.name.startswith(".f-"):
+                folders.append(folder)
+        total_folders = len(folders)
         newest: list[tuple[tuple[datetime, str], dict[str, Any]]] = []
         total_validated_forecasts = 0
-        for folder in namespace.iterdir():
+        for scanned, folder in enumerate(folders, start=1):
             name = folder.name
             if name.startswith(".stg-"):
                 # An interrupted staging directory is not a committed forecast.
@@ -863,6 +892,17 @@ class DailyForecastRepository:
                 heapq.heappush(newest, candidate)
             elif order_key > newest[0][0]:
                 heapq.heapreplace(newest, candidate)
+            if callable(on_progress) and (scanned == 1 or scanned % 25 == 0 or scanned == total_folders):
+                try:
+                    on_progress({
+                        "phase": "validating_archive",
+                        "completed": scanned,
+                        "total": total_folders,
+                        "selected_limit": limit,
+                        "selected_so_far": len(newest),
+                    })
+                except Exception:
+                    pass
 
         return {
             "entries": [entry for _, entry in sorted(newest, key=lambda item: item[0], reverse=True)],

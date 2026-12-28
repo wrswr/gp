@@ -58,41 +58,49 @@ def test_tencent_quote_retains_exchange_date(tmp_path, monkeypatch):
     assert calls[0]["trust_env"] is False
 
 
-def test_quotes_fallbacks_missing_codes_to_tencent(tmp_path, monkeypatch):
+def test_quotes_uses_tencent_first_then_eastmoney_for_missing_codes(tmp_path, monkeypatch):
     svc = WatchlistService(tmp_path / "watch.json")
-    monkeypatch.setattr(svc, "_quotes_eastmoney", lambda codes: {
-        "600519": {"price": 100.0, "quote_date": "2026-09-30", "source": "eastmoney"}
-    })
-    called = []
+    tencent_calls = []
+    eastmoney_calls = []
 
     def tencent(codes):
-        called.append(list(codes))
+        tencent_calls.append(list(codes))
         return {"000001": {"price": 10.0, "quote_date": "2026-09-30", "source": "tencent"}}
 
+    def eastmoney(codes):
+        eastmoney_calls.append(list(codes))
+        return {"600519": {"price": 100.0, "quote_date": "2026-09-30", "source": "eastmoney"}}
+
+    monkeypatch.setattr(svc, "_quotes_eastmoney", eastmoney)
     monkeypatch.setattr(svc, "_quotes_tencent", tencent)
     quotes = svc.quotes(["600519", "000001"])
 
-    assert quotes["600519"]["source"] == "eastmoney"
     assert quotes["000001"]["source"] == "tencent"
-    assert quotes["000001"]["fallback_reason"] == "eastmoney_quote_missing_code"
-    assert called == [["000001"]]
+    assert quotes["600519"]["source"] == "eastmoney"
+    assert quotes["600519"]["fallback_reason"] == "tencent_quote_missing_code"
+    assert tencent_calls == [["600519", "000001"]]
+    assert eastmoney_calls == [["600519"]]
 
 
-def test_quotes_preserves_eastmoney_failure_when_tencent_succeeds(tmp_path, monkeypatch):
+def test_quotes_falls_back_to_eastmoney_when_tencent_fails(tmp_path, monkeypatch):
     svc = WatchlistService(tmp_path / "watch.json")
 
-    def eastmoney(_codes):
+    eastmoney_calls = []
+    def eastmoney(codes):
+        eastmoney_calls.append(list(codes))
+        return {code: {"price": 22.71, "quote_date": "2026-12-07", "source": "eastmoney"}
+                for code in codes}
+
+    def tencent(_codes):
         raise RuntimeError("upstream disconnected")
 
     monkeypatch.setattr(svc, "_quotes_eastmoney", eastmoney)
-    monkeypatch.setattr(svc, "_quotes_tencent", lambda codes: {
-        code: {"price": 22.71, "quote_date": "2026-12-07", "source": "tencent"}
-        for code in codes
-    })
+    monkeypatch.setattr(svc, "_quotes_tencent", tencent)
 
     quote = svc.quotes(["600460"])["600460"]
-    assert quote["source"] == "tencent"
-    assert quote["fallback_reason"] == "eastmoney_request_failed:RuntimeError"
+    assert quote["source"] == "eastmoney"
+    assert quote["fallback_reason"] == "tencent_request_failed:RuntimeError"
+    assert eastmoney_calls == [["600460"]]
 
 
 def test_review_quotes_respect_each_provider_rights_scope(tmp_path, monkeypatch):
@@ -119,7 +127,7 @@ def test_review_quotes_respect_each_provider_rights_scope(tmp_path, monkeypatch)
 
     quote = svc.quotes(["600460"], purpose="current_review")["600460"]
     assert quote["source"] == "tencent"
-    assert quote["fallback_reason"] == "eastmoney_source_rights_blocked"
+    assert quote.get("fallback_reason") is None
 
 
 def test_review_quotes_do_not_fetch_when_no_provider_is_authorized(tmp_path, monkeypatch):
@@ -136,6 +144,64 @@ def test_review_quotes_do_not_fetch_when_no_provider_is_authorized(tmp_path, mon
     monkeypatch.setattr(svc, "_quotes_tencent", lambda *_a: pytest.fail("must not fetch"))
 
     assert svc.quotes(["600460"], purpose="current_review") == {}
+
+
+def test_quotes_rejects_invalid_prices_empty_rows_and_unrequested_provider_codes(tmp_path, monkeypatch):
+    svc = WatchlistService(tmp_path / "watch.json")
+    eastmoney_calls = []
+
+    monkeypatch.setattr(svc, "_quotes_tencent", lambda _codes: {
+        "600001": {"price": 10.0, "source": "tencent", "quote_date": "2026-12-07"},
+        "600002": {"price": 0.0, "source": "tencent"},
+        "600003": {"price": -1.0, "source": "tencent"},
+        "600004": {"price": float("nan"), "source": "tencent"},
+        "600005": {"price": "inf", "source": "tencent"},
+        "600006": {"price": True, "source": "tencent"},
+        "600999": {"price": 99.0, "source": "tencent"},  # Not requested.
+    })
+
+    def eastmoney(codes):
+        eastmoney_calls.append(list(codes))
+        return {
+            "600002": {"price": 20.0, "source": "eastmoney", "quote_date": "2026-12-07"},
+            "600003": {"price": -2.0, "source": "eastmoney"},
+            "600004": {},
+            "600005": {"price": "inf", "source": "eastmoney"},
+            "600006": {"price": True, "source": "eastmoney"},
+            "600998": {"price": 99.0, "source": "eastmoney"},  # Not requested.
+        }
+
+    monkeypatch.setattr(svc, "_quotes_eastmoney", eastmoney)
+    result = svc.quotes(["600001", "600002", "600003", "600004", "600005", "600006"])
+
+    assert set(result) == {"600001", "600002"}
+    assert result["600001"]["source"] == "tencent"
+    assert "fallback_reason" not in result["600001"]
+    assert result["600002"]["source"] == "eastmoney"
+    assert result["600002"]["fallback_reason"] == "tencent_quote_invalid_price"
+    assert result["600001"]["quote_date"] == "2026-12-07"
+    assert eastmoney_calls == [["600002", "600003", "600004", "600005", "600006"]]
+
+
+def test_quote_rights_blocked_primary_is_retained_as_fallback_reason(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from data_store import source_rights_gate
+
+    monkeypatch.setattr(
+        source_rights_gate, "check_source_rights",
+        lambda source_id, **_kwargs: SimpleNamespace(
+            allowed=source_id == "eastmoney", reason_code="TEST_DENIED",
+        ),
+    )
+    svc = WatchlistService(tmp_path / "watch.json")
+    monkeypatch.setattr(svc, "_quotes_tencent", lambda _codes: pytest.fail("denied Tencent must not be queried"))
+    monkeypatch.setattr(svc, "_quotes_eastmoney", lambda codes: {
+        code: {"price": 10.0, "source": "eastmoney"} for code in codes
+    })
+
+    quote = svc.quotes(["600460"], purpose="current_review")["600460"]
+    assert quote["source"] == "eastmoney"
+    assert quote["fallback_reason"] == "tencent_source_rights_blocked"
 
 
 def test_valid_code_still_accepts_known_segments():
@@ -213,6 +279,69 @@ def test_list_with_quotes_quick_skips_sector_lookups(tmp_path, monkeypatch):
     assert out["items"][0]["change_pct"] == -1.0
     assert out["items"][0]["quote_date"] == "2026-12-23"
     assert out["items"][0]["source"] == "tencent"
+
+
+def test_unknown_sectors_do_not_create_false_100_percent_concentration(tmp_path):
+    svc = WatchlistService(tmp_path / "watchlist.json")
+    summary = svc._summary([
+        {"code": f"60000{i}", "name": f"股票{i}", "sector": "", "change_pct": i - 1}
+        for i in range(3)
+    ])
+    sector = summary["sector_summary"]
+    assert sector["total_sectors"] == 0
+    assert sector["top_sector"] is None
+    assert sector["top_sectors"] == []
+    assert sector["concentration"] is None
+    assert sector["unknown_count"] == 3
+    assert sector["covered_count"] == 0
+    assert sector["coverage_pct"] == 0
+    assert "0/3" in sector["concentration_label"]
+    # Market-wide quote statistics still use the whole watchlist.
+    assert summary["return_summary"]["total"] == 3
+    assert summary["return_summary"]["quoted_count"] == 3
+
+
+def test_responsive_watchlist_returns_before_sector_enrichment_and_deduplicates(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    svc = WatchlistService(tmp_path / "watchlist.json")
+    svc.add("600519", "贵州茅台")
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    monkeypatch.setattr(svc, "quotes", lambda codes: {
+        code: {"price": 1800.0, "change_pct": 1.0, "source": "fixture"} for code in codes
+    })
+
+    from analysis import sector_api
+
+    def slow_sector(code):
+        calls.append(code)
+        started.set()
+        release.wait(2)
+        return {"sector_name": "白酒"}
+
+    monkeypatch.setattr(sector_api, "get_stock_sector_info", slow_sector)
+    monkeypatch.setattr(sector_api, "get_stock_boards", lambda _code, limit=6: ["白酒概念"])
+    begin = time.monotonic()
+    first = svc.list_with_quotes_responsive()
+    elapsed = time.monotonic() - begin
+    assert elapsed < 0.5
+    assert first["items"][0]["price"] == 1800.0
+    assert first["items"][0]["sector"] == ""
+    assert started.wait(0.5)
+
+    second = svc.list_with_quotes_responsive()
+    assert second["items"][0]["price"] == 1800.0
+    assert calls == ["600519"]
+    release.set()
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline and not svc._sector_cache.get("600519"):
+        time.sleep(0.01)
+    third = svc.list_with_quotes_responsive()
+    assert third["items"][0]["sector"] == "白酒"
 
 
 def test_new_add_goes_after_pinned_items(tmp_path):

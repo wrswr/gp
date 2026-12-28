@@ -58,8 +58,11 @@ class TestRecovery(unittest.TestCase):
         c=sqlite3.connect(':memory:')
         c.row_factory=sqlite3.Row
         c.execute('create table market_daily(ts_code, trade_date, open, high, low, close, vol)')
-        for code in ('600460.SH','600460','600460.OTHER','600461.SH'):
-            c.execute("insert into market_daily values(?, '20261222', 1, 1, 1, 1, 1)",(code,))
+        c.executemany("insert into market_daily values(?, ?, 1, 1, 1, 1, 1)", [
+            ('600460.SH','20261222'), ('600460','20261222'),
+            ('600460.SH','20261221'), ('600460.OTHER','20261220'),
+            ('600461.SH','20261219'),
+        ])
         self.assertEqual(len(tracks._load_daily_bars(c,'600460')),2)
         with patch.object(tracks,'_connect',return_value=c):
             self.assertFalse(tracks.get_stock_forecast_track('600460','2026-12-23')['success'])

@@ -16,8 +16,11 @@ class Headers:
         self.values = values or []
 
     def get_all(self, name):
-        assert name == "authorization"
-        return list(self.values) or None
+        if name == "authorization":
+            return list(self.values) or None
+        if name == "cookie":
+            return None
+        return None
 
 
 class Auth:
@@ -37,6 +40,26 @@ def test_missing_duplicate_and_coalesced_authorization_fail_closed():
     ):
         with pytest.raises(C6AuthenticationError, match=expected):
             resolve_c6_request_identity(headers, Auth())
+
+
+def test_c6_cookie_missing_duplicate_and_invalid_tokens_fail_closed():
+    from webui.services.c6_request_auth import c6_session_cookie_from_headers
+
+    assert c6_session_cookie_from_headers({}) is None
+    class CookieHeaders:
+        def __init__(self, values):
+            self.values = values
+
+        def get_all(self, name):
+            return self.values if name == "cookie" else None
+
+    with pytest.raises(C6AuthenticationError, match="session_cookie_ambiguous"):
+        c6_session_cookie_from_headers(CookieHeaders([
+            f"lumo_c6_session={'A' * 54}", f"lumo_c6_session={'B' * 54}",
+        ]))
+    with pytest.raises(C6AuthenticationError, match="session_cookie_invalid"):
+        c6_session_cookie_from_headers(CookieHeaders(["lumo_c6_session=short"]))
+    assert c6_session_cookie_from_headers(CookieHeaders([f"lumo_c6_session={'A' * 54}"])) == "A" * 54
 
 
 def test_robyn_headers_preserve_duplicate_authorization_and_are_rejected():

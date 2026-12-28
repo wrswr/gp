@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -12,15 +12,9 @@ from typing import Any
 
 
 def _db_path() -> Path:
-    candidates = [
-        os.environ.get("LUMO_DB_PATH", ""),
-        "/data/user/data/lumo_data.sqlite",
-        str(Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"),
-    ]
-    for raw in candidates:
-        if raw and Path(raw).exists():
-            return Path(raw)
-    return Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"
+    from data_store.connection import db_path
+
+    return db_path()
 
 
 def _connect() -> sqlite3.Connection:
@@ -78,31 +72,39 @@ def fetch_jin10_flash_news(limit: int = 25) -> list[dict[str, str]]:
 
 def _load_watchlist_pairs() -> list[tuple[str, str]]:
     from analysis.mine_sweeper import resolve_stock_names
+    from webui.core import WATCHLIST_SERVICE
 
-    codes: list[str] = []
-    wl_candidates = [
-        Path("/data/user/data/watchlist.json"),
-        Path("/data/user/config/watchlist.json"),
-        Path(__file__).resolve().parent.parent / "data" / "watchlist.json",
-    ]
-    for p in wl_candidates:
-        if p.exists():
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                rows = raw if isinstance(raw, list) else (raw.get("items") or raw.get("stocks") or raw.get("watchlist") or [])
-                for it in rows:
-                    c = it.strip() if isinstance(it, str) else str(it.get("code") or it.get("stock_code") or "").strip()
-                    if c and c.isdigit() and len(c) == 6:
-                        codes.append(c)
-                if codes:
-                    break
-            except Exception:
-                pass
+    codes = [str(item.get("code") or "").strip() for item in WATCHLIST_SERVICE.list_items()]
+    codes = [code for code in codes if code.isdigit() and len(code) == 6]
     codes = list(dict.fromkeys(codes))
     if not codes:
         return []
     name_map = resolve_stock_names(codes)
     return [(c, name_map.get(c, c)) for c in codes]
+
+
+def _llm_config_path() -> Path:
+    """Resolve the single-user config below this runtime's data root."""
+    from webui.services.paths import user_root
+
+    return Path(user_root()) / "data" / "llm_config.json"
+
+
+def _failed_scan(today: str, now_str: str, watchlist_count: int, reason_code: str,
+                 message: str, *, news_count: int | None = None) -> dict[str, Any]:
+    return {
+        "success": False,
+        "status": "not_configured" if reason_code == "llm_config_missing" else "failed",
+        "reason_code": reason_code,
+        "message": message,
+        "trade_date": today,
+        "updated_at": now_str,
+        "news_count": news_count,
+        "watchlist_count": watchlist_count,
+        "matches": [],
+        "market_headline": message,
+        "cached": False,
+    }
 
 
 def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
@@ -118,29 +120,32 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
             if cached is not None:
                 try:
                     payload = json.loads(cached["payload_json"])
-                    payload["cached"] = True
-                    return payload
+                    if isinstance(payload, dict) and payload.get("success") is True:
+                        payload["cached"] = True
+                        return payload
+                    # Ignore failed/partial cache entries without mutating the read path.
                 except Exception:
                     pass
 
-        news = fetch_jin10_flash_news(limit=25)
         watchlist = _load_watchlist_pairs()
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        if not news:
-            return {
-                "success": False,
-                "trade_date": today,
-                "updated_at": now_str,
-                "news_count": 0,
-                "watchlist_count": len(watchlist),
-                "matches": [],
-                "market_headline": "暂未拉取到最新快讯。",
-                "cached": False,
-            }
-
         from analysis.ai_brief_service import _call_deepseek_json, load_llm_config
-        cfg = load_llm_config()
+        cfg = load_llm_config(_llm_config_path())
+        if not isinstance(cfg, dict) or cfg.get("configured") is not True:
+            return _failed_scan(
+                today, now_str, len(watchlist), "llm_config_missing",
+                "隔夜催化未扫描，当前单用户数据目录未配置 DeepSeek。",
+            )
+
+        news = fetch_jin10_flash_news(limit=25)
+
+        if not news:
+            return _failed_scan(
+                today, now_str, len(watchlist), "news_source_unavailable",
+                "隔夜催化扫描失败，未获取到可核验的快讯；本次不能判断暂无强催化。",
+                news_count=0,
+            )
 
         wl_text = "、".join(f"{name}({code})" for code, name in watchlist[:40])
         news_text = "\n".join(f"{i+1}. [{n['time']}] {n['content']}" for i, n in enumerate(news))
@@ -164,7 +169,31 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
             "matches 最多返回 6 条最相关的记录；若无明确关联则返回空数组 []。"
         )
 
-        llm_res, _usage = _call_deepseek_json(cfg, system_prompt, user_prompt, max_tokens=800)
+        try:
+            llm_res, _usage = _call_deepseek_json(
+                cfg, system_prompt, user_prompt, max_tokens=800, temperature=0.0,
+            )
+        except Exception as exc:
+            cause = exc if isinstance(exc, urllib.error.HTTPError) else getattr(exc, "__cause__", None)
+            if isinstance(cause, urllib.error.HTTPError):
+                status_code = cause.code
+                if status_code in (401, 403):
+                    return _failed_scan(
+                        today, now_str, len(watchlist), "llm_authentication_failed",
+                        f"隔夜催化扫描失败，DeepSeek 认证未通过（HTTP {status_code}）；未完成扫描，不能判断暂无强催化。",
+                        news_count=len(news),
+                    )
+                return _failed_scan(
+                    today, now_str, len(watchlist), "llm_request_failed",
+                    f"隔夜催化扫描失败，DeepSeek 请求未完成（HTTP {status_code}）；未完成扫描，不能判断暂无强催化。",
+                    news_count=len(news),
+                )
+            # Exception text can contain request details. Keep diagnostics redacted.
+            return _failed_scan(
+                today, now_str, len(watchlist), "llm_request_failed",
+                f"隔夜催化扫描失败，DeepSeek 请求未完成（{type(exc).__name__}）；未完成扫描，不能判断暂无强催化。",
+                news_count=len(news),
+            )
         matches = llm_res.get("matches") if isinstance(llm_res, dict) and isinstance(llm_res.get("matches"), list) else []
         market_headline = str((llm_res or {}).get("market_headline") or "已扫描最新财经快讯。")
 

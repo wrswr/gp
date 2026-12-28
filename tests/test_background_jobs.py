@@ -1,4 +1,5 @@
 import time
+import threading
 
 from webui.services.background_jobs import BackgroundJobService
 from webui.services.job_store import JobStore
@@ -39,6 +40,80 @@ def test_start_runs_worker(tmp_path):
         time.sleep(0.01)
 
     assert service.snapshot(job["id"])["result"] == {"value": 7}
+
+
+def test_active_idempotent_start_is_atomic_across_services_and_finished_jobs_are_not_reused(tmp_path):
+    path = tmp_path / "jobs.sqlite"
+    services = [BackgroundJobService(JobStore(path)), BackgroundJobService(JobStore(path))]
+    release = threading.Event()
+    barrier = threading.Barrier(3)
+    worker_calls = []
+    calls_lock = threading.Lock()
+    responses = []
+
+    def worker(job_id, params):
+        with calls_lock:
+            worker_calls.append((job_id, params["stock_codes"]))
+        release.wait(5)
+        services[0].update(job_id, status="finished", result={"stocks": params["stock_codes"]})
+
+    def submit(service, received_at):
+        barrier.wait()
+        responses.append(service.start_active_idempotent(
+            "batch_analysis", {
+                "stock_codes": ["600292"],
+                "candidate_query_received_at": received_at,
+            }, worker,
+        ))
+
+    threads = [threading.Thread(target=submit, args=(service, f"2026-12-27T11:31:0{index}+08:00"))
+               for index, service in enumerate(services)]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(5)
+
+    assert len(responses) == 2
+    assert responses[0][0]["id"] == responses[1][0]["id"]
+    assert sum(created for _job, created in responses) == 1
+    assert len(worker_calls) == 1
+    persisted = services[0].get(responses[0][0]["id"])
+    assert persisted["params"]["candidate_query_received_at"] in {
+        "2026-12-27T11:31:00+08:00", "2026-12-27T11:31:01+08:00",
+    }
+    release.set()
+    for _ in range(100):
+        if services[0].get(responses[0][0]["id"])["status"] == "finished":
+            break
+        time.sleep(0.01)
+    assert services[0].get(responses[0][0]["id"])["status"] == "finished"
+
+    later, created = services[0].start_active_idempotent(
+        "batch_analysis", {"stock_codes": ["600292"]}, lambda _job_id, _params: None,
+    )
+    assert created is True
+    assert later["id"] != responses[0][0]["id"]
+
+
+def test_active_idempotent_start_does_not_dedupe_different_inputs(tmp_path):
+    service = BackgroundJobService(JobStore(tmp_path / "jobs.sqlite"))
+    release = threading.Event()
+    started = []
+
+    def worker(job_id, _params):
+        started.append(job_id)
+        release.wait(2)
+
+    one, created_one = service.start_active_idempotent(
+        "batch_analysis", {"stock_codes": ["600292"]}, worker,
+    )
+    two, created_two = service.start_active_idempotent(
+        "batch_analysis", {"stock_codes": ["601838"]}, worker,
+    )
+    assert created_one and created_two
+    assert one["id"] != two["id"]
+    release.set()
 
 
 def test_mark_interrupted_jobs_closes_stale_active_jobs(tmp_path):

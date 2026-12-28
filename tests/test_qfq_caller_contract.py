@@ -52,10 +52,18 @@ def test_preflight_valid_missing_wrong_late_and_incomplete(monkeypatch, no_exter
     monkeypatch.setattr(qfq, "_local", local_frame)
     rows = {"600460": identity(), "600576": identity("600460"),
             "000538": {**identity("000538"), "received_at": "2020-01-02T08:31:00Z"}}
+    progress_events = []
     result = qfq.preflight_verified_qfq_for_review(
         ["600460", "600576", "000538", "600171"], DAY,
-        identity_by_code=rows, observation_cutoff_at=CUTOFF)
+        identity_by_code=rows, observation_cutoff_at=CUTOFF,
+        progress_callback=progress_events.append)
     assert result["ready_count"] == 1 and result["blocked_count"] == 3
+    assert result["requested_count"] == result["processed_count"] == 4
+    assert result["market_verified_count"] == 4
+    assert result["identity_verified_count"] == 1
+    assert progress_events[0]["processed_stock_count"] == 0
+    assert progress_events[-1]["processed_stock_count"] == 4
+    assert progress_events[-1]["total_stock_count"] == 4
     assert result["stocks"]["600576"]["reason"] == "missing_verified_same_day_identity"
     assert result["stocks"]["000538"]["identity_status"] == "unverified"
     assert result["stocks"]["600171"]["market_status"] == "verified"
@@ -66,6 +74,20 @@ def test_preflight_valid_missing_wrong_late_and_incomplete(monkeypatch, no_exter
     result = qfq.preflight_verified_qfq_for_review(["600460"], DAY,
         identity_by_code={"600460": identity()}, observation_cutoff_at=CUTOFF)
     assert result["stocks"]["600460"]["reason"] == "incomplete_or_unverified_qfq"
+
+
+def test_preflight_progress_callback_failure_does_not_change_result(monkeypatch, no_external):
+    monkeypatch.setattr(qfq, "_local", local_frame)
+    def fail(_event):
+        raise RuntimeError("presentation unavailable")
+
+    result = qfq.preflight_verified_qfq_for_review(
+        ["600460"], DAY, identity_by_code={"600460": identity()},
+        observation_cutoff_at=CUTOFF, progress_callback=fail,
+    )
+    assert result["status"] == "ready"
+    assert result["ready_count"] == 1
+    assert result["stocks"]["600460"]["status"] == "already_complete"
 
 
 def test_explicit_facades_require_real_evidence(monkeypatch, no_external):
@@ -102,7 +124,7 @@ def frozen_files(tmp_path, rows, *, finished_at="2020-01-02T08:02:00Z"):
         source_revision="fixture", adjustment_version="raw", calendar_sha256="b" * 64,
         expected_roster_sha256="c" * 64, input_sha256=digest, coverage={"status": "ready"},
         request_keys=[request["request_key"]], code_version="fixture",
-        permission_status="verified", required_fields_status="ready")
+        permission_status="verified", required_fields_status="ready", created_at=CUTOFF)
     root, ledger = tmp_path / "snapshots", tmp_path / "requests.jsonl"
     write_immutable_manifest(root, manifest)
     ledger.write_text(json.dumps(request) + "\n", encoding="utf-8")
@@ -127,11 +149,68 @@ def test_frozen_reader_rejects_request_finished_after_freeze(tmp_path):
         request_ledger=ledger)["reason"] == "snapshot_request_outside_frozen_cutoff"
 
 
+def test_frozen_reader_ignores_cross_day_replay_and_does_not_fall_back_within_day(tmp_path):
+    root, ledger = frozen_files(tmp_path, [identity()])
+    original = json.loads((root / DAY.replace("-", "") / next(
+        (root / DAY.replace("-", "")).iterdir()).name / "manifest.json").read_text(encoding="utf-8"))
+    original_id = original["snapshot_id"]
+    original_request = json.loads(ledger.read_text(encoding="utf-8").splitlines()[0])
+    late_params = {"trade_date": DAY.replace("-", ""), "st_checks": [identity()]}
+    late_request = build_request_record(
+        "sina", "daily", late_params,
+        started_at="2020-01-03T08:20:00Z", finished_at="2020-01-03T08:25:00Z",
+        status="success", response_sha256=original_request["response_sha256"],
+        source_contract_id="fixture",
+    )
+    late_manifest = build_eod_manifest(
+        DAY, "2020-01-03T08:30:00Z", source_id="sina", source_contract_id="fixture",
+        source_revision="fixture", adjustment_version="raw", calendar_sha256="b" * 64,
+        expected_roster_sha256="c" * 64, input_sha256=late_request["response_sha256"],
+        coverage={"status": "ready"}, request_keys=[late_request["request_key"]],
+        code_version="fixture", permission_status="verified", required_fields_status="ready",
+        created_at="2020-01-03T08:30:00Z",
+    )
+    write_immutable_manifest(root, late_manifest)
+    with ledger.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(late_request) + "\n")
+
+    loaded = read_frozen_review_identity(
+        DAY, "2020-01-03T09:00:00Z", snapshot_root=root, request_ledger=ledger,
+    )
+    assert loaded["status"] == "ready"
+    assert loaded["snapshot_id"] == original_id
+    assert loaded["cutoff_at"] == CUTOFF
+
+    blocked_request = build_request_record(
+        "sina", "daily", late_params,
+        started_at="2020-01-02T08:31:00Z", finished_at="2020-01-02T08:34:00Z",
+        status="success", response_sha256=original_request["response_sha256"],
+        source_contract_id="fixture",
+    )
+    blocked_manifest = build_eod_manifest(
+        DAY, "2020-01-02T08:35:00Z", source_id="sina", source_contract_id="fixture",
+        source_revision="fixture", adjustment_version="raw", calendar_sha256="b" * 64,
+        expected_roster_sha256="c" * 64, input_sha256=blocked_request["response_sha256"],
+        coverage={"status": "blocked_data"}, request_keys=[blocked_request["request_key"]],
+        code_version="fixture", permission_status="verified", required_fields_status="ready",
+        created_at="2020-01-02T08:35:00Z",
+    )
+    write_immutable_manifest(root, blocked_manifest)
+    with ledger.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(blocked_request) + "\n")
+    blocked = read_frozen_review_identity(
+        DAY, "2020-01-02T09:00:00Z", snapshot_root=root, request_ledger=ledger,
+    )
+    assert blocked["status"] == "unavailable"
+    assert blocked["reason"] == "selected_snapshot_not_ready"
+
+
 @pytest.mark.parametrize("has_identity", [True, False])
 def test_batch_entry_reads_frozen_identity_without_adapter(tmp_path, monkeypatch, no_external, has_identity):
     # Importing the web service normally starts an unrelated industry-map
     # prewarm thread. Disable that startup activity for this offline test.
     monkeypatch.setenv("LUMO_OFFLINE_MODE", "1")
+    monkeypatch.setenv("KRONOS_USER_DIR", str(tmp_path / "user"))
     import webui.core as core
     import analysis.batch_processor as processor_module
     from data_store import official_calendar

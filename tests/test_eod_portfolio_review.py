@@ -316,3 +316,40 @@ def test_unowned_legacy_dispatch_remains_separate(tmp_path, monkeypatch):
                         lambda core, **kw: {'scope': current_user_id()})
     assert dispatch_enabled_accounts(SimpleNamespace(USER_ROOT=tmp_path)) == [
         ('unowned_legacy', {'scope': None})]
+
+
+def test_archive_diagnostics_separates_zero_return_baseline_and_same_day_eligibility(monkeypatch, tmp_path):
+    from webui.services import eod_portfolio_review as review
+    import data_store.daily_forecast_repo as repo_module
+
+    target = "2026-12-28"
+    class Repo:
+        def __init__(self, _root):
+            pass
+        def target_forecasts_for_codes(self, codes, target_dates, **kwargs):
+            assert codes == ["601838", "600292"]
+            assert target_dates == [target]
+            assert "model_id" not in kwargs
+            assert kwargs["anchor_date"] == "2026-12-25"
+            assert kwargs["require_same_day_generation"] is False
+            return {"forecasts": [], "verified_models": {
+                "b0-late": {"code": "601838", "target_date": target,
+                    "model_id": "zero-return-b0-v1", "generated_at": "2026-12-27T11:29:00+08:00"},
+                "b0-same-day": {"code": "600292", "target_date": target,
+                    "model_id": "zero-return-b0-v1", "generated_at": "2026-12-25T08:01:00Z"},
+                "other-same-day": {"code": "601838", "target_date": target,
+                    "model_id": "separate-stock-model", "generated_at": "2026-12-25T08:02:00Z"},
+            }}
+
+    monkeypatch.setattr(repo_module, "DailyForecastRepository", Repo)
+    monkeypatch.setattr("webui.services.paths.results_dir", lambda: tmp_path)
+    result = review._forecast_archive_diagnostics(
+        ["601838", "600292"], "2026-12-25", target, ["600292"],
+    )
+    assert result["status"] == "available"
+    assert result["zero_return_baseline_saved_count"] == 2
+    assert result["zero_return_baseline_same_day_eligible_count"] == 1
+    assert result["zero_return_baseline_saved_but_not_same_day_eligible_count"] == 1
+    assert result["zero_return_baseline_generated_on_other_day_count"] == 1
+    assert result["other_single_forecast_saved_count"] == 1
+    assert result["other_single_forecast_status"] == "available_target_scoped"

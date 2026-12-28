@@ -14,7 +14,15 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-DEFAULT_DB_PATH = "/data/user/data/lumo_data.sqlite"
+DEFAULT_DB_PATH = None
+
+
+def _resolve_db_path(db_path: str | Path | None = None) -> Path:
+    if db_path is not None:
+        return Path(db_path).expanduser()
+    from data_store.connection import db_path as shared_db_path
+
+    return shared_db_path()
 
 _BLACKLIST_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS stock_blacklist (
@@ -50,22 +58,23 @@ def _normalize_code(raw: str) -> str:
     return digits.zfill(6) if digits and len(digits) <= 6 else text
 
 
-def _connect(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(_resolve_db_path(db_path)), timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute(_BLACKLIST_SCHEMA_SQL)
     conn.commit()
     return conn
 
 
-def _read_connect(db_path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
+def _read_connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    resolved = _resolve_db_path(db_path)
+    conn = sqlite3.connect(resolved.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
     return conn
 
 
-def ensure_blacklist_table(db_path: str | Path = DEFAULT_DB_PATH) -> None:
+def ensure_blacklist_table(db_path: str | Path | None = None) -> None:
     conn = _connect(db_path)
     conn.close()
 
@@ -74,7 +83,7 @@ _NAME_CACHE: dict[str, dict[str, str]] = {}
 
 
 def _load_stock_name_map(
-    db_path: str | Path,
+    db_path: str | Path | None,
     requested_codes: list[str] | tuple[str, ...],
 ) -> dict[str, str]:
     """Resolve only requested symbols through indexed code columns.
@@ -84,7 +93,8 @@ def _load_stock_name_map(
     source tables all have code indexes, so restrict each query to the symbols
     the caller needs and keep positive results in a per-database cache.
     """
-    key = str(Path(db_path).resolve())
+    resolved_db_path = _resolve_db_path(db_path)
+    key = str(resolved_db_path.resolve())
     mapping = _NAME_CACHE.setdefault(key, {})
     requested = list(dict.fromkeys(
         code for raw in requested_codes
@@ -106,7 +116,7 @@ def _load_stock_name_map(
         ("dragon_tiger_list", "ts_code", "name"),
         ("opportunity_item", "code", "name"),
     ]
-    conn = _read_connect(db_path)
+    conn = _read_connect(resolved_db_path)
     try:
         for tbl, col_c, col_n in sources:
             if not missing:
@@ -138,7 +148,7 @@ def _load_stock_name_map(
 
 def resolve_stock_names(
     codes: list[str],
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
 ) -> dict[str, str]:
     """Resolve 6-digit A-share codes to Chinese stock names from local SQLite tables."""
     requested = list(dict.fromkeys(
@@ -155,7 +165,7 @@ def resolve_stock_names(
     return result
 
 
-def list_blacklist(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]]:
+def list_blacklist(db_path: str | Path | None = None) -> list[dict[str, Any]]:
     conn = _connect(db_path)
     try:
         rows = conn.execute(
@@ -173,7 +183,7 @@ def list_blacklist(db_path: str | Path = DEFAULT_DB_PATH) -> list[dict[str, Any]
     return items
 
 
-def get_blacklist_map(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, dict[str, Any]]:
+def get_blacklist_map(db_path: str | Path | None = None) -> dict[str, dict[str, Any]]:
     return {item["code"]: item for item in list_blacklist(db_path)}
 
 
@@ -181,7 +191,7 @@ def add_to_blacklist(
     code: str,
     name: str = "",
     reason: str = "",
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     norm = _normalize_code(code)
     if not norm or not norm.isdigit() or len(norm) != 6:
@@ -214,7 +224,7 @@ def add_to_blacklist(
         conn.close()
 
 
-def remove_from_blacklist(code: str, db_path: str | Path = DEFAULT_DB_PATH) -> bool:
+def remove_from_blacklist(code: str, db_path: str | Path | None = None) -> bool:
     norm = _normalize_code(code)
     conn = _connect(db_path)
     try:
@@ -342,7 +352,7 @@ def evaluate_stock_mines(
     code: str,
     bars: list[dict[str, Any]] | None = None,
     name: str = "",
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     blacklist_map: dict[str, dict[str, Any]] | None = None,
     *,
     as_of_date: str | None = None,
@@ -630,7 +640,7 @@ def evaluate_stock_mines(
 
 def evaluate_batch_mines(
     codes: list[str],
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     *,
     as_of_date: str | None = None,
     observation_cutoff_at: str | None = None,

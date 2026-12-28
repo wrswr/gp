@@ -8,6 +8,8 @@ async implementation without changing every route.
 from __future__ import annotations
 
 import datetime
+import hashlib
+import json
 import os
 import threading
 import uuid
@@ -34,7 +36,12 @@ class BackgroundJobService:
 
     @staticmethod
     def _scope_id() -> str:
-        return str(current_user_id() or "anonymous")
+        # The local single-user WebUI keeps the legacy filesystem root while
+        # reusing the historical shared-job scope. This preserves pre-login
+        # jobs saved as either ``anonymous`` or NULL without exposing any
+        # account-scoped job rows.
+        user_id = current_user_id()
+        return "anonymous" if user_id in {None, "legacy"} else str(user_id)
 
     @staticmethod
     def _lease_seconds() -> int:
@@ -153,6 +160,31 @@ class BackgroundJobService:
             candidate, key_name=key_name, key_value=key_value,
         )
         if created or self._job_can_be_reclaimed(job):
+            self._launch_worker(job, params, worker)
+        return job, created
+
+    def start_active_idempotent(self, job_type: str, params: dict[str, Any],
+                                worker: JobWorker) -> tuple[dict[str, Any], bool]:
+        """Start one worker for equivalent inputs while an earlier run is active."""
+        stable_params = self.sanitize(params)
+        # This timestamp is intentionally retained in the persisted job contract,
+        # but it is server receipt metadata, so two identical submissions across
+        # seconds must still resolve to the same active run.
+        if isinstance(stable_params, dict):
+            stable_params = dict(stable_params)
+            stable_params.pop("candidate_query_received_at", None)
+        canonical = json.dumps(
+            {"type": str(job_type), "params": stable_params},
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str,
+        )
+        request_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        persisted_params = dict(params)
+        persisted_params["_active_request_key"] = request_key
+        candidate = self.sanitize(self._new_job(job_type, persisted_params))
+        job, created = self.store.create_or_get_active(
+            candidate, key_name="_active_request_key", key_value=request_key,
+        )
+        if created:
             self._launch_worker(job, params, worker)
         return job, created
 

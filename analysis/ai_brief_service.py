@@ -17,6 +17,14 @@ from pathlib import Path
 from typing import Any
 
 from analysis.forward_ledger import DEFAULT_DB_PATH, evaluate_holding_rebalance
+
+
+def _resolve_db_path(db_path: str | Path | None = None) -> Path:
+    if db_path is not None:
+        return Path(db_path).expanduser()
+    from data_store.connection import db_path as shared_db_path
+
+    return shared_db_path()
 from analysis.mine_sweeper import _normalize_code, evaluate_stock_mines, resolve_stock_names
 
 DEFAULT_LLM_CONFIG_PATH = Path("/data/user/data/llm_config.json")
@@ -92,8 +100,8 @@ def get_ai_brief_status(config_path: str | Path = DEFAULT_LLM_CONFIG_PATH) -> di
     }
 
 
-def _load_recent_news(code: str, db_path: str | Path = DEFAULT_DB_PATH, limit: int = 12) -> list[dict[str, str]]:
-    conn = sqlite3.connect(str(db_path), timeout=20.0)
+def _load_recent_news(code: str, db_path: str | Path | None = None, limit: int = 12) -> list[dict[str, str]]:
+    conn = sqlite3.connect(str(_resolve_db_path(db_path)), timeout=20.0)
     conn.row_factory = sqlite3.Row
     try:
         has_tbl = conn.execute(
@@ -142,10 +150,11 @@ def generate_stock_ai_brief(
     code: str,
     *,
     force: bool = False,
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     config_path: str | Path = DEFAULT_LLM_CONFIG_PATH,
 ) -> dict[str, Any]:
     _blocked_stock_research_ai()
+    db_path = _resolve_db_path(db_path)
     norm = _normalize_code(code)
     if not norm or not norm.isdigit() or len(norm) != 6:
         raise ValueError("请输入 6 位有效 A 股代码")
@@ -278,6 +287,8 @@ def _call_deepseek_json(
     system_prompt: str,
     user_prompt: str,
     max_tokens: int = 600,
+    *,
+    temperature: float = 0.15,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     req = urllib.request.Request(
         f"{cfg['base_url']}/chat/completions",
@@ -287,7 +298,7 @@ def _call_deepseek_json(
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.15,
+            "temperature": float(temperature),
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }).encode("utf-8"),
@@ -313,11 +324,12 @@ def classify_stock_news_events(
     code: str,
     *,
     force: bool = False,
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     config_path: str | Path = DEFAULT_LLM_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Semantic classification of recent stock news into bullish/bearish/noise for Tactical Defense Cards."""
     _blocked_stock_research_ai()
+    db_path = _resolve_db_path(db_path)
     norm = _normalize_code(code)
     if not norm or not norm.isdigit() or len(norm) != 6:
         raise ValueError("请输入 6 位有效 A 股代码")
@@ -417,11 +429,12 @@ def generate_watchlist_daily_digest(
     watchlist_codes: list[str],
     *,
     force: bool = False,
-    db_path: str | Path = DEFAULT_DB_PATH,
+    db_path: str | Path | None = None,
     config_path: str | Path = DEFAULT_LLM_CONFIG_PATH,
 ) -> dict[str, Any]:
     """Generate a compact post-market AI daily digest for the user's watchlist (focusing only on alerts & top leaders)."""
     _blocked_stock_research_ai()
+    db_path = _resolve_db_path(db_path)
     cfg = load_llm_config(config_path)
     if not cfg["configured"]:
         raise RuntimeError("尚未配置大模型 API Key")

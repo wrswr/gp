@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 import json
+import hashlib
 import math
 import random
 import re
@@ -2868,7 +2869,8 @@ def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
 
 def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=None,
                            stock_names=None, market_pulse=None, review_mode="unknown",
-                           identity_evidence_by_code=None, market_observation_cutoff_at=None):
+                           identity_evidence_by_code=None, market_observation_cutoff_at=None,
+                           progress_callback=None):
     """附加研判结果；全量处理候选，旧评分和展示上限不截断复核池。"""
     if result_df is None or getattr(result_df, 'empty', True) or '股票代码' not in result_df.columns:
         return [], 0
@@ -2954,14 +2956,33 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
         return code
 
     from data_store.stock_universe import current_stock_universe_rejection
-    for _, srow in result_df.iterrows():
+    total_rows = len(result_df)
+    for row_number, (_, srow) in enumerate(result_df.iterrows(), start=1):
         code = str(srow.get('股票代码') or '').strip()
         if not code:
+            if callable(progress_callback) and (row_number % 5 == 0 or row_number == total_rows):
+                try:
+                    progress_callback({"phase": "short_term_review", "processed_stock_count": row_number,
+                                       "total_stock_count": total_rows, "last_code": "", "last_status": "代码缺失"})
+                except Exception as exc:
+                    logger.debug("Short-term review progress callback failed: %s", type(exc).__name__)
             continue
         if current_stock_universe_rejection(code):
+            if callable(progress_callback) and (row_number % 5 == 0 or row_number == total_rows):
+                try:
+                    progress_callback({"phase": "short_term_review", "processed_stock_count": row_number,
+                                       "total_stock_count": total_rows, "last_code": code, "last_status": "超出当前范围"})
+                except Exception as exc:
+                    logger.debug("Short-term review progress callback failed: %s", type(exc).__name__)
             continue
         stock_name = resolve_stock_name(srow, code)
         if current_stock_universe_rejection(code, stock_name):
+            if callable(progress_callback) and (row_number % 5 == 0 or row_number == total_rows):
+                try:
+                    progress_callback({"phase": "short_term_review", "processed_stock_count": row_number,
+                                       "total_stock_count": total_rows, "last_code": code, "last_status": "名称范围排除"})
+                except Exception as exc:
+                    logger.debug("Short-term review progress callback failed: %s", type(exc).__name__)
             continue
         rating = srow.get('评级')
         rating = str(rating).strip() if rating is not None else ''
@@ -3334,6 +3355,15 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
         stocks[-1]['quick_review_observability'] = build_quick_review_observability(
             stocks[-1], srow, score_detail,
         )
+        if callable(progress_callback) and (row_number % 5 == 0 or row_number == total_rows):
+            try:
+                progress_callback({
+                    "phase": "short_term_review", "processed_stock_count": row_number,
+                    "total_stock_count": total_rows, "last_code": code,
+                    "last_status": stocks[-1].get("current_admission_status") or "复核完成",
+                })
+            except Exception as exc:
+                logger.debug("Short-term review progress callback failed: %s", type(exc).__name__)
     passed_count = sum(
         1 for stock in stocks
         if isinstance(stock.get('admission'), dict) and stock['admission'].get('eligible') is True
@@ -3390,6 +3420,344 @@ def _sync_review_rows_from_final_result_df(review_rows, result_df, details=None)
             stock, row, score_detail if isinstance(score_detail, dict) else {},
         )
     return review_rows
+
+
+def _persist_diagnostic_review_run(*, job_id, job_record, params, candidate_codes,
+                                   review_rows, qfq_preflight, identity_summary,
+                                   review_as_of, input_cutoff_at, review_mode):
+    """Best-effort, bounded persistence of existing results; never changes admission."""
+    try:
+        from analysis.diagnostic_review_ledger import (
+            decision_code_fingerprint, record_review_run,
+        )
+        from data_store.connection import db_path as current_scoped_db_path
+        from data_store.stock_universe import normalize_stock_code
+
+        config = STOCK_PUSH_SERVICE.config()
+        qfq_rows = (qfq_preflight or {}).get("stocks") if isinstance(qfq_preflight, dict) else {}
+        qfq_rows = qfq_rows if isinstance(qfq_rows, dict) else {}
+        qfq_by_code = {normalize_stock_code(code) or str(code).strip(): row
+                       for code, row in qfq_rows.items() if isinstance(row, dict)}
+        excluded_reasons = params.get("preflight_exclusion_reasons")
+        excluded_reasons = excluded_reasons if isinstance(excluded_reasons, dict) else {}
+        excluded_by_code = {normalize_stock_code(code) or str(code).strip(): str(reason)
+                            for code, reason in excluded_reasons.items()}
+        stocks_by_code = {
+            normalize_stock_code(stock.get("code")) or str(stock.get("code") or "").strip(): stock
+            for stock in review_rows if isinstance(stock, dict) and stock.get("code")
+        }
+        candidate_rows = []
+        for raw_code in candidate_codes:
+            code = normalize_stock_code(raw_code) or str(raw_code).strip()
+            stock = stocks_by_code.get(code) or {}
+            qfq = qfq_by_code.get(code) or {}
+            reasons: list[str] = []
+            admission = stock.get("admission") if isinstance(stock.get("admission"), dict) else {}
+            if admission.get("eligible") is True:
+                admission_state = "pass"
+            elif admission.get("eligible") is False:
+                admission_state = "fail"
+            else:
+                admission_state = "unknown"
+            if code in excluded_by_code:
+                candidate_state = "excluded_by_existing_policy"
+                reasons.append(excluded_by_code[code])
+            elif qfq and qfq.get("status") != "already_complete":
+                qfq_reason = str(qfq.get("reason") or qfq.get("status") or "qfq_input_unavailable")
+                candidate_state = "stale_input" if "stale" in qfq_reason.lower() else "missing_input"
+                reasons.append(qfq_reason)
+            elif stock:
+                candidate_state = "scored" if admission_state in {"pass", "fail"} else "gate_unknown"
+                reasons.extend(str(item) for item in admission.get("reasons", []) if str(item).strip())
+            else:
+                candidate_state = "not_scored"
+                if params.get("skip_scoring"):
+                    reasons.append("scoring_skipped")
+                elif not identity_summary.get("local_snapshot_id"):
+                    reasons.append("same_day_identity_snapshot_unavailable")
+            evidence_refs = {
+                "identity_snapshot_id": identity_summary.get("local_snapshot_id"),
+                "qfq_status": qfq.get("status") if qfq else None,
+                "qfq_reason": qfq.get("reason") if qfq else None,
+                "admission_policy_version": admission.get("policy_version"),
+                "input_batch_id": stock.get("input_batch_id"),
+                "input_payload_sha256": stock.get("input_payload_sha256"),
+            }
+            ledger_id = stock.get("forward_ledger_id")
+            if type(ledger_id) is not int or ledger_id <= 0:
+                ledger_id = None
+            candidate_rows.append({
+                "code": code,
+                "candidate_state": candidate_state,
+                "current_admission_state": admission_state,
+                "reasons": reasons,
+                "evidence_refs": evidence_refs,
+                "ledger_id": ledger_id,
+            })
+        return record_review_run(
+            current_scoped_db_path(),
+            run_id=str(job_id), review_date=review_as_of,
+            created_at=None,
+            input_cutoff_at=input_cutoff_at,
+            scope_id=job_record.get("scope_id"),
+            review_mode=str(review_mode or "unknown"),
+            request_scope=str(params.get("scan_scope") or "submitted_batch"),
+            code_fingerprint=decision_code_fingerprint(PROJECT_ROOT_PATH),
+            config=config if isinstance(config, dict) and config else None,
+            candidates=candidate_rows,
+            requested_codes=[normalize_stock_code(code) or str(code).strip()
+                             for code in candidate_codes],
+        )
+    except Exception as exc:  # diagnostic persistence must not change review completion
+        logger.warning("Diagnostic review ledger write skipped: %s", type(exc).__name__)
+        return {"ok": False, "status": "unavailable", "reason": type(exc).__name__}
+
+
+def _formal_validation_round_is_registered(status):
+    """Only a fully bound active registration may execute formal candidate projection."""
+    return bool(
+        isinstance(status, dict)
+        and status.get('formal_writes_enabled') is True
+        and str(status.get('active_round_id') or '').strip()
+    )
+
+def _formal_validation_freeze_receipt(*, review_as_of, input_cutoff_at, candidate_evidence=None):
+    """Attempt only the separately preregistered freeze contract; never infer it from diagnostics."""
+    try:
+        from analysis.formal_validation_ledger import freeze_completed_review_job, get_status
+        from data_store.connection import db_path as current_scoped_db_path
+        from webui.services.user_context import current_user_id
+
+        scoped_path = current_scoped_db_path()
+        account_id = str(current_user_id() or "legacy")
+        state = get_status(scoped_path, account_id=account_id)
+        round_id = str(state.get("active_round_id") or "")
+        return freeze_completed_review_job(
+            account_id=account_id,
+            round_id=round_id,
+            signal_date=review_as_of,
+            input_cutoff_at=(input_cutoff_at.isoformat() if hasattr(input_cutoff_at, "isoformat")
+                             else str(input_cutoff_at or "")),
+            candidates=candidate_evidence if isinstance(candidate_evidence, list) else None,
+            db_path=scoped_path,
+        )
+    except Exception as exc:  # formal validation is a side channel and must not fail normal review
+        logger.warning("Formal validation freeze not attempted: %s", type(exc).__name__)
+        return {"ok": False, "status": "blocked", "reason": "formal_freeze_hook_exception",
+                "error_type": type(exc).__name__, "formal_write": False}
+
+
+def _build_formal_candidate_evidence(*, candidate_codes, result_df, details,
+                                     qfq_preflight, identity_evidence_by_code,
+                                     identity_summary, signal_date, review_rows=None,
+                                     account_id=None, round_id=None, review_job_id=None,
+                                     input_cutoff_at=None, db_path=None):
+    """Project this completed review into the formal candidate contract.
+
+    The existing recommendation/admission result is not reused as the formal
+    1.50T market gate. That input must be present in a future cutoff-bound
+    ``formal_market_turnover_gate`` snapshot; until then the gate stays unknown.
+    """
+    from data_store.stock_universe import normalize_stock_code
+
+    def by_code(raw):
+        return normalize_stock_code(raw) or str(raw or "").strip()
+
+    score_rows: dict[str, dict] = {}
+    if isinstance(result_df, pd.DataFrame) and not result_df.empty:
+        for row in result_df.to_dict("records"):
+            code = by_code(row.get("股票代码"))
+            if code:
+                score_rows[code] = row
+    details = details if isinstance(details, dict) else {}
+    qfq_items = (qfq_preflight or {}).get("stocks") if isinstance(qfq_preflight, dict) else {}
+    qfq_items = qfq_items if isinstance(qfq_items, dict) else {}
+    identities = identity_evidence_by_code if isinstance(identity_evidence_by_code, dict) else {}
+    identity_snapshot_id = (identity_summary or {}).get("local_snapshot_id")
+    review_stocks = {
+        by_code(stock.get("code")): stock for stock in (review_rows or [])
+        if isinstance(stock, dict) and stock.get("code")
+    }
+    turnover = {"status": "unknown", "reason": "formal_turnover_evidence_file_missing"}
+    evidence_file = details.get("formal_turnover_evidence_file")
+    scoped_db = Path(db_path).resolve() if db_path else None
+    if not evidence_file and scoped_db is not None and re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", str(review_job_id or "")):
+        evidence_file = scoped_db.parent / "formal_validation" / "turnover" / f"{review_job_id}.json"
+    if (evidence_file and account_id and round_id and review_job_id and input_cutoff_at and db_path):
+        try:
+            from analysis.formal_validation_ledger import verify_formal_turnover_evidence_file
+
+            scoped_db = Path(db_path).resolve()
+            evidence_path = Path(str(evidence_file)).resolve()
+            if evidence_path.is_relative_to(scoped_db.parent):
+                turnover = verify_formal_turnover_evidence_file(
+                    account_id=account_id, round_id=round_id, review_job_id=review_job_id,
+                    signal_date=signal_date, input_cutoff_at=str(input_cutoff_at),
+                    evidence_file=evidence_path, db_path=scoped_db,
+                )
+            else:
+                turnover = {"status": "unknown", "reason": "formal_turnover_evidence_outside_account_data_root"}
+        except Exception as exc:  # noqa: BLE001 — evidence failure leaves gate unknown
+            turnover = {"status": "unknown", "reason": "formal_turnover_evidence_validation_error",
+                        "error_type": type(exc).__name__}
+    output = []
+    for raw_code in candidate_codes or []:
+        code = by_code(raw_code)
+        if not code:
+            continue
+        row = score_rows.get(code) or {}
+        qfq = qfq_items.get(code) if isinstance(qfq_items.get(code), dict) else {}
+        identity = identities.get(code) if isinstance(identities.get(code), dict) else {}
+        score_value = row.get("综合评分")
+        try:
+            score_value = float(score_value) if score_value is not None and math.isfinite(float(score_value)) else None
+        except (TypeError, ValueError, OverflowError):
+            score_value = None
+        anchor_ref = qfq.get("anchor_bar_ref") if isinstance(qfq.get("anchor_bar_ref"), dict) else {}
+        input_sha = str(anchor_ref.get("payload_sha256") or "").lower()
+        identity_sha = str(identity.get("status_evidence_sha256") or "").lower()
+        qfq_sha = str(input_sha)
+        qfq_ref = {
+            "code": code,
+            "trade_date": qfq.get("adjustment_anchor_date"),
+            "source": qfq.get("source"),
+            "adjustment_contract_id": qfq.get("adjustment_contract_id"),
+            "qfq_snapshot_sha256": qfq.get("qfq_snapshot_sha256"),
+            "observation_batch_refs": qfq.get("observation_batch_refs") or [],
+        }
+        refs = {
+            "identity_ref": {
+                "snapshot_id": identity_snapshot_id,
+                "source_contract_id": identity.get("status_contract_id"),
+                "code": code,
+            } if identity_snapshot_id else None,
+            "identity_sha256": identity_sha,
+            "qfq_snapshot_ref": qfq_ref,
+            "qfq_payload_sha256": qfq_sha,
+            "input_batch_id": anchor_ref.get("batch_id"),
+            "input_received_at": anchor_ref.get("received_at"),
+            "adjustment_contract_id": qfq.get("adjustment_contract_id"),
+            "adjustment_anchor_date": qfq.get("adjustment_anchor_date"),
+            "input_payload_sha256": input_sha,
+            "anchor_bar_ref": anchor_ref or None,
+        }
+        missing = []
+        if score_value is None:
+            missing.append("existing_review_score_missing")
+        if identity.get("identity_status") != "verified_non_st":
+            missing.append("same_day_security_identity_missing_or_unverified")
+        if qfq.get("status") != "already_complete" or qfq.get("market_status") != "verified":
+            missing.append(str(qfq.get("reason") or "same_day_verified_qfq_missing"))
+        for key in ("identity_ref", "identity_sha256", "qfq_snapshot_ref", "qfq_payload_sha256",
+                    "input_batch_id", "input_received_at", "adjustment_contract_id",
+                    "adjustment_anchor_date", "input_payload_sha256", "anchor_bar_ref"):
+            if refs.get(key) in (None, "", {}):
+                missing.append(f"formal_{key}_missing")
+        if any(key.endswith("sha256") and len(str(refs.get(key) or "")) != 64
+               for key in ("identity_sha256", "qfq_payload_sha256", "input_payload_sha256")):
+            missing.append("formal_input_payload_hash_missing_or_invalid")
+        if str(qfq.get("adjustment_anchor_date") or "")[:10] != str(signal_date or "")[:10]:
+            missing.append("qfq_anchor_not_equal_signal_date")
+        stock = review_stocks.get(code) or {}
+        admission = stock.get("admission") if isinstance(stock.get("admission"), dict) else {}
+        eligible = admission.get("eligible") if type(admission.get("eligible")) is bool else None
+        admission_reasons = [str(reason) for reason in admission.get("reasons", [])
+                             if str(reason).strip()] if isinstance(admission.get("reasons"), list) else []
+        admission_snapshot = {
+            "review_job_id": str(review_job_id or ""),
+            "account_id": str(account_id or ""),
+            "round_id": str(round_id or ""),
+            "signal_date": str(signal_date or "")[:10],
+            "input_cutoff_at": str(input_cutoff_at or ""),
+            "code": code, "raw_score": score_value,
+            "eligible": eligible, "reasons": admission_reasons,
+            "policy_version": admission.get("policy_version"),
+            "risk_band": stock.get("risk_band"),
+            "risk_factors": stock.get("risk_factors") or [],
+            "identity_sha256": identity_sha,
+            "qfq_payload_sha256": qfq_sha,
+        }
+        admission_sha = hashlib.sha256(json.dumps(
+            admission_snapshot, ensure_ascii=False, sort_keys=True,
+            separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+        if missing:
+            pre_status = "unknown"
+            pre_reason = "existing_admission_cannot_be_formally_bound_to_complete_input:" + ";".join(missing)
+        elif eligible is True:
+            pre_status, pre_reason = "pass", None
+        elif eligible is False:
+            pre_status, pre_reason = "fail", None
+        else:
+            pre_status, pre_reason = "unknown", "existing_admission_status_missing"
+        post_amount = None
+        post_source = None
+        post_date = None
+        post_sha = None
+        if pre_status == "fail":
+            post_status = "fail"
+            post_reason = "existing_recommendation_admission_rejected"
+            post_source = "existing_admission_snapshot"
+            post_date = str(signal_date or "")[:10]
+            post_sha = admission_sha
+        elif pre_status == "unknown":
+            post_status = "unknown"
+            post_reason = pre_reason or "existing_admission_status_missing"
+        elif turnover.get("status") != "complete":
+            post_status = "unknown"
+            post_reason = str(turnover.get("reason") or "formal_turnover_snapshot_unknown")
+        else:
+            post_amount = float(turnover["amount_trillion"])
+            post_source = str(turnover["source"])
+            post_date = str(turnover["trade_date"])
+            post_sha = str(turnover["payload_sha256"])
+            if post_amount >= 1.50:
+                post_status, post_reason = "pass", None
+            else:
+                post_status, post_reason = "fail", "verified_turnover_below_frozen_1_50_trillion_threshold"
+        if score_value is None:
+            candidate_state = "not_scored"
+        elif missing:
+            candidate_state = "missing_input"
+        elif pre_status == "fail":
+            candidate_state = "pre_gate_rejected"
+        elif post_status == "fail":
+            candidate_state = "post_gate_rejected"
+        elif post_status == "unknown":
+            candidate_state = "gate_unknown"
+        else:
+            candidate_state = "scored"
+        reasons = list(dict.fromkeys([*missing, *admission_reasons]))
+        if candidate_state in {"not_scored", "missing_input", "gate_unknown"} and not reasons:
+            reasons = [post_reason or "formal_candidate_input_unavailable"]
+        refs.update({
+            "review_job_id": str(review_job_id or ""),
+            "admission_snapshot": admission_snapshot,
+            "admission_snapshot_sha256": admission_sha,
+            "market_turnover_evidence_ref": turnover.get("evidence_file_ref"),
+            "market_turnover_evidence_sha256": turnover.get("evidence_file_sha256"),
+            "market_turnover_payload_sha256": turnover.get("payload_sha256"),
+        })
+        output.append({
+            "code": code,
+            "candidate_state": candidate_state,
+            "raw_score": score_value,
+            "risk_reasons": reasons,
+            "evidence_refs": refs,
+            "pre_gate_status": pre_status,
+            "pre_gate_reason": pre_reason,
+            "pre_gate_amount_trillion": None,
+            "pre_gate_source": "existing_admission_snapshot" if pre_status in {"pass", "fail"} else None,
+            "post_gate_status": post_status,
+            "post_gate_reason": post_reason,
+            "post_gate_amount_trillion": post_amount,
+            "post_gate_source": post_source,
+            "post_gate_trade_date": post_date,
+            "post_gate_payload_sha256": post_sha,
+            "forward_ledger_id": None,
+        })
+    return output
 
 
 def _build_batch_review_processor(processor_class, params, job_id, *, cutoff_at=None, trade_date=None):
@@ -3502,6 +3870,7 @@ def _batch_market_input_refs(details):
 
 
 def _run_batch_analysis_job(job_id, params):
+    from webui.services.batch_status_messages import batch_review_completion_message, qfq_preflight_status_text
     job_record = JOB_SERVICE.get(job_id) or {}
     review_mode = trusted_review_mode_for_job(
         job_record.get('type'), params, job_id=job_id,
@@ -3509,7 +3878,7 @@ def _run_batch_analysis_job(job_id, params):
     batch_started_at = datetime.datetime.now().isoformat()
     market_scan = params.get('market_scan') if isinstance(params.get('market_scan'), dict) else {}
     scan_progress = {
-        'kind': 'stock_push_scan',
+        'kind': str(job_record.get('type') or 'batch_analysis'),
         'manual_scan': bool(params.get('manual_scan')),
         'scan_scope': str(params.get('scan_scope') or 'submitted_batch'),
         **market_scan,
@@ -3669,6 +4038,7 @@ def _run_batch_analysis_job(job_id, params):
                 f"{identity_acquisition_summary.get('requested_count', 0)}，"
                 f"缺失 {identity_acquisition_summary.get('missing_count', 0)}，"
                 f"冲突 {identity_acquisition_summary.get('conflict_count', 0)}；"
+                f"快照核验 {identity_acquisition_summary.get('reason') or identity_read.get('status')}；"
                 '缺失项保持未核验，不用交易状态或名称缓存代替。',
             )
     if (params.get("scan_scope") == "full_market" and market_scan.get("status") == "complete"
@@ -3718,13 +4088,50 @@ def _run_batch_analysis_job(job_id, params):
         if current_review and params.get('stock_codes'):
             try:
                 from data_store.review_qfq_fallback import preflight_verified_qfq_for_review
+                last_preflight_progress = {"at": 0.0}
+
+                def _publish_qfq_preflight_progress(value):
+                    if not isinstance(value, dict):
+                        return
+                    now_monotonic = time.monotonic()
+                    completed = int(value.get("processed_stock_count") or 0)
+                    total = int(value.get("total_stock_count") or 0)
+                    if completed not in {0, total} and now_monotonic - last_preflight_progress["at"] < 2.0:
+                        return
+                    last_preflight_progress["at"] = now_monotonic
+                    progress = {
+                        **scan_progress,
+                        "kind": "watchlist_daily_forecast",
+                        "phase": "qfq_identity_preflight",
+                        "processed_stock_count": completed,
+                        "total_stock_count": total,
+                        "market_verified_count": int(value.get("market_verified_count") or 0),
+                        "identity_verified_count": int(value.get("identity_verified_count") or 0),
+                        "ready_count": int(value.get("ready_count") or 0),
+                        "blocked_count": int(value.get("blocked_count") or 0),
+                    }
+                    for key in ("last_code", "last_market_status", "last_identity_status"):
+                        if value.get(key):
+                            progress[key] = str(value[key])
+                    _update_job(job_id, progress=progress)
+                    if completed == 0 or completed == total or completed % 5 == 0:
+                        _append_job_log(
+                            job_id,
+                            f"目标日行情/身份预检 {completed}/{total}："
+                            f"{qfq_preflight_status_text(progress)}"
+                            f"当前 {progress.get('last_code') or '准备中'} "
+                            f"行情 {progress.get('last_market_status', 'unknown')} / "
+                            f"身份 {progress.get('last_identity_status', 'unknown')}。",
+                        )
+
                 qfq_preflight = preflight_verified_qfq_for_review(
                     [*(params.get('stock_codes') or []), *(params.get('market_expansion_codes') or [])],
                     review_as_of, identity_by_code=identity_evidence_by_code,
                     observation_cutoff_at=review_cutoff,
+                    progress_callback=_publish_qfq_preflight_progress,
                 )
-                _append_job_log(job_id, f"本地前复权预检：已核验 {qfq_preflight['ready_count']}，"
-                                f"阻断 {qfq_preflight['blocked_count']}；不触发行情补采。")
+                _append_job_log(job_id, "本地前复权预检：" + qfq_preflight_status_text(qfq_preflight)
+                                + "不触发行情补采。")
             except Exception as exc:  # noqa: BLE001
                 qfq_preflight = {'status': 'error', 'reason': type(exc).__name__, 'stocks': {}}
                 _append_job_log(job_id, f"本地前复权预检失败：{type(exc).__name__}；评分仍须独立核验。")
@@ -3746,12 +4153,13 @@ def _run_batch_analysis_job(job_id, params):
 
         def _publish_batch_progress(message):
             _append_job_log(job_id, message)
-            if not params.get('_eod_review') or not isinstance(message, str):
+            if not isinstance(message, str) or scan_progress.get('scan_scope') == 'full_market':
                 return
             match = re.fullmatch(r'自选评分进度：(\d+)/(\d+)(?: · (\d{6}))?', message.strip())
             if not match:
                 return
             _update_job(job_id, progress={
+                **scan_progress,
                 'kind': 'watchlist_daily_forecast', 'phase': 'scoring',
                 'processed_stock_count': int(match.group(1)),
                 'total_stock_count': int(match.group(2)),
@@ -3962,8 +4370,10 @@ def _run_batch_analysis_job(job_id, params):
                 )
             _append_job_log(
                 job_id,
-                f"全市场候选研判结束：初筛候选 {params.get('market_candidate_count', 0)} 只，"
-                f"返回结果行 {len(result_df) if result_df is not None else 0} 条，评分与准入另行核对。",
+                batch_review_completion_message(
+                    market_scan,
+                    len(result_df) if result_df is not None else 0,
+                ),
             )
         # Freeze every requested unit before serial diagnostics. Recommendation
         # filters and display limits never determine this denominator.
@@ -4029,6 +4439,35 @@ def _run_batch_analysis_job(job_id, params):
 
         if result_df is not None and not result_df.empty and not params['skip_scoring']:
             details['review_contexts'] = assessments
+            short_review_started = time.monotonic()
+            _append_job_log(
+                job_id,
+                f"正在逐股复核短线行情、风险与准入并生成报告：0/{len(result_df)}。",
+            )
+
+            def _publish_short_review_progress(value):
+                if not isinstance(value, dict):
+                    return
+                completed = int(value.get("processed_stock_count") or 0)
+                total = int(value.get("total_stock_count") or len(result_df))
+                progress = {
+                    **scan_progress,
+                    "kind": "watchlist_daily_forecast",
+                    "phase": "short_term_review",
+                    "processed_stock_count": completed,
+                    "total_stock_count": total,
+                    "elapsed_seconds": round(max(0.0, time.monotonic() - short_review_started), 1),
+                }
+                for key in ("last_code", "last_status"):
+                    if value.get(key):
+                        progress[key] = str(value[key])
+                _update_job(job_id, progress=progress)
+                _append_job_log(
+                    job_id,
+                    f"逐股短线行情/准入复核 {completed}/{total}："
+                    f"{progress.get('last_code') or '准备中'} {progress.get('last_status') or '处理中'}。",
+                )
+
             review_rows, passed_count = _stocks_from_result_df(
                 result_df, details=details,
                 stock_names=params.get('stock_names'),
@@ -4036,6 +4475,12 @@ def _run_batch_analysis_job(job_id, params):
                 review_mode=review_mode,
                 identity_evidence_by_code=identity_evidence_by_code,
                 market_observation_cutoff_at=getattr(processor, 'market_observation_cutoff_at', None),
+                progress_callback=_publish_short_review_progress,
+            )
+            _append_job_log(
+                job_id,
+                f"逐股短线行情/准入复核与报告生成完成：{len(review_rows)}/{len(result_df)}，"
+                f"正式准入 {passed_count}；用时 {time.monotonic() - short_review_started:.1f} 秒。",
             )
             review_by_code = {
                 str(stock.get('code') or ''): stock for stock in review_rows
@@ -4288,7 +4733,81 @@ def _run_batch_analysis_job(job_id, params):
             } if daily_reviews else None,
             'daily_review_error': details.get('daily_review_error'),
             'qfq_preflight': details.get('qfq_preflight'),
+            'identity_snapshot_reason': identity_acquisition_summary.get('reason'),
         }
+        diagnostic_ledger = _persist_diagnostic_review_run(
+            job_id=job_id, job_record=job_record, params=params,
+            candidate_codes=all_codes, review_rows=review_rows,
+            qfq_preflight=qfq_preflight,
+            identity_summary=identity_acquisition_summary,
+            review_as_of=review_as_of, input_cutoff_at=review_cutoff,
+            review_mode=review_mode,
+        )
+        result['diagnostic_review_ledger'] = diagnostic_ledger
+        scoped_db_path = None
+        formal_account_id = None
+        formal_round_id = None
+        formal_status = {}
+        try:
+            from analysis.formal_validation_ledger import get_status
+            from data_store.connection import db_path as current_scoped_db_path
+            from webui.services.user_context import current_user_id
+
+            scoped_db_path = current_scoped_db_path()
+            formal_account_id = str(current_user_id() or 'legacy')
+            formal_status = get_status(scoped_db_path, account_id=formal_account_id)
+            formal_round_id = str(formal_status.get('active_round_id') or '')
+        except Exception as exc:  # noqa: BLE001 — formal ledger remains a side channel
+            logger.warning("Formal candidate scope unavailable: %s", type(exc).__name__)
+        formal_candidate_evidence = None
+        if _formal_validation_round_is_registered(formal_status):
+            try:
+                formal_candidate_evidence = _build_formal_candidate_evidence(
+                    candidate_codes=all_codes,
+                    result_df=result_df,
+                    details=details,
+                    qfq_preflight=qfq_preflight,
+                    identity_evidence_by_code=identity_evidence_by_code,
+                    identity_summary=identity_acquisition_summary,
+                    signal_date=review_as_of,
+                    review_rows=review_rows,
+                    account_id=formal_account_id,
+                    round_id=formal_round_id,
+                    review_job_id=str(job_id),
+                    input_cutoff_at=review_cutoff,
+                    db_path=scoped_db_path,
+                )
+                result['formal_validation_freeze'] = _formal_validation_freeze_receipt(
+                    review_as_of=review_as_of,
+                    input_cutoff_at=review_cutoff,
+                    candidate_evidence=formal_candidate_evidence,
+                )
+            except Exception as exc:  # noqa: BLE001 — formal ledger is a side channel
+                logger.warning("Formal candidate projection unavailable: %s", type(exc).__name__)
+                result['formal_validation_freeze'] = {
+                    'ok': False, 'status': 'blocked',
+                    'reason': 'formal_candidate_projection_failed',
+                    'error_type': type(exc).__name__, 'formal_write': False,
+                }
+        else:
+            result['formal_validation_freeze'] = {
+                'ok': False, 'status': 'not_started',
+                'reason': 'preregistration_missing_or_binding_blocked',
+                'blockers': formal_status.get('blockers') or ['preregistration_missing'],
+                'formal_write': False,
+            }
+        if diagnostic_ledger.get('ok'):
+            _append_job_log(
+                job_id,
+                f"本次研判已写入诊断留痕：{diagnostic_ledger.get('candidate_count', 0)} 只；"
+                "记录不参与准入或正式研究统计。",
+            )
+        else:
+            _append_job_log(
+                job_id,
+                f"诊断留痕未完整保存（{diagnostic_ledger.get('reason') or diagnostic_ledger.get('status') or 'unknown'}）；"
+                "当前研判结果不受影响。",
+            )
         if market_scan:
             market_scan_result = dict(market_scan)
             market_scan_result['processed_stock_count'] = scan_accounting['scored_count']
@@ -5305,18 +5824,37 @@ def build_review_orchestration_service(
 
     if calendar_supplier is None:
         def calendar_supplier(*, code, exchange, anchor_date, generated_at):
-            from data_store.official_calendar import calendar_rows, reviewed_calendar_window
+            from data_store.official_calendar import calendar_rows_with_status, reviewed_calendar_window
 
             window = reviewed_calendar_window(anchor_date, before_days=7, after_days=14)
             if window is None:
                 return None
             start, end, schedule = window
-            rows, schedule = calendar_rows(start, end, schedule=schedule)
+            rows, schedule = calendar_rows_with_status(start, end, schedule=schedule)
             if not rows:
                 return None
             open_dates = [
-                f"{day[:4]}-{day[4:6]}-{day[6:8]}" for day, is_open in rows if is_open
+                f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+                for day, status in rows if status != "closed"
             ]
+            provisional_dates = [
+                f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+                for day, status in rows if status == "provisional_open"
+            ]
+            confirmed_dates = [
+                f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+                for day, status in rows if status == "confirmed_open"
+            ]
+            first_year = int(start[:4])
+            last_year = int(end[:4])
+            source_urls = {
+                str(year): str((schedule.get("years", {}).get(str(year)) or {}).get("url") or "")
+                for year in range(first_year, last_year + 1)
+            }
+            official_complete = all(
+                str((schedule.get("years", {}).get(str(year)) or {}).get("coverage_type") or "full") == "full"
+                for year in range(first_year, last_year + 1)
+            )
             return {
                 "exchange": exchange,
                 "source": "official_exchange_calendar",
@@ -5325,7 +5863,14 @@ def build_review_orchestration_service(
                 "covered_from": start,
                 "covered_through": end,
                 "open_dates": open_dates,
-                "complete": True,
+                "confirmed_open_dates": confirmed_dates,
+                "provisional_open_dates": provisional_dates,
+                "coverage_type": "full_year_reviewed" if official_complete else "announced_partial",
+                "calendar_status": "confirmed" if official_complete else "provisional",
+                "official_complete": official_complete,
+                "source_urls": source_urls,
+                "operational_complete": True,
+                "complete": official_complete,
             }
 
     def application_kline_fetcher(code, *, period, limit, force_refresh=False, purpose=None,

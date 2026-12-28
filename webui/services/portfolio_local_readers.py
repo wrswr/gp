@@ -330,6 +330,107 @@ def _read_history_openat(root: Path, expected_identity: tuple[int, int]) -> byte
                     pass
 
 
+def _read_history_windows(root: Path, expected_identity: tuple[int, int]) -> bytes:
+    """Bounded Windows read of the fixed history file with reparse checks.
+
+    Windows lacks the POSIX ``openat(O_NOFOLLOW)`` sequence used above. This
+    path therefore validates every component before opening, compares the
+    opened file identity with its lstat snapshot, and validates the path again
+    before and after the bounded read. It never accepts a caller-supplied file
+    path or follows an observed symlink/reparse point.
+    """
+    if os.name != "nt":
+        raise _SecureHistoryOpenError("windows_history_reader_unavailable")
+    expected = _validated_tenant_root_identity(expected_identity)
+    if expected is None:
+        raise _SecureHistoryOpenError("tenant_root_identity_invalid")
+    stage = "tenant_root"
+    descriptor: int | None = None
+    try:
+        root = _validate_no_reparse_components(root)
+        root_info = root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode):
+            raise _SecureHistoryOpenError("tenant_root_not_directory")
+        if (root_info.st_dev, root_info.st_ino) != expected:
+            raise _SecureHistoryOpenError("tenant_root_identity_mismatch")
+
+        stage = "history_path"
+        history_path = root / HISTORY_RELATIVE_PATH
+        _validate_no_reparse_components(history_path)
+        data_info = (root / HISTORY_RELATIVE_PATH.parts[0]).lstat()
+        if not stat.S_ISDIR(data_info.st_mode):
+            raise _SecureHistoryOpenError("history_data_directory_missing")
+        before = history_path.lstat()
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        if (stat.S_ISLNK(before.st_mode)
+                or getattr(before, "st_file_attributes", 0) & reparse_flag):
+            raise _SecureHistoryOpenError("history_path_contains_symlink_or_reparse_point")
+        if not stat.S_ISREG(before.st_mode):
+            raise _SecureHistoryOpenError("history_file_not_regular_file")
+        if before.st_size < 0 or before.st_size > MAX_HISTORY_BYTES:
+            raise _SecureHistoryOpenError("history_file_size_out_of_bounds")
+
+        descriptor = os.open(str(history_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode)
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
+            raise _SecureHistoryOpenError("history_file_identity_changed_before_read")
+        # Catch parent/file reparse replacement before any history bytes are read.
+        _validate_no_reparse_components(history_path)
+        current_root = root.lstat()
+        current_path = history_path.lstat()
+        if ((current_root.st_dev, current_root.st_ino) != expected
+                or not _same_file_snapshot(before, current_path)):
+            raise _SecureHistoryOpenError("history_path_changed_before_read")
+
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_HISTORY_BYTES:
+            chunk = os.read(descriptor, min(1024 * 1024, MAX_HISTORY_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        after = os.fstat(descriptor)
+        payload = b"".join(chunks)
+        _validate_no_reparse_components(history_path)
+        final_root = root.lstat()
+        final_path = history_path.lstat()
+        if (len(payload) > MAX_HISTORY_BYTES or len(payload) != before.st_size
+                or not stat.S_ISREG(after.st_mode)
+                or not _same_file_snapshot(before, after)
+                or not _same_file_snapshot(before, final_path)
+                or (final_root.st_dev, final_root.st_ino) != expected):
+            raise _SecureHistoryOpenError("history_file_changed_or_unsafe_during_read")
+        return payload
+    except _SecureHistoryOpenError:
+        raise
+    except FileNotFoundError as exc:
+        reason = "history_data_directory_missing" if stage == "history_path" else "tenant_root_component_missing_or_unreadable"
+        raise _SecureHistoryOpenError(reason) from exc
+    except OSError as exc:
+        raise _SecureHistoryOpenError("secure_history_open_failed") from exc
+    except (ValueError, RuntimeError, TypeError) as exc:
+        detail = str(exc)
+        allowed = {
+            "tenant_root_must_be_absolute_and_normalized",
+            "tenant_root_anchor_missing",
+            "tenant_path_contains_symlink_or_reparse_point",
+            "tenant_path_component_missing_or_unreadable",
+            "tenant_root_unresolvable",
+            "tenant_root_resolution_mismatch",
+        }
+        raise _SecureHistoryOpenError(
+            detail if detail in allowed else "secure_history_open_failed"
+        ) from exc
+    finally:
+        if descriptor is not None:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+
 def _blocked(as_of: str, record_id: str | None, reason: str,
              *, diagnostics: list[str] | None = None) -> dict[str, Any]:
     reasons = [reason, *(diagnostics or [])]
@@ -394,10 +495,14 @@ class PortfolioLocalCandidateReader:
             if self.expected_tenant_root_identity is None:
                 return _blocked(self.as_of, self.history_record_id,
                                 "expected_tenant_root_identity_invalid")
-            if not _secure_openat_available():
+            if not _secure_openat_available() and os.name != "nt":
                 return _blocked(self.as_of, self.history_record_id, "secure_openat_unavailable")
             root = _validate_no_reparse_components(self.trusted_tenant_root)
-            payload = _read_history_openat(root, self.expected_tenant_root_identity)
+            payload = (
+                _read_history_openat(root, self.expected_tenant_root_identity)
+                if _secure_openat_available()
+                else _read_history_windows(root, self.expected_tenant_root_identity)
+            )
             try:
                 history = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=_json_object,
                                      parse_constant=_reject_json_constant)

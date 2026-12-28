@@ -25,6 +25,29 @@ def normalize_stock_code(value: object) -> str:
     return digits if len(digits) == 6 else ""
 
 
+def normalize_sh_sz_mainboard_ts_code(value: object) -> str:
+    """Return a canonical exchange-qualified main-board code.
+
+    Bare six-digit codes are qualified from the project's explicit board
+    prefixes. A supplied suffix must agree with that mapping; it is never
+    silently discarded and guessed again.
+    """
+    text = str(value or "").strip().upper()
+    match = re.fullmatch(r"([0-9]{6})(?:\.([A-Z]{2,3}))?", text)
+    if not match:
+        return ""
+    digits, supplied_exchange = match.groups()
+    if digits.startswith(("600", "601", "603", "605")):
+        expected_exchange = "SH"
+    elif digits.startswith(("000", "001", "002", "003")):
+        expected_exchange = "SZ"
+    else:
+        return ""
+    if supplied_exchange and supplied_exchange != expected_exchange:
+        return ""
+    return f"{digits}.{expected_exchange}"
+
+
 def is_sh_sz_mainboard_code(value: object) -> bool:
     code = normalize_stock_code(value)
     return bool(code and code.startswith(SH_SZ_MAINBOARD_PREFIXES))

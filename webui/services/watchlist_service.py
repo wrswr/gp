@@ -10,10 +10,13 @@ from __future__ import annotations
 import datetime
 import json
 import logging
+import math
 import os
 import re
 import tempfile
 import threading
+import time
+from collections import deque
 from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
@@ -43,10 +46,13 @@ def _now() -> str:
 
 def _safe_float(value: Any, default: float | None = None) -> float | None:
     try:
+        if isinstance(value, bool):
+            return default
         if value in (None, "", "-", "—", "N/A"):
             return default
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (OverflowError, TypeError, ValueError):
         return default
 
 
@@ -91,6 +97,12 @@ class WatchlistService:
         self._storage_notice = ""
         self._lock = threading.RLock()
         self._sector_cache: dict[str, dict[str, Any]] = {}
+        self._sector_cache_lock = threading.RLock()
+        self._sector_work_lock = threading.Lock()
+        self._sector_queue: deque[str] = deque()
+        self._sector_pending: set[str] = set()
+        self._sector_retry_after: dict[str, float] = {}
+        self._sector_worker_active = False
 
     # ------------------------------------------------------------------
     # 持久化
@@ -305,7 +317,8 @@ class WatchlistService:
     # 行业 / 汇总
     # ------------------------------------------------------------------
     def _sector_info(self, code: str) -> dict[str, Any]:
-        cached = self._sector_cache.get(code)
+        with self._sector_cache_lock:
+            cached = self._sector_cache.get(code)
         if cached is not None:
             return cached
         info: dict[str, Any] = {"sector": "", "boards": []}
@@ -321,8 +334,57 @@ class WatchlistService:
             info = {"sector": sector, "boards": boards}
         except Exception:  # noqa: BLE001 - 行业数据失败不阻断自选行情
             info = {"sector": "", "boards": []}
-        self._sector_cache[code] = info
+        # Do not cache empty failure results forever. The responsive endpoint
+        # applies a bounded retry cooldown before asking for this code again.
+        if info.get("sector") or info.get("boards"):
+            with self._sector_cache_lock:
+                self._sector_cache[code] = info
         return info
+
+    def _schedule_sector_enrichment(self, codes: list[str], *, max_new: int = 4) -> None:
+        """Queue a small, deduplicated sector batch outside the HTTP request."""
+        now = time.monotonic()
+        scheduled = 0
+        with self._sector_work_lock:
+            capacity = max(0, 8 - len(self._sector_pending))
+            for code in codes:
+                if scheduled >= min(max_new, capacity):
+                    break
+                with self._sector_cache_lock:
+                    if self._sector_cache.get(code):
+                        continue
+                if code in self._sector_pending or self._sector_retry_after.get(code, 0) > now:
+                    continue
+                self._sector_pending.add(code)
+                self._sector_queue.append(code)
+                scheduled += 1
+            if self._sector_queue and not self._sector_worker_active:
+                self._sector_worker_active = True
+                threading.Thread(
+                    target=self._drain_sector_enrichment,
+                    name="watchlist-sector-enrichment",
+                    daemon=True,
+                ).start()
+
+    def _drain_sector_enrichment(self) -> None:
+        while True:
+            with self._sector_work_lock:
+                if not self._sector_queue:
+                    self._sector_worker_active = False
+                    return
+                code = self._sector_queue.popleft()
+            try:
+                info = self._sector_info(code)
+                if not info.get("sector") and not info.get("boards"):
+                    with self._sector_work_lock:
+                        self._sector_retry_after[code] = time.monotonic() + 600
+            except Exception as exc:  # noqa: BLE001 - metadata is optional to the page
+                logger.debug("Watchlist sector enrichment failed for %s (%s)", code, type(exc).__name__)
+                with self._sector_work_lock:
+                    self._sector_retry_after[code] = time.monotonic() + 600
+            finally:
+                with self._sector_work_lock:
+                    self._sector_pending.discard(code)
 
     def _summary(self, items: list[dict[str, Any]]) -> dict[str, Any]:
         quoted = [it for it in items if _safe_float(it.get("change_pct")) is not None]
@@ -352,8 +414,12 @@ class WatchlistService:
         net_inflow = round(sum(inflows), 2) if inflows else None
 
         by_sector: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        unknown_count = 0
         for it in items:
-            sector = str(it.get("sector") or "未识别板块").strip() or "未识别板块"
+            sector = str(it.get("sector") or "").strip()
+            if not sector or sector in {"未识别板块", "未知", "未识别", "--"}:
+                unknown_count += 1
+                continue
             by_sector[sector].append(it)
         sectors = []
         for sector, rows in by_sector.items():
@@ -390,10 +456,11 @@ class WatchlistService:
         sectors.sort(key=lambda row: (row["count"], row["avg_change_pct"] if row["avg_change_pct"] is not None else -999), reverse=True)
 
         total = len(items)
+        covered_count = sum(len(rows) for rows in by_sector.values())
         quoted_count = len(quoted)
         up_ratio = round(len(up) / quoted_count, 4) if quoted_count else None
         top_sector = sectors[0] if sectors else None
-        concentration = round((top_sector["count"] / total), 4) if top_sector and total else 0.0
+        concentration = round((top_sector["count"] / covered_count), 4) if top_sector and covered_count else None
         if avg_change is None:
             tone = "暂无行情"
         elif avg_change >= 1 and (up_ratio or 0) >= 0.6:
@@ -416,8 +483,13 @@ class WatchlistService:
                 "top_sectors": sectors[:8],
                 "top_sector": top_sector,
                 "concentration": concentration,
-                "concentration_label": "集中" if concentration >= 0.45 and total >= 3 else "分散",
-                "unknown_count": len(by_sector.get("未识别板块", [])),
+                "concentration_label": (
+                    f"{('集中' if concentration >= 0.45 and covered_count >= 3 else '分散')} · 有效覆盖 {covered_count}/{total}"
+                    if concentration is not None else f"板块未识别 · 有效覆盖 0/{total}"
+                ),
+                "covered_count": covered_count,
+                "coverage_pct": round(covered_count / total * 100, 1) if total else None,
+                "unknown_count": unknown_count,
             },
             "return_summary": {
                 "total": total,
@@ -476,29 +548,60 @@ class WatchlistService:
                     eligible_sources.add(source_id)
             if not eligible_sources:
                 return {}
-        # 优先走腾讯批量行情（qt.gtimg.cn 稳定且 <0.3s），缺失代码再回退东财，避免东财限流导致 25s+ 超时。
-        out = {}
-        tencent_error_type = None
+        # Keep the established Tencent-first path. A provider is only accepted
+        # for requested codes with a finite positive price; malformed/empty
+        # payloads never become quote rows.
+        def _usable_quote(value: Any) -> bool:
+            if not isinstance(value, dict):
+                return False
+            price = _safe_float(value.get("price"))
+            return price is not None and price > 0.0
+
+        out: dict[str, dict[str, Any]] = {}
+        fallback_reasons: dict[str, str] = {}
+        tencent_rows: dict[str, dict[str, Any]] = {}
+        tencent_failure: str | None = None
         if "tencent" in eligible_sources:
             try:
-                out = self._quotes_tencent(valid)
+                candidate = self._quotes_tencent(valid)
+                if isinstance(candidate, dict):
+                    tencent_rows = candidate
             except Exception as exc:  # noqa: BLE001
-                tencent_error_type = type(exc).__name__
-                logger.warning("Tencent quote source unavailable; trying Eastmoney fallback (%s)", tencent_error_type)
-                out = {}
+                tencent_failure = f"tencent_request_failed:{type(exc).__name__}"
+                logger.warning("Tencent quote source unavailable; trying Eastmoney fallback (%s)", type(exc).__name__)
+        elif purpose is not None:
+            tencent_failure = "tencent_source_rights_blocked"
+        for code in valid:
+            quote = tencent_rows.get(code)
+            if _usable_quote(quote):
+                out[code] = quote
+                continue
+            if tencent_failure:
+                fallback_reasons[code] = tencent_failure
+            elif quote is not None:
+                fallback_reasons[code] = "tencent_quote_invalid_price"
+            else:
+                fallback_reasons[code] = "tencent_quote_missing_code"
+
         missing = [code for code in valid if code not in out]
         if missing and "eastmoney" in eligible_sources:
             try:
-                fallback = self._quotes_eastmoney(missing)
+                candidate = self._quotes_eastmoney(missing)
+                fallback = candidate if isinstance(candidate, dict) else {}
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Eastmoney quote fallback unavailable (%s)", type(exc).__name__)
                 fallback = {}
         else:
             fallback = {}
-        for code, quote in fallback.items():
-            if isinstance(quote, dict):
-                out[code] = quote
-        return {**out, **fallback}
+        missing_set = set(missing)
+        for code in missing:
+            quote = fallback.get(code)
+            if not _usable_quote(quote):
+                continue
+            out[code] = {**quote, "fallback_reason": fallback_reasons[code]}
+        # Never accept unrequested provider rows or allow a fallback payload to
+        # overwrite a valid Tencent quote for a requested code.
+        return out
 
     def _quotes_eastmoney(self, valid: list[str]) -> dict[str, dict[str, Any]]:
         secids = ",".join(_eastmoney_secid(c) for c in valid)
@@ -627,6 +730,52 @@ class WatchlistService:
             "count": len(merged),
             "quoted": quoted_count > 0,
             "quoted_count": quoted_count,
+            "updated_at": _now(),
+        }
+
+    def list_with_quotes_responsive(self) -> dict[str, Any]:
+        """Serve batched quotes with cached sectors; enrich at most eight codes asynchronously."""
+        items = self.list_items()
+        codes = [item["code"] for item in items]
+        quote_map = self.quotes(codes) if codes else {}
+        self._schedule_sector_enrichment(codes)
+        merged: list[dict[str, Any]] = []
+        for item in items:
+            quote = quote_map.get(item["code"], {})
+            with self._sector_cache_lock:
+                sector_info = dict(self._sector_cache.get(item["code"]) or {})
+            merged.append({
+                "code": item["code"],
+                "name": item.get("name") or quote.get("name") or item["code"],
+                "added_at": item["added_at"],
+                "pinned": bool(item.get("pinned")),
+                "price": quote.get("price"),
+                "change_pct": quote.get("change_pct"),
+                "change_amount": quote.get("change_amount"),
+                "main_net_inflow": quote.get("main_net_inflow"),
+                "quote_date": quote.get("quote_date"),
+                "quote_time": quote.get("quote_time"),
+                "source": quote.get("source"),
+                "sector": sector_info.get("sector") or "",
+                "boards": sector_info.get("boards") or [],
+            })
+        quoted_count = sum(
+            1 for item in merged
+            if _safe_float(item.get("price")) is not None
+            and _safe_float(item.get("change_pct")) is not None
+        )
+        return {
+            "items": merged,
+            "storage_notice": self._storage_notice,
+            "count": len(merged),
+            "quoted": quoted_count > 0,
+            "quoted_count": quoted_count,
+            "summary": self._summary(merged),
+            "sector_enrichment": {
+                "status": "cached_or_pending",
+                "pending_count": len(self._sector_pending),
+                "retry_cooldown_seconds": 600,
+            },
             "updated_at": _now(),
         }
 

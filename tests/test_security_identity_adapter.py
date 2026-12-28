@@ -65,3 +65,14 @@ def test_identity_adapter_records_rights_block_without_network(monkeypatch):
     )
     assert batch.status == "blocked_source_rights"
     assert batch.error == "SOURCE_RIGHTS_PENDING"
+
+
+def test_security_identity_normalization_preserves_market_and_rejects_wrong_suffix():
+    from data_store.security_identity_adapter import _normalize_ts_code
+
+    assert _normalize_ts_code("601800") == "601800.SH"
+    assert _normalize_ts_code("601800.SH") == "601800.SH"
+    assert _normalize_ts_code("000001") == "000001.SZ"
+    assert _normalize_ts_code("000001.SZ") == "000001.SZ"
+    assert _normalize_ts_code("601800.SZ") == ""
+    assert _normalize_ts_code("000001.SH") == ""

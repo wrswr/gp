@@ -10,17 +10,9 @@ from typing import Any
 
 
 def _db_path() -> Path:
-    configured = os.environ.get("LUMO_DB_PATH") or os.environ.get("KRONOS_SQLITE_PATH")
-    if configured:
-        return Path(configured).expanduser()
-    candidates = [
-        "/data/user/data/lumo_data.sqlite",
-        str(Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"),
-    ]
-    for raw in candidates:
-        if raw and Path(raw).exists():
-            return Path(raw)
-    return Path(__file__).resolve().parent.parent / "data" / "lumo_data.sqlite"
+    from data_store.connection import db_path
+
+    return db_path()
 
 
 def _tencent_symbol(code: str) -> str:

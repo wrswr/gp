@@ -10,11 +10,11 @@ import json
 import mimetypes
 import os
 import re
-import re
 import secrets
 import sys
 import threading
 import time as monotonic_time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
 from datetime import date, datetime, timezone
@@ -40,17 +40,15 @@ from webui.services import stock_screener_service
 from webui.services import intraday_forecast_journal
 from webui.services.watchlist_service import WatchlistStorageError
 from webui.services.c6_candidate_snapshot_service import CandidateSnapshotError
-from webui.services.auth_service import AuthService
+from webui.services.c6_request_auth import C6AuthenticationError
 from webui.services.http_security import (
+    api_auth_required,
     configured_cors_origins,
+    proxy_mode_enabled,
+    request_peer_is_local,
     remote_write_is_authorized,
-    route_has_existing_write_auth,
-)
-from webui.services.c6_request_auth import (
-    C6AuthenticationError,
-    bearer_token_from_headers,
-    c6_request_user_scope,
-    resolve_c6_request_identity,
+    remote_write_route_is_authorized,
+    request_origin_is_same_host,
 )
 from webui.services.user_context import user_scope
 from webui.services.daily_forecast_preview_service import build_preview as build_daily_forecast_preview
@@ -89,6 +87,13 @@ _MARKET_INTELLIGENCE_REPAIR_LOCK = threading.Lock()
 _MARKET_INTELLIGENCE_REPAIR_STATE: dict[str, Any] = {}
 
 
+def _resolved_app_db_path() -> Path:
+    """Use the same configured SQLite database as data_store readers/writers."""
+    from data_store.connection import db_path
+
+    return db_path()
+
+
 def _asset_version(filename: str) -> str:
     try:
         return str(int((_STATIC_DIR / filename).stat().st_mtime))
@@ -98,21 +103,12 @@ def _asset_version(filename: str) -> str:
 
 TEMPLATE_ENV.globals["asset_v"] = _asset_version
 NATIVE_ROUTE_KEYS: set[tuple[str, str]] = set()
-_ACCOUNT_REVIEW_ROUTES = {
-    "/api/quick-review/start", "/api/batch-analysis/start", "/api/push/scan-now", "/api/watchlist/samples",
-    "/api/watchlist/auto-archive", "/api/diagnostics/data-integrity",
-    "/api/watchlist", "/api/watchlist/codes", "/api/watchlist/alerts", "/api/watchlist/add", "/api/watchlist/remove",
-    "/api/watchlist/pin", "/api/jobs", "/api/jobs/:job_id", "/api/quick-review-llm",
-    "/api/quick-review-llm/:job_id", "/api/ui-action-triggers", "/api/ui-action-triggers/trigger",
-}
-
 UI_ACTION_TRIGGER_CATALOG = [
     {"key": "single_review", "label": "个股研判", "group": "研判与样本"},
     {"key": "batch_review", "label": "自定义批量研判", "group": "研判与样本"},
     {"key": "watchlist_batch_review", "label": "自选批量研判", "group": "研判与样本"},
     {"key": "prediction_history", "label": "预测历史", "group": "研判与样本"},
     {"key": "watch_samples", "label": "批量生成样本", "group": "研判与样本"},
-    {"key": "full_market_scan", "label": "全市场筛股", "group": "研判与样本"},
     {"key": "data_integrity", "label": "数据检查", "group": "数据获取"},
     {"key": "data_repair", "label": "数据修复", "group": "数据获取"},
     {"key": "dashboard_refresh", "label": "市场总览刷新", "group": "数据获取"},
@@ -139,25 +135,37 @@ UI_ACTION_TRIGGER_CATALOG = [
 UI_ACTION_TRIGGER_KEYS = {item["key"] for item in UI_ACTION_TRIGGER_CATALOG}
 
 
-def _login_required_enabled() -> bool:
-    return os.environ.get("LUMO_REQUIRE_LOGIN", "").strip().lower() in {"1", "true", "yes"}
+@contextmanager
+def _single_user_scope(request: Request):
+    """Use the shared local data root; app login never selects a tenant.
+
+    API decorators enforce remote credentials before entering this scope.
+    """
+    with user_scope("legacy", base_root=webui_core.USER_ROOT):
+        yield {"id": "legacy", "username": "本机用户"}
 
 
 def _native_route(method: str, route: str):
     def decorator(handler):
         normalized_method = method.upper()
-        if route in _ACCOUNT_REVIEW_ROUTES:
+        if route.startswith("/api/"):
             from functools import wraps
 
             @wraps(handler)
             def scoped(request, *args, **kwargs):
-                if not _login_required_enabled():
+                peer = getattr(request, "ip_addr", None)
+                local_peer = request_peer_is_local(peer, trust_proxy_mode=proxy_mode_enabled())
+                if normalized_method == "GET" and (not local_peer or api_auth_required()):
+                    if not remote_write_is_authorized(
+                        peer, request.headers.get("Authorization") or "",
+                        force_remote=proxy_mode_enabled(),
+                    ):
+                        return _json_response(
+                            {"success": False, "error": "remote_read_auth_required"},
+                            status_code=401,
+                        )
+                with _single_user_scope(request):
                     return handler(request, *args, **kwargs)
-                try:
-                    with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
-                        return handler(request, *args, **kwargs)
-                except C6AuthenticationError as exc:
-                    return _c6_auth_error(exc)
 
             registered = scoped
         else:
@@ -179,17 +187,19 @@ def _native_post(route: str):
     def decorate(handler):
         @wraps(handler)
         def guarded(request, *args, **kwargs):
-            if not _login_required_enabled():
-                return handler(request, *args, **kwargs)
-            # These routes resolve the account in _native_route before invoking
-            # this handler. The account session is their write authorization.
-            if route in _ACCOUNT_REVIEW_ROUTES:
-                return handler(request, *args, **kwargs)
-            if (not route_has_existing_write_auth(route)
-                    and not remote_write_is_authorized(
-                        getattr(request, "ip_addr", None),
-                        request.headers.get("Authorization") or "",
-                    )):
+            peer = getattr(request, "ip_addr", None)
+            remote_peer = not request_peer_is_local(peer, trust_proxy_mode=proxy_mode_enabled())
+            origin = request.headers.get("Origin")
+            if remote_peer and origin and not request_origin_is_same_host(request.headers):
+                return _json_response(
+                    {"success": False, "error": "csrf_origin_rejected"}, status_code=403,
+                )
+            if not remote_write_route_is_authorized(
+                route,
+                peer,
+                request.headers.get("Authorization") or "",
+                force_remote=proxy_mode_enabled(),
+            ):
                 return _json_response(
                     {"success": False, "error": "remote_write_auth_required"},
                     status_code=401,
@@ -211,7 +221,7 @@ def _jvquant_individual_request(handler):
         from webui.services.jvquant_fallback_service import JvQuantFallbackService, individual_scope
         from webui.services.user_context import tenant_root
         try:
-            with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT) as user:
+            with _single_user_scope(request) as user:
                 service = JvQuantFallbackService(tenant_root(webui_core.USER_ROOT, user["id"]) / "config")
                 with individual_scope(service):
                     return handler(request, *args, **kwargs)
@@ -367,18 +377,11 @@ def _stock_universe_rejection_response(code: Any, name: Any = "") -> Response | 
     }, status_code=422)
 
 
-_C6_AUTH_SERVICE: AuthService | None = None
 _C6_DAILY_EVIDENCE_RESOLVER = None
 
 
-def _c6_auth_service() -> AuthService:
-    global _C6_AUTH_SERVICE
-    if _C6_AUTH_SERVICE is None:
-        _C6_AUTH_SERVICE = AuthService(webui_core.USER_ROOT)
-    return _C6_AUTH_SERVICE
-
-
 def _c6_auth_error(exc: C6AuthenticationError) -> Response:
+    """Compatibility response for service-level legacy credential errors."""
     return _json_response({"success": False, "error": exc.code}, status_code=401)
 
 
@@ -685,56 +688,18 @@ def c6_f3_evidence_summary(request: Request) -> Response:
     return _json_response(payload)
 
 
-@_native_post("/api/c6/auth/login")
-def c6_auth_login(request: Request) -> Response:
-    body = _request_json(request)
-    try:
-        user, token = _c6_auth_service().login(body.get("username", ""), body.get("password", ""))
-    except ValueError:
-        return _json_response({"success": False, "error": "credentials_invalid"}, status_code=401)
-    response = _json_response({"success": True, "user": user, "access_token": token})
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["Pragma"] = "no-cache"
-    return response
-
-
-@_native_get("/api/c6/auth/me")
-def c6_auth_me(request: Request) -> Response:
-    try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT) as user:
-            return _json_response({"success": True, "user": user})
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
-
-
-@_native_post("/api/c6/auth/logout")
-def c6_auth_logout(request: Request) -> Response:
-    try:
-        token = bearer_token_from_headers(request.headers)
-        user = _c6_auth_service().user_for_token(token)
-        if not user:
-            raise C6AuthenticationError("session_invalid_or_expired")
-        _c6_auth_service().logout(token)
-        return _json_response({"success": True})
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
-
-
 @_native_post("/api/c6/model/load")
 def c6_load_model(request: Request) -> Response:
-    """Authenticated C6 model load; legacy /api/load-model remains compatible."""
-    try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
-            body = _request_json(request)
-            if body.get("model_key") != "kronos-mini" or body.get("device", "cpu") != "cpu":
-                return _json_response({"success": False, "error": "c6_model_profile_unsupported"}, status_code=422)
-            payload, status_code = load_c6_pinned_model_payload(
-                {"model_key": "kronos-mini", "device": "cpu"},
-                webui_core._model_runtime_context(),
-            )
-            return _json_response(payload, status_code=status_code)
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
+    """Load the local research model; remote writes still require proxy credentials."""
+    with _single_user_scope(request):
+        body = _request_json(request)
+        if body.get("model_key") != "kronos-mini" or body.get("device", "cpu") != "cpu":
+            return _json_response({"success": False, "error": "c6_model_profile_unsupported"}, status_code=422)
+        payload, status_code = load_c6_pinned_model_payload(
+            {"model_key": "kronos-mini", "device": "cpu"},
+            webui_core._model_runtime_context(),
+        )
+        return _json_response(payload, status_code=status_code)
 
 
 @_native_post("/api/c6/candidate-snapshots")
@@ -745,13 +710,11 @@ def c6_candidate_snapshot_save(request: Request) -> Response:
     if size > 16 * 1024 * 1024:
         return _json_response({"success": False, "error": "request_too_large"}, status_code=413)
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             payload = _request_json(request)
             result = webui_core.C6_CANDIDATE_SNAPSHOT_SERVICE.save_query(payload)
     except CandidateSnapshotError as exc:
         return _json_response({"success": False, "error": exc.code}, status_code=exc.status_code)
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
     return _json_response({"success": True, "snapshot": result}, status_code=201)
 
 
@@ -759,12 +722,10 @@ def c6_candidate_snapshot_save(request: Request) -> Response:
 def c6_candidate_snapshot_list(request: Request) -> Response:
     limit = webui_core._safe_int(_query_value(request, "limit"), 50, minimum=1, maximum=200) or 50
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             result = webui_core.C6_CANDIDATE_SNAPSHOT_SERVICE.list_queries(limit=limit)
     except CandidateSnapshotError as exc:
         return _json_response({"success": False, "error": exc.code}, status_code=exc.status_code)
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
     return _json_response({"success": True, **result})
 
 
@@ -772,12 +733,10 @@ def c6_candidate_snapshot_list(request: Request) -> Response:
 def c6_candidate_snapshot_get(request: Request) -> Response:
     query_id = _path_param(request, "query_id")
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             result = webui_core.C6_CANDIDATE_SNAPSHOT_SERVICE.get_query(query_id)
     except CandidateSnapshotError as exc:
         return _json_response({"success": False, "error": exc.code}, status_code=exc.status_code)
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
     return _json_response({"success": True, "snapshot": result})
 
 
@@ -1013,7 +972,7 @@ def _jvquant_settings_response(request: Request, *, save: bool = False) -> Respo
     from webui.services.jvquant_settings_service import JvQuantSettingsService
     from webui.services.user_context import tenant_root
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT) as user:
+        with _single_user_scope(request) as user:
             service = JvQuantSettingsService(tenant_root(webui_core.USER_ROOT, user["id"]) / "config")
             settings = service.save(_request_json(request)) if save else service.public()
             response = _json_response({"success": True, "settings": settings})
@@ -1131,10 +1090,8 @@ def ensure_data_range(request: Request) -> Response:
     from webui.services.data_ensure_jobs import DataEnsureRequestError, submit_data_ensure
 
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             result, status_code = submit_data_ensure(webui_core.JOB_SERVICE, _request_json(request))
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
     except DataEnsureRequestError as exc:
         return _json_response(
             {"success": False, "error": exc.message, "reason_code": exc.code},
@@ -1156,7 +1113,7 @@ def ensure_data_range(request: Request) -> Response:
 @_native_get("/api/data/jobs/:job_id")
 def get_data_ensure_job(request: Request, job_id=None) -> Response:
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             job = webui_core._get_job_snapshot(_path_param(request, "job_id", job_id))
     except C6AuthenticationError as exc:
         return _c6_auth_error(exc)
@@ -1212,7 +1169,7 @@ def daily_forecast_create(request: Request) -> Response:
     if len(_request_body(request) or b"") > 65536:
         return _json_response({"success": False, "error": "request_too_large"}, status_code=413)
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             review_request = _request_json(request)
             scope_error = _stock_universe_rejection_response(review_request.get("code"))
             if scope_error:
@@ -1239,28 +1196,63 @@ def daily_forecast_create(request: Request) -> Response:
     )
 
 
+def _run_daily_forecast_archive_evaluation(job_id: str, params: dict[str, Any]) -> None:
+    """Run the bounded, read-only archive review outside the request thread."""
+    jobs = webui_core.JOB_SERVICE
+    try:
+        from webui.services.paths import results_dir
+        from data_store.daily_forecast_repo import DailyForecastRepository
+        from webui.services.daily_forecast_evaluation_service import evaluate_account_archive
+
+        def progress(update):
+            jobs.update(job_id, progress={
+                "kind": "daily_forecast_archive_evaluation",
+                "phase": str(update.get("phase") or "working"),
+                "completed": update.get("completed"),
+                "total": update.get("total"),
+                "selected_limit": update.get("selected_limit", 1000),
+                "selected_so_far": update.get("selected_so_far", 0),
+            })
+
+        result = evaluate_account_archive(
+            DailyForecastRepository(results_dir()),
+            limit=int(params.get("limit", 1000)), on_progress=progress,
+        )
+        jobs.update(job_id, status="finished", result=result,
+                    finished_at=webui_core.datetime.datetime.now().isoformat(),
+                    progress={"kind": "daily_forecast_archive_evaluation",
+                              "phase": "completed",
+                              "completed": result.get("archive_scope", {}).get("total_validated_forecasts", 0),
+                              "total": result.get("archive_scope", {}).get("total_validated_forecasts", 0),
+                              "selected_limit": params.get("limit", 1000),
+                              "selected_so_far": result.get("archive_scope", {}).get("evaluated_forecasts", 0)})
+    except Exception as exc:
+        webui_core.logger.exception("Daily forecast archive evaluation failed")
+        jobs.update(job_id, status="failed", error=f"{type(exc).__name__}: {exc}",
+                    finished_at=webui_core.datetime.datetime.now().isoformat(),
+                    progress={"kind": "daily_forecast_archive_evaluation", "phase": "failed"})
+
+
 @_native_get("/api/daily-forecast/evaluation")
 def evaluate_daily_forecast_archive(request: Request) -> Response:
-    """Return a read-only, explicitly unaccepted evaluation for this account."""
+    """Queue one de-duplicated read-only archive evaluation for the local scope."""
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
-            from webui.services.paths import user_root
-            from data_store.daily_forecast_repo import DailyForecastRepository
-            from webui.services.daily_forecast_evaluation_service import evaluate_account_archive
-
-            result = evaluate_account_archive(
-                DailyForecastRepository(user_root() / "data"), limit=1000
-            )
-    except C6AuthenticationError as exc:
-        response = _c6_auth_error(exc)
-        response.headers["Cache-Control"] = "no-store"
-        return response
-    except (OSError, ValueError) as exc:
+        job, created = webui_core.JOB_SERVICE.start_active_idempotent(
+            "daily_forecast_archive_evaluation", {"limit": 1000},
+            _run_daily_forecast_archive_evaluation,
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
         response = _json_response({"success": False, "status": "not_confirmed",
-                                   "error": str(exc)}, status_code=409)
+                                   "error": str(exc)}, status_code=503)
         response.headers["Cache-Control"] = "no-store"
         return response
-    response = _json_response({"success": True, **result})
+    response = _json_response({
+        "success": True, "status": job.get("status"), "job_id": job.get("id"),
+        "already_running": not created,
+        "progress": job.get("progress"),
+        "result": job.get("result") if job.get("status") == "completed" else None,
+        "error": job.get("error") if job.get("status") == "failed" else None,
+    }, status_code=202 if job.get("status") in {"queued", "running"} else 200)
     response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -1277,7 +1269,7 @@ def daily_forecast_target_history(request: Request) -> Response:
         return _json_response({"success": False, "error": "daily_forecast_target_dates_invalid"},
                               status_code=400)
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             from webui.services.paths import results_dir
             from data_store.daily_forecast_repo import DailyForecastRepository
 
@@ -1300,7 +1292,7 @@ def daily_forecast_target_history(request: Request) -> Response:
 def daily_forecast_get(request: Request, forecast_id=None) -> Response:
     from webui.services.review_orchestration_service import ReviewRequestError
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             result = webui_core.get_daily_forecast(_path_param(request, "forecast_id", forecast_id))
     except C6AuthenticationError as exc:
         return _c6_auth_error(exc)
@@ -1374,7 +1366,7 @@ def run_daily_forecast(request: Request) -> Response:
         return _json_response({"success": False, "status": "not_confirmed",
                                "reasons": ["forecast_request_too_large"]}, status_code=413)
     try:
-        with c6_request_user_scope(request.headers, _c6_auth_service(), webui_core.USER_ROOT):
+        with _single_user_scope(request):
             payload = _request_json(request)
             scope_error = _stock_universe_rejection_response(payload.get("code"))
             if scope_error:
@@ -1457,20 +1449,20 @@ def chart_rank_evidence(request: Request) -> Response:
 
 @_native_get("/api/forward-ledger/summary")
 def get_forward_ledger_summary(request: Request) -> Response:
-    from analysis.forward_ledger import DEFAULT_DB_PATH, get_ledger_summary
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    from analysis.forward_ledger import get_ledger_summary
+    db_path = _resolved_app_db_path()
     return _json_response({"success": True, "ledger": get_ledger_summary(db_path)})
 
 
 @_native_post("/api/forward-ledger/run")
 def run_forward_ledger_snapshot(request: Request) -> Response:
-    from analysis.forward_ledger import DEFAULT_DB_PATH, get_ledger_summary
+    from analysis.forward_ledger import get_ledger_summary
     from data_store.eod_control_state import read_worker_status
     from scripts.eod_collector_scheduler import (
         record_forward_ledger_from_eod_result, run_forward_ledger_maturity,
     )
 
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    db_path = _resolved_app_db_path()
     status = read_worker_status()
     detail = status.get("last_result_detail") if isinstance(status.get("last_result_detail"), dict) else {}
     frozen_result = {
@@ -1494,18 +1486,18 @@ def run_forward_ledger_snapshot(request: Request) -> Response:
 
 @_native_post("/api/holding-rebalance/check")
 def check_holding_rebalance(request: Request) -> Response:
-    from analysis.forward_ledger import DEFAULT_DB_PATH, evaluate_holding_rebalance
+    from analysis.forward_ledger import evaluate_holding_rebalance
     payload = _request_json(request)
     codes = payload.get("codes") if isinstance(payload, dict) else []
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    db_path = _resolved_app_db_path()
     result = evaluate_holding_rebalance(codes, db_path=db_path)
     return _json_response({"success": bool(result.get("ok")), **result})
 
 
 @_native_get("/api/mine-sweeper/blacklist")
 def get_mine_sweeper_blacklist(request: Request) -> Response:
-    from analysis.mine_sweeper import DEFAULT_DB_PATH, HARD_MINE_RULES_SUMMARY, list_blacklist
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    from analysis.mine_sweeper import HARD_MINE_RULES_SUMMARY, list_blacklist
+    db_path = _resolved_app_db_path()
     items = list_blacklist(db_path=db_path)
     return _json_response({
         "success": True,
@@ -1517,12 +1509,12 @@ def get_mine_sweeper_blacklist(request: Request) -> Response:
 
 @_native_post("/api/mine-sweeper/blacklist/add")
 def add_mine_sweeper_blacklist(request: Request) -> Response:
-    from analysis.mine_sweeper import DEFAULT_DB_PATH, add_to_blacklist, list_blacklist
+    from analysis.mine_sweeper import add_to_blacklist, list_blacklist
     payload = _request_json(request)
     code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
     name = str(payload.get("name") or "").strip() if isinstance(payload, dict) else ""
     reason = str(payload.get("reason") or "").strip() if isinstance(payload, dict) else ""
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    db_path = _resolved_app_db_path()
     try:
         item = add_to_blacklist(code, name=name, reason=reason, db_path=db_path)
     except ValueError as exc:
@@ -1533,10 +1525,10 @@ def add_mine_sweeper_blacklist(request: Request) -> Response:
 
 @_native_post("/api/mine-sweeper/blacklist/remove")
 def remove_mine_sweeper_blacklist(request: Request) -> Response:
-    from analysis.mine_sweeper import DEFAULT_DB_PATH, list_blacklist, remove_from_blacklist
+    from analysis.mine_sweeper import list_blacklist, remove_from_blacklist
     payload = _request_json(request)
     code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    db_path = _resolved_app_db_path()
     removed = remove_from_blacklist(code, db_path=db_path)
     items = list_blacklist(db_path=db_path)
     return _json_response({"success": True, "removed": removed, "count": len(items), "items": items})
@@ -1544,7 +1536,7 @@ def remove_mine_sweeper_blacklist(request: Request) -> Response:
 
 @_native_post("/api/mine-sweeper/check")
 def check_mine_sweeper_batch(request: Request) -> Response:
-    from analysis.mine_sweeper import DEFAULT_DB_PATH, evaluate_batch_mines
+    from analysis.mine_sweeper import evaluate_batch_mines
     from datetime import datetime, timezone
     payload = _request_json(request)
     raw_codes = payload.get("codes") if isinstance(payload, dict) else []
@@ -1554,7 +1546,7 @@ def check_mine_sweeper_batch(request: Request) -> Response:
         codes = [str(c).strip() for c in raw_codes if str(c).strip()]
     else:
         codes = []
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    db_path = _resolved_app_db_path()
     cutoff = datetime.now(timezone.utc)
     try:
         from data_store.official_calendar import latest_completed_session
@@ -1578,11 +1570,11 @@ def get_ai_brief_status_api(request: Request) -> Response:
 
 @_native_post("/api/ai-brief/analyze")
 def post_ai_brief_analyze_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, generate_stock_ai_brief
+    from analysis.ai_brief_service import StockResearchAIBlocked, generate_stock_ai_brief
     payload = _request_json(request)
     code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
     force = bool(payload.get("force")) if isinstance(payload, dict) else False
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    db_path = _resolved_app_db_path()
     try:
         result = generate_stock_ai_brief(code, force=force, db_path=db_path)
     except StockResearchAIBlocked as exc:
@@ -1596,11 +1588,11 @@ def post_ai_brief_analyze_api(request: Request) -> Response:
 
 @_native_post("/api/ai-brief/news-events")
 def post_ai_news_events_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, classify_stock_news_events
+    from analysis.ai_brief_service import StockResearchAIBlocked, classify_stock_news_events
     payload = _request_json(request)
     code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
     force = bool(payload.get("force")) if isinstance(payload, dict) else False
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    db_path = _resolved_app_db_path()
     try:
         result = classify_stock_news_events(code, force=force, db_path=db_path)
     except StockResearchAIBlocked as exc:
@@ -1614,8 +1606,8 @@ def post_ai_news_events_api(request: Request) -> Response:
 
 @_native_get("/api/ai-brief/watchlist-digest")
 def get_ai_watchlist_digest_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, generate_watchlist_daily_digest
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    from analysis.ai_brief_service import StockResearchAIBlocked, generate_watchlist_daily_digest
+    db_path = _resolved_app_db_path()
     wl_items = webui_core.WATCHLIST_SERVICE.list_items()
     codes = [str(x.get("code") or "").strip() for x in wl_items if str(x.get("code") or "").strip()]
     try:
@@ -1631,8 +1623,8 @@ def get_ai_watchlist_digest_api(request: Request) -> Response:
 
 @_native_post("/api/ai-brief/watchlist-digest/refresh")
 def post_ai_watchlist_digest_refresh_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, DEFAULT_DB_PATH, generate_watchlist_daily_digest
-    db_path = os.environ.get("LUMO_DB_PATH") or DEFAULT_DB_PATH
+    from analysis.ai_brief_service import StockResearchAIBlocked, generate_watchlist_daily_digest
+    db_path = _resolved_app_db_path()
     wl_items = webui_core.WATCHLIST_SERVICE.list_items()
     codes = [str(x.get("code") or "").strip() for x in wl_items if str(x.get("code") or "").strip()]
     try:
@@ -2342,8 +2334,11 @@ def start_batch_analysis(request: Request) -> Response:
     params["update_recommendations"] = bool(payload.get("update_recommendations"))
     # Client-supplied mode fields are never trusted for a ranking exemption.
     params["_admission_entrypoint"] = "batch-analysis-v1"
-    job = webui_core.JOB_SERVICE.start("batch_analysis", params, webui_core._run_batch_analysis_job)
-    return _json_response({"success": True, "job": webui_core._get_job_snapshot(job["id"])})
+    job, created = webui_core.JOB_SERVICE.start_active_idempotent(
+        "batch_analysis", params, webui_core._run_batch_analysis_job,
+    )
+    return _json_response({"success": True, "already_running": not created,
+                           "job": webui_core._get_job_snapshot(job["id"])})
 
 
 @_native_post("/api/push/scan-now")
@@ -2371,10 +2366,11 @@ def start_explicit_single_quick_review(request: Request) -> Response:
     # This marker is server-owned and the job type/code count are checked again
     # when results are read back. A batch payload cannot claim the exemption.
     params["_admission_entrypoint"] = webui_core.SINGLE_REVIEW_ENTRYPOINT
-    job = webui_core.JOB_SERVICE.start(
+    job, created = webui_core.JOB_SERVICE.start_active_idempotent(
         "batch_analysis", params, webui_core._run_batch_analysis_job,
     )
-    return _json_response({"success": True, "job": webui_core._get_job_snapshot(job["id"])})
+    return _json_response({"success": True, "already_running": not created,
+                           "job": webui_core._get_job_snapshot(job["id"])})
 
 
 @_native_post("/api/quick-review-llm")
@@ -2721,102 +2717,19 @@ def _safe_portfolio_user_id(value: Any) -> bool:
                                *(f"LPT{n}" for n in range(1, 10))}
 
 
-def _portfolio_authenticated_user_id(request: Request) -> tuple[str | None, Response | None]:
-    """Resolve C5 identity only from every Authorization header value."""
-    def unavailable() -> tuple[None, Response]:
-        return None, _json_response({
-            "success": False, "status": "blocked",
-            "reason_codes": ["portfolio_auth_unavailable"],
-        }, status_code=503)
-
-    try:
-        from webui.services.portfolio_auth import PortfolioAuthError, resolve_portfolio_user_id
-    except Exception:
-        return unavailable()
-
-    try:
-        headers = getattr(request, "headers", None)
-        multi_items = getattr(headers, "multi_items", None)
-        if not callable(multi_items):
-            return None, _json_response({
-                "success": False, "status": "blocked",
-                "reason_codes": ["authorization_header_api_unavailable"],
-            }, status_code=503)
-        items = multi_items()
-        authorization_values: list[str] = []
-        for item in items:
-            if not isinstance(item, (tuple, list)) or len(item) != 2:
-                return None, _json_response({
-                    "success": False, "status": "blocked",
-                    "reason_codes": ["authorization_header_api_unavailable"],
-                }, status_code=503)
-            name, value = item
-            if not isinstance(name, str):
-                return None, _json_response({
-                    "success": False, "status": "blocked",
-                    "reason_codes": ["authorization_header_api_unavailable"],
-                }, status_code=503)
-            if name.casefold() == "authorization":
-                authorization_values.append(value)
-        user_id = resolve_portfolio_user_id(authorization_values)
-        if not _safe_portfolio_user_id(user_id):
-            return None, _json_response({
-                "success": False, "status": "blocked",
-                "reason_codes": ["auth_identity_invalid"],
-            }, status_code=503)
-        return user_id, None
-    except PortfolioAuthError as exc:
-        status_code = exc.status_code if exc.status_code in {401, 403, 503} else 503
-        reason_code = (exc.reason_code if status_code in {401, 403}
-                       else "portfolio_auth_unavailable"
-                       if exc.reason_code not in {
-                           "auth_root_not_configured", "auth_root_invalid", "auth_store_unavailable",
-                           "auth_session_record_invalid", "auth_identity_invalid",
-                       } else exc.reason_code)
-        return None, _json_response({
-            "success": False, "status": "blocked", "reason_codes": [reason_code],
-        }, status_code=status_code)
-    except Exception:
-        # Header/API/storage details are deliberately not reflected to clients.
-        return unavailable()
-
-
-def _portfolio_authenticated(handler):
-    """Keep the validated identity scope active for the complete route call."""
-    from functools import wraps
-    import inspect
-    from webui.services.user_context import user_scope
-
-    if inspect.iscoroutinefunction(handler):
-        @wraps(handler)
-        async def async_authenticated(request: Request, *args, **kwargs):
-            user_id, error_response = _portfolio_authenticated_user_id(request)
-            if error_response is not None:
-                return error_response
-            with user_scope(user_id):
-                return await handler(request, *args, **kwargs)
-
-        return async_authenticated
-
-    @wraps(handler)
-    def sync_authenticated(request: Request, *args, **kwargs):
-        user_id, error_response = _portfolio_authenticated_user_id(request)
-        if error_response is not None:
-            return error_response
-        with user_scope(user_id):
-            return handler(request, *args, **kwargs)
-
-    return sync_authenticated
-
-
 def _portfolio_user_context():
-    """Return only a trusted, validated request identity and tenant root."""
+    """Return only the fixed local legacy identity and existing data root."""
     from webui.services.user_context import current_user_id
 
     user_id = current_user_id()
     if not _safe_portfolio_user_id(user_id):
         return None, None
     return user_id, _portfolio_readonly_tenant_root(user_id)
+
+
+_PORTFOLIO_IDENTITY_OVERRIDE_FIELDS = frozenset({
+    "user_id", "tenant_id", "_user_id", "actor_id", "created_by", "owner_id", "account_id",
+})
 
 
 def _portfolio_secure_open_directory(path: Path, expected_identity=None):
@@ -2828,8 +2741,27 @@ def _portfolio_secure_open_directory(path: Path, expected_identity=None):
                  or any(type(value) is not int or value < 0 for value in expected_identity))):
         return None
     if (not isinstance(path, Path) or not path.is_absolute()
-            or any(part in {"", ".", ".."} for part in path.parts[1:])
-            or os.name != "posix" or not hasattr(os, "O_DIRECTORY")
+            or any(part in {"", ".", ".."} for part in path.parts[1:])):
+        return None
+    if os.name == "nt":
+        from webui.services.portfolio_local_readers import _validate_no_reparse_components
+        try:
+            root = _validate_no_reparse_components(path)
+            info = root.lstat()
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & reparse_flag):
+                return None
+            identity = (int(info.st_dev), int(info.st_ino))
+            if expected_identity is not None and identity != expected_identity:
+                return None
+            # Windows directory descriptors do not provide the POSIX openat
+            # contract; the shared reader revalidates this fixed root before,
+            # during, and after its bounded history-file read.
+            return None, identity
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+    if (os.name != "posix" or not hasattr(os, "O_DIRECTORY")
             or not hasattr(os, "O_NOFOLLOW")
             or os.open not in getattr(os, "supports_dir_fd", set())
             or not hasattr(os, "geteuid") or os.geteuid() == 0):
@@ -2894,7 +2826,8 @@ def _portfolio_readonly_tenant_root_ref(user_id: str, expected_identity=None):
         if opened is None:
             return None
         descriptor, identity = opened
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
         return root, identity
     except (OSError, RuntimeError, TypeError, ValueError):
         return None
@@ -2910,6 +2843,27 @@ def _portfolio_history_rows_readonly(root: Path, expected_root_identity: tuple[i
     """Read the tenant's bounded prediction-history JSON without creating it."""
     import stat
     from webui.services.portfolio_local_readers import MAX_HISTORY_BYTES
+
+    if os.name == "nt":
+        from webui.services.portfolio_local_readers import _read_history_windows
+        payload = _read_history_windows(root, expected_root_identity)
+
+        def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result: dict[str, Any] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("prediction_history_duplicate_json_key")
+                result[key] = value
+            return result
+
+        def reject_non_finite_constant(value: str) -> None:
+            raise ValueError(f"prediction_history_non_finite_json_number:{value}")
+
+        rows = json.loads(payload.decode("utf-8-sig"), object_pairs_hook=reject_duplicate_keys,
+                          parse_constant=reject_non_finite_constant)
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("prediction_history_root_or_row_invalid")
+        return rows
 
     opened_root = _portfolio_secure_open_directory(root, expected_root_identity)
     if opened_root is None:
@@ -3076,7 +3030,6 @@ def _portfolio_preview_rows(rows: Any, fields: tuple[str, ...]) -> list[dict[str
 
 
 @_native_get("/api/portfolio/query-save-history")
-@_portfolio_authenticated
 def list_portfolio_query_save_history(request: Request) -> Response:
     """List explicit tenant history IDs; never choose a default/latest source."""
     from webui.services.portfolio_local_readers import HISTORY_ID_PATTERN, POOL_SCHEMA
@@ -3151,7 +3104,6 @@ def list_portfolio_query_save_history(request: Request) -> Response:
 
 
 @_native_get("/api/portfolio/query-save-history/:history_id/preview")
-@_portfolio_authenticated
 def preview_portfolio_query_save_history(request: Request, history_id=None) -> Response:
     from webui.services.portfolio_local_readers import HISTORY_ID_PATTERN
     from webui.services.user_context import current_user_id
@@ -3368,7 +3320,6 @@ def _run_portfolio_build(job_id: str, params: dict[str, Any]) -> None:
 
 
 @_native_post("/api/portfolio/build")
-@_portfolio_authenticated
 def build_portfolio(request: Request) -> Response:
     """Queue an isolated C5 research build; missing evidence remains blocked."""
     user_id, _root = _portfolio_user_context()
@@ -3376,6 +3327,9 @@ def build_portfolio(request: Request) -> Response:
         return _json_response({"success": False, "status": "blocked",
                                "reason_codes": ["trusted_user_scope_required"]}, status_code=503)
     payload = _request_json(request)
+    if any(field in payload for field in _PORTFOLIO_IDENTITY_OVERRIDE_FIELDS):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["request_identity_override_forbidden"]}, status_code=400)
     candidate_snapshot_id = payload.get("candidate_snapshot_id")
     candidate_input_hash = payload.get("candidate_input_hash")
     if candidate_snapshot_id is None or candidate_input_hash is None:
@@ -3490,7 +3444,6 @@ def build_portfolio(request: Request) -> Response:
 
 
 @_native_get("/api/portfolio/jobs/:job_id")
-@_portfolio_authenticated
 def get_portfolio_job(request: Request, job_id=None) -> Response:
     """Read only portfolio jobs from the caller's trusted tenant store."""
     user_id, root = _portfolio_user_context()
@@ -3514,7 +3467,6 @@ def get_portfolio_job(request: Request, job_id=None) -> Response:
 
 
 @_native_get("/api/portfolio/:portfolio_id")
-@_portfolio_authenticated
 def get_portfolio(request: Request, portfolio_id=None) -> Response:
     user_id, root = _portfolio_user_context()
     if user_id is None or root is None:
@@ -3529,7 +3481,6 @@ def get_portfolio(request: Request, portfolio_id=None) -> Response:
 
 
 @_native_post("/api/portfolio/:portfolio_id/review")
-@_portfolio_authenticated
 def append_portfolio_review(request: Request, portfolio_id=None) -> Response:
     user_id, root = _portfolio_user_context()
     if user_id is None or root is None:
@@ -3539,10 +3490,10 @@ def append_portfolio_review(request: Request, portfolio_id=None) -> Response:
     headers = getattr(request, "headers", None)
     key = headers.get("Idempotency-Key") if headers is not None and hasattr(headers, "get") else None
     payload = _request_json(request)
+    if any(field in payload for field in _PORTFOLIO_IDENTITY_OVERRIDE_FIELDS):
+        return _json_response({"success": False, "status": "blocked",
+                               "reason_codes": ["request_identity_override_forbidden"]}, status_code=400)
     review_payload = dict(payload)
-    for identity_field in ("user_id", "tenant_id", "_user_id", "actor_id",
-                           "created_by", "owner_id", "account_id"):
-        review_payload.pop(identity_field, None)
     review_payload["actor_id"] = user_id
     if not isinstance(key, str) or not key.strip():
         import hashlib
@@ -4373,7 +4324,7 @@ def screener_run(request: Request) -> Response:
     snapshot_user = None
     if persist_query:
         try:
-            snapshot_user = resolve_c6_request_identity(request.headers, _c6_auth_service())
+            snapshot_user = {"id": "legacy", "username": "本机用户"}
         except C6AuthenticationError as exc:
             return _c6_auth_error(exc)
     from data_store.official_calendar import latest_completed_session
@@ -4803,6 +4754,27 @@ def get_system_research_health(request: Request) -> Response:
         )
 
 
+@_native_get("/api/formal-validation/status")
+def get_formal_validation_status(request: Request) -> Response:
+    """Read-only account-scoped status for the separately preregistered study."""
+    try:
+        from analysis.formal_validation_ledger import get_status
+        from data_store.connection import readonly_db_path
+        from webui.services.user_context import current_user_id
+
+        account_id = str(current_user_id() or "legacy")
+        return _json_response(
+            get_status(readonly_db_path(), account_id=account_id),
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception as exc:  # noqa: BLE001 — status visibility must not start or mutate a study
+        return _json_response(
+            {"registration_status": "unknown", "formal_writes_enabled": False,
+             "error_type": type(exc).__name__},
+            status_code=500, headers={"Cache-Control": "no-store"},
+        )
+
+
 @_native_post("/api/system/research-health/run")
 def run_system_research_health_now(request: Request) -> Response:
     """Manually trigger an immediate full research-logic health inspection."""
@@ -5004,13 +4976,9 @@ def watchlist_auto_archive_update(request: Request) -> Response:
 
 def _watchlist_auto_archive_response(*, enabled=None) -> Response:
     from webui.services.eod_portfolio_review import account_preference
-    from webui.services.user_context import current_user_id
-    user_id = current_user_id()
-    if not user_id:
-        if not _login_required_enabled():
-            user_id = "local_default"
-        else:
-            return _json_response({"error": "authorization_required"}, status_code=401)
+    # Application login is removed. Use the dedicated local preference path;
+    # legacy named-account preferences remain untouched.
+    user_id = "local_default"
     try:
         return _json_response({"success": True, **account_preference(
             webui_core.USER_ROOT, user_id, enabled=enabled)})
@@ -5061,7 +5029,7 @@ def _watchlist_samples_response(run: bool) -> Response:
 
 @_native_get("/api/watchlist")
 def watchlist_list(request: Request) -> Response:
-    return _watchlist_response(webui_core.WATCHLIST_SERVICE.list_with_quotes)
+    return _watchlist_response(webui_core.WATCHLIST_SERVICE.list_with_quotes_responsive)
 
 
 @_native_get("/api/watchlist/codes")

@@ -1,7 +1,7 @@
 {
-  "version": "sse-announced-2024-2026-v1",
+  "version": "sse-reviewed-2024-2027-v2",
   "exchange": "SSE",
-  "verified_on": "2026-11-13",
+  "verified_on": "2026-12-26",
   "years": {
     "2024": {
       "published": "2023-12-26",
@@ -99,6 +99,35 @@
           "10-01",
           "10-07"
         ]
+      ]
+    },
+    "2027": {
+      "published": "2026-12-24",
+      "url": "https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20261224_10842072.shtml",
+      "coverage_type": "full",
+      "coverage_note": "全年交易日按周一至周五扣除上交所2027年休市安排；两份来源配合覆盖全年。若上交所发布临时或更正休市公告，必须记录新来源、公告日期并升版本，未核对修订前不声称最新完整。",
+      "sources": [
+        {
+          "kind": "annual_exchange_closure_schedule",
+          "published": "2026-12-24",
+          "url": "https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20261224_10842072.shtml"
+        },
+        {
+          "kind": "exchange_trading_day_rule",
+          "published": "2026-04-24",
+          "effective": "2026-07-06",
+          "url": "https://www.sse.com.cn/lawandrules/sselawsrules2025/trade/universal/c/c_20260424_10816492.shtml"
+        }
+      ],
+      "known_open": ["01-04", "02-15", "04-06", "05-06", "06-10", "09-16", "10-08"],
+      "closed": [
+        ["01-01", "01-03"],
+        ["02-05", "02-13"],
+        ["04-03", "04-05"],
+        ["05-01", "05-05"],
+        ["06-09", "06-09"],
+        ["09-15", "09-15"],
+        ["10-01", "10-07"]
       ]
     }
   }

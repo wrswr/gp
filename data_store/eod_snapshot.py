@@ -545,6 +545,7 @@ def build_eod_manifest(
     field_coverage: Mapping[str, Any] | None = None,
     raw_paths: Sequence[str] = (),
     failures: Sequence[str] = (),
+    calendar_file_sha256: str | None = None,
     created_at: Any | None = None,
 ) -> dict[str, Any]:
     day = _compact_date(anchor_date)
@@ -556,6 +557,10 @@ def build_eod_manifest(
             raise EODSnapshotError(f"invalid {name}")
     if not calendar_sha256 or set(str(calendar_sha256).lower()) == {"0"}:
         raise EODSnapshotError("calendar_sha256_missing_or_placeholder")
+    if calendar_file_sha256 is not None:
+        digest = str(calendar_file_sha256).lower()
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest) or set(digest) == {"0"}:
+            raise EODSnapshotError("calendar_file_sha256_missing_or_invalid")
     coverage_status = str(coverage.get("status") or "not_ready")
     if coverage_status not in VALID_COVERAGE_STATUSES:
         raise EODSnapshotError(f"invalid coverage status: {coverage_status}")
@@ -586,6 +591,8 @@ def build_eod_manifest(
         "request_keys": sorted(set(str(item) for item in request_keys)),
         "code_version": code_version,
     }
+    if calendar_file_sha256 is not None:
+        core["calendar_file_sha256"] = str(calendar_file_sha256).lower()
     snapshot_id = sha256_json(core)
     manifest = {
         "schema_version": EOD_SNAPSHOT_SCHEMA_VERSION,
@@ -613,6 +620,8 @@ def build_eod_manifest(
         "news_pit_status": "not_backfilled",
         "formal_chain_touched": False,
     }
+    if calendar_file_sha256 is not None:
+        manifest["calendar_file_sha256"] = str(calendar_file_sha256).lower()
     return manifest
 
 
@@ -659,6 +668,11 @@ def read_manifest(path: str | Path) -> dict[str, Any]:
     calendar_sha256 = str(manifest.get("calendar_sha256") or "").lower()
     if len(calendar_sha256) != 64 or any(ch not in "0123456789abcdef" for ch in calendar_sha256) or set(calendar_sha256) == {"0"}:
         raise EODSnapshotError(f"calendar fingerprint missing or invalid: {target}")
+    calendar_file_sha256 = manifest.get("calendar_file_sha256")
+    if calendar_file_sha256 is not None:
+        digest = str(calendar_file_sha256).lower()
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest) or set(digest) == {"0"}:
+            raise EODSnapshotError(f"calendar source-file fingerprint missing or invalid: {target}")
     return manifest
 
 

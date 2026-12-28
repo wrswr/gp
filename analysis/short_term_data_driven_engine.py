@@ -207,14 +207,23 @@ def _fit_weights_on_slice(
     fwd_slice: np.ndarray,
     *,
     horizon: int = 1,
+    enable_fdr_experiment: bool = False,
 ) -> tuple[dict[str, float], dict[str, dict[str, Any]]]:
-    """Screen Rank-IC weights with horizon-aware HAC; this is not confirmation."""
+    """Screen Rank-IC weights with horizon-aware HAC; this is not confirmation.
+
+    ``enable_fdr_experiment`` is an offline comparison switch. Production
+    callers intentionally keep the default path and existing screen unchanged.
+    """
     raw_stats: dict[str, dict[str, Any]] = {}
     raw_weights: dict[str, float] = {}
+    raw_estimates: dict[str, tuple[float | None, float | None, int]] = {}
+    factor_values: dict[str, np.ndarray] = {}
     for key, label in FACTOR_META:
         vals = feat_slice[key].to_numpy(dtype=float)
         hac_lag = max(0, int(horizon) - 1)
         ic, t_stat, n = _spearman_ic(vals, fwd_slice, hac_lag=hac_lag)
+        raw_estimates[key] = (ic, t_stat, n)
+        factor_values[key] = vals
         active = (
             ic is not None
             and t_stat is not None
@@ -237,6 +246,71 @@ def _fit_weights_on_slice(
             "direction": ("正向 Rank IC" if ic > 0 else "负向 Rank IC") if (active and ic is not None) else "筛选未通过",
             "status": "active" if active else "noise_dropped",
         }
+
+    if enable_fdr_experiment is True:
+        # Reuse the six-factor BH implementation from the isolated D-batch
+        # experiment. Importing it here keeps the default/production path
+        # independent of that module.
+        from analysis.d_batch_risk_shadow import _bh_adjust, _student_t_two_sided
+
+        p_values = {
+            key: (
+                _student_t_two_sided(float(t_stat), n - 2)
+                if t_stat is not None and n > 2 else None
+            )
+            for key, (_ic, t_stat, n) in raw_estimates.items()
+        }
+        q_values = _bh_adjust(p_values)
+        experiment_active = {
+            key for key, (ic, t_stat, n) in raw_estimates.items()
+            if ic is not None and t_stat is not None
+            and n >= MIN_REALIZED_SAMPLES
+            and q_values.get(key) is not None and q_values[key] <= 0.20
+            and abs(t_stat) >= 1.65 and abs(ic) >= 0.05
+        }
+
+        collinear_pruned: set[str] = set()
+        if {"ret_3d", "ret_5d"}.issubset(experiment_active):
+            ret3 = factor_values["ret_3d"]
+            ret5 = factor_values["ret_5d"]
+            paired = np.isfinite(ret3) & np.isfinite(ret5)
+            if int(paired.sum()) >= 3:
+                corr = float(np.corrcoef(ret3[paired], ret5[paired])[0, 1])
+                if math.isfinite(corr) and abs(corr) > 0.75:
+                    ret3_t = abs(raw_estimates["ret_3d"][1] or 0.0)
+                    ret5_t = abs(raw_estimates["ret_5d"][1] or 0.0)
+                    # Deterministic tie break retains ret_3d.
+                    pruned_key = "ret_5d" if ret3_t >= ret5_t else "ret_3d"
+                    experiment_active.discard(pruned_key)
+                    collinear_pruned.add(pruned_key)
+
+        for key, (ic, t_stat, _n) in raw_estimates.items():
+            active = key in experiment_active
+            raw_weights[key] = ic if active and ic is not None else 0.0
+            stat = raw_stats[key]
+            stat.update({
+                "fdr_p_value": round(p_values[key], 8) if p_values[key] is not None else None,
+                "fdr_q_value": round(q_values[key], 8) if q_values.get(key) is not None else None,
+                "multiple_testing_corrected": True,
+                "collinear_pruned": key in collinear_pruned,
+                "experiment_id": "walk_forward_bh6_collinear_v1",
+                "selection_contract": {
+                    "factor_family_size": len(FACTOR_META),
+                    "two_sided": True,
+                    "bh_q_max": 0.20,
+                    "abs_t_min": 1.65,
+                    "abs_ic_min": 0.05,
+                    "momentum_abs_corr_prune_above": 0.75,
+                },
+                "direction": (
+                    ("正向 Rank IC" if ic > 0 else "负向 Rank IC")
+                    if active and ic is not None else "筛选未通过"
+                ),
+                "status": (
+                    "collinear_pruned" if key in collinear_pruned
+                    else "active" if active else "noise_dropped"
+                ),
+            })
 
     abs_sum = sum(abs(v) for v in raw_weights.values())
     norm_weights = {

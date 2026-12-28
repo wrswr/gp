@@ -13,7 +13,12 @@ import math
 import os
 import time
 from typing import Any, Iterable
-from data_store.stock_universe import current_stock_universe_rejection, is_st_security_name
+from data_store.stock_universe import (
+    current_stock_universe_rejection,
+    is_sh_sz_mainboard_code,
+    normalize_sh_sz_mainboard_ts_code,
+    normalize_stock_code,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,15 +75,45 @@ def fetch_eod_daily_batch(
     from data_store.daily_market_data_service import fetch_source_daily as _fetch_daily_with_provenance
 
     submitted_roster = list(expected_roster or [])
-    eligible_roster = [row for row in submitted_roster if isinstance(row, dict)
-                       and not current_stock_universe_rejection(
-                           row.get("ts_code") or row.get("code") or row.get("symbol"),
-                           row.get("name") or row.get("stock_name"),
-                       )]
-    excluded_roster_count = len(submitted_roster) - len(eligible_roster)
-    codes = [str(row.get("ts_code") or row.get("code") or row.get("symbol") or "").strip().upper()
-             for row in eligible_roster]
-    codes = [code for code in codes if code]
+    eligible_by_code: dict[str, dict[str, Any]] = {}
+    rejected_exchange_codes: list[str] = []
+    excluded_roster_count = 0
+    duplicate_roster_codes: list[str] = []
+    for value in submitted_roster:
+        row = value if isinstance(value, dict) else {"ts_code": value}
+        raw_code = row.get("ts_code") or row.get("code") or row.get("symbol") or ""
+        code = normalize_sh_sz_mainboard_ts_code(raw_code)
+        if not code:
+            digits = normalize_stock_code(raw_code)
+            if digits and is_sh_sz_mainboard_code(digits):
+                # A main-board code with a malformed or mismatched explicit
+                # suffix is a contract error, not an out-of-scope exclusion.
+                rejected_exchange_codes.append(str(raw_code).strip().upper())
+            else:
+                excluded_roster_count += 1
+            continue
+        name = row.get("name") or row.get("stock_name")
+        if current_stock_universe_rejection(code, name):
+            excluded_roster_count += 1
+            continue
+        if code in eligible_by_code:
+            duplicate_roster_codes.append(code)
+            continue
+        eligible_by_code[code] = {**row, "ts_code": code}
+    if rejected_exchange_codes:
+        return {
+            "status": "not_ready", "rows": [],
+            "errors": ["expected_roster_exchange_suffix_mismatch_or_invalid"],
+            "request_count": 0, "permission_status": "not_checked",
+            "params": {
+                "trade_date": day,
+                "rejected_roster_codes": sorted(rejected_exchange_codes),
+                "expected_n": len(eligible_by_code),
+                "duplicate_roster_codes": sorted(set(duplicate_roster_codes)),
+            },
+        }
+    eligible_roster = list(eligible_by_code.values())
+    codes = list(eligible_by_code)
     sources = tuple(dict.fromkeys(
         str(source).strip().lower() for source in source_order
         if str(source).strip().lower() in SUPPORTED_EOD_SOURCES
@@ -97,6 +132,8 @@ def fetch_eod_daily_batch(
         "expected_n": len(codes),
         "stock_universe": "shenzhen_shanghai_mainboard_non_st",
         "excluded_out_of_scope_count": excluded_roster_count,
+        "duplicate_roster_codes_deduplicated": sorted(set(duplicate_roster_codes)),
+        "duplicate_roster_code_count": len(duplicate_roster_codes),
         "ts_codes_sha256": hashlib.sha256(
             json.dumps(codes, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),

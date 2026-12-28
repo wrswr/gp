@@ -415,27 +415,12 @@
     else parentSignal?.addEventListener("abort", abortFromParent, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      let token;
-      try {
-        const provider = global.LumoPortfolioAuth;
-        if (!provider || typeof provider.getAccessToken !== "function") throw new Error("provider_missing");
-        token = await provider.getAccessToken();
-      } catch (_) {
-        const error = new Error("登录/认证未接通");
-        error.authUnavailable = true;
-        throw error;
-      }
-      if (typeof token !== "string" || !/^[A-Za-z0-9_-]{54}$/.test(token)) {
-        const error = new Error("登录/认证未接通");
-        error.authUnavailable = true;
-        throw error;
-      }
       if (controller.signal.aborted) {
         const error = new Error("Aborted");
         error.name = "AbortError";
         throw error;
       }
-      const headers = { ...(options?.headers || {}), Authorization: `Bearer ${token}` };
+      const headers = { ...(options?.headers || {}) };
       const response = await fetch(url, { ...options, headers, signal: controller.signal });
       let body;
       try { body = await response.json(); }
@@ -448,7 +433,6 @@
       }
       return body;
     } catch (error) {
-      if (error?.authUnavailable) throw error;
       if (error?.name === "AbortError" && !parentSignal?.aborted) throw new Error("请求超时，可重试或检查本地服务状态");
       throw error;
     } finally {
@@ -627,7 +611,6 @@
         result_row_count_expected: previewSource.result_row_count_expected,
       };
       const denominatorRows = Object.entries(denominatorCounts).filter(([, value]) => Number.isInteger(value));
-      const authUnavailable = !global.LumoPortfolioAuth || typeof global.LumoPortfolioAuth.getAccessToken !== "function";
       container.innerHTML = `
         <section class="portfolio-workbench" aria-live="polite">
           <header class="portfolio-workbench__header">
@@ -655,7 +638,6 @@
             </dl>` : ""}
             <button type="button" data-action="preview-query-save" ${state.previewBusy || !selectedHistory || !AS_OF_PATTERN.test(state.asOfDraft) ? "disabled" : ""}>${state.previewBusy ? "预览中…" : "预览所选历史记录"}</button>
             <p class="portfolio-workbench__query-save-status" role="status">${escapeHtml(state.historyMessage)}</p>
-            ${authUnavailable ? `<p class="portfolio-workbench__blockers" role="alert">登录/认证未接通；需要内存认证接口 window.LumoPortfolioAuth.getAccessToken()。当前不会发送无头请求。</p>` : ""}
             ${state.previewDisplay ? `<section class="portfolio-workbench__query-save-preview" aria-label="所选候选池预览">
               <h4>预览证据</h4>
               <p>来源 ${escapeHtml(previewSource.source_id || "未知")} · 类型 ${escapeHtml(previewSource.source_kind || "未知")} · as_of ${escapeHtml(previewSource.as_of || "未知")}</p>
@@ -671,7 +653,7 @@
               ${previewSource.c1_ready === true && !state.previewAuthorization ? `<p class="portfolio-workbench__blockers" role="status">C1 就绪标记未与服务端候选快照 ID/input_hash 及快照内容完整配对；不能提交组合构建。</p>` : ""}
             </section>` : ""}
           </section>
-          <p class="portfolio-workbench__note" role="note">候选来源、历史记录归属及哈希真实性由服务端在当前认证用户范围内重新读取和核验；浏览器显示不能替代服务端校验。</p>
+          <p class="portfolio-workbench__note" role="note">候选来源、历史记录归属及哈希真实性由服务端在本机单用户数据范围内重新读取和核验；浏览器显示不能替代服务端校验。</p>
           <p class="portfolio-workbench__candidate-batch">候选批次：${escapeHtml(candidateDenominator(candidateSnapshot))}</p>
           ${blockersNow.length ? `<div class="portfolio-workbench__blockers" role="status"><strong>暂不可构建</strong><ul>${blockersNow.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul></div>` : ""}
           ${state.jobId ? `<p class="portfolio-workbench__job">任务：${escapeHtml(state.jobId)}</p>` : ""}
@@ -757,7 +739,7 @@
       const controller = new AbortController();
       state.historyController = controller;
       state.historyBusy = true;
-      state.historyMessage = "正在读取当前认证用户的随查随存历史记录…";
+      state.historyMessage = "正在读取本机单用户的随查随存历史记录…";
       render();
       try {
         const response = await requestJson(options.historyListUrl, { signal: controller.signal }, options.timeoutMs);
@@ -783,7 +765,7 @@
         return state.historyItems;
       } catch (error) {
         if (epoch !== state.historyEpoch || controller.signal.aborted) return null;
-        state.historyMessage = error?.authUnavailable ? "登录/认证未接通" : (error?.message || "读取历史记录失败");
+        state.historyMessage = error?.message || "读取历史记录失败";
         return null;
       } finally {
         if (epoch === state.historyEpoch) {
@@ -865,7 +847,7 @@
         return response;
       } catch (error) {
         if (epoch !== state.previewEpoch || controller.signal.aborted) return null;
-        state.historyMessage = error?.authUnavailable ? "登录/认证未接通" : (error?.message || "候选预览失败");
+        state.historyMessage = error?.message || "候选预览失败";
         return null;
       } finally {
         if (epoch === state.previewEpoch) {

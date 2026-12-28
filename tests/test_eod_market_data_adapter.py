@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from data_store import eod_market_data_adapter as adapter
 
@@ -283,3 +284,72 @@ def test_malformed_identity_provider_row_is_not_filtered_and_blocks_batch(monkey
     resolution = resolve_identity_evidence(result["params"], result["source_details"])
     assert resolution["malformed_rows"] == ["params.identity_batch_malformed_records[0]"]
     assert resolution["conflict_codes"] == [code]
+
+
+@pytest.mark.parametrize("submitted", [
+    [{"ts_code": "601800"}],
+    [{"ts_code": "601800.SH"}],
+    [{"ts_code": "601800"}, {"ts_code": "601800.SH"}],
+])
+def test_refrozen_bare_and_standard_rosters_match_identity_market_and_hash(monkeypatch, submitted):
+    from data_store import reserve_daily_sources
+    from data_store.eod_snapshot import roster_hash
+    from scripts import eod_collector_scheduler as scheduler
+
+    _allow_identity(monkeypatch, ["601800.SH"])
+    monkeypatch.setattr(adapter.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(reserve_daily_sources, "fetch_reserve_daily",
+                        lambda *_args, **_kwargs: (None, {"status": "empty"}))
+    fetched = []
+
+    def fake_fetch(code, start, end, *, source_order, **_kwargs):
+        fetched.append(code)
+        return pd.DataFrame([{
+            "timestamps": "2026-11-12 00:00:00", "open": 10.0,
+            "high": 10.5, "low": 9.8, "close": 10.2, "volume": 1000.0,
+        }]), {
+            "source": "sina", "source_attempts": [{
+                "source": "sina", "status": "returned", "row_count": 1,
+            }],
+            "adjustment_contract": {
+                "provider": "sina_daily_kline", "adjustment_mode": "raw",
+                "basis_reference_status": "known", "basis_reference": "unadjusted",
+            },
+            "received_at": "2026-11-12T08:00:00+00:00",
+        }
+
+    monkeypatch.setattr("data_store.daily_market_data_service.fetch_source_daily", fake_fetch)
+    refrozen = scheduler._freeze_roster_codes(submitted)
+    result = adapter.fetch_eod_daily_batch("20261112", submitted, source_order=("sina",))
+
+    assert refrozen == [{"ts_code": "601800.SH", "status": "active"}]
+    assert fetched == ["601800"]
+    assert result["status"] == "success"
+    assert result["params"]["ts_codes"] == ["601800.SH"]
+    assert result["params"]["duplicate_roster_code_count"] == max(0, len(submitted) - 1)
+    assert result["rows"][0]["ts_code"] == "601800.SH"
+    assert result["params"]["st_checks"][0]["ts_code"] == "601800.SH"
+    assert result["params"]["st_checks"][0]["status"] == "verified_non_st"
+    assert roster_hash(scheduler._freeze_roster_codes([submitted[0]])) == roster_hash(refrozen)
+    assert result["params"]["ts_codes_sha256"] == __import__("hashlib").sha256(
+        b'["601800.SH"]'
+    ).hexdigest()
+
+
+def test_wrong_exchange_suffix_is_rejected_before_fetch_or_identity_lookup(monkeypatch):
+    from data_store.eod_snapshot import roster_hash
+    from scripts import eod_collector_scheduler as scheduler
+
+    with pytest.raises(ValueError, match="exchange_suffix"):
+        scheduler._freeze_roster_codes([{"ts_code": "601800.SZ"}])
+    monkeypatch.setattr("data_store.daily_market_data_service.fetch_source_daily",
+                        lambda *_args, **_kwargs: pytest.fail("wrong exchange suffix must not fetch"))
+    result = adapter.fetch_eod_daily_batch(
+        "20261112", [{"ts_code": "601800.SZ"}], source_order=("sina",),
+    )
+    assert result["status"] == "not_ready"
+    assert result["errors"] == ["expected_roster_exchange_suffix_mismatch_or_invalid"]
+    assert result["params"]["rejected_roster_codes"] == ["601800.SZ"]
+    assert roster_hash(scheduler._freeze_roster_codes(["601800"])) == roster_hash(
+        scheduler._freeze_roster_codes(["601800.SH"])
+    )

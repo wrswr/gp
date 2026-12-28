@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
+from http.cookies import SimpleCookie, CookieError
 import re
 from typing import Any, Iterator, Mapping
 
@@ -37,6 +38,41 @@ def _authorization_values(headers: Any) -> list[str]:
     return []
 
 
+def _cookie_values(headers: Any) -> list[str]:
+    getter = getattr(headers, "get_all", None)
+    if callable(getter):
+        try:
+            values = getter("cookie")
+        except (AssertionError, KeyError, TypeError, ValueError):
+            return []
+        return [] if values is None else [str(value) for value in values]
+    if isinstance(headers, Mapping):
+        return [str(value) for key, value in headers.items()
+                if str(key).casefold() == "cookie"]
+    return []
+
+
+def c6_session_cookie_from_headers(headers: Any) -> str | None:
+    """Read one opaque HttpOnly session cookie without accepting duplicates."""
+    values = _cookie_values(headers)
+    if not values:
+        return None
+    if len(values) != 1:
+        raise C6AuthenticationError("session_cookie_ambiguous")
+    try:
+        parsed = SimpleCookie()
+        parsed.load(values[0])
+    except CookieError as exc:
+        raise C6AuthenticationError("session_cookie_invalid") from exc
+    morsel = parsed.get("lumo_c6_session")
+    if morsel is None:
+        return None
+    token = morsel.value.strip()
+    if not _TOKEN_RE.fullmatch(token):
+        raise C6AuthenticationError("session_cookie_invalid")
+    return token
+
+
 def resolve_c6_request_identity(headers: Any, auth_service: Any) -> dict[str, str]:
     """Resolve one authenticated local account or raise a stable auth error."""
     token = bearer_token_from_headers(headers)
@@ -53,7 +89,10 @@ def resolve_c6_request_identity(headers: Any, auth_service: Any) -> dict[str, st
 def bearer_token_from_headers(headers: Any) -> str:
     values = _authorization_values(headers)
     if not values:
-        raise C6AuthenticationError("authorization_required")
+        token = c6_session_cookie_from_headers(headers)
+        if token is None:
+            raise C6AuthenticationError("authorization_required")
+        return token
     if len(values) != 1 or "," in values[0]:
         raise C6AuthenticationError("authorization_header_ambiguous")
     scheme, separator, token = values[0].strip().partition(" ")

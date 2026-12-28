@@ -353,17 +353,31 @@ def test_rolling_annualized_chains_report_days_geometrically(tmp_path):
         day = (start + timedelta(days=index)).isoformat()
         rows.extend(
             {"date": day, "score": 72, "quant": 60, "ret": value}
-            for _ in range(2)
+            for _ in range(2 * 30)
         )
     _write_csv(tmp_path, "backtest_rebuilt_20260520_000000.csv", rows)
 
     daily = _daily_map(ScoringHealthService([tmp_path]).health())
 
     expected = annualize_chained(returns, [2] * len(returns))
+    assert expected == pytest.approx(-22.37, abs=1e-2)
     last_day = (start + timedelta(days=len(returns) - 1)).isoformat()
     assert daily[last_day]["rolling_annualized_return"] == pytest.approx(expected, abs=1e-2)
-    # 单日报告仅有 2 个样本，不输出单日年化值。
-    assert daily[last_day]["annualized_return"] is None
+    # End-to-end daily counts are the original weights scaled by 30 to meet
+    # the current daily display gate. The independently calculated expected
+    # retains the original weights because uniform scaling leaves the chain unchanged.
+    assert daily[last_day]["annualized_return"] is not None
+
+    low_dir = tmp_path / "original-two-samples-per-day"
+    low_rows = []
+    for index, value in enumerate(returns):
+        day = (start + timedelta(days=index)).isoformat()
+        low_rows.extend({"date": day, "score": 72, "quant": 60, "ret": value} for _ in range(2))
+    _write_csv(low_dir, "backtest_rebuilt_20260520_000000.csv", low_rows)
+    low_daily = _daily_map(ScoringHealthService([low_dir]).health())
+    assert low_daily[last_day]["avg_return"] is None
+    assert low_daily[last_day]["annualized_return"] is None
+    assert low_daily[last_day]["rolling_annualized_return"] is None
 
 
 def test_rolling_annualized_is_none_on_days_without_evaluable_samples(tmp_path):
@@ -377,6 +391,8 @@ def test_rolling_annualized_is_none_on_days_without_evaluable_samples(tmp_path):
 
     daily = _daily_map(ScoringHealthService([tmp_path]).health())
 
+    assert daily["2026-05-06"]["avg_return"] is None
+    assert daily["2026-05-06"]["annualized_return"] is None
     assert daily["2026-05-06"]["rolling_annualized_return"] is None
     assert daily["2026-05-07"]["evaluable"] == 0
     assert daily["2026-05-07"]["rolling_annualized_return"] is None
@@ -415,7 +431,7 @@ def test_rolling_annualized_weights_days_by_evaluable_count(tmp_path):
         day = (start + timedelta(days=index)).isoformat()
         rows.extend(
             {"date": day, "score": 72, "quant": 60, "ret": value}
-            for _ in range(count)
+            for _ in range(count * 30)
         )
     _write_csv(tmp_path, "backtest_rebuilt_20260520_000000.csv", rows)
 
@@ -423,7 +439,38 @@ def test_rolling_annualized_weights_days_by_evaluable_count(tmp_path):
 
     last_day = (start + timedelta(days=len(daily_returns) - 1)).isoformat()
     expected = annualize_chained(daily_returns, daily_weights)
+    assert expected == pytest.approx(-64.21, abs=1e-2)
     assert daily[last_day]["rolling_annualized_return"] == pytest.approx(expected, abs=1e-2)
+
+    low_dir = tmp_path / "original-unequal-daily-weights"
+    low_rows = []
+    for index, (value, count) in enumerate(zip(daily_returns, daily_weights)):
+        day = (start + timedelta(days=index)).isoformat()
+        low_rows.extend({"date": day, "score": 72, "quant": 60, "ret": value} for _ in range(count))
+    _write_csv(low_dir, "backtest_rebuilt_20260520_000000.csv", low_rows)
+    low_daily = _daily_map(ScoringHealthService([low_dir]).health())
+    assert low_daily[last_day]["avg_return"] is None
+    assert low_daily[last_day]["annualized_return"] is None
+    assert low_daily[last_day]["rolling_annualized_return"] is None
+
+
+def test_rolling_annualized_does_not_display_below_daily_sample_gate(tmp_path):
+    """Twenty days with 29 rows each still do not meet the daily 30-row gate."""
+    from datetime import date, timedelta
+
+    start = date(2026, 6, 1)
+    rows = []
+    for index in range(20):
+        day = (start + timedelta(days=index)).isoformat()
+        rows.extend({"date": day, "score": 72, "quant": 60, "ret": 1.0} for _ in range(29))
+    _write_csv(tmp_path, "backtest_rebuilt_20260620_000000.csv", rows)
+
+    daily = _daily_map(ScoringHealthService([tmp_path]).health())
+    last_day = (start + timedelta(days=19)).isoformat()
+    assert daily[last_day]["evaluable"] == 29
+    assert daily[last_day]["avg_return"] is None
+    assert daily[last_day]["annualized_return"] is None
+    assert daily[last_day]["rolling_annualized_return"] is None
 
 
 def test_report_window_absent_when_history_too_short(tmp_path, monkeypatch):
@@ -574,6 +621,30 @@ def test_directional_forecast_labels_v4_qfq_research_history_when_stock_samples_
     assert result["matching_identity_count"] == 4
     assert result["sample_count"] == 0
     assert "前复权研判观察样本" in result["basis"]
+
+
+def test_directional_forecast_does_not_label_mixed_sources_as_all_qfq():
+    import pandas as pd
+
+    rows = _direction_rows(1, code="600519", name="贵州茅台")
+    rows.extend(_direction_rows(1, code="600000", name="浦发银行"))
+    rows[0]["sample_source"] = "cross_source_verified_qfq_research_observation_v4"
+    rows[1]["sample_source"] = "legacy_backtest"
+    prepared = ScoringHealthService.prepare_direction_history(
+        pd.DataFrame(rows), as_of="2026-03-01",
+    )
+
+    result = ScoringHealthService.directional_forecast(
+        "600460", None, prepared,
+        require_exact_contract=True,
+        score_contract_version=_CURRENT_SCORE_CONTRACT,
+        scorer_manifest_hash=_CURRENT_SCORER_MANIFEST,
+    )
+
+    assert result["available"] is False
+    assert result["matching_identity_count"] == 2
+    assert result["sample_count"] == 0
+    assert result["basis"] == "混合来源历史样本"
 
 
 def test_directional_forecast_fails_closed_when_history_identity_columns_are_missing():

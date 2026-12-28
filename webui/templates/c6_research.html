@@ -43,7 +43,7 @@
 <body>
 <main>
   <header>
-    <div><p class="small"><a href="/">返回分析首页</a></p><h1>C6 历史研究摘要</h1><p class="small">上方历史摘要只读；下方预测与归档操作按单独的登录和数据准入路径执行，预测效果未确认。</p></div>
+    <div><p class="small"><a href="/">返回分析首页</a></p><h1>C6 历史研究摘要</h1><p class="small">上方历史摘要只读；下方预测与归档操作使用本机单用户数据目录并执行独立数据准入，预测效果未确认。</p></div>
     <span id="effectStatus" class="status">预测效果：未确认</span>
   </header>
   <section class="card" aria-labelledby="dailyForecastHeading">
@@ -61,16 +61,12 @@
     <section id="c6QuoteSnapshot" class="card" aria-label="最新报价快照" aria-live="polite" hidden></section>
     <ul id="c6DailyForecastResults" class="forecast-results"></ul>
     <div class="controls">
-      <label for="c6DailyAuthUsername">账户</label><input id="c6DailyAuthUsername" autocomplete="username">
-      <label for="c6DailyAuthPassword">密码</label><input id="c6DailyAuthPassword" type="password" autocomplete="current-password">
-      <button id="c6DailyAuthLogin" type="button">登录</button>
-      <button id="c6DailyAuthLogout" type="button" hidden>退出</button>
       <button id="c6DailyForecastLoadModel" type="button" disabled>加载本地 Kronos 研究模型</button>
       <button id="c6DailyForecastFormalRun" type="button" disabled>正式预测并归档</button>
-      <button id="c6DailyForecastEvaluate" type="button" disabled>只读评估本账户归档</button>
+      <button id="c6DailyForecastEvaluate" type="button" disabled>只读评估本机归档</button>
     </div>
-    <p id="c6DailyAuthStatus" class="meta" role="status" aria-live="polite">正式预测与账户归档需先登录；账户令牌只保存在当前页面内存。</p>
-    <p id="c6DailyForecastEvaluationStatus" class="meta" role="status" aria-live="polite"></p>
+    <p id="c6DailyAuthStatus" class="meta" role="status" aria-live="polite">本机单用户模式；正式预测与归档使用本机数据目录。</p>
+    <p id="c6DailyForecastEvaluationStatus" class="meta" role="status" aria-live="polite">只读档案描述统计；不产生正式有效分母，不参与生产准入。</p>
   </section>
   <section class="card warning" role="note">
     历史回放，不是当时保存的 Lumo 预测；数据点时股票池及复权/公司行动口径未独立确认。指标是横截面相对排序诊断，不是上涨概率、原始收益误差或交易信号。预测效果保持 <strong>not_confirmed</strong>。

@@ -41,6 +41,14 @@ B_RECENT_WINRATE_WARN = 0.45
 # 与 opportunity_report_generator「历史回测表现」同口径:预留最近 N 个交易日
 REPORT_RESERVE_TRADE_DAYS = 10
 _LOGGER = logging.getLogger(__name__)
+
+
+def _tier(score: float) -> str:
+    """Return the existing report tier using the canonical thresholds above."""
+    for threshold, name in TIER_THRESHOLDS:
+        if score >= threshold:
+            return name
+    return "C"
 _VERIFIED_RESEARCH_5D_DEFINITION = (
     "research_observation_after_close_verified_qfq_anchor_close_to_fifth_following_exchange_close;"
     "frozen_input_qfq_provenance_required;one_known_qfq_contract_for_anchor_and_target;"
@@ -123,6 +131,43 @@ def _stats(frame: pd.DataFrame) -> dict:
         "win_rate": round(float((evaluable["return_5d"] > 0).mean()), 4),
         "avg_return": round(float(evaluable["return_5d"].mean()), 4),
     }
+
+
+def _rolling_annualized_return(rows: list[dict], end_index: int | None = None) -> float | None:
+    """Compute the existing weighted geometric chain after its display gates."""
+    if not rows:
+        return None
+    end = len(rows) - 1 if end_index is None else end_index
+    if end < 0 or end >= len(rows) or rows[end].get("avg_return") is None:
+        return None
+    window = rows[max(0, end + 1 - RECENT_DAYS):end + 1]
+    evaluable_days = sum(
+        item.get("avg_return") is not None and item.get("evaluable", 0) > 0
+        for item in window
+    )
+    evaluable_samples = sum(
+        item.get("evaluable", 0) for item in window
+        if item.get("avg_return") is not None
+    )
+    if (evaluable_days < MIN_ANNUALIZATION_REPORT_DAYS
+            or evaluable_samples < MIN_ANNUALIZATION_STOCK_SAMPLES):
+        return None
+    return annualize_chained(
+        [item["avg_return"] for item in window],
+        [item["evaluable"] for item in window],
+    )
+
+
+def _direction_source_label(frame: pd.DataFrame) -> str:
+    source = "cross_source_verified_qfq_research_observation_v4"
+    if "sample_source" not in frame.columns or frame.empty:
+        return ""
+    values = frame["sample_source"].map(_clean_cell).tolist()
+    if values and all(value == source for value in values):
+        return "前复权研判观察样本"
+    if any(value == source for value in values):
+        return "混合来源历史样本"
+    return ""
 
 
 def _calendar_trade_days(anchor: pd.Timestamp) -> list[str]:
@@ -226,6 +271,237 @@ class ScoringHealthService:
         }
 
     @staticmethod
+    def prepare_direction_history(history: pd.DataFrame | None, as_of=None) -> pd.DataFrame | None:
+        """Prepare mature, current-universe historical outcomes for read-only display.
+
+        A five-day outcome enters this descriptive history only after five
+        following exchange sessions have closed. With an absent/stale local
+        calendar, retain the historical conservative 14-calendar-day buffer.
+        """
+        required = {"code", "score", "return_5d", "report_date"}
+        if history is None or history.empty or not required.issubset(history.columns):
+            return None
+
+        history_input_count = int(len(history))
+        frame, universe = _filter_current_research_universe(history)
+        frame["code_norm"] = frame["code"].map(_clean_code)
+        frame["score"] = pd.to_numeric(frame["score"], errors="coerce")
+        frame["return_5d"] = pd.to_numeric(frame["return_5d"], errors="coerce")
+        frame = frame[
+            frame["code_norm"].ne("")
+            & frame["score"].map(lambda value: pd.notna(value) and math.isfinite(float(value)))
+            & frame["return_5d"].map(lambda value: pd.notna(value) and math.isfinite(float(value)))
+        ].copy()
+        dates = pd.to_datetime(frame["report_date"], errors="coerce").dt.normalize()
+
+        try:
+            cutoff = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.now()
+            if cutoff.tzinfo is not None:
+                cutoff = cutoff.tz_convert("Asia/Shanghai").tz_localize(None)
+            cutoff = cutoff.normalize()
+        except (TypeError, ValueError, OverflowError):
+            frame = frame.iloc[0:0].copy()
+            frame.attrs.update({
+                "direction_history_prepared": True,
+                "direction_history_input_count": history_input_count,
+                "direction_history_mature_count": 0,
+                "research_universe": universe,
+                "direction_history_reason": "as_of_invalid",
+            })
+            return frame
+
+        open_days = []
+        try:
+            from data_store import calendar_repo
+
+            for value in calendar_repo.open_days():
+                text = str(value)
+                parsed = pd.to_datetime(
+                    text, format="%Y%m%d" if len(text) == 8 else None, errors="coerce",
+                )
+                if pd.notna(parsed) and parsed.normalize() < cutoff:
+                    open_days.append(parsed.normalize())
+            open_days = sorted(set(open_days))
+            if open_days and open_days[-1] < cutoff - pd.Timedelta(days=14):
+                open_days = []
+        except Exception:  # noqa: BLE001 — conservative fallback if calendar unavailable
+            open_days = []
+
+        if open_days:
+            matured = dates < open_days[-5] if len(open_days) >= 5 else pd.Series(
+                False, index=frame.index, dtype=bool,
+            )
+        else:
+            matured = dates <= (cutoff - pd.Timedelta(days=14))
+        frame = frame[matured.fillna(False)].copy()
+        frame.attrs.update({
+            "direction_history_prepared": True,
+            "direction_history_input_count": history_input_count,
+            "direction_history_mature_count": int(len(frame)),
+            "direction_history_as_of": cutoff.strftime("%Y-%m-%d"),
+            "research_universe": universe,
+        })
+        return frame
+
+    @staticmethod
+    def directional_forecast(
+        code: str,
+        score: float | None,
+        history: pd.DataFrame | None,
+        *,
+        require_exact_contract: bool = False,
+        score_contract_version: str | None = None,
+        scorer_manifest_hash: str | None = None,
+    ) -> dict:
+        """Read-only empirical five-day direction frequencies, never a scorer input."""
+        empty = {
+            "available": False,
+            "up_pct": None,
+            "down_pct": None,
+            "flat_pct": None,
+            "sample_count": 0,
+            "basis": "",
+            "direction_hit_pct": None,
+            "message": "历史样本不足，暂不显示五日方向样本频率。",
+            "reason": "history_unavailable",
+            "identity_filter_applied": bool(require_exact_contract),
+            "history_input_count": int(len(history)) if isinstance(history, pd.DataFrame) else 0,
+            "identity_input_count": 0,
+            "matching_identity_count": 0,
+            "mature_matching_count": 0,
+            "excluded_count": 0,
+            "excluded_by_reason": {},
+        }
+        if history is None or not isinstance(history, pd.DataFrame) or history.empty:
+            return empty
+        frame = (
+            history
+            if history.attrs.get("direction_history_prepared") is True
+            else ScoringHealthService.prepare_direction_history(history)
+        )
+        if frame is None:
+            if require_exact_contract:
+                required_identity = {"score_contract_version", "scorer_manifest_hash"}
+                if not required_identity.issubset(history.columns):
+                    count = int(len(history))
+                    return {
+                        **empty,
+                        "reason": "history_identity_columns_missing",
+                        "identity_input_count": count,
+                        "excluded_count": count,
+                        "excluded_by_reason": {"history_identity_columns_missing": count},
+                    }
+            return empty
+
+        history_input_count = int(frame.attrs.get("direction_history_input_count", len(history)))
+        identity_input_count = int(len(frame))
+        base = {
+            **empty,
+            "history_input_count": history_input_count,
+            "identity_input_count": identity_input_count,
+            "mature_matching_count": 0,
+        }
+        if frame.empty:
+            return {**base, "reason": frame.attrs.get("direction_history_reason", "insufficient_mature_history")}
+
+        matching = frame
+        excluded_by_reason: dict[str, int] = {}
+        if require_exact_contract:
+            current_contract = _clean_cell(score_contract_version)
+            current_manifest = _clean_cell(scorer_manifest_hash)
+            if not current_contract or not current_manifest:
+                count = len(frame)
+                return {
+                    **base,
+                    "reason": "current_score_identity_missing",
+                    "excluded_count": count,
+                    "excluded_by_reason": {"current_score_identity_missing": count},
+                }
+            required_identity = {"score_contract_version", "scorer_manifest_hash"}
+            if not required_identity.issubset(frame.columns):
+                count = len(frame)
+                return {
+                    **base,
+                    "reason": "history_identity_columns_missing",
+                    "excluded_count": count,
+                    "excluded_by_reason": {"history_identity_columns_missing": count},
+                }
+
+            keep = []
+            for _, row in frame.iterrows():
+                row_contract = _clean_cell(row.get("score_contract_version"))
+                row_manifest = _clean_cell(row.get("scorer_manifest_hash"))
+                if not row_contract and not row_manifest:
+                    reason = "history_both_identity_fields_missing"
+                elif not row_contract:
+                    reason = "history_score_contract_version_missing"
+                elif not row_manifest:
+                    reason = "history_scorer_manifest_hash_missing"
+                elif row_contract != current_contract or row_manifest != current_manifest:
+                    reason = "score_identity_mismatch"
+                else:
+                    reason = ""
+                keep.append(not reason)
+                if reason:
+                    excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
+            matching = frame.loc[pd.Series(keep, index=frame.index, dtype=bool)].copy()
+
+        matching_count = int(len(matching))
+        base.update({
+            "matching_identity_count": matching_count,
+            "mature_matching_count": matching_count,
+            "excluded_count": int(identity_input_count - matching_count),
+            "excluded_by_reason": excluded_by_reason,
+        })
+        normalized_code = _clean_code(code)
+        own = matching[matching["code_norm"] == normalized_code]
+        valid_score = score is not None and pd.notna(score) and math.isfinite(float(score))
+        if len(own) >= 20:
+            sample, basis, required = own, "该股历史回测", 20
+        elif not valid_score:
+            basis = _direction_source_label(matching)
+            return {
+                **base,
+                "reason": "insufficient_matching_mature_history",
+                "sample_count": 0,
+                "basis": basis,
+            }
+        else:
+            tier = _tier(float(score))
+            peers = matching[matching["score"].map(_tier) == tier]
+            research_label = _direction_source_label(peers)
+            if research_label:
+                research_label += "；"
+            if len(peers) < 30:
+                return {
+                    **base,
+                    "reason": "insufficient_matching_mature_history",
+                    "sample_count": int(len(peers)),
+                    "basis": f"{research_label}{tier}级历史样本",
+                }
+            sample = peers
+            basis = f"{research_label}{tier}级历史回测（非该股专属）"
+            required = 30
+
+        returns = sample["return_5d"]
+        count = int(len(returns))
+        up_count = int((returns > 0).sum())
+        down_count = int((returns < 0).sum())
+        flat_count = count - up_count - down_count
+        dominant = max(up_count, down_count)
+        return {
+            **base,
+            "available": count >= required,
+            "up_pct": round(up_count / count * 100, 1),
+            "down_pct": round(down_count / count * 100, 1),
+            "flat_pct": round(flat_count / count * 100, 1),
+            "sample_count": count,
+            "basis": basis,
+            "direction_hit_pct": round(dominant / count * 100, 1),
+            "message": "仅统计查询时点之前已走完5个交易日的历史研判结果；当前研判不使用未来行情，未来走势仅为预测。",
+            "reason": None if count >= required else "insufficient_matching_mature_history",
+        }
+
     def health(self, start_date: str | None = None, end_date: str | None = None,
                recent_month: bool = False) -> dict:
         try:
@@ -344,26 +620,7 @@ class ScoringHealthService:
             # 旧值不会因为中间空天而赖在窗口里),窗口内按可评估样本数加权几何链乘。
             # 当日 5 日收益尚未走完时不出数,否则前端会把上一日的陈旧值画成假平线。
             for index, row in enumerate(rows):
-                if row["avg_return"] is None:
-                    row["rolling_annualized_return"] = None
-                    continue
-                window = rows[max(0, index + 1 - RECENT_DAYS):index + 1]
-                evaluable_days = sum(
-                    item["avg_return"] is not None and item["evaluable"] > 0
-                    for item in window
-                )
-                evaluable_samples = sum(
-                    item["evaluable"] for item in window
-                    if item["avg_return"] is not None
-                )
-                if (evaluable_days < MIN_ANNUALIZATION_REPORT_DAYS
-                        or evaluable_samples < MIN_ANNUALIZATION_STOCK_SAMPLES):
-                    row["rolling_annualized_return"] = None
-                    continue
-                row["rolling_annualized_return"] = annualize_chained(
-                    [item["avg_return"] for item in window],
-                    [item["evaluable"] for item in window],
-                )
+                row["rolling_annualized_return"] = _rolling_annualized_return(rows, index)
             return rows
 
         ranked_recent = recent[recent["return_5d"].notna()].copy()

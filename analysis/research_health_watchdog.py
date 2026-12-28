@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -554,20 +555,54 @@ def _check_turnover_gate(session: dict[str, Any]) -> dict[str, Any]:
         regime = str(gate.get("regime") or "未知")
         details = {
             "trade_date": t_date,
+            "source_timestamp": gate.get("source_timestamp"),
+            "component_timestamp_checks": gate.get("component_timestamp_checks", {}),
+            "missing_timestamp_components": gate.get("missing_timestamp_components", []),
+            "source": gate.get("source"),
+            "transport_status": gate.get("transport_status"),
+            "data_status": gate.get("data_status", "unknown"),
+            "calendar_resolution": gate.get("calendar_resolution", "unknown"),
             "turnover_trillion": tv,
+            "diagnostic_turnover_trillion": gate.get("diagnostic_turnover_trillion"),
+            "production_legacy_turnover_trillion": gate.get("production_legacy_turnover_trillion"),
+            "production_legacy_source": gate.get("production_legacy_source"),
+            "production_decision_turnover_trillion": gate.get("production_decision_turnover_trillion"),
+            "production_decision_source": gate.get("production_decision_source"),
+            "production_decision_trade_date": gate.get("production_decision_trade_date"),
+            "decision_comparison_text": gate.get("decision_comparison_text"),
+            "verified_turnover_trillion": gate.get("verified_turnover_trillion"),
+            "verified_source": gate.get("verified_source"),
+            "verified_trade_date": gate.get("verified_trade_date"),
             "threshold_trillion": thr,
             "is_depressed": bool(gate.get("is_depressed")),
             "regime": regime,
+            "expected_components": gate.get("expected_components", []),
+            "received_components": gate.get("received_components", []),
+            "observed_rows": gate.get("observed_rows"),
+            "coverage_complete": bool(gate.get("coverage_complete")),
+            "integrity_reason": gate.get("integrity_reason"),
+            "source_attempts": gate.get("source_attempts", []),
+            "formal_shadow": gate.get("formal_shadow", {"status": "unknown"}),
+            "gate_decision_basis": gate.get("gate_decision_basis"),
         }
-        if tv is None or not t_date:
+        if gate.get("data_status") != "complete" or not gate.get("coverage_complete") or tv is None or not t_date:
+            status = str(gate.get("data_status") or "unknown")
+            received = len(gate.get("received_components") or [])
+            expected = len(gate.get("expected_components") or [])
+            reason = str(gate.get("integrity_reason") or "unknown")
+            actionable = status in {"partial", "stale", "unavailable"}
             return {
                 "id": "turnover_gate",
                 "name": "大盘 1.5 万亿量能闸门",
                 "status": "warn",
-                "summary": "暂未获取到有效的全市场成交额记录。",
-                "remediation": "点击「立即补跑盘后采集」刷新全市场日线后重试。",
-                "action_key": "run_eod",
-                "action_label": "补跑盘后采集",
+                "summary": (f"全市场量能数据状态={status}，传输={gate.get('transport_status') or 'unknown'}，"
+                            f"覆盖={received}/{expected}，原因={reason}；生产准入仍按历史兼容规则运行。"),
+                # DESIGN BOUNDARY (NOT A BUG): formal_shadow intentionally stays unknown without a verified
+                # full-market turnover provider (e.g. Tushare index_daily token); daily watchlist UI is unaffected.
+                "remediation": ("此为预期防脏数据保护，非系统 Bug；日常看自选股与走势不受影响。如需正式核验闸门，请配置 Tushare Token 或检查采集后重试。" if actionable else
+                                "此为预期防脏数据保护，非系统 Bug；日常看自选股与走势不受影响。当前为单位或新鲜度合同未验证，配置 Tushare Token 后自动转为已核验。"),
+                "action_key": "run_eod" if actionable else None,
+                "action_label": "补跑盘后采集" if actionable else None,
                 "details": details,
             }
         expected_iso = session.get("expected_eod_date") or ""
@@ -587,7 +622,7 @@ def _check_turnover_gate(session: dict[str, Any]) -> dict[str, Any]:
             "id": "turnover_gate",
             "name": "大盘 1.5 万亿量能闸门",
             "status": "ok",
-            "summary": f"{t_date} 两市成交额 {tv:.2f} 万亿（红线 {thr:.2f} 万亿 · {state_desc}）。",
+            "summary": f"{t_date} 沪深京成交额 {tv:.2f} 万亿（红线 {thr:.2f} 万亿 · {state_desc}）。",
             "remediation": "",
             "action_key": None,
             "action_label": None,
@@ -605,6 +640,189 @@ def _check_turnover_gate(session: dict[str, Any]) -> dict[str, Any]:
             "details": {},
         }
 
+
+def _check_calendar_coverage() -> dict[str, Any]:
+    """Check 7: reviewed exchange-calendar horizon and source completeness."""
+    try:
+        from data_store.official_calendar import calendar_coverage_health
+
+        health = calendar_coverage_health()
+        details = {
+            "status": health.get("status"),
+            "coverage_type": health.get("coverage_type"),
+            "coverage_through": health.get("coverage_through"),
+            "last_announced_date": health.get("last_announced_date"),
+            "days_to_coverage_end": health.get("days_to_coverage_end"),
+            # Keep source_url as the source attached to the current year for
+            # compatibility; coverage_source_url identifies the year actually
+            # supporting the reported coverage_through horizon.
+            "source_url": health.get("source_url"),
+            "coverage_source_url": health.get("coverage_source_url"),
+            "next_year_status": health.get("next_year_status"),
+            "gap_years": health.get("gap_years", []),
+        }
+
+        alert = health.get("alert")
+        if alert in {"coverage_gap", "calendar_source_unknown"}:
+            status = "error"
+            summary = "交易日历存在未覆盖年份或当前年份没有已审阅日历，日期解析保持未知。"
+        elif alert == "critical_30d":
+            status = "error"
+            summary = (
+                f"完整交易日历仅覆盖到 {health.get('coverage_through') or '未知'}，"
+                "剩余 30 天以内；请补入有来源的正式日历。"
+            )
+        elif alert in {"warning_90d", "partial_coverage"}:
+            status = "warn"
+            through = health.get("coverage_through") or health.get("last_announced_date") or "未连续覆盖"
+            summary = (
+                f"交易日历覆盖类型为 {health.get('coverage_type') or 'unknown'}，"
+                f"连续覆盖截至 {health.get('coverage_through') or '未知'}；公告日期截至 {through}，未列日期不推测。"
+            )
+        else:
+            status = "ok"
+            summary = (
+                f"完整交易日历覆盖截至 {health.get('coverage_through') or '未知'}；"
+                f"覆盖末年来源：{health.get('coverage_source_url') or health.get('source_url') or 'unknown'}。"
+            )
+        return {
+            "id": "official_calendar",
+            "name": "官方交易日历覆盖",
+            "status": status,
+            "summary": summary,
+            "remediation": (
+                "监测交易所后续临时休市或更正公告，并在核验后更新来源与日历版本；"
+                "部分公告只按已列日期解析。"
+            ),
+            "action_key": None,
+            "action_label": None,
+            "details": details,
+        }
+    except Exception as exc:
+        return {
+            "id": "official_calendar",
+            "name": "官方交易日历覆盖",
+            "status": "error",
+            "summary": f"官方交易日历读取异常（{type(exc).__name__}）。",
+            "remediation": "检查本地官方日历文件及其 JSON 格式。",
+            "action_key": None,
+            "action_label": None,
+            "details": {},
+        }
+
+
+def _check_formal_validation_status() -> dict[str, Any]:
+    """Read formal-study state only; watchdog never registers or freezes samples."""
+    try:
+        from analysis.formal_validation_ledger import get_status
+
+        state = get_status()
+        blockers = state.get("blockers") if isinstance(state.get("blockers"), list) else []
+        details = {
+            "registration_status": state.get("registration_status"),
+            "formal_writes_enabled": bool(state.get("formal_writes_enabled")),
+            "active_round_id": state.get("active_round_id"),
+            "expected_signal_days": state.get("expected_signal_days"),
+            "complete_signal_days": state.get("complete_signal_days", 0),
+            "effective_signal_days": state.get("effective_signal_days", 0),
+            "no_post_gate_signal_days": state.get("no_post_gate_signal_days", 0),
+            "due_signal_days": state.get("due_signal_days", 0),
+            "missing_due_signal_days": state.get("missing_due_signal_days", 0),
+            "missing_due_signal_dates": state.get("missing_due_signal_dates", []),
+            "missing_due_signal_reasons": state.get("missing_due_signal_reasons", []),
+            "signal_day_retry_window_dates": state.get("signal_day_retry_window_dates", []),
+            "expired_signal_day_dates": state.get("expired_signal_day_dates", []),
+            "unknown_signal_day_deadline_dates": state.get("unknown_signal_day_deadline_dates", []),
+            "pending_signal_days": state.get("pending_signal_days", 0),
+            "pending_signal_dates": state.get("pending_signal_dates", []),
+            "signal_day_audit_status": state.get("signal_day_audit_status"),
+            "unverified_due_signal_days": state.get("unverified_due_signal_days", 0),
+            "frozen_run_count": state.get("frozen_run_count", 0),
+            "incomplete_run_count": state.get("incomplete_run_count", 0),
+            "candidate_count": state.get("candidate_count", 0),
+            "post_gate_admitted_candidate_count": state.get("post_gate_admitted_candidate_count", 0),
+            "settled_candidate_count": state.get("settled_candidate_count", 0),
+            "not_filled_candidate_count": state.get("not_filled_candidate_count", 0),
+            "filled_entry_candidate_count": state.get("filled_entry_candidate_count", 0),
+            "filled_not_exited_candidate_count": state.get("filled_not_exited_candidate_count", 0),
+            "entry_outcome_denominator": state.get("entry_outcome_denominator", 0),
+            "unknown_entry_candidate_count": state.get("unknown_entry_candidate_count", 0),
+            "not_filled_rate": state.get("not_filled_rate"),
+            "benchmark_complete_candidate_count": state.get("benchmark_complete_candidate_count", 0),
+            "benchmark_pending_candidate_count": state.get("benchmark_pending_candidate_count", 0),
+            "unmatured_candidate_count": state.get("unmatured_candidate_count", 0),
+            "delayed_candidate_count": state.get("delayed_candidate_count", 0),
+            "missing_settlement_candidate_count": state.get("missing_settlement_candidate_count", 0),
+            "unsettled_or_missing_candidate_count": state.get("unsettled_or_missing_candidate_count", 0),
+            "calendar_indeterminate_candidate_count": state.get("calendar_indeterminate_candidate_count", 0),
+            "calendar_status": state.get("calendar_status"),
+            "evidence_status": state.get("evidence_status"),
+            "decision_status": state.get("decision_status"),
+            "criteria_checks": state.get("criteria_checks", {}),
+            "blockers": blockers,
+        }
+        if state.get("registration_status") != "preregistered":
+            return {
+                "id": "formal_validation", "name": "正式前瞻验证",
+                # DESIGN BOUNDARY (NOT A BUG): pending/not_registered is an intentional preregistration lock;
+                # daily personal watchlist viewing & trend tracks operate normally without registering.
+                "status": "pending", "summary": "正式前瞻验证尚未预注册（预期保护状态，非系统 Bug；日常看自选股与走势不受影响）；本检查为只读，没有创建正式样本。",
+                "remediation": "日常自选看盘无需处理；仅当需要正式启动 45 日前瞻审计时，再完成提交打标、自选来源与备份核验并执行预注册。",
+                "action_key": None, "action_label": None, "details": details,
+            }
+
+        decision_status = state.get("decision_status")
+        missing_dates = state.get("missing_due_signal_dates")
+        missing_dates = missing_dates if isinstance(missing_dates, list) else []
+        pending_dates = state.get("pending_signal_dates")
+        pending_dates = pending_dates if isinstance(pending_dates, list) else []
+        status = (
+            "error" if missing_dates else
+            "pending" if pending_dates else
+            "warn" if blockers or decision_status in {"insufficient_evidence", "criteria_not_met"} else
+            "ok"
+        )
+        rate = state.get("not_filled_rate")
+        rate_text = "未知" if rate is None else f"{float(rate) * 100:.1f}%"
+        summary = (
+            f"完整落盘 {state.get('complete_signal_days', 0)}/"
+            f"{state.get('expected_signal_days') if state.get('expected_signal_days') is not None else '未知'} 日，"
+            f"其中有后置准入的有效信号日 {state.get('effective_signal_days', 0)} 日，"
+            f"后置候选 {state.get('post_gate_admitted_candidate_count', 0)} 个。"
+            f"明确入场结果 {state.get('entry_outcome_denominator', 0)} 个，"
+            f"不可成交 {state.get('not_filled_candidate_count', 0)} 个（率 {rate_text}），"
+            f"未知入场 {state.get('unknown_entry_candidate_count', 0)} 个；"
+            f"已成交 {state.get('filled_entry_candidate_count', 0)} 个，"
+            f"其中已结 {state.get('settled_candidate_count', 0)} 个、"
+            f"已成交未退出 {state.get('filled_not_exited_candidate_count', 0)} 个。"
+            f"到期缺结算 {state.get('missing_settlement_candidate_count', 0)} 个，"
+            f"基准缺失 {state.get('benchmark_pending_candidate_count', 0)} 个；"
+            f"决策状态 {decision_status or '未知'}。"
+        )
+        if missing_dates:
+            retry_dates = state.get("signal_day_retry_window_dates")
+            retry_dates = set(retry_dates) if isinstance(retry_dates, list) else set()
+            reason_rows = state.get("missing_due_signal_reasons")
+            reason_rows = reason_rows if isinstance(reason_rows, list) else []
+            summary += " 未落盘日期 " + ", ".join(
+                f"{day}（{'待补' if day in retry_dates else '补跑窗口已过'}）" for day in missing_dates
+            ) + "。原因：当日 22:00 对账时未见完整冻结记录；次交易日 09:30 为补跑截止。"
+            details["missing_due_signal_reasons"] = reason_rows
+        elif pending_dates:
+            summary += " 待补日期 " + ", ".join(pending_dates) + "，当前仍在 15:05 至 22:00 的当日冻结窗口。"
+        return {
+            "id": "formal_validation", "name": "正式前瞻验证",
+            "status": status, "summary": summary,
+            "remediation": "核对同轮冻结日期、后置准入、真实入场结果和双基准证据；当日缺行可在次交易日09:30前补跑，未知项目不得计为通过。",
+            "action_key": None, "action_label": None, "details": details,
+        }
+    except Exception as exc:
+        return {
+            "id": "formal_validation", "name": "正式前瞻验证", "status": "warn",
+            "summary": f"正式前瞻状态读取失败（{type(exc).__name__}），没有执行写入。",
+            "remediation": "检查正式验证只读状态查询和账户数据库。",
+            "action_key": None, "action_label": None, "details": {},
+        }
 
 def _check_windvane_and_catalyst() -> dict[str, Any]:
     """Check 6: External windvane + overnight catalyst cache (distinguish 0 matches vs error)."""
@@ -631,18 +849,41 @@ def _check_windvane_and_catalyst() -> dict[str, Any]:
         from analysis.overnight_catalyst_service import scan_overnight_catalysts
 
         cat = scan_overnight_catalysts(force_refresh=False)
-        if isinstance(cat, dict):
-            matches = cat.get("matches") if isinstance(cat.get("matches"), list) else []
+        matches = cat.get("matches") if isinstance(cat, dict) else None
+        matches_valid = (
+            isinstance(matches, list)
+            and all(
+                isinstance(item, dict)
+                and isinstance(item.get("code"), str)
+                and re.fullmatch(r"\d{6}", item["code"].strip()) is not None
+                for item in matches
+            )
+        )
+        if isinstance(cat, dict) and cat.get("success") is True and matches_valid:
             updated = str(cat.get("updated_at") or "")
             cat_ok = True
+            details["catalyst_status"] = "success"
             details["catalyst_matches"] = len(matches)
             details["catalyst_updated_at"] = updated
             notes.append(
                 f"隔夜催化命中 {len(matches)} 只（{updated[:16].replace('T', ' ')}）"
                 if matches else f"隔夜催化扫描正常（当前无强催化，{updated[:16].replace('T', ' ')}）"
             )
+        elif isinstance(cat, dict) and cat.get("status") == "not_configured":
+            details["catalyst_status"] = "not_configured"
+            notes.append("隔夜催化模型未配置，扫描未完成")
+        elif isinstance(cat, dict) and cat.get("success") is False:
+            details["catalyst_status"] = "failed"
+            reason_code = cat.get("reason_code")
+            safe_reason = str(reason_code)[:80] if isinstance(reason_code, str) else "unknown_reason"
+            details["catalyst_reason_code"] = safe_reason
+            notes.append(f"隔夜催化扫描失败（{safe_reason}），不能判断暂无强催化")
+        elif isinstance(cat, dict):
+            details["catalyst_status"] = "unknown_or_invalid_response"
+            notes.append("隔夜催化状态未知或返回格式无效，不能判断暂无强催化")
         else:
-            notes.append("隔夜催化返回格式异常")
+            details["catalyst_status"] = "unknown_or_invalid_response"
+            notes.append("隔夜催化状态未知或返回格式无效，不能判断暂无强催化")
     except Exception as exc:
         notes.append(f"隔夜催化检查异常（{type(exc).__name__}）")
 
@@ -716,7 +957,7 @@ def run_research_health_check(
     trigger: str = "scheduled",
     persist: bool = True,
 ) -> dict[str, Any]:
-    """Execute all 6 condition-aware checks and persist the latest report."""
+    """Execute condition-aware checks, including read-only formal validation status."""
     instant = now.astimezone(_SHANGHAI) if now is not None else dt.datetime.now(_SHANGHAI)
     session = classify_market_session(instant)
     checks = [
@@ -726,6 +967,8 @@ def run_research_health_check(
         _check_scoring_jobs_health(),
         _check_turnover_gate(session),
         _check_windvane_and_catalyst(),
+        _check_calendar_coverage(),
+        _check_formal_validation_status(),
     ]
     counts = {
         "ok": sum(1 for c in checks if c["status"] == "ok"),
@@ -746,11 +989,19 @@ def run_research_health_check(
         overall_status = "ok"
         overall_label = f"全部正常（{counts['ok']}/{len(checks)} 项通过）"
 
-    actionable = [c for c in checks if c["status"] != "ok"]
-    overall_summary = (
-        f"当前时段：{session['label']}。{overall_label}。"
-        + (f" 需关注：{'；'.join(c['name'] for c in actionable)}。" if actionable else " 研判逻辑全链路数据与模型均处于健康状态。")
-    )
+    error_checks = [c["name"] for c in checks if c["status"] == "error"]
+    warn_checks = [c["name"] for c in checks if c["status"] == "warn"]
+    pending_checks = [c["name"] for c in checks if c["status"] == "pending"]
+    summary_parts = [f"当前时段：{session['label']}。{overall_label}。"]
+    if error_checks:
+        summary_parts.append(f"异常需处理：{'；'.join(error_checks)}。")
+    if warn_checks:
+        summary_parts.append(f"提醒：{'；'.join(warn_checks)}。")
+    if pending_checks:
+        summary_parts.append(f"待办：{'；'.join(pending_checks)}。")
+    if not error_checks and not warn_checks and not pending_checks:
+        summary_parts.append("研判逻辑全链路数据与模型均处于健康状态。")
+    overall_summary = " ".join(summary_parts)
     report = {
         "success": True,
         "trigger": trigger,

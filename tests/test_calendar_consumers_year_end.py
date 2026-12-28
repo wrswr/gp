@@ -11,8 +11,9 @@ from analysis.daily_forecast_service import DailyForecastService
 from analysis.quant_contracts import build_kline_input_contract
 from analysis.short_term_data_driven_engine import _calibrate_horizon, _compute_pit_features
 from data_store.official_calendar import (
-    calendar_rows, latest_completed_session, prospective_target_session,
-    reviewed_calendar_window,
+    calendar_rows, calendar_rows_with_status, latest_completed_session,
+    latest_completed_session_resolution, prospective_target_session,
+    reviewed_calendar_window, strict_official_calendar_window,
 )
 from scripts import eod_collector_scheduler as eod
 
@@ -35,8 +36,8 @@ def open_days(start, end):
     ("2026-12-29", "15:05:00", "2026-12-29", "2026-12-30"),
     ("2026-12-30", "15:05:00", "2026-12-30", "2026-12-31"),
     ("2026-12-31", "15:04:59", "2026-12-30", "2026-12-31"),
-    ("2026-12-31", "15:05:00", "2026-12-31", None),
-    ("2027-01-01", "15:05:00", None, None),
+    ("2026-12-31", "15:05:00", "2026-12-31", "2027-01-04"),
+    ("2027-01-01", "15:05:00", "2026-12-31", "2027-01-04"),
 ])
 def test_completed_and_next_session(day, clock, completed, next_target):
     at = instant(day, clock)
@@ -45,27 +46,49 @@ def test_completed_and_next_session(day, clock, completed, next_target):
     assert prospective_target_session(at) == next_target
 
 
-def test_review_window_keeps_supported_year_data_at_year_boundary():
+def test_operational_and_strict_windows_cover_officially_reviewed_years():
     window = reviewed_calendar_window("2026-12-23", before_days=7, after_days=14)
     assert window is not None
     start, end, schedule = window
     assert start == "2026-12-16"
-    assert end == "2026-12-31"
-    rows, _ = calendar_rows(start, end, schedule=schedule)
-    open_dates = [f"{day[:4]}-{day[4:6]}-{day[6:]}" for day, is_open in rows if is_open]
-    assert [day for day in open_dates if day > "2026-12-23"][:3] == [
+    assert end == "2027-01-06"
+    rows, _ = calendar_rows_with_status(start, end, schedule=schedule)
+    states = {f"{day[:4]}-{day[4:6]}-{day[6:8]}": status for day, status in rows}
+    assert [day for day in states if day > "2026-12-23" and states[day] != "closed"][:3] == [
         "2026-12-24", "2026-12-25", "2026-12-28",
     ]
-    assert reviewed_calendar_window("2027-01-01") is None
+    assert states["2027-01-04"] == "confirmed_open"
+    assert states["2027-01-05"] == states["2027-01-06"] == "confirmed_open"
+    strict = strict_official_calendar_window("2026-12-23", before_days=7, after_days=14)
+    assert strict is not None and strict[:2] == ("2026-12-16", "2027-01-06")
+    assert strict_official_calendar_window("2027-01-01") is not None
+
+
+def test_2027_full_year_window_and_2024_start_boundary():
+    window = reviewed_calendar_window("2027-01-01")
+    assert window is not None
+    start, end, schedule = window
+    assert (start, end) == ("2026-12-25", "2027-01-15")
+    rows, _ = calendar_rows_with_status(start, end, schedule=schedule)
+    states = {f"{day[:4]}-{day[4:6]}-{day[6:8]}": status for day, status in rows}
+    assert states["2027-01-01"] == "closed"
+    assert states["2027-01-04"] == "confirmed_open"
+    assert states["2027-01-05"] == states["2027-01-06"] == "confirmed_open"
+    # The configured calendar starts in 2024. Do not look through unsupported
+    # 2023 dates and infer a previous session.
+    assert latest_completed_session(instant("2024-01-01", "15:05:00")) is None
+    assert latest_completed_session_resolution(instant("2024-01-01", "15:05:00")) == {
+        "status": "unknown", "reason": "calendar_history_not_covered", "session_date": None,
+    }
 
 
 @pytest.mark.parametrize("day,clock,expected", [
     ("2026-12-17", "15:04:59", ["2026-12-17", "2026-12-18", "2026-12-21"]),
     ("2026-12-17", "15:05:00", ["2026-12-18", "2026-12-21", "2026-12-22"]),
     ("2026-12-28", "15:05:00", ["2026-12-29", "2026-12-30", "2026-12-31"]),
-    ("2026-12-29", "15:05:00", [None, None, None]),
-    ("2026-12-31", "15:04:59", [None, None, None]),
-    ("2026-12-31", "15:05:00", [None, None, None]),
+    ("2026-12-29", "15:05:00", ["2026-12-30", "2026-12-31", "2027-01-04"]),
+    ("2026-12-31", "15:04:59", ["2026-12-31", "2027-01-04", "2027-01-05"]),
+    ("2026-12-31", "15:05:00", ["2027-01-04", "2027-01-05", "2027-01-06"]),
 ])
 def test_real_formal_forecast_calendar_contract(day, clock, expected):
     # Synthetic prices; dates come from the reviewed calendar.
@@ -86,19 +109,34 @@ def test_real_formal_forecast_calendar_contract(day, clock, expected):
     snapshot = {"code": "600000", "exchange": "SSE", "anchor_date": anchor, "records": rows,
                 "input_contract": build_kline_input_contract(payload, request_at=request_at),
                 "origin_mode": "prospective"}
+    window = reviewed_calendar_window(anchor, before_days=7, after_days=14)
+    assert window is not None
+    covered_from, covered_through, schedule = window
+    status_rows, _ = calendar_rows_with_status(covered_from, covered_through, schedule=schedule)
+    open_dates = [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d, status in status_rows if status != "closed"]
+    provisional_dates = [f"{d[:4]}-{d[4:6]}-{d[6:8]}" for d, status in status_rows
+                         if status == "provisional_open"]
     cal = {
         "exchange": "SSE", "source": "local-reviewed-calendar-test",
-        "version": "test-projection", "as_of": "2025-12-23T16:00:00+08:00",
-        "covered_from": anchor, "covered_through": "2026-12-31",
-        "open_dates": open_days(anchor, "2026-12-31"), "complete": True,
+        "version": schedule["version"], "as_of": "2025-12-23T16:00:00+08:00",
+        "covered_from": covered_from, "covered_through": covered_through,
+        "open_dates": open_dates, "complete": not provisional_dates,
+        "official_complete": not provisional_dates,
+        "operational_complete": True,
+        "coverage_type": "announced_partial" if provisional_dates else "full_year_reviewed",
+        "calendar_status": "provisional" if provisional_dates else "confirmed",
+        "provisional_open_dates": provisional_dates,
+        "source_urls": {"2027": schedule["years"]["2027"]["url"]},
     }
     result = DailyForecastService().predict(snapshot, "zero-return-b0-v1", generated_at=at.isoformat(),
                                             request_id=f"calendar-{day}-{clock}", calendar_ref=cal)
     assert [r["target_date"] for r in result["horizon_results"]] == expected
-    if expected[0] is None:
-        assert result["target_contract"]["target_resolution"] == "unconfirmed"
-        assert "calendar_does_not_cover_three_sessions" in result["reason_codes"]
-        assert all(r["label_state"] == "pending" for r in result["horizon_results"])
+    assert all(r["label_state"] == "pending" for r in result["horizon_results"])
+    expected_resolution = "provisional" if any(day in provisional_dates for day in expected) else "confirmed"
+    assert result["target_contract"]["target_resolution"] == expected_resolution
+    assert [item["target_resolution"] for item in result["horizon_results"]] == [
+        "provisional" if day in provisional_dates else "confirmed" for day in expected
+    ]
 
 
 def test_five_day_legacy_and_current_historical_screen():
@@ -142,9 +180,9 @@ def test_twenty_session_research_labels_do_not_shorten():
 
 @pytest.mark.parametrize("day,clock,reason", [
     ("2026-12-17", "15:04:59", "after_close_cutoff_not_reached"),
-    ("2027-01-01", "15:05:00", "official_completed_session_unavailable"),
+    ("2027-01-01", "15:05:00", "today_exchange_closed"),
 ])
-def test_eod_maturity_blocks_before_close_or_unknown_year(tmp_path, day, clock, reason):
+def test_eod_maturity_blocks_before_close_or_exchange_holiday(tmp_path, day, clock, reason):
     db = tmp_path / "ledger.sqlite"
     result = eod.run_forward_ledger_maturity(db_path=str(db), now=instant(day, clock))
     assert result["reason"] == reason and result["matured"] == 0

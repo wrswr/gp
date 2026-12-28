@@ -1,24 +1,27 @@
-/* Supplier token never leaves this form for browser storage. App session is tab-scoped. */
+/* Supplier token stays server-side; local app settings use the single-user API. */
 (() => {
   "use strict";
   const sessionKey = "lumo.jvquant.app-session";
-  let stored = null;
-  try { stored = JSON.parse(sessionStorage.getItem(sessionKey) || "null"); } catch (_) {}
+  let stored = { enabled: false };
+  try {
+    const previous = JSON.parse(sessionStorage.getItem(sessionKey) || "null");
+    stored.enabled = previous?.enabled === true;
+    // Remove legacy bearer credentials from browser storage immediately.
+    sessionStorage.setItem(sessionKey, JSON.stringify(stored));
+  } catch (_) {}
   const originalFetch = window.fetch.bind(window);
   // Only the three individual GET endpoints can opt into paid fallback.
   // Batch endpoints and all POST requests remain untouched.
   window.fetch = (input, options = {}) => {
     try {
       const url = new URL(typeof input === "string" ? input : input.url, window.location.href);
-      if (stored?.token && stored.enabled === true && url.origin === window.location.origin &&
+      if (stored?.enabled === true && url.origin === window.location.origin &&
           (!options.method || options.method.toUpperCase() === "GET") && typeof input === "string" &&
           /^\/api\/(stock-kline|stock-analysis-suite|intraday-review)\/\d{6}$/.test(url.pathname)) {
         url.searchParams.set("jvquant_fallback", "1");
-        const headers = new Headers(options.headers || {});
-        headers.set("Authorization", `Bearer ${stored.token}`);
-        return originalFetch(url.toString(), { ...options, headers }).then(response => {
+        return originalFetch(url.toString(), { ...options, credentials: "same-origin" }).then(response => {
           if (response.status !== 401) return response;
-          stored = null;
+          stored = { enabled: false };
           try { sessionStorage.removeItem(sessionKey); } catch (_) {}
           // Expired optional fallback login must not disable the existing sources.
           return originalFetch(input, options);
@@ -30,13 +33,10 @@
   const form = document.getElementById("jvquantSettingsForm");
   if (!form) return;
   const status = document.getElementById("jvquantStatus");
-  const login = document.getElementById("jvquantLogin");
-  const logout = document.getElementById("jvquantLogout");
   const save = form.querySelector("button[type=submit]");
-  let session = stored?.token || null;
   let busy = false;
   function paint(cfg) {
-    stored = { token: session, enabled: cfg.single_stock_enabled === true };
+    stored = { enabled: cfg.single_stock_enabled === true };
     try { sessionStorage.setItem(sessionKey, JSON.stringify(stored)); } catch (_) {}
     form.elements.account_name.value = cfg.account_name || "";
     form.elements.token.value = "";
@@ -49,46 +49,16 @@
   async function request(url, options = {}) {
     const response = await originalFetch(url, { ...options, cache: "no-store", credentials: "same-origin" });
     const data = await response.json();
-    if (!response.ok || data.success !== true) throw new Error("操作未完成，请检查登录状态和输入格式。");
+    if (!response.ok || data.success !== true) throw new Error("操作未完成，请检查本机配置或数据目录。");
     return data;
   }
-  login.addEventListener("click", async () => {
-    if (busy) return;
-    busy = true; login.disabled = true;
-    try {
-      const data = await request("/api/c6/auth/login", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: document.getElementById("jvquantAppUser").value,
-          password: document.getElementById("jvquantAppPassword").value }),
-      });
-      session = data.access_token;
-      document.getElementById("jvquantAppPassword").value = "";
-      const settings = await request("/api/settings/jvquant", { headers: { Authorization: `Bearer ${session}` } });
-      paint(settings.settings);
-      save.disabled = false; logout.hidden = false; login.hidden = true;
-    } catch (_) {
-      session = null; save.disabled = true;
-      stored = null;
-      try { sessionStorage.removeItem(sessionKey); } catch (_) {}
-      status.textContent = "无法读取配置，请用本软件账户重新登录。";
-    } finally { busy = false; login.disabled = false; }
-  });
-  logout.addEventListener("click", async () => {
-    if (busy) return;
-    const old = session; session = null; save.disabled = true;
-    stored = null;
-    try { sessionStorage.removeItem(sessionKey); } catch (_) {}
-    form.reset(); login.hidden = false; logout.hidden = true;
-    status.textContent = "已退出，配置内容已清除显示。";
-    try { if (old) await request("/api/c6/auth/logout", { method: "POST", headers: { Authorization: `Bearer ${old}` } }); } catch (_) {}
-  });
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!session || busy) return;
+    if (busy) return;
     busy = true; save.disabled = true;
     try {
       const data = await request("/api/settings/jvquant", {
-        method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${session}` },
+        method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ account_name: form.elements.account_name.value,
           token: form.elements.token.value, clear_token: form.elements.clear_token.checked,
           single_stock_enabled: form.elements.single_stock_enabled.checked,
@@ -96,7 +66,19 @@
           daily_query_limit: Number(form.elements.daily_query_limit.value) }),
       });
       paint(data.settings);
-    } catch (_) { status.textContent = "保存失败，原有配置未被本次无效输入覆盖。请检查输入或重新登录。"; }
-    finally { busy = false; save.disabled = !session; }
+    } catch (_) { status.textContent = "保存失败，原有配置未被本次无效输入覆盖。请检查输入和本机数据目录。"; }
+    finally { busy = false; save.disabled = false; }
   });
+
+  (async () => {
+    try {
+      const settings = await request("/api/settings/jvquant");
+      paint(settings.settings);
+      save.disabled = false;
+    } catch (_) {
+      stored = { enabled: false };
+      try { sessionStorage.removeItem(sessionKey); } catch (_) {}
+      status.textContent = "本机配置读取失败；未修改已保存内容。可检查本地数据目录后重试。";
+    }
+  })();
 })();

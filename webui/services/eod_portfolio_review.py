@@ -16,6 +16,7 @@ SH = ZoneInfo("Asia/Shanghai")
 
 _LOCK = threading.Lock()
 _ARCHIVE_CACHE = {}
+_ARCHIVE_DIAGNOSTICS_CACHE = {}
 
 
 def _preference_path(root, user_id):
@@ -63,9 +64,9 @@ def dispatch_enabled_accounts(core, *, now=None):
     if not _global_enabled():
         return []
     root = core.USER_ROOT
-    local_mode = os.environ.get("LUMO_REQUIRE_LOGIN", "").strip().lower() not in {"1","true","yes"}
     local_pref = _preference_path(root, "local_default")
-    local_selected = local_mode and local_pref.exists()
+    # The legacy login switch must not disable the local single-user setting.
+    local_selected = local_pref.exists()
     accounts = AuthService.existing_account_ids(root)
     results = []
     if local_selected and _account_enabled(root, "local_default"):
@@ -122,6 +123,101 @@ def _saved_forecasts(codes, anchor, target, *, fresh=False, prefer_cached_during
         _ARCHIVE_CACHE.clear()
     _ARCHIVE_CACHE[key] = (revision, (found, verified_ids))
     return found, verified_ids
+
+
+def _forecast_archive_diagnostics(codes, anchor, target, same_day_codes, candidate_ids=None,
+                                  *, prefer_cached_during_write=False):
+    """Separate committed B0 baselines from same-day eligible archive rows."""
+    from data_store.daily_forecast_repo import DailyForecastRepository
+    from webui.services.paths import results_dir
+
+    unknown = {
+        "status": "unknown", "zero_return_baseline_saved_count": None,
+        "zero_return_baseline_same_day_eligible_count": None,
+        "zero_return_baseline_saved_but_not_same_day_eligible_count": None,
+        "zero_return_baseline_generated_on_other_day_count": None,
+        "other_single_forecast_saved_count": None,
+        "other_single_forecast_status": "not_scanned_for_latency",
+    }
+    try:
+        target_date = target.replace("-", "")
+        root = results_dir()
+        namespace = root / "daily-forecast-v1"
+        try:
+            revision = namespace.stat().st_mtime_ns
+        except FileNotFoundError:
+            revision = None
+        cache_key = (str(root), tuple(codes), anchor, target, tuple(sorted(same_day_codes)), revision)
+        cached = _ARCHIVE_DIAGNOSTICS_CACHE.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+        if prefer_cached_during_write:
+            prefix = (str(root), tuple(codes), anchor, target, tuple(sorted(same_day_codes)))
+            prior = [(key[-1], value) for key, value in _ARCHIVE_DIAGNOSTICS_CACHE.items()
+                     if key[:-1] == prefix]
+            if prior:
+                return dict(max(prior, key=lambda item: -1 if item[0] is None else item[0])[1])
+            return {**unknown, "status": "updating"}
+        repo = DailyForecastRepository(root)
+        # One target-scoped commit-verification pass supplies both B0 and other
+        # model counts; no full-history labels/snapshots are scanned here.
+        target_verified = repo.target_forecasts_for_codes(
+            list(codes), [target], anchor_date=anchor, include_all_ids=True,
+            require_same_day_generation=False,
+        )
+        all_models = target_verified.get("verified_models", {})
+        if not isinstance(all_models, dict):
+            return unknown
+        baseline_models = [row for row in all_models.values()
+                           if isinstance(row, dict) and row.get("model_id") == "zero-return-b0-v1"]
+        baseline_codes = {str(row.get("code")) for row in baseline_models if row.get("code")}
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        def _generated_shanghai_day(value):
+            raw = str(value or "").strip()
+            if not raw:
+                return None
+            if len(raw) == 10 and raw[4:5] == "-":
+                return raw
+            try:
+                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+            return parsed.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
+
+        same_day_eligible_codes = set(same_day_codes)
+        wrong_generation_day = {
+            str(row.get("code")) for row in baseline_models
+            if _generated_shanghai_day(row.get("generated_at")) != str(anchor)[:10]
+            and str(row.get("code")) not in same_day_eligible_codes
+        }
+        other_codes = {str(row.get("code")) for row in all_models.values()
+                       if isinstance(row, dict) and row.get("code")
+                       and row.get("model_id") != "zero-return-b0-v1"}
+        result = {
+            "status": "available",
+            "zero_return_baseline_model_id": "zero-return-b0-v1",
+            "zero_return_baseline_saved_count": len(baseline_codes),
+            "zero_return_baseline_same_day_eligible_count": len(same_day_eligible_codes),
+            "zero_return_baseline_saved_but_not_same_day_eligible_count": max(
+                0, len(baseline_codes) - len(set(same_day_codes)),
+            ),
+            "zero_return_baseline_generated_on_other_day_count": len(wrong_generation_day),
+            "other_single_forecast_saved_count": len(other_codes),
+            "other_single_forecast_status": "available_target_scoped",
+            "archive_target_date": target_date,
+            "anchor_date": anchor.replace("-", ""),
+        }
+        if len(_ARCHIVE_DIAGNOSTICS_CACHE) >= 32:
+            _ARCHIVE_DIAGNOSTICS_CACHE.clear()
+        _ARCHIVE_DIAGNOSTICS_CACHE[cache_key] = dict(result)
+        return result
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        LOG.exception("Saved forecast archive diagnostics unavailable")
+        return unknown
 
 
 def receipts(codes, reviews):
@@ -262,6 +358,32 @@ def dispatch(core, *, run=False, automatic=False, now=None):
         out["day"] = day
         jobs = core.JOB_STORE.watchlist_batches(day, core.JOB_SERVICE._scope_id())
         active_batch = bool(jobs and jobs[-1]["status"] in {"queued", "running"})
+        preflight = {}
+        latest_job_result = jobs[-1].get("result") if jobs and isinstance(jobs[-1], dict) else None
+        if isinstance(latest_job_result, dict):
+            value = latest_job_result.get("qfq_preflight")
+            if isinstance(value, dict):
+                stocks = value.get("stocks") if isinstance(value.get("stocks"), dict) else {}
+                preflight = {
+                    "qfq_preflight_status": value.get("status") or "unknown",
+                    "qfq_preflight_requested_count": value.get("requested_count", len(stocks)),
+                    "qfq_preflight_market_verified_count": value.get("market_verified_count", sum(
+                        row.get("market_status") == "verified" for row in stocks.values()
+                        if isinstance(row, dict)
+                    )),
+                    "qfq_preflight_identity_verified_count": value.get("identity_verified_count", sum(
+                        row.get("identity_status") == "verified_non_st" for row in stocks.values()
+                        if isinstance(row, dict)
+                    )),
+                    "qfq_preflight_ready_count": value.get("ready_count", sum(
+                        row.get("status") == "already_complete" for row in stocks.values()
+                        if isinstance(row, dict)
+                    )),
+                    "qfq_preflight_blocked_count": value.get("blocked_count", sum(
+                        row.get("status") != "already_complete" for row in stocks.values()
+                        if isinstance(row, dict)
+                    )),
+                }
         if len(codes) > 1000:
             return report("自选数量超出批量核验范围")
         receipt_ids_by_code = {code: [] for code in codes}
@@ -284,8 +406,12 @@ def dispatch(core, *, run=False, automatic=False, now=None):
             codes, session, target, prefer_cached_during_write=active_batch,
             candidate_ids=candidate_ids,
         )
+        archive_diagnostics = _forecast_archive_diagnostics(
+            codes, session, target, archived.keys(), candidate_ids=candidate_ids,
+            prefer_cached_during_write=active_batch,
+        )
         out.update(single_forecasts=archived, single_forecast_count=len(archived), target_date=target,
-                   whole_pool_ledger_status='not_checked')
+                   whole_pool_ledger_status='not_checked', **archive_diagnostics)
         saved = set()
         for job in jobs:
             for code in job["plan"]["codes"]:
@@ -297,9 +423,30 @@ def dispatch(core, *, run=False, automatic=False, now=None):
                 else:
                     out["reasons"][code] = receipt.get("reason") or job["error"] or "等待任务回执"
         pending = sorted(set(codes) - saved)
+        has_composite_batch = bool(jobs)
         out.update(saved=sorted(saved), pending=pending,
                    composite_count=len(saved),
-                   reasons={k:v for k,v in out["reasons"].items() if k in pending})
+                   composite_batch_status="available" if has_composite_batch else "not_run",
+                   composite_pending_count=len(pending) if has_composite_batch else None,
+                   reasons={k:v for k,v in out["reasons"].items() if k in pending},
+                   **preflight)
+        candidate_slots_by_code = {}
+        for job in jobs:
+            result = job.get("result") if isinstance(job, dict) else None
+            slots = result.get("daily_candidate_slots") if isinstance(result, dict) else None
+            for slot in slots if isinstance(slots, list) else []:
+                if isinstance(slot, dict) and slot.get("code") in codes:
+                    candidate_slots_by_code[slot["code"]] = slot
+        candidate_no_output = [code for code, slot in candidate_slots_by_code.items()
+                               if slot.get("candidate_status") == "no_output"]
+        out.update(
+            composite_candidate_count=len(candidate_slots_by_code) if has_composite_batch else None,
+            kg_candidate_no_output_count=len(candidate_no_output) if candidate_slots_by_code else None,
+            kg_candidate_no_output_reasons={
+                code: candidate_slots_by_code[code].get("candidate_reason") or "reason_not_recorded"
+                for code in candidate_no_output
+            },
+        )
         if not pending:
             return report("自选样本已全部归档")
         if jobs and jobs[-1]["status"] in {"queued", "running"}:

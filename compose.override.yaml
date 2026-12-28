@@ -1,0 +1,21 @@
+# Docker Desktop forwards host connections from a bridge IP. Only the
+# loopback-published gateway may authenticate local browser requests.
+services:
+  lumo-trade:
+    ports: !reset []
+    networks: [default, local-ui]
+  local-ui:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    networks: [local-ui]
+    ports:
+      - "127.0.0.1:7070:8080"
+    environment:
+      LUMO_REMOTE_WRITE_TOKEN: ${LUMO_REMOTE_WRITE_TOKEN:?Local gateway token required}
+    volumes:
+      - ./deploy/local-ui.Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      lumo-trade:
+        condition: service_healthy
+networks:
+  local-ui: {}

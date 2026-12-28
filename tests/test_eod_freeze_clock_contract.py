@@ -1,5 +1,6 @@
 """Offline clock/entry-point tests. All provider data is synthetic."""
 import datetime as real_dt
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,8 @@ def clock(monkeypatch):
         def __getattr__(self, name):
             return getattr(real_dt, name)
     monkeypatch.setattr(scheduler, "dt", DateModule())
+    from data_store import eod_snapshot
+    monkeypatch.setattr(eod_snapshot, "_dt", DateModule())
     return Clock
 
 
@@ -80,19 +83,30 @@ def test_real_dispatch_to_snapshot_and_reader(tmp_path, monkeypatch, clock, sche
     monkeypatch.setattr(eod_collector, "append_request_record", delayed_append)
     result = scheduler.dispatch_eod_attempt(day, {}, scheduled=True) if scheduled else scheduler.run_once(day)
     manifest = result["manifest"]
-    if scheduled:
-        assert manifest["status"] == ("ready" if has_identity else "blocked_data")
-        assert manifest["batch_cutoff_at"] == "2026-12-14T08:30:00.000001Z"
-        assert result["request_record"]["finished_at"] == manifest["batch_cutoff_at"]
-        loaded = read_frozen_review_identity(day, clock.current.isoformat(),
-            snapshot_root=tmp_path / "snapshots", request_ledger=tmp_path / "requests.jsonl")
-        assert loaded["status"] == "ready" and len(loaded["rows"]) == int(has_identity)
-        if not has_identity:
-            assert manifest["coverage"]["identity_evidence_valid_n"] == 0
+    assert manifest["status"] == ("ready" if has_identity else "blocked_data")
+    assert manifest["batch_cutoff_at"] == result["request_record"]["finished_at"]
+    loaded = read_frozen_review_identity(day, clock.current.isoformat(),
+        snapshot_root=tmp_path / "snapshots", request_ledger=tmp_path / "requests.jsonl")
+    assert loaded["status"] == ("ready" if has_identity else "unavailable")
+    if has_identity:
+        assert len(loaded["rows"]) == 1
+        from data_store.eod_snapshot import sha256_json
+        manifest_path = (tmp_path / "snapshots" / day / manifest["snapshot_id"] / "manifest.json")
+        legacy_manifest = dict(manifest)
+        legacy_manifest.pop("calendar_file_sha256", None)
+        core_keys = ("anchor_date", "batch_cutoff_at", "source_id", "source_contract_id",
+                     "source_revision", "adjustment_version", "calendar_sha256",
+                     "expected_roster_sha256", "input_sha256", "request_keys", "code_version")
+        legacy_manifest["snapshot_id"] = sha256_json({key: legacy_manifest[key] for key in core_keys})
+        manifest_path.write_text(json.dumps(legacy_manifest, ensure_ascii=False), encoding="utf-8")
+        legacy_loaded = read_frozen_review_identity(
+            day, clock.current.isoformat(), snapshot_root=tmp_path / "snapshots",
+            request_ledger=tmp_path / "requests.jsonl",
+        )
+        assert legacy_loaded["status"] == "ready"
     else:
-        assert manifest["status"] == "blocked_data"
-        assert "response_received_after_explicit_cutoff" in manifest["failures"]
-        assert manifest["batch_cutoff_at"] == "2026-12-14T08:30:00Z"
+        assert manifest["coverage"]["identity_evidence_valid_n"] == 0
+        assert loaded["reason"] == "selected_snapshot_not_ready"
 
 
 def test_fixed_cutoff_one_microsecond_late_and_missing_identity(tmp_path, clock):
@@ -130,6 +144,10 @@ def test_real_persistence_and_publication_cutoff(tmp_path, monkeypatch, clock, c
     calls = {"upsert": 0, "research_cache": 0, "kg": 0, "forward_gate": 0,
              "forward_write": 0, "auxiliary_processing": 0}
     day = "20261214"
+    if case == "late":
+        # A next-day replay keeps its original explicit cutoff. Its response
+        # arriving after that cutoff must remain blocked.
+        clock.current = real_dt.datetime.fromisoformat("2026-12-15T00:30:00+08:00")
     identity = {"ts_code": "600460.SH", "status": "verified_non_st", "is_st": "0",
                 "identity_as_of": day, "source": "sina",
                 "source_contract_id": "sina-exact-date-quote-identity-v1",

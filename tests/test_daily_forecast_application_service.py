@@ -222,7 +222,9 @@ class DailyForecastApplicationServiceTests(unittest.TestCase):
             self.assertTrue(result["persisted"])
             self.assertFalse(result["forecast_accuracy_confirmed"])
             self.assertTrue(result["target_contract_compatibility"]["structurally_compatible"])
-            archived = DailyForecastRepository(Path(tmp) / "data").get_snapshot(
+            archived = DailyForecastRepository(
+                Path(tmp) / "accounts" / "test-user" / "results"
+            ).get_snapshot(
                 result["forecast"]["forecast_id"])
             self.assertEqual(archived["input_evidence_ref"]["request_id"], "market-fetch-1")
             ref = archived["input_evidence_ref"]
