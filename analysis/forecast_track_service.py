@@ -780,23 +780,17 @@ def compute_composite_3d_forecast(
     market_depressed = bool(ctx.get("market_depressed"))
 
     # Unclamped real trend drift bounded ONLY by physical A-share daily price limit (10%/20%/30%)
+    # Upgraded production formula: removes duplicate ret5 double-counting (ret5 is already in pv_score)
+    # and applies symmetric 0.85 depressed-market compression instead of one-sided 0.75 bearish bias.
     limit_pct = _daily_price_limit_pct(code)
-    ret5_drift = 0.0 if shadow_variant in {
-        "remove_duplicate_ret5_keep_half_score_atr", "score_times_atr_no_ret5", "combined",
-        "proposal_5_6_reference",
-    } else ret5_daily
-    score_atr_multiplier = 1.0 if shadow_variant in {
-        "score_times_atr_no_ret5", "proposal_5_6_reference",
-    } else 0.5
-    raw_drift = (score * atr_pct if shadow_variant == "proposal_5_6_reference"
-                 else score_atr_multiplier * (score * atr_pct) + 0.5 * ret5_drift)
-    apply_market_compression = shadow_variant != "disable_market_depression_compression"
-    if market_depressed and shadow_variant == "proposal_5_6_reference":
-        raw_drift *= 0.85
-    elif market_depressed and apply_market_compression and (
-        raw_drift > 0 or shadow_variant in {"symmetric_market_depression", "combined"}
-    ):
-        raw_drift *= 0.75  # Depressed market dampens upside expectation, never dampens downside
+    if shadow_variant == "remove_duplicate_ret5_keep_half_score_atr":
+        raw_drift = 0.5 * (score * atr_pct)
+        if market_depressed and raw_drift > 0:
+            raw_drift *= 0.75
+    else:
+        raw_drift = score * atr_pct
+        if market_depressed and shadow_variant != "disable_market_depression_compression":
+            raw_drift *= 0.85
     daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
 
     t1_drift = max(-limit_pct, min(limit_pct, daily_drift + catalyst_boost + external_boost))
@@ -808,10 +802,11 @@ def compute_composite_3d_forecast(
     ma_desc = "均线多头" if ma5 >= ma20 else "均线偏弱"
     vol_desc = f"量比{vol_ratio:.2f}"
     cat_ext_pct = (catalyst_boost + external_boost) * 100.0
+    cat_warn_suffix = "（催化契约异常）" if ctx.get("catalyst_status") == "unknown" else ""
     mkt_label = str(ctx.get("market_label") or ("低迷" if market_depressed else "正常"))
     breakdown_text = (
         f"预测拆解：量价 {pv_score:+.2f} ｜ 有效因子 {factor_score:+.2f} ｜ "
-        f"风险排雷 {risk_score:+.2f} ｜ 隔夜/外围 {cat_ext_pct:+.1f}% ｜ 大盘 {mkt_label}"
+        f"风险排雷 {risk_score:+.2f} ｜ 隔夜/外围 {cat_ext_pct:+.1f}%{cat_warn_suffix} ｜ 大盘 {mkt_label}"
     )
     summary = (
         f"综合研判（{direction}）：{trend_desc}、{ma_desc}、{vol_desc}，"

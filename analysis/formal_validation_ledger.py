@@ -702,7 +702,12 @@ def registration_blockers(manifest: dict[str, Any] | None,
                           repository_state: dict[str, Any] | None = None,
                           project_root: str | Path | None = None) -> list[str]:
     """Check a proposed registration using the private server clock."""
-    return _registration_blockers(manifest, repository_state, project_root)
+    blockers = list(_registration_blockers(manifest, repository_state, project_root))
+    if isinstance(manifest, dict) and isinstance(manifest.get("rules_snapshot"), dict):
+        for err in validate_rules_snapshot_template(manifest.get("rules_snapshot")):
+            if err not in blockers:
+                blockers.append(err)
+    return blockers
 
 
 def _due_signal_days(start: str, end: str, now: datetime
@@ -999,11 +1004,23 @@ def get_status(db_path: str | Path | None = None, *, account_id: str | None = No
             decision_status = "ready_for_human_review"
             evidence_status = "evidence_complete_pending_human_review"
 
+        # P0-5: Wire real 4-threshold + signal-day clustered bootstrap decision metrics into get_status
+        decision_metrics = evaluate_formal_decision_metrics(
+            [dict(r) for r in settlement_rows],
+            entry_denominator=entry_denominator,
+            not_filled_count=not_filled_n,
+        )
+        all_rounds = list_all_registered_rounds(path)
+        if decision_reached and not decision_blockers and decision_metrics.get("decision_status") == "criteria_not_met":
+            decision_status = "criteria_not_met"
+
         return {
             **base,
             "registration_status": registration["registration_status"],
             "formal_writes_enabled": active,
             "active_round_id": registration["round_id"],
+            "all_registered_rounds": all_rounds.get("rounds", []),
+            "decision_metrics": decision_metrics,
             "complete_signal_days": len(complete_days),
             "effective_signal_days": len(effective_days),
             "no_post_gate_signal_days": len(complete_days - effective_days),
@@ -1108,6 +1125,18 @@ def register_preregistration(manifest: dict[str, Any], *, db_path: str | Path | 
         ensure_schema(path)
         with _connect(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # P0-6: Prevent silent duplicate active rounds for the same account
+            rounds_info = list_all_registered_rounds(path)
+            other_active = [
+                r for r in (rounds_info.get("rounds") or [])
+                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
+            ]
+            if other_active:
+                conn.rollback()
+                return {"ok": False, "status": "blocked", "registration_status": "not_registered",
+                        "blockers": ["another_round_already_preregistered_for_account"],
+                        "existing_rounds": [r.get("round_id") for r in other_active],
+                        "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT registration_id,manifest_sha256 FROM formal_validation_preregistrations "
                 "WHERE account_id=? AND round_id=?", (stable["account_id"], stable["round_id"]),
@@ -1435,7 +1464,7 @@ def freeze_daily_batch(*, account_id: str, round_id: str, signal_date: str,
             account_id=account, round_id=round_key, review_job_id=str(review_job_id or ""),
             signal_date=day, input_cutoff_at=input_cutoff_at, evidence_file=turnover_evidence_file, db_path=path,
         )
-        if reverified.get("status") not in {"pass", "fail"}:
+        if reverified.get("status") != "complete":
             return {"ok": False, "status": "blocked", "reason": "turnover_evidence_reverification_failed",
                     "reverification": reverified, "formal_write": False}
         re_amt = round(float(reverified.get("turnover_trillion") or 0.0), 6)
@@ -1459,6 +1488,18 @@ def freeze_daily_batch(*, account_id: str, round_id: str, signal_date: str,
         ensure_schema(path)
         with _connect(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # P0-6: Prevent silent duplicate active rounds for the same account
+            rounds_info = list_all_registered_rounds(path)
+            other_active = [
+                r for r in (rounds_info.get("rounds") or [])
+                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
+            ]
+            if other_active:
+                conn.rollback()
+                return {"ok": False, "status": "blocked", "registration_status": "not_registered",
+                        "blockers": ["another_round_already_preregistered_for_account"],
+                        "existing_rounds": [r.get("round_id") for r in other_active],
+                        "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT manifest_sha256,candidate_count FROM formal_validation_runs WHERE run_id=?",
                 (run_id,),
@@ -1564,6 +1605,18 @@ def _append_settlement_event(*, account_id: str, round_id: str,
         recorded = _server_now().isoformat(timespec="seconds")
         with _connect(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # P0-6: Prevent silent duplicate active rounds for the same account
+            rounds_info = list_all_registered_rounds(path)
+            other_active = [
+                r for r in (rounds_info.get("rounds") or [])
+                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
+            ]
+            if other_active:
+                conn.rollback()
+                return {"ok": False, "status": "blocked", "registration_status": "not_registered",
+                        "blockers": ["another_round_already_preregistered_for_account"],
+                        "existing_rounds": [r.get("round_id") for r in other_active],
+                        "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT manifest_sha256 FROM formal_settlement_events WHERE event_id=?", (event_id,),
             ).fetchone()
@@ -2068,6 +2121,18 @@ def import_settlement_evidence_file(*, account_id: str, round_id: str,
                             "kind": kind, "code": code, "date": day, "file_sha256": file_sha})
         with _connect(path_db) as conn:
             conn.execute("BEGIN IMMEDIATE")
+            # P0-6: Prevent silent duplicate active rounds for the same account
+            rounds_info = list_all_registered_rounds(path)
+            other_active = [
+                r for r in (rounds_info.get("rounds") or [])
+                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
+            ]
+            if other_active:
+                conn.rollback()
+                return {"ok": False, "status": "blocked", "registration_status": "not_registered",
+                        "blockers": ["another_round_already_preregistered_for_account"],
+                        "existing_rounds": [r.get("round_id") for r in other_active],
+                        "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT evidence_id,evidence_file_sha256 FROM formal_settlement_evidence "
                 "WHERE account_id=? AND round_id=? AND run_id=? AND instrument_kind=? "
@@ -2696,50 +2761,43 @@ def summarize_equal_weight_benchmarks(*, frozen_codes: list[str],
     strategy net after 30bp minus each still-gross benchmark. Neither is
     selected as a primary statistic by this helper.
     """
-    codes = sorted(_normal_code(code) for code in frozen_codes)
-    received = {_normal_code(code): value for code, value in primary_member_returns.items()
-                if _normal_code(code)}
-    missing = sorted(set(codes) - set(received))
-    extras = sorted(set(received) - set(codes))
-    primary = None
-    if codes and not missing and not extras:
-        values = [float(received[code]) for code in codes]
-        if all(math.isfinite(value) for value in values):
-            primary = sum(values) / len(values)
-    secondary = None
-    if (secondary_csi_return is not None and secondary_source_ref
-            and _valid_sha(secondary_payload_sha256)):
-        value = float(secondary_csi_return)
-        if math.isfinite(value):
-            secondary = value
-    strategy_gross = float(strategy_gross_return) if strategy_gross_return is not None else None
-    if strategy_gross is not None and not math.isfinite(strategy_gross):
-        strategy_gross = None
-    strategy_net = float(strategy_net_return_30bps) if strategy_net_return_30bps is not None else (
-        net_return_30bps(strategy_gross) if strategy_gross is not None else None
+    # Item 9: Delegate to v2 symmetric member-exclusion benchmark while preserving legacy return keys
+    codes = sorted(_normal_code(code) for code in frozen_codes if _normal_code(code))
+    received_keys = {_normal_code(k) for k in primary_member_returns if _normal_code(k)}
+    extras = sorted(received_keys - set(codes))
+    s_gross = float(strategy_gross_return) if (strategy_gross_return is not None and math.isfinite(float(strategy_gross_return))) else None
+    s_net = float(strategy_net_return_30bps) if (strategy_net_return_30bps is not None and math.isfinite(float(strategy_net_return_30bps))) else (net_return_30bps(s_gross) if s_gross is not None else None)
+    v2 = summarize_equal_weight_benchmarks_v2(
+        frozen_codes=frozen_codes,
+        primary_member_returns=primary_member_returns,
+        secondary_csi_return=secondary_csi_return,
+        secondary_source_ref=secondary_source_ref,
+        secondary_payload_sha256=secondary_payload_sha256,
+        strategy_gross_return=s_gross,
+        strategy_net_return_30bps=s_net,
     )
-    if strategy_net is not None and not math.isfinite(strategy_net):
-        strategy_net = None
-    primary_equal_cost_excess = strategy_gross - primary if strategy_gross is not None and primary is not None else None
-    secondary_equal_cost_excess = strategy_gross - secondary if strategy_gross is not None and secondary is not None else None
     return {
-        "primary_status": "available" if primary is not None else "unavailable",
+        "primary_status": v2["primary_status"],
         "primary_benchmark": "frozen_eligible_pool_equal_weight",
-        "primary_return": primary,
-        "primary_member_count": len(codes) - len(missing) if primary is not None else 0,
-        "missing_primary_members": missing,
+        "primary_return": v2["primary_return"],
+        "primary_member_count": v2["primary_included_member_count"],
+        "missing_primary_members": sorted(v2["primary_excluded_members"].keys()),
         "unexpected_primary_members": extras,
-        "primary_excess": primary_equal_cost_excess,
-        "primary_equal_cost_excess_gross_equivalent": primary_equal_cost_excess,
-        "primary_net_minus_gross_benchmark_30bps": strategy_net - primary if strategy_net is not None and primary is not None else None,
-        "secondary_status": "available" if secondary is not None else "unavailable",
+        "primary_excess": v2["primary_net_minus_gross_benchmark_30bps"],
+        "primary_equal_cost_excess_gross_equivalent": v2["primary_equal_cost_excess_diagnostic"],
+        "primary_net_minus_gross_benchmark_30bps": v2["primary_net_minus_gross_benchmark_30bps"],
+        "secondary_status": v2["secondary_status"],
         "secondary_benchmark": "CSI All Share",
-        "secondary_return": secondary,
-        "secondary_excess": secondary_equal_cost_excess,
-        "secondary_equal_cost_excess_gross_equivalent": secondary_equal_cost_excess,
-        "secondary_net_minus_gross_benchmark_30bps": strategy_net - secondary if strategy_net is not None and secondary is not None else None,
-        "strategy_gross_return": strategy_gross,
-        "strategy_net_return_30bps": strategy_net,
+        "secondary_return": v2["secondary_return"],
+        "secondary_excess": v2["secondary_net_minus_gross_benchmark_30bps"],
+        "secondary_equal_cost_excess_gross_equivalent": (
+            s_gross - v2["secondary_return"]
+            if s_gross is not None and v2["secondary_return"] is not None else None
+        ),
+        "secondary_net_minus_gross_benchmark_30bps": v2["secondary_net_minus_gross_benchmark_30bps"],
+        "strategy_gross_return": s_gross,
+        "strategy_net_return_30bps": s_net,
+        "benchmark_v2": v2,
     }
 
 

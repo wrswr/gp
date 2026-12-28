@@ -745,11 +745,11 @@ def evaluate_market_turnover_gate(*, allow_online: bool = True) -> dict[str, Any
             )} for item in attempted],
             "formal_shadow": {"threshold_trillion": DEFAULT_THRESHOLD_TRILLION,
                               "status": shadow_status, "allow_buy_recommendation": shadow_allow},
-            "gate_decision_basis": "legacy_fail_open_missing_value",
-            "regime": "成交额待获取",
-            "is_depressed": False,
-            "allow_buy_recommendation": True,
-            "summary": (f"暂未获取到生产兼容判定值，当前按常规逻辑放行（设定门槛 {threshold:.2f} 万亿）；"
+            "gate_decision_basis": "fail_closed_missing_value",
+            "regime": "成交额未知（保守拦截）",
+            "is_depressed": True,
+            "allow_buy_recommendation": False,
+            "summary": (f"暂未获取到有效成交额判定值，按 Fail-Closed 原则暂不放行买入推荐（设定门槛 {threshold:.2f} 万亿）；"
                         f"完整性状态={data_status}，验证来源={verified_source or 'unknown'}。"),
             "updated_at": cfg.get("updated_at"),
         }

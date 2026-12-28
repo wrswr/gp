@@ -528,10 +528,25 @@ def dispatch(core, *, run=False, automatic=False, now=None):
 def start(core):
     def watch():
         from time import sleep
+        last_daily_basic_sync_day = None
         while True:
             try:
-                if datetime.now(SH).time() >= time(15, 5) or datetime.now(SH).time() < time(9, 30):
+                now_sh = datetime.now(SH)
+                if now_sh.time() >= time(15, 5) or now_sh.time() < time(9, 30):
                     dispatch_enabled_accounts(core)
+                # Daily free Baostock PE/PB + received_at sync after 18:10 Shanghai time
+                today_key = now_sh.date().isoformat()
+                if now_sh.time() >= time(18, 10) and last_daily_basic_sync_day != today_key:
+                    try:
+                        from data_store.baostock_daily_basic_adapter import sync_baostock_daily_basic
+                        from data_store.watchlist_repo import WatchlistRepository
+                        codes = [r["code"] for r in WatchlistRepository().list_all() if r.get("code")]
+                        if codes:
+                            res = sync_baostock_daily_basic(codes)
+                            if res.get("ok"):
+                                last_daily_basic_sync_day = today_key
+                    except Exception:
+                        LOG.exception("Daily Baostock daily_basic sync failed")
             except Exception:
                 LOG.exception("EOD watchlist dispatch failed")
             sleep(60)

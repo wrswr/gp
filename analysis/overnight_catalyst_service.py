@@ -13,20 +13,24 @@ from typing import Any
 CATALYST_SCHEMA_VERSION = "overnight-catalyst-v2"
 CATALYST_STRENGTH_BOOST = {"强": 0.025, "中": 0.015, "弱": 0.008}
 
-def normalize_catalyst_strength(raw: Any) -> str:
-    """Normalize catalyst strength into canonical tier: 强 / 中 / 弱."""
+def normalize_catalyst_strength(raw: Any) -> str | None:
+    """Normalize catalyst strength into canonical tier: 强 / 中 / 弱, or None if missing/invalid (Fail-Closed)."""
     text = str(raw or "").strip().lower()
+    if not text:
+        return None
     if any(k in text for k in ("强", "重", "高", "high", "strong")):
         return "强"
+    if any(k in text for k in ("中", "medium", "moderate", "mid")):
+        return "中"
     if any(k in text for k in ("弱", "轻", "低", "low", "weak")):
         return "弱"
-    return "中"
+    return None
 
 def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
     """Shared P0-1 contract reader used by forecast_track_service.
 
-    Never silently returns 0 on malformed/missing contract fields: returns
-    status="unknown" with an explicit warning reason instead.
+    Never silently returns 0 or fabricates a default strength boost on malformed/missing
+    contract fields: returns status="unknown" with an explicit warning reason instead.
     """
     clean = re.sub(r"\D", "", str(code or "")).zfill(6)
     if not isinstance(payload, dict):
@@ -60,17 +64,29 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
         impact = str(it.get("impact") or it.get("direction") or "").strip()
         raw_strength = it.get("strength") if it.get("strength") is not None else it.get("level")
         strength = normalize_catalyst_strength(raw_strength)
-        mag = CATALYST_STRENGTH_BOOST[strength]
-        if "利好" in impact or "正" in impact:
-            label = "强利好" if strength == "强" else ("偏利好" if strength == "弱" else "利好")
-            return {
-                "status": "ok",
-                "catalyst_boost": mag,
-                "catalyst_label": label,
-                "catalyst_strength": strength,
-                "warning": None,
-            }
-        if "利空" in impact or "负" in impact:
+        # Strict polarity matching (avoid false hits on "非利好"/"无利空")
+        is_negated = any(n in impact for n in ("非利好", "无利好", "非利空", "无利空", "中性", "neutral"))
+        is_pos = (not is_negated) and any(k in impact for k in ("利好", "正向", "偏多", "positive", "bullish"))
+        is_neg = (not is_negated) and any(k in impact for k in ("利空", "负向", "偏空", "negative", "bearish"))
+        if is_pos or is_neg:
+            if strength is None:
+                return {
+                    "status": "unknown",
+                    "catalyst_boost": 0.0,
+                    "catalyst_label": "催化未知(缺少强度字段)",
+                    "catalyst_strength": None,
+                    "warning": "catalyst_strength_missing_or_invalid",
+                }
+            mag = CATALYST_STRENGTH_BOOST[strength]
+            if is_pos:
+                label = "强利好" if strength == "强" else ("偏利好" if strength == "弱" else "利好")
+                return {
+                    "status": "ok",
+                    "catalyst_boost": mag,
+                    "catalyst_label": label,
+                    "catalyst_strength": strength,
+                    "warning": None,
+                }
             label = "强利空" if strength == "强" else ("偏利空" if strength == "弱" else "利空")
             return {
                 "status": "ok",

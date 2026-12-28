@@ -381,8 +381,12 @@ def _resolve_raw_close_for_face_value(
     conn: sqlite3.Connection,
     norm_code: str,
     bar: dict[str, Any],
-) -> tuple[float, str]:
-    """Item 10: Prefer unadjusted RAW close for statutory face-value delisting (< 3.00 CNY)."""
+    *,
+    strict_pit: bool = False,
+) -> tuple[float | None, str]:
+    """Item 10: Prefer unadjusted RAW close for statutory face-value delisting (< 3.00 CNY).
+    In strict PIT mode, never fall back to QFQ when RAW close is unavailable.
+    """
     if bar.get("raw_close") is not None:
         try:
             rc = float(bar["raw_close"])
@@ -406,6 +410,8 @@ def _resolve_raw_close_for_face_value(
                     return rc, "raw_market_daily"
         except sqlite3.Error:
             pass
+    if strict_pit:
+        return None, "raw_unavailable"
     return float(bar["close"]), "qfq_fallback"
 
 
@@ -522,10 +528,20 @@ def evaluate_stock_mines(
             recent = use_bars[-20:]
             last_close = float(recent[-1]["close"])
             metrics["last_close"] = round(last_close, 2)
-            raw_close, price_basis = _resolve_raw_close_for_face_value(conn, norm, recent[-1])
-            metrics["face_value_price"] = round(raw_close, 2)
+            raw_close, price_basis = _resolve_raw_close_for_face_value(
+                conn, norm, recent[-1], strict_pit=is_historical_pit,
+            )
+            metrics["face_value_price"] = round(raw_close, 2) if raw_close is not None else None
             metrics["face_value_price_basis"] = price_basis
-            if 0 < raw_close < 3.0:
+            if raw_close is None:
+                metrics["price_evidence_status"] = "unavailable"
+                metrics["price_evidence_reason"] = "raw_close_unavailable_for_face_value"
+                warning_reasons.append("未复权原价缺失，无法可靠校验面值退市风险")
+            elif 0 < raw_close < 1.50:
+                flags.append("low_price_lt_1_5")
+                basis_note = "未复权" if price_basis.startswith("raw") else "前复权回退"
+                blocked_reasons.append(f"极低价面值退市红线（{basis_note}收盘 {raw_close:.2f} 元 < 1.50 元）")
+            elif 1.50 <= raw_close < 3.0:
                 flags.append("low_price_lt_3")
                 basis_note = "未复权" if price_basis.startswith("raw") else "前复权回退"
                 blocked_reasons.append(f"低价面值退市高危（{basis_note}收盘 {raw_close:.2f} 元 < 3.00 元）")

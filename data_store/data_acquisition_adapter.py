@@ -263,15 +263,13 @@ def get_default_acquisition_adapter() -> DataAcquisitionAdapter:
     from data_store.pingan_terminal_adapter import PingAnTerminalDataAdapter
     from data_store.public_news_adapter import PublicNewsDataAdapter
     from data_store.security_identity_adapter import (
-        EastmoneySecurityIdentityAdapter, TushareSecurityIdentityAdapter,
+        EastmoneySecurityIdentityAdapter,
         WebQuoteSecurityIdentityAdapter,
     )
     from data_store.investor_sentiment_adapter import InvestorSentimentDataAdapter
     from data_store.dragon_tiger_adapter import EastmoneyDragonTigerAdapter, SinaDragonTigerAdapter
-    return {'status': 'unavailable', 'reason': 'tushare_removed_use_baostock_daily_basic'}
     return DataAcquisitionAdapter([
         EastmoneySecurityIdentityAdapter(),
-        TushareSecurityIdentityAdapter(),
         WebQuoteSecurityIdentityAdapter("sina"),
         WebQuoteSecurityIdentityAdapter("tencent"),
         PingAnTerminalDataAdapter(),
@@ -280,7 +278,6 @@ def get_default_acquisition_adapter() -> DataAcquisitionAdapter:
         EastmoneyDragonTigerAdapter(),
         SinaDragonTigerAdapter(),
         InvestorSentimentDataAdapter(),
-        TushareDailyBasicAdapter(),
     ])
 
 
