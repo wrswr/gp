@@ -426,9 +426,9 @@ def _tushare_industry_map() -> Dict[str, str]:
         pass
 
     def _fetch() -> Dict[str, str]:
-        from data_store import tushare_client
+        tushare_client = None  # Tushare removed
 
-        pro = tushare_client.get_pro()
+        pro = None
         if pro is None:
             return {}
         df = pro.stock_basic(exchange="", list_status="L", fields="ts_code,industry")

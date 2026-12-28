@@ -225,8 +225,8 @@ def _normalize_ts(df, field_map, limit=8) -> List[Dict[str, Any]]:
 
 
 def _fetch_tushare(code: str) -> Dict[str, List[Dict[str, Any]]]:
-    from data_store import tushare_client  # 惰性导入
-    pro = tushare_client.get_pro()
+    tushare_client = None  # Tushare removed
+    pro = None
     if pro is None:
         return {"balance": [], "income": [], "cashflow": []}
     ts_code = tushare_client.to_ts_code(code)

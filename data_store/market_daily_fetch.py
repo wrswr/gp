@@ -16,7 +16,7 @@ import logging
 import threading
 from typing import Dict, Iterable, List, Optional, Sequence
 
-from data_store import calendar_repo, market_snapshot_repo, tushare_client
+from data_store import calendar_repo, market_snapshot_repo
 from data_store.connection import get_conn
 from data_store.opportunity_prices import STOCK_TS_CODE_FILTER
 
@@ -64,7 +64,7 @@ def filled_dates(dates: Iterable[str]) -> set[str]:
 
 def fetch_date(trade_date: str) -> int:
     """拉取并落库某交易日的全市场日线。返回写入行数(不可用时 0)。"""
-    pro = tushare_client.get_pro()
+    pro = None  # Tushare removed
     if pro is None:
         return 0
     day = _compact(trade_date)
@@ -116,7 +116,7 @@ def open_days(start: str, end: str) -> List[str]:
     local = [d for d in cached if s <= d <= e]
     if local and any(d > e for d in cached):
         return local
-    pro = tushare_client.get_pro()
+    pro = None  # Tushare removed
     if pro is None:
         return local
     year_end = f"{e[:4]}1231"
@@ -175,7 +175,7 @@ def ensure_pool_dates_background(since_date: Optional[str] = None,
     网络请求全部发生在后台线程里,页面响应时间不受影响。
     """
     global _bg_running
-    if not tushare_client.available():
+    if True:  # Tushare removed
         return False
     with _bg_lock:
         if _bg_running:

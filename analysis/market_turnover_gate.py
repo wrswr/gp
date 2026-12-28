@@ -506,70 +506,71 @@ def _read_local_sqlite_turnover() -> dict[str, Any]:
                                 failure_reason=type(exc).__name__)
 
 
-_TUSHARE_INDEX_COMPONENTS = {"SSE": "000001.SH", "SZSE": "399001.SZ", "BSE": "899050.BJ"}
+_BAOSTOCK_INDEX_COMPONENTS = {"SSE": "sh.000001", "SZSE": "sz.399001"}
+_BAOSTOCK_TURNOVER_CACHE: dict[str, Any] = {"ts": 0.0, "snapshot": None}
+_BAOSTOCK_TURNOVER_TTL_SEC = 600.0
 
 
-def _fetch_tushare_index_turnover() -> dict[str, Any] | None:
-    """Verified EOD index turnover via official Tushare index_daily (unit: 千元 / CNY_1K).
+def _fetch_baostock_index_turnover() -> dict[str, Any] | None:
+    """Verified free EOD SH+SZ index turnover via Baostock (native unit: CNY 元).
 
-    DESIGN BOUNDARY (NOT A BUG):
-    - In local single-user daily watchlist viewing mode without a configured
-      Tushare token, this function returns None and ``formal_shadow`` stays
-      ``unknown`` (fail-closed) rather than fabricating verified full-market
-      provenance from unverified free quote feeds.
-    - Daily UI viewing continues normally via the legacy compatibility feed;
-      configuring a valid Tushare token automatically upgrades ``formal_shadow``
-      to verified ``pass``/``fail`` for formal research audits.
+    Replaces Tushare index_daily so the formal 1.50T turnover gate operates
+    100% free with documented CNY native unit and exact exchange trade_date.
+    Cached in-process for 10 minutes to keep health checks fast.
     """
-    try:
-        from data_store import tushare_client
-        if not tushare_client.available():
-            return None
-        pro = tushare_client.get_pro()
-        if pro is None:
-            return None
-    except Exception:
-        return None
+    import time as _time
+    now_mono = _time.monotonic()
+    cached_snap = _BAOSTOCK_TURNOVER_CACHE.get("snapshot")
+    if cached_snap is not None and (now_mono - float(_BAOSTOCK_TURNOVER_CACHE.get("ts") or 0.0)) < _BAOSTOCK_TURNOVER_TTL_SEC:
+        return cached_snap
     expected_dates = _expected_trade_dates()
     if not expected_dates:
-        return _status_snapshot(
-            source="tushare_index_daily", transport_status="failed",
-            expected_components=list(_TUSHARE_INDEX_COMPONENTS), components={},
-            expected_trade_dates=None, failure_reason="expected_trade_dates_unavailable",
-        )
+        return None
     target_day = max(expected_dates)
-    start_compact = (date.fromisoformat(target_day) - timedelta(days=7)).strftime("%Y%m%d")
-    end_compact = date.fromisoformat(target_day).strftime("%Y%m%d")
-    components: dict[str, dict[str, Any]] = {}
-    invalid_components: list[str] = []
+    start_iso = (date.fromisoformat(target_day) - timedelta(days=7)).isoformat()
     try:
-        for name, ts_code in _TUSHARE_INDEX_COMPONENTS.items():
-            df = pro.index_daily(ts_code=ts_code, start_date=start_compact, end_date=end_compact)
-            if df is None or getattr(df, "empty", True):
-                continue
-            df_sorted = df.sort_values("trade_date", ascending=False)
-            row = df_sorted.iloc[0]
-            td_raw = str(row.get("trade_date") or "").strip()
-            td_iso = (
-                f"{td_raw[:4]}-{td_raw[4:6]}-{td_raw[6:8]}"
-                if len(td_raw) == 8 and td_raw.isdigit()
-                else td_raw[:10]
+        import baostock as bs
+        lg = bs.login()
+        if lg.error_code != "0":
+            return _status_snapshot(
+                source="baostock_sh_sz_index_daily", transport_status="failed",
+                expected_components=list(_BAOSTOCK_INDEX_COMPONENTS), components={},
+                expected_trade_dates=expected_dates, failure_reason="baostock_login_failed",
             )
+        components: dict[str, dict[str, Any]] = {}
+        invalid_components: list[str] = []
+        try:
+            for name, bs_code in _BAOSTOCK_INDEX_COMPONENTS.items():
+                rs = bs.query_history_k_data_plus(
+                    bs_code, "date,code,close,amount",
+                    start_date=start_iso, end_date=target_day, frequency="d",
+                )
+                last_row = None
+                while rs.error_code == "0" and rs.next():
+                    last_row = rs.get_row_data()
+                if not last_row or len(last_row) < 4:
+                    continue
+                td_iso = str(last_row[0] or "").strip()[:10]
+                try:
+                    amount = float(last_row[3])
+                except (TypeError, ValueError):
+                    invalid_components.append(name)
+                    continue
+                components[name] = {
+                    "amount": amount,
+                    "unit": "CNY",
+                    "unit_verified": True,
+                    "trade_date": td_iso,
+                }
+        finally:
             try:
-                amount = float(row.get("amount"))
-            except (TypeError, ValueError):
-                invalid_components.append(name)
-                continue
-            components[name] = {
-                "amount": amount,
-                "unit": "CNY_1K",
-                "unit_verified": True,
-                "trade_date": td_iso,
-            }
-        return _status_snapshot(
-            source="tushare_index_daily",
+                bs.logout()
+            except Exception:
+                pass
+        snap = _status_snapshot(
+            source="baostock_sh_sz_index_daily",
             transport_status="success",
-            expected_components=list(_TUSHARE_INDEX_COMPONENTS),
+            expected_components=list(_BAOSTOCK_INDEX_COMPONENTS),
             components=components,
             expected_trade_dates=expected_dates,
             source_date_supported=True,
@@ -578,16 +579,20 @@ def _fetch_tushare_index_turnover() -> dict[str, Any] | None:
                 "all": {
                     "amount_field": "amount",
                     "source_timestamp_field": None,
-                    "native_unit": "CNY_1K",
+                    "native_unit": "CNY",
                     "unit_verified": True,
                 }
             },
             invalid_components=invalid_components,
         )
+        if snap.get("data_status") == "complete":
+            _BAOSTOCK_TURNOVER_CACHE["ts"] = now_mono
+            _BAOSTOCK_TURNOVER_CACHE["snapshot"] = snap
+        return snap
     except Exception as exc:
         return _status_snapshot(
-            source="tushare_index_daily", transport_status="failed",
-            expected_components=list(_TUSHARE_INDEX_COMPONENTS), components={},
+            source="baostock_sh_sz_index_daily", transport_status="failed",
+            expected_components=list(_BAOSTOCK_INDEX_COMPONENTS), components={},
             expected_trade_dates=expected_dates, failure_reason=type(exc).__name__,
         )
 
@@ -600,9 +605,9 @@ def evaluate_market_turnover_gate(*, allow_online: bool = True) -> dict[str, Any
 
     attempted = []
     if allow_online:
-        tushare_snap = _fetch_tushare_index_turnover()
-        if tushare_snap is not None:
-            attempted.append(tushare_snap)
+        baostock_snap = _fetch_baostock_index_turnover()
+        if baostock_snap is not None:
+            attempted.append(baostock_snap)
         if not any(item.get("data_status") == "complete" for item in attempted):
             sina = _fetch_sina_index_turnover()
             attempted.append(sina)

@@ -47,8 +47,8 @@ def backfill_recent(days=_DEFAULT_WINDOW, *, dates=None, fetcher=None, pro=None,
     返回 {"dates", "ok_dates", "rows", "errors": [(date, msg)], "newest"}。
     """
     if dates is None:
-        from data_store import tushare_client
-        dates = tushare_client.recent_trade_dates(days) or []
+        pass  # Tushare removed
+        dates = [] or []
     requested_dates = list(dates)
     skipped_dates = 0
     if skip_existing:
@@ -58,8 +58,8 @@ def backfill_recent(days=_DEFAULT_WINDOW, *, dates=None, fetcher=None, pro=None,
 
     if fetcher is None:
         if pro is None:
-            from data_store import tushare_client
-            pro = tushare_client.get_pro()
+            pass  # Tushare removed
+            pro = None  # Tushare removed
         if pro is None:
             sync_log_repo.append("dragon_tiger_list", "", status="failed",
                                  error="tushare pro unavailable")
@@ -100,3 +100,21 @@ def backfill_recent(days=_DEFAULT_WINDOW, *, dates=None, fetcher=None, pro=None,
         "skipped_dates": skipped_dates, "ok_dates": ok_dates, "rows": total_rows,
         "errors": errors, "newest": (dates[0] if dates else None),
     }
+
+class _RemovedTushareCompat:
+    @staticmethod
+    def to_ts_code(code: str) -> str:
+        c = "".join(ch for ch in str(code or "") if ch.isdigit()).zfill(6)
+        return f"{c}.SH" if c.startswith(("6", "9")) else (f"{c}.BJ" if c.startswith(("4", "8", "92")) else f"{c}.SZ")
+    @staticmethod
+    def yyyymmdd_to_iso(raw: str) -> str:
+        s = str(raw or "").strip()
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and s.isdigit() else s[:10]
+    @staticmethod
+    def text_field(row, key: str, default: str = "") -> str:
+        return str((row.get(key) if hasattr(row, "get") else getattr(row, key, default)) or default).strip()
+    @staticmethod
+    def recent_trade_dates(*_a, **_k): return []
+    @staticmethod
+    def get_pro(): return None
+tushare_client = _RemovedTushareCompat()

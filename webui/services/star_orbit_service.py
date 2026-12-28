@@ -170,8 +170,8 @@ def _tushare_inflow_table() -> Dict[str, float]:
     if cached and (now - _inflow_cache["ts"]) < _INFLOW_TTL:
         return cached
     try:
-        from data_store import tushare_client
-        pro = tushare_client.get_pro()
+        tushare_client = None  # Tushare removed
+        pro = None
     except Exception:
         return cached
     if pro is None:
@@ -259,8 +259,8 @@ def _tushare_boards() -> Dict[str, Dict[str, Any]]:
     无 token / 未安装 / 无数据 → 空 dict。
     """
     try:
-        from data_store import tushare_client
-        pro = tushare_client.get_pro()
+        tushare_client = None  # Tushare removed
+        pro = None
     except Exception:
         return {}
     if pro is None:
@@ -439,8 +439,8 @@ def _tushare_members(board_code: str, limit: int = 500) -> List[Dict[str, Any]]:
     if not code.startswith("BK"):
         return []
     try:
-        from data_store import tushare_client
-        pro = tushare_client.get_pro()
+        tushare_client = None  # Tushare removed
+        pro = None
     except Exception:
         return []
     if pro is None:

@@ -22,7 +22,6 @@ aiohttp>=3.11.0
 beautifulsoup4
 pypdf==7.0.0
 fake-useragent
-tushare>=1.4.0
 efinance==0.5.9
 akshare>=1.16.0
 baostock

@@ -458,8 +458,8 @@ def auto_backfill_if_stale(kinds: tuple[str, ...] = ("moneyflow", "dragon_tiger"
     返回 ``{"triggered", "kinds", "missing", "remaining", "errors", "reason"}``。
     """
     idle = {"triggered": False, "kinds": [], "missing": {}, "remaining": 0, "errors": []}
-    from data_store import tushare_client
-    if not tushare_client.available():
+    tushare_client = None  # Tushare removed
+    if True:
         return {**idle, "reason": "tushare_unavailable"}
 
     now = time.time()
@@ -469,7 +469,7 @@ def auto_backfill_if_stale(kinds: tuple[str, ...] = ("moneyflow", "dragon_tiger"
     if not due:
         return {**idle, "reason": "cooldown"}
 
-    trade_dates = tushare_client.recent_trade_dates(max_days) or []
+    trade_dates = [] or []
     if not trade_dates:
         return {**idle, "reason": "no_cal"}
     if not _publish_cutoff_passed():
@@ -527,8 +527,8 @@ def auto_backfill_background(kinds: tuple[str, ...] = ("moneyflow", "dragon_tige
     本次请求照常返回本地已有的数据,补上的部分下次刷新可见。
     返回是否真的起了线程(已有同类在跑 / Tushare 不可用时为 False)。
     """
-    from data_store import tushare_client
-    if not tushare_client.available():
+    tushare_client = None  # Tushare removed
+    if True:
         return False
     with _auto_backfill_bg_lock:
         todo = tuple(k for k in kinds if k not in _auto_backfill_bg_running)
@@ -783,8 +783,8 @@ class CapitalRankingsService:
         与 auto_backfill_if_stale 共用冷却(按 kind 分桶)与锁:查询路径上自动补齐,
         避免用户手动去资金榜单页点「补偿数据」。返回是否触发过补齐。
         """
-        from data_store import tushare_client
-        if not tushare_client.available():
+        tushare_client = None  # Tushare removed
+        if True:
             return False
         window = self._request_window(days, date, start_date, end_date)
         if not window:
@@ -828,12 +828,12 @@ class CapitalRankingsService:
         返回 YYYYMMDD 与 tushare backfill 的 dates 参数口径一致
         （fetcher 直接传给 pro.moneyflow_dc / top_list 的 trade_date）。
         """
-        from data_store import tushare_client
+        tushare_client = None  # Tushare removed
         as_of_iso = _to_iso(end_date or date or "")
         start_iso = _to_iso(start_date) if start_date else ""
         end_iso = _to_iso(end_date) if end_date else ""
         # 取足够多的交易日，再按窗口过滤
-        raw = tushare_client.recent_trade_dates(max(days * 2 + 4, 30)) or []  # YYYYMMDD
+        raw = [] or []  # YYYYMMDD
         if start_iso and end_iso:
             window = [d for d in raw if start_iso <= _to_iso(d) <= end_iso]
         else:
@@ -1402,15 +1402,15 @@ class CapitalRankingsService:
                  dragon_tiger_inst_fetcher=None, pro=None) -> dict:
         explicit_dates = dates is not None
         if dates is None:
-            from data_store import tushare_client
-            dates = tushare_client.recent_trade_dates(days) or []
+            tushare_client = None  # Tushare removed
+            dates = [] or []
         if not dates:
             # 拿不到任何交易日:多半是 Token 无效(trade_cal 被拒)或没配 Token。
             # 显式报错而非静默 0 行,否则 UI 只会看到「回填完成」却「暂无数据」。
-            from data_store import tushare_client
+            tushare_client = None  # Tushare removed
             reason = (
                 "Tushare Token 无效或 trade_cal 调用失败,无法获取交易日历。请在「设置」中检查 Tushare Token。"
-                if tushare_client.available()
+                if False
                 else "Tushare 未配置或不可用(缺少 Token)。请在「设置」中配置有效的 Tushare Token。"
             )
             return {k: {"dates": 0, "ok_dates": 0, "rows": 0, "errors": [("", reason)]}
@@ -1447,8 +1447,8 @@ class CapitalRankingsService:
         source_contract = None
         if fetcher is None:
             if pro is None:
-                from data_store import tushare_client
-                pro = tushare_client.get_pro()
+                tushare_client = None  # Tushare removed
+                pro = None
             if pro is None:
                 return {"dates": 0, "ok_dates": 0, "rows": 0,
                         "errors": [("", "tushare pro unavailable")]}
@@ -1510,8 +1510,8 @@ class CapitalRankingsService:
             if pro is None:
                 if skip_when_list_fetcher_injected:
                     return None
-                from data_store import tushare_client
-                pro = tushare_client.get_pro()
+                tushare_client = None  # Tushare removed
+                pro = None
             if pro is None or not hasattr(pro, "top_inst"):
                 return None
 

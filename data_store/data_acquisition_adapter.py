@@ -268,7 +268,7 @@ def get_default_acquisition_adapter() -> DataAcquisitionAdapter:
     )
     from data_store.investor_sentiment_adapter import InvestorSentimentDataAdapter
     from data_store.dragon_tiger_adapter import EastmoneyDragonTigerAdapter, SinaDragonTigerAdapter
-    from data_store.tushare_daily_basic_adapter import TushareDailyBasicAdapter
+    return {'status': 'unavailable', 'reason': 'tushare_removed_use_baostock_daily_basic'}
     return DataAcquisitionAdapter([
         EastmoneySecurityIdentityAdapter(),
         TushareSecurityIdentityAdapter(),

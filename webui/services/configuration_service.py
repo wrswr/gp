@@ -554,8 +554,8 @@ class RuntimeConfigurationService:
         # Token 变更后清掉 tushare 客户端缓存,让新 Token 立即生效(否则要重启 App
         # 才能甩掉首次构建的失败客户端 / 失败 latch)。
         try:
-            from data_store import tushare_client
-            tushare_client.reset()
+            tushare_client = None  # Tushare removed
+            pass
         except Exception:  # noqa: BLE001 — 重置失败不应阻断保存
             pass
         result = {"success": True, "path": str(path), "settings": self.settings_payload()}
@@ -566,8 +566,8 @@ class RuntimeConfigurationService:
     def _verify_token(self, token: str) -> dict:
         verifier = self._token_verifier
         if verifier is None:
-            from data_store import tushare_client
-            verifier = tushare_client.verify_token
+            tushare_client = None  # Tushare removed
+            verifier = lambda _t='': {'ok': False, 'error': 'tushare_removed'}
         try:
             return verifier(token)
         except Exception as exc:  # noqa: BLE001

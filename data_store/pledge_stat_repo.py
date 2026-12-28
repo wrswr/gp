@@ -47,7 +47,7 @@ def _ts_code(value: Any, expected_code: str) -> str:
     match = re.fullmatch(r"(\d{6})\.(SH|SZ|BJ)", text)
     if not match or match.group(1) != expected_code:
         raise ValueError("pledge_stat_provider_security_identity_mismatch")
-    from data_store.tushare_client import to_ts_code
+    to_ts_code = _to_ts_code_local
 
     if text != to_ts_code(expected_code):
         raise ValueError("pledge_stat_provider_security_identity_mismatch")
@@ -246,7 +246,7 @@ def read_as_of(code: str, as_of_date: str | datetime, *, conn: sqlite3.Connectio
         ).fetchall()
         row_keys = ("code", "end_date", "pledge_count", "unrest_pledge", "rest_pledge",
                     "total_share", "pledge_ratio", "raw_payload_json")
-        from data_store.tushare_client import to_ts_code
+        to_ts_code = _to_ts_code_local
 
         result["rows"] = []
         for record in records:
@@ -254,3 +254,8 @@ def read_as_of(code: str, as_of_date: str | datetime, *, conn: sqlite3.Connectio
             row["ts_code"] = to_ts_code(row.pop("code"))
             result["rows"].append(row)
     return result
+
+def _to_ts_code_local(code: str) -> str:
+    clean = "".join(ch for ch in str(code or "") if ch.isdigit()).zfill(6)
+    suffix = "SH" if clean.startswith(("6", "9")) else ("BJ" if clean.startswith(("4", "8", "92")) else "SZ")
+    return f"{clean}.{suffix}"

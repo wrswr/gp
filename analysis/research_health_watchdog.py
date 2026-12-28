@@ -598,9 +598,9 @@ def _check_turnover_gate(session: dict[str, Any]) -> dict[str, Any]:
                 "summary": (f"全市场量能数据状态={status}，传输={gate.get('transport_status') or 'unknown'}，"
                             f"覆盖={received}/{expected}，原因={reason}；生产准入仍按历史兼容规则运行。"),
                 # DESIGN BOUNDARY (NOT A BUG): formal_shadow intentionally stays unknown without a verified
-                # full-market turnover provider (e.g. Tushare index_daily token); daily watchlist UI is unaffected.
-                "remediation": ("此为预期防脏数据保护，非系统 Bug；日常看自选股与走势不受影响。如需正式核验闸门，请配置 Tushare Token 或检查采集后重试。" if actionable else
-                                "此为预期防脏数据保护，非系统 Bug；日常看自选股与走势不受影响。当前为单位或新鲜度合同未验证，配置 Tushare Token 后自动转为已核验。"),
+                # full-market turnover provider (e.g. Baostock SH+SZ index_daily); daily watchlist UI is unaffected.
+                "remediation": ("此为预期防脏数据保护，非系统 Bug；日常看自选股与走势不受影响。如需正式核验闸门，请等待盘后免费 Baostock 指数日线更新或检查采集后重试。" if actionable else
+                                "此为预期防脏数据保护，非系统 Bug；日常看自选股与走势不受影响。当前为单位或新鲜度合同未验证，盘后免费 Baostock 指数日线就绪后自动转为已核验。"),
                 "action_key": "run_eod" if actionable else None,
                 "action_label": "补跑盘后采集" if actionable else None,
                 "details": details,

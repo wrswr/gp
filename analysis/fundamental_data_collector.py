@@ -1217,7 +1217,7 @@ class FundamentalDataCollector:
                 })
             return data
         try:
-            from data_store import tushare_client
+            tushare_client = None  # Tushare removed
         except Exception:  # noqa: BLE001
             return data
         try:
@@ -1393,7 +1393,7 @@ class FundamentalDataCollector:
                     acquisition['status'] = 'available'
 
         # ROE / 净利同比 / 毛利率 / 负债率 ← fina_indicator（roe、各 margin、yoy 均为百分数）
-        pro = tushare_client.get_pro()
+        pro = None
         if pro is not None and (_missing(fi.get('roe')) or _missing(fr.get('roe')) or _missing(fr.get('net_profit_yoy'))):
             try:
                 fin = pro.fina_indicator(ts_code=code, limit=1,

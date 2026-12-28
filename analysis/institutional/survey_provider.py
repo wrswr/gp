@@ -12,7 +12,7 @@ import logging
 from zoneinfo import ZoneInfo
 
 from analysis.institutional.base import BaseProvider, ProviderResult
-from data_store import sentiment_repo, survey_repo, tushare_client
+from data_store import sentiment_repo, survey_repo
 from data_store.source_rights_gate import SourceRightsBlocked, require_source_rights
 from data_store.survey_normalization import normalize_eastmoney_rows, normalize_tushare_row
 
@@ -146,7 +146,7 @@ class SurveyProvider(BaseProvider):
             self._last_error = f"来源权限门禁阻止 Tushare 机构调研采集：{exc.reason_code}"
             logger.info("survey rights blocked for %s: %s", ts_code, exc.reason_code)
             return 0
-        pro = tushare_client.get_pro()
+        pro = None  # Tushare removed
         if pro is None:
             self._last_error = (
                 "Tushare Pro 未初始化（可能未启用、未配置有效 Token 或依赖不可用）；"
@@ -252,3 +252,21 @@ class SurveyProvider(BaseProvider):
             last_updated=str(df["survey_date"].max()),
             reason="; ".join(source_status) or None,
         )
+
+class _RemovedTushareCompat:
+    @staticmethod
+    def to_ts_code(code: str) -> str:
+        c = "".join(ch for ch in str(code or "") if ch.isdigit()).zfill(6)
+        return f"{c}.SH" if c.startswith(("6", "9")) else (f"{c}.BJ" if c.startswith(("4", "8", "92")) else f"{c}.SZ")
+    @staticmethod
+    def yyyymmdd_to_iso(raw: str) -> str:
+        s = str(raw or "").strip()
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and s.isdigit() else s[:10]
+    @staticmethod
+    def text_field(row, key: str, default: str = "") -> str:
+        return str((row.get(key) if hasattr(row, "get") else getattr(row, key, default)) or default).strip()
+    @staticmethod
+    def recent_trade_dates(*_a, **_k): return []
+    @staticmethod
+    def get_pro(): return None
+tushare_client = _RemovedTushareCompat()

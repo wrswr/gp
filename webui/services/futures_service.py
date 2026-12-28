@@ -72,9 +72,9 @@ def _int(v: Any) -> int:
 def _get_pro():
     """Tushare pro 句柄(无 token / 未安装 → None,调用方自行降级)。"""
     try:
-        from data_store import tushare_client
+        tushare_client = None  # Tushare removed
 
-        return tushare_client.get_pro()
+        return None
     except Exception:
         return None
 
@@ -340,9 +340,9 @@ def overview(force: bool = False) -> Dict[str, Any]:
 def _recent_trade_dates(n: int) -> List[str]:
     """近 n 个交易日 ``YYYYMMDD``(最新在前)。Tushare 日历优先,失败回退工作日近似。"""
     try:
-        from data_store import tushare_client
+        tushare_client = None  # Tushare removed
 
-        dates = [d.replace("-", "") for d in tushare_client.recent_trade_dates(n)]
+        dates = []
         if dates:
             return dates
     except Exception:

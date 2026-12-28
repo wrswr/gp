@@ -13,7 +13,7 @@ import datetime as dt
 import pandas as pd
 
 from analysis.institutional.base import BaseProvider, ProviderResult, humanize_unavailable
-from data_store import sentiment_repo, sync_log_repo, tushare_client
+from data_store import sentiment_repo, sync_log_repo
 from data_store.akshare_adapter import AkshareUnavailable
 from data_store.source_rights_gate import SourceRightsBlocked, require_source_rights
 
@@ -188,7 +188,7 @@ class CyqProvider(BaseProvider):
         return data
 
     def _fetch_tushare(self, ts_code: str) -> dict | None:
-        pro = tushare_client.get_pro()
+        pro = None  # Tushare removed
         if pro is None:
             self._last_error = (
                 "Tushare Pro 未初始化（可能未启用、未配置有效 Token 或依赖不可用）；"
@@ -418,3 +418,21 @@ class CyqProvider(BaseProvider):
         return ProviderResult(
             data=data, data_status="fresh", last_updated=data.get("as_of"),
         )
+
+class _RemovedTushareCompat:
+    @staticmethod
+    def to_ts_code(code: str) -> str:
+        c = "".join(ch for ch in str(code or "") if ch.isdigit()).zfill(6)
+        return f"{c}.SH" if c.startswith(("6", "9")) else (f"{c}.BJ" if c.startswith(("4", "8", "92")) else f"{c}.SZ")
+    @staticmethod
+    def yyyymmdd_to_iso(raw: str) -> str:
+        s = str(raw or "").strip()
+        return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 and s.isdigit() else s[:10]
+    @staticmethod
+    def text_field(row, key: str, default: str = "") -> str:
+        return str((row.get(key) if hasattr(row, "get") else getattr(row, key, default)) or default).strip()
+    @staticmethod
+    def recent_trade_dates(*_a, **_k): return []
+    @staticmethod
+    def get_pro(): return None
+tushare_client = _RemovedTushareCompat()
