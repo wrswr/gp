@@ -1699,8 +1699,10 @@ def evaluate_holding_rebalance(
             "_source_payload_sha256": source_ref.get("payload_sha256"),
             "_source_adjustment_contract_id": source_ref.get("adjustment_contract_id"),
         } for bar in sl[-20:]]
+        # P0-7 / P1-7: Never pass current stock name into historical PIT mine evaluation;
+        # enforce three-state admissible check (blocked / unknown -> not admissible).
         mine = evaluate_stock_mines(
-            code, bars=mine_bars, name=stock_name, db_path=db_path,
+            code, bars=mine_bars, name="", db_path=db_path,
             as_of_date=target_day, observation_cutoff_at=cutoff_at,
         )
         risk_evidence = _holding_risk_evidence(mine, shared_heat)
@@ -1719,11 +1721,14 @@ def evaluate_holding_rebalance(
             action = "rebalance"
             action_label = "建议调出（排雷拦截）"
             tone = "danger"
-        elif risk_evidence["missing"] or risk is None:
+        elif not mine.get("admissible", True) or risk_evidence["missing"] or risk is None:
             action = "missing_data"
             action_label = "风险证据待核"
             tone = "warn"
-            triggers.append("关键风险依据待核，仅观察：" + ", ".join(risk_evidence["missing"]))
+            missing_parts = list(risk_evidence["missing"])
+            if not mine.get("admissible", True) and not missing_parts:
+                missing_parts.append(str(mine.get("severity") or "mine_evidence_unknown"))
+            triggers.append("关键风险依据待核，仅观察：" + ", ".join(missing_parts))
         elif m1_rank is None:
             action = "missing_data"
             action_label = "排名待核"

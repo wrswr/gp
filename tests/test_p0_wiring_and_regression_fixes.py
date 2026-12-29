@@ -42,8 +42,8 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         from analysis.formal_validation_ledger import summarize_equal_weight_benchmarks
 
         out = summarize_equal_weight_benchmarks(
-            frozen_codes=["000538", "600031"],
-            primary_member_returns={"000538": 0.02},
+            frozen_codes=["000538", "600031", "600519", "000001", "601318"],
+            primary_member_returns={"000538": 0.02, "600519": 0.01, "000001": 0.03, "601318": 0.02},
             secondary_csi_return=None,
             secondary_source_ref=None,
             secondary_payload_sha256=None,

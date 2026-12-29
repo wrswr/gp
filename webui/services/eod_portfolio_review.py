@@ -534,7 +534,7 @@ def start(core):
                 now_sh = datetime.now(SH)
                 if now_sh.time() >= time(15, 5) or now_sh.time() < time(9, 30):
                     dispatch_enabled_accounts(core)
-                # Daily free Baostock PE/PB + received_at sync after 18:10 Shanghai time
+                # Daily free Baostock PE/PB + received_at sync and formal settlement after 18:10 Shanghai time
                 today_key = now_sh.date().isoformat()
                 if now_sh.time() >= time(18, 10) and last_daily_basic_sync_day != today_key:
                     try:
@@ -547,6 +547,11 @@ def start(core):
                                 last_daily_basic_sync_day = today_key
                     except Exception:
                         LOG.exception("Daily Baostock daily_basic sync failed")
+                    try:
+                        from analysis.formal_validation_ledger import settle_matured_formal_runs
+                        settle_matured_formal_runs()
+                    except Exception:
+                        LOG.exception("Daily formal ledger settlement failed")
             except Exception:
                 LOG.exception("EOD watchlist dispatch failed")
             sleep(60)

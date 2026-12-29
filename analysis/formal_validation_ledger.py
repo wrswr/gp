@@ -451,7 +451,12 @@ def _registration_evidence_blockers(manifest: dict[str, Any], root: Path) -> lis
             )
             if instrument_kind == "market_turnover":
                 market_components = item.get("market_components")
-                if not isinstance(market_components, dict) or set(market_components) != {"SSE", "SZSE", "BSE"}:
+                expected_comp_set = (
+                    {"SSE", "SZSE"}
+                    if item.get("market_scope") == "sh_sz_two_market"
+                    else {"SSE", "SZSE", "BSE"}
+                )
+                if not isinstance(market_components, dict) or set(market_components) != expected_comp_set:
                     blockers.append("market_turnover_contract_components_incomplete")
                 else:
                     for component_name, component in market_components.items():
@@ -849,12 +854,26 @@ def get_status(db_path: str | Path | None = None, *, account_id: str | None = No
             settlement_rows = conn.execute(
                 """SELECT s.rowid AS append_order,s.run_id,s.code,s.settlement_status,
                           s.entry_price,s.delay_sessions,s.primary_benchmark_status,
-                          s.secondary_benchmark_status
+                          s.secondary_benchmark_status,r.signal_date,
+                          s.net_return_30bps,s.primary_net_minus_gross_benchmark_30bps
                    FROM formal_settlement_results s
                    JOIN formal_validation_runs r USING(run_id)
                    JOIN formal_candidate_decisions c ON c.run_id=s.run_id AND c.code=s.code
                    WHERE r.account_id=? AND r.round_id=? AND r.run_status='complete'
                      AND r.signal_date BETWEEN ? AND ? AND c.post_gate_status='pass'
+                   ORDER BY s.rowid""",
+                (str(account_id), registration["round_id"], start, end),
+            ).fetchall()
+            rejected_settlement_rows = conn.execute(
+                """SELECT s.rowid AS append_order,s.run_id,s.code,s.settlement_status,
+                          r.signal_date,s.net_return_30bps,
+                          s.primary_net_minus_gross_benchmark_30bps,
+                          c.pre_gate_status,c.post_gate_status
+                   FROM formal_settlement_results s
+                   JOIN formal_validation_runs r USING(run_id)
+                   JOIN formal_candidate_decisions c ON c.run_id=s.run_id AND c.code=s.code
+                   WHERE r.account_id=? AND r.round_id=? AND r.run_status='complete'
+                     AND r.signal_date BETWEEN ? AND ? AND c.post_gate_status='fail'
                    ORDER BY s.rowid""",
                 (str(account_id), registration["round_id"], start, end),
             ).fetchall()
@@ -1005,14 +1024,31 @@ def get_status(db_path: str | Path | None = None, *, account_id: str | None = No
             evidence_status = "evidence_complete_pending_human_review"
 
         # P0-5: Wire real 4-threshold + signal-day clustered bootstrap decision metrics into get_status
+        settled_trade_dicts = [
+            dict(row) for row in latest_settlements.values()
+            if str(row["settlement_status"] or "") == "settled"
+        ]
+        latest_rejected: dict[tuple[str, str], dict] = {}
+        for rrow in rejected_settlement_rows:
+            rd = dict(rrow)
+            rd["group"] = (
+                "pre_gate_passed_post_rejected"
+                if rd.get("pre_gate_status") == "pass"
+                else "admission_rejected"
+            )
+            latest_rejected[(str(rd["run_id"]), str(rd["code"]))] = rd
         decision_metrics = evaluate_formal_decision_metrics(
-            [dict(r) for r in settlement_rows],
-            entry_denominator=entry_denominator,
+            trades=settled_trade_dicts,
+            rejected_group_trades=list(latest_rejected.values()),
             not_filled_count=not_filled_n,
         )
         all_rounds = list_all_registered_rounds(path)
-        if decision_reached and not decision_blockers and decision_metrics.get("decision_status") == "criteria_not_met":
-            decision_status = "criteria_not_met"
+        dm_decision = decision_metrics.get("decision")
+        if decision_reached and not decision_blockers:
+            if dm_decision == "fail":
+                decision_status = "criteria_not_met"
+            elif dm_decision == "unproven" and decision_status == "ready_for_human_review":
+                decision_status = "insufficient_evidence"
 
         return {
             **base,
@@ -1126,16 +1162,16 @@ def register_preregistration(manifest: dict[str, Any], *, db_path: str | Path | 
         with _connect(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             # P0-6: Prevent silent duplicate active rounds for the same account
-            rounds_info = list_all_registered_rounds(path)
-            other_active = [
-                r for r in (rounds_info.get("rounds") or [])
-                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
-            ]
+            other_active = conn.execute(
+                "SELECT round_id FROM formal_validation_preregistrations "
+                "WHERE account_id=? AND round_id!=? AND registration_status='preregistered'",
+                (stable["account_id"], stable["round_id"]),
+            ).fetchall()
             if other_active:
                 conn.rollback()
                 return {"ok": False, "status": "blocked", "registration_status": "not_registered",
                         "blockers": ["another_round_already_preregistered_for_account"],
-                        "existing_rounds": [r.get("round_id") for r in other_active],
+                        "existing_rounds": [r["round_id"] for r in other_active],
                         "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT registration_id,manifest_sha256 FROM formal_validation_preregistrations "
@@ -1311,7 +1347,8 @@ def _validate_candidate(candidate: dict[str, Any]) -> tuple[dict[str, Any] | Non
                 blockers.append("post_gate_status_conflicts_with_frozen_1_50_trillion_threshold")
         except (TypeError, ValueError, OverflowError):
             pass
-    if post_status == "fail" and post_amount is not None:
+    if (post_status == "fail" and post_amount is not None
+            and candidate.get("post_gate_reason") != "existing_recommendation_admission_rejected"):
         try:
             if float(post_amount) >= FORMAL_TURNOVER_THRESHOLD_TRILLION:
                 blockers.append("post_gate_status_conflicts_with_frozen_1_50_trillion_threshold")
@@ -1467,7 +1504,7 @@ def freeze_daily_batch(*, account_id: str, round_id: str, signal_date: str,
         if reverified.get("status") != "complete":
             return {"ok": False, "status": "blocked", "reason": "turnover_evidence_reverification_failed",
                     "reverification": reverified, "formal_write": False}
-        re_amt = round(float(reverified.get("turnover_trillion") or 0.0), 6)
+        re_amt = round(float(reverified.get("amount_trillion") if reverified.get("amount_trillion") is not None else (reverified.get("turnover_trillion") or 0.0)), 6)
         if len(turnover_fingerprints) == 1 and abs(next(iter(turnover_fingerprints))[1] - re_amt) > 1e-4:
             return {"ok": False, "status": "blocked", "reason": "turnover_evidence_amount_mismatch",
                     "reverified_amount_trillion": re_amt, "formal_write": False}
@@ -1488,18 +1525,6 @@ def freeze_daily_batch(*, account_id: str, round_id: str, signal_date: str,
         ensure_schema(path)
         with _connect(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # P0-6: Prevent silent duplicate active rounds for the same account
-            rounds_info = list_all_registered_rounds(path)
-            other_active = [
-                r for r in (rounds_info.get("rounds") or [])
-                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
-            ]
-            if other_active:
-                conn.rollback()
-                return {"ok": False, "status": "blocked", "registration_status": "not_registered",
-                        "blockers": ["another_round_already_preregistered_for_account"],
-                        "existing_rounds": [r.get("round_id") for r in other_active],
-                        "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT manifest_sha256,candidate_count FROM formal_validation_runs WHERE run_id=?",
                 (run_id,),
@@ -1605,18 +1630,6 @@ def _append_settlement_event(*, account_id: str, round_id: str,
         recorded = _server_now().isoformat(timespec="seconds")
         with _connect(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # P0-6: Prevent silent duplicate active rounds for the same account
-            rounds_info = list_all_registered_rounds(path)
-            other_active = [
-                r for r in (rounds_info.get("rounds") or [])
-                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
-            ]
-            if other_active:
-                conn.rollback()
-                return {"ok": False, "status": "blocked", "registration_status": "not_registered",
-                        "blockers": ["another_round_already_preregistered_for_account"],
-                        "existing_rounds": [r.get("round_id") for r in other_active],
-                        "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT manifest_sha256 FROM formal_settlement_events WHERE event_id=?", (event_id,),
             ).fetchone()
@@ -1884,7 +1897,8 @@ def verify_formal_turnover_evidence_file(*, account_id: str, round_id: str,
         return {"status": "unknown", "reason": "market_turnover_raw_payloads_missing"}
     components: dict[str, dict[str, Any]] = {}
     total_cny = 0.0
-    for name in ("SSE", "SZSE", "BSE"):
+    required_components = ("SSE", "SZSE") if contract.get("market_scope") == "sh_sz_two_market" else ("SSE", "SZSE", "BSE")
+    for name in required_components:
         spec = (contract.get("market_components") or {}).get(name)
         if not isinstance(spec, dict):
             return {"status": "unknown", "reason": "market_turnover_component_contract_missing",
@@ -2121,18 +2135,6 @@ def import_settlement_evidence_file(*, account_id: str, round_id: str,
                             "kind": kind, "code": code, "date": day, "file_sha256": file_sha})
         with _connect(path_db) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            # P0-6: Prevent silent duplicate active rounds for the same account
-            rounds_info = list_all_registered_rounds(path)
-            other_active = [
-                r for r in (rounds_info.get("rounds") or [])
-                if r.get("account_id") == stable["account_id"] and r.get("round_id") != stable["round_id"]
-            ]
-            if other_active:
-                conn.rollback()
-                return {"ok": False, "status": "blocked", "registration_status": "not_registered",
-                        "blockers": ["another_round_already_preregistered_for_account"],
-                        "existing_rounds": [r.get("round_id") for r in other_active],
-                        "formal_writes_enabled": False}
             existing = conn.execute(
                 "SELECT evidence_id,evidence_file_sha256 FROM formal_settlement_evidence "
                 "WHERE account_id=? AND round_id=? AND run_id=? AND instrument_kind=? "
@@ -2969,6 +2971,7 @@ def summarize_equal_weight_benchmarks_v2(
     strategy_net_return_30bps: float | None = None,
     limit_up_unfillable_members: set[str] | list[str] | None = None,
     excluded_member_reasons: dict[str, str] | None = None,
+    min_coverage_ratio: float = 0.80,
 ) -> dict[str, Any]:
     """Item 9: Equal-weight primary benchmark with disclosed member exclusion & limit-up symmetry.
 
@@ -2989,7 +2992,9 @@ def summarize_equal_weight_benchmarks_v2(
             disclosed_exclusions[c] = reasons_map.get(c, "member_return_missing_or_suspended")
         else:
             included_vals.append(received[c])
-    primary_ret = (sum(included_vals) / len(included_vals)) if included_vals else None
+    coverage_ratio = (len(included_vals) / len(codes)) if codes else 0.0
+    coverage_ok = bool(included_vals) and coverage_ratio >= float(min_coverage_ratio)
+    primary_ret = (sum(included_vals) / len(included_vals)) if coverage_ok else None
     secondary_ret = float(secondary_csi_return) if (secondary_csi_return is not None and secondary_source_ref and _valid_sha(secondary_payload_sha256) and math.isfinite(float(secondary_csi_return))) else None
     s_gross = float(strategy_gross_return) if (strategy_gross_return is not None and math.isfinite(float(strategy_gross_return))) else None
     s_net = float(strategy_net_return_30bps) if (strategy_net_return_30bps is not None and math.isfinite(float(strategy_net_return_30bps))) else (net_return_30bps(s_gross) if s_gross is not None else None)
@@ -3003,6 +3008,9 @@ def summarize_equal_weight_benchmarks_v2(
         "primary_included_member_count": len(included_vals),
         "primary_excluded_member_count": len(disclosed_exclusions),
         "primary_excluded_members": disclosed_exclusions,
+        "primary_coverage_ratio": round(coverage_ratio, 4),
+        "primary_min_coverage_ratio": float(min_coverage_ratio),
+        "primary_unavailable_reason": None if coverage_ok else ("coverage_below_min_threshold" if included_vals else "no_included_members"),
         "primary_excess_definition": FORMAL_SPEC["primary_excess_definition"],
         "primary_net_minus_gross_benchmark_30bps": primary_net_minus_gross,
         "primary_equal_cost_excess_diagnostic": primary_equal_cost,

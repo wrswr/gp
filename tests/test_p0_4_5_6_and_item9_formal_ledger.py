@@ -128,6 +128,7 @@ class TestP0Phase3(unittest.TestCase):
             strategy_gross_return=0.05,
             limit_up_unfillable_members={"601800"},
             excluded_member_reasons={"002269": "suspended"},
+            min_coverage_ratio=0.50,
         )
         # 601800 excluded symmetrically (limit-up unfillable), 002269 excluded (missing/suspended)
         # Remaining 2 members: (0.02 + 0.04) / 2 = 0.03
