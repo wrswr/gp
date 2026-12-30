@@ -13,6 +13,26 @@ from webui.services.capture_kline_service import StockKlineService
 
 
 class TestRecovery(unittest.TestCase):
+    def test_replay_only_verified_matching_eod_cutoff(self):
+        base = '2026-12-28T09:53:06Z'
+        stamp = '2026-12-28T11:51:01+00:00'
+        now = datetime.fromisoformat('2026-12-29T10:20:00+08:00')
+        plan = dict(snapshot='one', cutoff=base, review_cutoff=stamp, codes=['600596'])
+        check = dict(trade_date='2026-12-28', observation_cutoff_at=stamp,
+                     stocks={'600596': dict(status='already_complete')})
+        job = dict(plan=plan, status='finished', result=dict(qfq_preflight=check))
+        def replay():
+            return review.verified_review_cutoff([job], 'one', base, '2026-12-28', ['600596'], now)
+        self.assertEqual(replay(), stamp)
+        for obj, key, value in [(plan,'snapshot','other'), (plan,'codes',[]),
+                                (job,'status','failed'), (check,'stocks',{}),
+                                (check,'observation_cutoff_at',base)]:
+            with patch.dict(obj, {key:value}):
+                self.assertEqual(replay(), base)
+        for invalid in ['2026-12-28T16:00:00Z', '2026-12-28T08:00:00Z', 'invalid']:
+            plan['review_cutoff'] = check['observation_cutoff_at'] = invalid
+            self.assertEqual(replay(), base)
+
     def test_separate_observation(self):
         f = dict(snapshot_id='one', cutoff_at='2026-12-23T08:37:00Z')
         now = datetime.fromisoformat('2026-12-23T17:30:00+08:00')

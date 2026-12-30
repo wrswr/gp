@@ -3711,6 +3711,16 @@ def main() -> int:
                 logger.exception("Manual post-backfill QFQ refreeze failed for %s", day)
             return 0 if result.get("status") in {"ready", "partial", "not_ready", "waiting_for_candidate_list"} else 1
     logger.info("EOD worker started; collection is controlled by the persistent page setting")
+    # Dedicated daemon heartbeat keeper so long-running collection tasks never expire heartbeat_at
+    import threading
+    def _heartbeat_keeper() -> None:
+        while True:
+            time.sleep(30)
+            try:
+                write_worker_status()
+            except Exception:  # noqa: BLE001
+                logger.debug("EOD heartbeat keeper tick failed", exc_info=True)
+    threading.Thread(target=_heartbeat_keeper, name="eod-heartbeat-keeper", daemon=True).start()
     next_qfq_poll = 0.0
     next_track_check = 0.0
     next_health_check = 0.0
@@ -3738,6 +3748,12 @@ def main() -> int:
         anchor_key = str(manifest.get("anchor_date") or "")
         ready_close = manifest.get("status") == "ready" and anchor_key == now.strftime("%Y%m%d")
         morning = now.hour < 9 or (now.hour == 9 and now.minute < 30)
+        if _enabled() and status.get("state") == "disabled":
+            status = write_worker_status(
+                state="waiting",
+                next_run_at=_next_run(now, run_at).isoformat(),
+                blockers=[],
+            )
         if (_enabled() and time.monotonic() >= next_track_check
                 and (ready_close or now.hour >= freeze_hour or morning)):
             next_track_check = time.monotonic() + 900

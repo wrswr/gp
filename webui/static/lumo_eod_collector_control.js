@@ -7,6 +7,7 @@
     const sliderEl = document.getElementById("eodCollectorSlider");
     const configStateEl = document.getElementById("eodCollectorConfigState");
     const retryBtnEl = document.getElementById("eodCollectorRetryBtn");
+    const runNowBtnEl = document.getElementById("eodCollectorRunNowBtn");
     const lastEl = document.getElementById("eodCollectorLastRun");
     const nextEl = document.getElementById("eodCollectorNextRun");
     const errorEl = document.getElementById("eodCollectorError");
@@ -91,11 +92,48 @@
             if (rosterDirty && (saved || revision !== rosterRevision)) scheduleRosterSave(0);
         }
     }
+    const resultLabels = {
+        ready: "成功",
+        partial: "部分完成",
+        not_ready: "未就绪",
+        failed: "失败",
+        running: "采集中",
+        already_recorded: "今日已完成",
+        waiting_for_candidate_list: "等待候选池",
+    };
+    function formatShanghaiTime(raw) {
+        if (!raw) return "";
+        const dt = new Date(raw);
+        if (Number.isNaN(dt.getTime())) return String(raw);
+        const parts = new Intl.DateTimeFormat("zh-CN", {
+            timeZone: "Asia/Shanghai",
+            year: "numeric", month: "2-digit", day: "2-digit",
+            hour: "2-digit", minute: "2-digit", hour12: false,
+        }).formatToParts(dt);
+        const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+        return `${map.year}-${map.month}-${map.day} ${map.hour}:${map.minute}`;
+    }
     function render(data) {
         toggle.checked = Boolean(data.enabled);
         toggle.disabled = !data.enabled && (!data.can_enable || rosterDirty);
         if (retryBtnEl) retryBtnEl.hidden = true;
         const workerUnavailable = data.worker_state === "worker_unavailable";
+        const workerRunning = data.worker_state === "running";
+        if (runNowBtnEl) {
+            if (workerUnavailable) {
+                runNowBtnEl.disabled = true;
+                runNowBtnEl.textContent = "立即补跑";
+                runNowBtnEl.title = "后台采集服务未启动，暂不可补跑";
+            } else if (workerRunning) {
+                runNowBtnEl.disabled = true;
+                runNowBtnEl.textContent = "采集中…";
+                runNowBtnEl.title = "后台正在执行盘后采集，请等待本轮完成";
+            } else {
+                runNowBtnEl.disabled = false;
+                runNowBtnEl.textContent = "立即补跑";
+                runNowBtnEl.title = "立即触发一次盘后采集补跑";
+            }
+        }
         if (sliderEl) sliderEl.classList.toggle("is-paused", Boolean(data.enabled) && workerUnavailable);
         if (configStateEl) {
             configStateEl.textContent = data.enabled
@@ -104,7 +142,10 @@
             configStateEl.className = "switch-state-text " + (data.enabled ? (workerUnavailable ? "is-paused" : "is-on") : "");
         }
         if (runBadgeEl) {
-            if (!data.enabled) {
+            if (workerRunning) {
+                runBadgeEl.className = "sched-badge is-running";
+                runBadgeEl.textContent = "采集中";
+            } else if (!data.enabled) {
                 runBadgeEl.className = "sched-badge is-off";
                 runBadgeEl.textContent = "已关闭";
             } else if (workerUnavailable) {
@@ -112,7 +153,7 @@
                 runBadgeEl.textContent = "已暂停（服务未启）";
             } else {
                 runBadgeEl.className = "sched-badge is-running";
-                runBadgeEl.textContent = data.worker_state === "running" ? "采集中" : "运行中（待命）";
+                runBadgeEl.textContent = "运行中（待命）";
             }
         }
         if (rosterInput && !rosterDirty) {
@@ -135,10 +176,16 @@
         statusEl.textContent = stateText + (data.enabled ? " · 关闭页面后仍由后台服务运行" : "");
         const rosterMode = data.stock_roster_source === "manual_roster" ? "使用手工名单" : "自动跟随当日候选池";
         summaryEl.textContent = (data.enabled ? "后台采集已开启" : "后台采集已关闭") + " · " + rosterMode;
-        lastEl.textContent = data.last_run_at
-            ? "最近运行：" + (data.last_attempt_trade_date || "--") + " · " + (data.last_result || "未知")
+        const lastResultText = data.last_result
+            ? (resultLabels[data.last_result] || data.last_result)
+            : (workerRunning ? "采集中…" : "尚无结果");
+        lastEl.textContent = (data.last_run_at || data.last_attempt_trade_date)
+            ? "最近运行：" + (data.last_attempt_trade_date || "--") + " · " + lastResultText
+                + (data.last_run_at ? "（" + formatShanghaiTime(data.last_run_at) + "）" : "")
             : "最近运行：尚无记录";
-        nextEl.textContent = data.next_run_at ? "下次运行：" + data.next_run_at : "下次运行：等待后台服务";
+        nextEl.textContent = data.next_run_at
+            ? "下次运行：" + formatShanghaiTime(data.next_run_at) + "（北京时间）"
+            : "下次运行：等待后台服务";
         if (scheduleEl) scheduleEl.textContent = "计划：" + (data.schedule || "工作日 16:30（Asia/Shanghai）");
         if (errorEl) {
             const detail = data.last_result_detail;
@@ -238,6 +285,7 @@
         statusEl.textContent = desired ? "正在启用后台采集…" : "正在提交关闭请求…";
         try {
             render(await call(desired));
+            if (desired) window.setTimeout(() => { void refresh(); }, 3000);
             statusEl.textContent = desired
                 ? "已启用；关闭页面不影响后台采集。"
                 : "已关闭；当前批次完成后不再启动后续采集。";

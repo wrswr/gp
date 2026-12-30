@@ -273,6 +273,31 @@ def submit(core, plan, attempt):
     )
 
 
+def verified_review_cutoff(jobs, snapshot, base, session, codes, now):
+    """Replay a completed same-session EOD cutoff. Never reuse its verdict."""
+    wanted = set(codes)
+    for job in reversed(jobs):
+        plan = job.get("plan") or {}
+        check = (job.get("result") or {}).get("qfq_preflight") or {}
+        stamp = plan.get("review_cutoff")
+        if (job.get("status") != "finished" or plan.get("snapshot") != snapshot
+                or plan.get("cutoff") != base or not stamp
+                or check.get("observation_cutoff_at") != stamp
+                or check.get("trade_date") != session or not wanted
+                or not wanted.issubset(plan.get("codes") or [])
+                or not all(((check.get("stocks") or {}).get(code) or {}).get("status")
+                           == "already_complete" for code in wanted)):
+            continue
+        try:
+            end = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            start = datetime.fromisoformat(base.replace("Z", "+00:00"))
+            if start < end <= now and end.astimezone(SH).date().isoformat() == session:
+                return stamp
+        except (TypeError, AttributeError, ValueError):
+            continue
+    return base
+
+
 def _refresh_cutoff(frozen, session, local, codes):
     """Create a separate review cutoff only for verified, newly arrived bars."""
     from data_store.eod_control_state import read_worker_status
@@ -538,9 +563,17 @@ def start(core):
                 today_key = now_sh.date().isoformat()
                 if now_sh.time() >= time(18, 10) and last_daily_basic_sync_day != today_key:
                     try:
+                        import sqlite3 as _sq
                         from data_store.baostock_daily_basic_adapter import sync_baostock_daily_basic
-                        from data_store.watchlist_repo import WatchlistRepository
-                        codes = [r["code"] for r in WatchlistRepository().list_all() if r.get("code")]
+                        from data_store.connection import db_path as _db_path
+                        _conn = _sq.connect(str(_db_path()), timeout=10.0)
+                        try:
+                            if _conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='watchlist_items'").fetchone():
+                                codes = [r[0] for r in _conn.execute("SELECT DISTINCT code FROM watchlist_items").fetchall() if r[0]]
+                            else:
+                                codes = [r[0] for r in _conn.execute("SELECT DISTINCT code FROM stock_forecast_tracks ORDER BY anchor_date DESC LIMIT 100").fetchall() if r[0]]
+                        finally:
+                            _conn.close()
                         if codes:
                             res = sync_baostock_daily_basic(codes)
                             if res.get("ok"):

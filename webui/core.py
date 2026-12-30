@@ -4107,6 +4107,17 @@ def _run_batch_analysis_job(job_id, params):
                     and end.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat() == review_as_of):
                 raise ValueError("invalid_watchlist_review_cutoff")
             review_cutoff = selected
+        elif (current_review and not market_scan and scan_progress["scan_scope"] == "submitted_batch"
+              and identity_acquisition_summary.get("local_snapshot_status") == "ready"
+              and identity_acquisition_summary.get("local_snapshot_id") and review_as_of):
+            from webui.services.eod_portfolio_review import verified_review_cutoff
+            receipts = JOB_STORE.watchlist_batches(review_as_of.replace("-", ""), JOB_SERVICE._scope_id())
+            replay = verified_review_cutoff(
+                receipts, identity_acquisition_summary["local_snapshot_id"], review_cutoff,
+                review_as_of, identity_requested_codes, datetime.datetime.now(datetime.timezone.utc))
+            if replay != review_cutoff:
+                _append_job_log(job_id, f"复用同一身份快照的盘后行情截止时间 {replay}，逐股重新核验。")
+                review_cutoff = replay
         qfq_preflight = None
         if current_review and params.get('stock_codes'):
             try:

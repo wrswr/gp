@@ -19,6 +19,10 @@ OHLCV_COLUMNS = ["timestamps", "open", "high", "low", "close", "volume", "amount
 REQUEST_WAIT_SECONDS = 7.0
 CACHE_TTL_SECONDS = 180.0
 FAILURE_TTL_SECONDS = 30.0
+CIRCUIT_BREAKER_THRESHOLD = 3
+CIRCUIT_OPEN_SECONDS = 600.0
+_consecutive_failures = 0
+_circuit_open_until = 0.0
 
 _cache: dict[tuple[str, str, str, int, str], tuple[float, pd.DataFrame]] = {}
 _failures: dict[tuple[str, str, str, int, str], float] = {}
@@ -186,6 +190,8 @@ def fetch_efinance_ohlcv(
     key = (normalized_code, start_bound, end_bound, interval, purpose)
     now = time.monotonic()
     with _cache_lock:
+        if now < _circuit_open_until:
+            return _empty_frame()
         cached = _cache.get(key)
         if cached and now - cached[0] < CACHE_TTL_SECONDS:
             return cached[1].copy()
@@ -215,9 +221,11 @@ def fetch_efinance_ohlcv(
             late = deadline_at is not None and time.monotonic() >= float(deadline_at)
             result["data"] = _empty_frame() if late else data
             with _cache_lock:
+                global _consecutive_failures, _circuit_open_until
                 if not late and not data.empty:
                     _cache[key] = (time.monotonic(), data.copy())
                     _failures.pop(key, None)
+                    _consecutive_failures = 0
                 elif not late:
                     _failures[key] = time.monotonic() + FAILURE_TTL_SECONDS
         except Exception as exc:  # noqa: BLE001 — a fallback must not break callers
@@ -225,6 +233,13 @@ def fetch_efinance_ohlcv(
             result["data"] = _empty_frame()
             with _cache_lock:
                 _failures[key] = time.monotonic() + FAILURE_TTL_SECONDS
+                _consecutive_failures += 1
+                if _consecutive_failures >= CIRCUIT_BREAKER_THRESHOLD:
+                    _circuit_open_until = time.monotonic() + CIRCUIT_OPEN_SECONDS
+                    logger.warning(
+                        "efinance circuit breaker opened for %.0fs after %d consecutive failures",
+                        CIRCUIT_OPEN_SECONDS, _consecutive_failures,
+                    )
         finally:
             if old_deadline is None:
                 try:
