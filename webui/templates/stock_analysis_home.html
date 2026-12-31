@@ -2442,19 +2442,17 @@
             </details>
 
             <details class="quick-extra-details" style="margin-top:12px;border-color:#e2e8f0;background:#fafcff;">
-                <summary><span style="color:#475569;font-size:13px;">⚙ 后台采集与终端设置</span><small>盘后行情自动采集 · 平安终端影子采集（低频运维，按需展开）</small></summary>
+                <summary><span style="color:#475569;font-size:13px;">⚙ 后台采集设置</span><small>盘后行情自动采集（免费 Baostock + 新浪数据源，低频运维，按需展开）</small></summary>
                 <div class="cockpit-system-group" aria-label="后台调度、采集与扩展工具" style="margin-top:8px;">
                 <div class="cockpit-system-grid">
 
                     <details class="quick-extra-details">
-                        <summary><span>盘后行情自动采集</span><span id="eodCollectorRunBadge" class="sched-badge is-off">读取中…</span><div class="stock-push-schedule-meta"><small id="eodCollectorSummary">读取后台任务状态…</small><small id="pinganTerminalSummary">平安客户端：检测中</small></div></summary>
+                        <summary><span>盘后行情自动采集</span><span id="eodCollectorRunBadge" class="sched-badge is-off">读取中…</span><div class="stock-push-schedule-meta"><small id="eodCollectorSummary">读取后台任务状态…</small></div></summary>
                         <div class="stock-push-settings" aria-label="盘后行情采集控制">
                             <label class="switch-label"><input id="eodCollectorEnabled" class="switch-input" type="checkbox" disabled><span id="eodCollectorSlider" class="switch-slider"></span><span>后台盘后采集</span><strong id="eodCollectorConfigState" class="switch-state-text">读取中</strong></label>
                             <button id="eodCollectorRunNowBtn" class="button secondary compact" type="button" style="color:#b91c1c;border-color:#f87171;background:#fef2f2;font-weight:700;">立即补跑</button>
                             <button id="eodCollectorRetryBtn" class="button secondary compact" type="button" hidden>重新读取</button>
                             <span id="eodCollectorStatus" aria-live="polite">正在读取状态…</span>
-                            <small id="pinganTerminalStatus" aria-live="polite">正在检测平安终端客户端…</small>
-                            <details class="bridge-help-details"><summary>高级：Windows 平安客户端采集桥说明</summary><small>手动打开客户端后会自动识别；状态检测依赖 Windows 平安采集桥。若显示“无法检测”，请在项目目录运行启动器：<code>powershell -ExecutionPolicy Bypass -File .\scripts\start_lumo_with_pingan_shadow_capture.ps1</code>。客户端登录仍由本人完成。</small></details>
                             <small id="eodCollectorSchedule">计划：工作日 16:30（上海时区）</small>
                             <small id="eodCollectorLastRun">最近运行：尚无记录</small>
                             <small id="eodCollectorNextRun">下次运行：读取中…</small>
@@ -2466,16 +2464,6 @@
                                 <small id="eodCollectorRosterCount">正在读取已保存名单…</small>
                                 <small id="eodCollectorRosterStatus" aria-live="polite">此处只保存手工覆盖名单；留空时使用当日研判候选池。</small>
                             </div>
-                        </div>
-                    </details>
-
-
-
-                    <details class="quick-extra-details">
-                        <summary><span>平安终端本地影子采集</span><small>Windows 宿主机启动说明</small></summary>
-                        <div class="stock-push-settings" aria-label="平安证券金融终端影子采集说明">
-                            <p>容器是 Linux，使用宿主机启动器可依次启动已有容器、平安终端和可见页面采集器：</p>
-                            <pre><code>powershell -ExecutionPolicy Bypass -File .\scripts\start_lumo_with_pingan_shadow_capture.ps1</code></pre>
                         </div>
                     </details>
                 </div>
