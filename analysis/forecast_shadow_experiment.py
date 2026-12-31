@@ -72,7 +72,7 @@ def _review_class(value: float, neutral_band_pp: float) -> str:
 
 def build_five_pillar_shadow_paired_review(
     rows: list[Mapping[str, Any]], *, requested_denominator: int,
-    neutral_band_pp: float = 1.5,
+    neutral_band_pp: float = 1.0,
     variant_ids: tuple[str, ...] | None = None,
     predictions_key: str = "predicted_pp_by_variant",
 ) -> dict[str, Any]:

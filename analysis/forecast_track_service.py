@@ -450,7 +450,7 @@ def _shadow_review_unavailable(requested: int) -> dict[str, Any]:
         "schema_version": "lumo-five-pillar-paired-outcome-review-v2",
         "status": "insufficient_evidence", "requested_denominator": requested,
         "valid_pair_denominator": 0, "coverage": 0.0 if requested else None,
-        "neutral_band_abs_pp": 1.5, "exact_flat_outcome_count": 0,
+        "neutral_band_abs_pp": 1.0, "exact_flat_outcome_count": 0,
         "unpaired_reason_counts": {"shadow_review_compute_failed": requested} if requested else {},
         "variant_metrics_same_pairs": {}, "variants_share_exact_denominator": True,
         "effect_status": "not_confirmed", "production_forecast_or_admission_changed": False,

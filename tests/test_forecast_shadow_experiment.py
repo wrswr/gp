@@ -176,7 +176,7 @@ def test_15pp_neutral_boundary_directional_and_momentum_use_same_denominator():
                    "predicted_pp_by_variant": {variant: -0.5 for variant in VARIANTS}})
     report = build_five_pillar_shadow_paired_review(scored, requested_denominator=4)
     metric = report["variant_metrics_same_pairs"]["current"]
-    assert report["neutral_band_abs_pp"] == 1.5
+    assert report["neutral_band_abs_pp"] == 1.0
     assert metric["neutral_hits"] == 2
     assert metric["neutral_denominator_actual_neutral"] == 2
     assert metric["neutral_hit_rate_pct"] == 100.0

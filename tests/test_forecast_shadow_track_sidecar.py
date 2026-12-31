@@ -229,8 +229,8 @@ def test_get_track_scores_only_matching_verified_qfq_input_and_outcomes(monkeypa
     assert rejected["unpaired_reason_counts"]["outcome_adjustment_contract_mismatch"] == 3
 
 
-def test_track_review_uses_shared_15pp_neutral_band_for_three_day_and_history(monkeypatch, tmp_path):
-    for actual_change_pct, expected_hit in ((1.5, True), (-1.5, True), (1.5001, False), (-1.5001, False)):
+def test_track_review_uses_shared_10pp_neutral_band_for_three_day_and_history(monkeypatch, tmp_path):
+    for actual_change_pct, expected_hit in ((1.0, True), (-1.0, True), (1.0001, False), (-1.0001, False)):
         path = tmp_path / f"neutral-{actual_change_pct}.sqlite"
 
         def connect():
@@ -278,7 +278,7 @@ def test_track_review_uses_shared_15pp_neutral_band_for_three_day_and_history(mo
         assert result["success"] is True
         assert result["three_day"]["targets"][0]["hit"] is expected_hit
         stats = result["history_track"]["stats"]
-        assert stats["neutral_band_abs_pct"] == 1.5
+        assert stats["neutral_band_abs_pct"] == 1.0
         assert stats["hit_count"] == int(expected_hit)
         assert stats["momentum_5d_baseline_denominator"] == stats[
             "directional_denominator_excluding_actual_neutral"
