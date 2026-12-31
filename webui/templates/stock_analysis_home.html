@@ -10764,9 +10764,10 @@
                 const st = String(d.overall_status || 'warn');
                 if (pill) {
                     if (st === 'ok') {
+                        const totalChecks = Array.isArray(d.checks) && d.checks.length ? d.checks.length : 8;
                         pill.className = 'pill ok';
                         pill.style.cssText = 'cursor:pointer;';
-                        pill.textContent = `研判巡检：正常（${d.counts?.ok || 0}/6）`;
+                        pill.textContent = `研判巡检：正常（${d.counts?.ok || 0}/${totalChecks}）`;
                     } else if (st === 'error') {
                         pill.className = 'pill warn';
                         pill.style.cssText = 'cursor:pointer;color:#b91c1c;border-color:#fca5a5;background:#fef2f2;font-weight:700;';
@@ -10800,7 +10801,11 @@
                         error: { bd: '#fca5a5', bg: '#fef2f2', col: '#b91c1c', lbl: '异常' },
                     };
                     grid.innerHTML = checks.map((c) => {
-                        const t = toneMap[c.status] || toneMap.warn;
+                        const baseTone = toneMap[c.status] || toneMap.warn;
+                        const isOptionalOff = c.status_label === '未启用';
+                        const t = isOptionalOff
+                            ? { bd: '#cbd5e1', bg: '#f8fafc', col: '#475569', lbl: '未启用' }
+                            : { ...baseTone, lbl: c.status_label || baseTone.lbl };
                         const actBtn = c.action_key
                             ? `<button type="button" class="button secondary compact" data-health-action="${escapeHtml(c.action_key)}" style="margin-top:6px;font-size:11.5px;border-color:${t.bd};color:${t.col};">${escapeHtml(c.action_label || '立即处理')}</button>`
                             : '';
@@ -10810,7 +10815,7 @@
                         return `<article style="padding:10px 12px;border:1px solid ${t.bd};border-radius:10px;background:${t.bg};">
                             <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                                 <strong style="font-size:13px;color:#0f172a;">${escapeHtml(c.name)}</strong>
-                                <span style="font-size:11px;font-weight:700;color:${t.col};">${t.lbl}</span>
+                                <span style="font-size:11px;font-weight:700;color:${t.col};">${escapeHtml(t.lbl)}</span>
                             </div>
                             <p style="margin:5px 0 0;font-size:12px;color:#334155;line-height:1.5;">${escapeHtml(c.summary || '')}</p>
                             ${remHtml}${actBtn}

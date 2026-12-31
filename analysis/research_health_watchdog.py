@@ -297,7 +297,11 @@ def _check_market_and_qfq_coverage(session: dict[str, Any]) -> dict[str, Any]:
         "qfq_total": qfq_total,
     })
 
-    if md_day_rows < 100 or (wl_codes and wl_covered < len(wl_codes)):
+    incomplete_market = (
+        (bool(wl_codes) and wl_covered < len(wl_codes))
+        or (not wl_codes and md_day_rows <= 0)
+    )
+    if incomplete_market:
         if session["mode"] == "post_close_eod_window":
             return {
                 "id": "market_and_qfq",
@@ -314,7 +318,7 @@ def _check_market_and_qfq_coverage(session: dict[str, Any]) -> dict[str, Any]:
             "name": "行情日线与自选覆盖",
             "status": "error",
             "summary": f"基准日 {expected_iso} 行情不完整（market_daily 仅 {md_day_rows} 行，自选覆盖 {wl_covered}/{len(wl_codes)}，最新落库日 {latest_md_date or '无'}）。",
-            "remediation": "点击「立即补跑盘后采集」拉取全市场与自选收盘日线，补齐后再执行预测线冻结。",
+            "remediation": "点击「立即补跑盘后采集」拉取自选收盘日线，补齐后再执行预测线冻结。",
             "action_key": "run_eod",
             "action_label": "立即补跑盘后采集",
             "details": details,
@@ -476,20 +480,25 @@ def _check_scoring_jobs_health() -> dict[str, Any]:
     jobs_db = _user_root() / "data" / "webui_jobs.sqlite"
     recent_total = 0
     recent_failed = 0
+    restart_interrupted = 0
     stuck_running = 0
     if jobs_db.is_file():
         try:
             conn = sqlite3.connect(str(jobs_db), timeout=10.0)
             try:
                 rows = conn.execute(
-                    "SELECT status, created_at FROM webui_jobs ORDER BY created_at DESC LIMIT 10"
+                    "SELECT status, created_at, error FROM webui_jobs ORDER BY created_at DESC LIMIT 10"
                 ).fetchall()
                 recent_total = len(rows)
                 now_utc = dt.datetime.now(dt.timezone.utc)
-                for st, created_at in rows:
+                for st, created_at, err_msg in rows:
                     st_l = str(st or "").lower()
+                    err_txt = str(err_msg or "")
                     if st_l == "failed":
-                        recent_failed += 1
+                        if "后台进程已重启" in err_txt:
+                            restart_interrupted += 1
+                        else:
+                            recent_failed += 1
                     elif st_l in {"running", "queued"} and created_at:
                         try:
                             c_dt = dt.datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
@@ -507,6 +516,7 @@ def _check_scoring_jobs_health() -> dict[str, Any]:
     details.update({
         "recent_jobs_checked": recent_total,
         "recent_failed": recent_failed,
+        "restart_interrupted": restart_interrupted,
         "stuck_running": stuck_running,
     })
     if stuck_running > 0:
@@ -525,17 +535,18 @@ def _check_scoring_jobs_health() -> dict[str, Any]:
             "id": "scoring_engine",
             "name": "个股评分与研判任务健康",
             "status": "warn",
-            "summary": f"最近 {recent_total} 次研判任务中有 {recent_failed} 次失败，建议排查行情与数据源状态。",
+            "summary": f"最近 {recent_total} 次研判任务中有 {recent_failed} 次业务失败，建议排查行情与数据源状态。",
             "remediation": "请先点击「补跑盘后采集」确保本地数据完整，再重试个股研判。",
             "action_key": "run_eod",
             "action_label": "补跑盘后采集",
             "details": details,
         }
+    restart_note = f"，另有 {restart_interrupted} 次因服务重启中断" if restart_interrupted > 0 else ""
     return {
         "id": "scoring_engine",
         "name": "个股评分与研判任务健康",
         "status": "ok",
-        "summary": f"核心评分模块正常；最近 {recent_total} 次研判任务无卡死（失败 {recent_failed} 次）。",
+        "summary": f"核心评分模块正常；最近 {recent_total} 次研判任务无卡死（业务失败 {recent_failed} 次{restart_note}）。",
         "remediation": "",
         "action_key": None,
         "action_label": None,
@@ -766,7 +777,8 @@ def _check_formal_validation_status() -> dict[str, Any]:
                 "id": "formal_validation", "name": "正式前瞻验证",
                 # DESIGN BOUNDARY (NOT A BUG): pending/not_registered is an intentional preregistration lock;
                 # daily personal watchlist viewing & trend tracks operate normally without registering.
-                "status": "pending", "summary": "正式前瞻验证尚未预注册（预期保护状态，非系统 Bug；日常看自选股与走势不受影响）；本检查为只读，没有创建正式样本。",
+                "status": "pending", "status_label": "未启用",
+                "summary": "正式前瞻验证尚未预注册（预期保护状态，非系统 Bug；日常看自选股与走势不受影响）；本检查为只读，没有创建正式样本。",
                 "remediation": "日常自选看盘无需处理；仅当需要正式启动 45 日前瞻审计时，再完成提交打标、自选来源与备份核验并执行预注册。",
                 "action_key": None, "action_label": None, "details": details,
             }
@@ -976,30 +988,42 @@ def run_research_health_check(
         "warn": sum(1 for c in checks if c["status"] == "warn"),
         "error": sum(1 for c in checks if c["status"] == "error"),
     }
+    error_checks = [c["name"] for c in checks if c["status"] == "error"]
+    warn_checks = [c["name"] for c in checks if c["status"] == "warn"]
+    active_pending_checks = [
+        c["name"] for c in checks
+        if c["status"] == "pending" and c.get("status_label") != "未启用"
+    ]
+    optional_inactive_checks = [
+        c["name"] for c in checks
+        if c["status"] == "pending" and c.get("status_label") == "未启用"
+    ]
     if counts["error"] > 0:
         overall_status = "error"
         overall_label = f"发现 {counts['error']} 项异常需处理"
     elif counts["warn"] > 0:
         overall_status = "warn"
         overall_label = f"有 {counts['warn']} 项提醒建议处理"
-    elif counts["pending"] > 0:
+    elif active_pending_checks:
         overall_status = "pending"
-        overall_label = f"{session['label']} · {counts['pending']} 项待盘后落库"
+        overall_label = f"{session['label']} · {len(active_pending_checks)} 项待盘后落库"
+    elif optional_inactive_checks:
+        overall_status = "ok"
+        overall_label = f"全部正常（{counts['ok']}/{len(checks)} 项通过，{len(optional_inactive_checks)} 项可选未启用）"
     else:
         overall_status = "ok"
         overall_label = f"全部正常（{counts['ok']}/{len(checks)} 项通过）"
 
-    error_checks = [c["name"] for c in checks if c["status"] == "error"]
-    warn_checks = [c["name"] for c in checks if c["status"] == "warn"]
-    pending_checks = [c["name"] for c in checks if c["status"] == "pending"]
     summary_parts = [f"当前时段：{session['label']}。{overall_label}。"]
     if error_checks:
         summary_parts.append(f"异常需处理：{'；'.join(error_checks)}。")
     if warn_checks:
         summary_parts.append(f"提醒：{'；'.join(warn_checks)}。")
-    if pending_checks:
-        summary_parts.append(f"待办：{'；'.join(pending_checks)}。")
-    if not error_checks and not warn_checks and not pending_checks:
+    if active_pending_checks:
+        summary_parts.append(f"待盘后采集：{'；'.join(active_pending_checks)}。")
+    if optional_inactive_checks:
+        summary_parts.append(f"可选未启用：{'；'.join(optional_inactive_checks)}。")
+    if not error_checks and not warn_checks and not active_pending_checks:
         summary_parts.append("研判逻辑全链路数据与模型均处于健康状态。")
     overall_summary = " ".join(summary_parts)
     report = {

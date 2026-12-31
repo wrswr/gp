@@ -296,7 +296,23 @@ class WatchlistService:
             # 磁盘保持纯加入顺序；展示排序在读取时统一做（置顶优先、新加入紧随置顶）
             items.append({"code": norm, "name": str(name or "").strip(), "added_at": _now()})
             self._write(items)
-            return {"items": self._sort_items(items), "added": True, "code": norm}, 200
+            sorted_items = self._sort_items(items)
+        self._trigger_history_backfill_async(norm)
+        return {"items": sorted_items, "added": True, "code": norm}, 200
+
+    @staticmethod
+    def _trigger_history_backfill_async(code: str) -> None:
+        """Non-blocking background Baostock history backfill (~1s) for newly added watchlist stocks."""
+        if os.environ.get("LUMO_DISABLE_WATCHLIST_AUTO_BACKFILL", "").strip().lower() in {"1", "true", "yes"}:
+            return
+        def _worker() -> None:
+            try:
+                from data_store.baostock_daily_basic_adapter import sync_baostock_single_stock_history
+                res = sync_baostock_single_stock_history(code, lookback_days=260)
+                logger.info("watchlist auto-backfill %s: %s", code, res)
+            except Exception as exc:
+                logger.warning("watchlist auto-backfill %s failed: %s", code, exc)
+        threading.Thread(target=_worker, name=f"wl-backfill-{code}", daemon=True).start()
 
     def remove(self, code: Any) -> tuple[dict[str, Any], int]:
         norm = normalize_code(code)

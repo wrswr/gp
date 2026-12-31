@@ -154,3 +154,156 @@ def sync_baostock_daily_basic(
         "failed": failed,
         "received_at": now_utc,
     }
+
+
+def sync_baostock_single_stock_history(
+    code: str,
+    *,
+    db_path: str | Path | None = None,
+    lookback_days: int = 260,
+) -> dict[str, Any]:
+    """Backfill ~180 trading days of market_daily + latest daily_basic for a newly added stock via free Baostock."""
+    import baostock as bs
+    from data_store.connection import db_path as resolve_db_path
+
+    bs_code = _to_bs_code(code)
+    if not bs_code:
+        return {"ok": False, "source": "baostock_single_history", "error": "unsupported_code", "market_rows": 0, "basic_rows": 0}
+
+    ts_code = _to_ts_code(code)
+    target_db = Path(db_path) if db_path is not None else resolve_db_path()
+    end_d = date.today().isoformat()
+    start_d = (date.today() - timedelta(days=max(30, int(lookback_days)))).isoformat()
+    now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    lg = bs.login()
+    if lg.error_code != "0":
+        return {"ok": False, "source": "baostock_single_history", "error": f"baostock_login_failed:{lg.error_msg}", "market_rows": 0, "basic_rows": 0}
+
+    md_rows: list[tuple[Any, ...]] = []
+    basic_rows: list[tuple[str, str, float | None, float | None, str]] = []
+    try:
+        rs = bs.query_history_k_data_plus(
+            bs_code,
+            "date,open,high,low,close,preclose,volume,amount,pctChg,peTTM,pbMRQ",
+            start_date=start_d,
+            end_date=end_d,
+            frequency="d",
+            adjustflag="3",
+        )
+        while rs.error_code == "0" and rs.next():
+            r = rs.get_row_data()
+            if len(r) < 11:
+                continue
+            td_compact = str(r[0] or "").replace("-", "")[:8]
+            if len(td_compact) != 8:
+                continue
+            o = _parse_float(r[1])
+            h = _parse_float(r[2])
+            l = _parse_float(r[3])
+            c = _parse_float(r[4])
+            pc = _parse_float(r[5])
+            vol = _parse_float(r[6])
+            amt = _parse_float(r[7])
+            pct = _parse_float(r[8])
+            pe = _parse_float(r[9])
+            pb = _parse_float(r[10])
+            if c is None or c <= 0:
+                continue
+            chg = (c - pc) if (pc is not None and pc > 0) else None
+            md_rows.append((ts_code, td_compact, o, h, l, c, pc, chg, pct, vol, amt))
+            if pe is not None or pb is not None:
+                basic_rows.append((ts_code, td_compact, pe, pb, now_utc))
+    finally:
+        try:
+            bs.logout()
+        except Exception:
+            pass
+
+    if not md_rows:
+        return {"ok": False, "source": "baostock_single_history", "error": "no_rows", "ts_code": ts_code, "market_rows": 0, "basic_rows": 0}
+
+    conn = sqlite3.connect(str(target_db), timeout=30.0)
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        with conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS market_daily (
+                    ts_code TEXT NOT NULL,
+                    trade_date TEXT NOT NULL,
+                    open REAL, high REAL, low REAL, close REAL,
+                    pre_close REAL, change REAL, pct_chg REAL, vol REAL, amount REAL,
+                    PRIMARY KEY (ts_code, trade_date)
+                )
+                """
+            )
+            conn.executemany(
+                """
+                INSERT INTO market_daily (
+                    ts_code, trade_date, open, high, low, close,
+                    pre_close, change, pct_chg, vol, amount
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                    open = COALESCE(excluded.open, market_daily.open),
+                    high = COALESCE(excluded.high, market_daily.high),
+                    low = COALESCE(excluded.low, market_daily.low),
+                    close = COALESCE(excluded.close, market_daily.close),
+                    pre_close = COALESCE(excluded.pre_close, market_daily.pre_close),
+                    change = COALESCE(excluded.change, market_daily.change),
+                    pct_chg = COALESCE(excluded.pct_chg, market_daily.pct_chg),
+                    vol = COALESCE(excluded.vol, market_daily.vol),
+                    amount = COALESCE(excluded.amount, market_daily.amount)
+                """,
+                md_rows,
+            )
+            if basic_rows:
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(daily_basic)").fetchall()}
+                if not cols:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS daily_basic (
+                            ts_code TEXT NOT NULL,
+                            trade_date TEXT NOT NULL,
+                            pe_ttm REAL,
+                            pb REAL,
+                            received_at TEXT,
+                            PRIMARY KEY (ts_code, trade_date)
+                        )
+                        """
+                    )
+                    cols = {"ts_code", "trade_date", "pe_ttm", "pb", "received_at"}
+                if "received_at" in cols:
+                    conn.executemany(
+                        """
+                        INSERT INTO daily_basic (ts_code, trade_date, pe_ttm, pb, received_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                            pe_ttm = COALESCE(excluded.pe_ttm, daily_basic.pe_ttm),
+                            pb = COALESCE(excluded.pb, daily_basic.pb),
+                            received_at = excluded.received_at
+                        """,
+                        basic_rows[-30:],
+                    )
+                else:
+                    conn.executemany(
+                        """
+                        INSERT INTO daily_basic (ts_code, trade_date, pe_ttm, pb)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(ts_code, trade_date) DO UPDATE SET
+                            pe_ttm = COALESCE(excluded.pe_ttm, daily_basic.pe_ttm),
+                            pb = COALESCE(excluded.pb, daily_basic.pb)
+                        """,
+                        [(r[0], r[1], r[2], r[3]) for r in basic_rows[-30:]],
+                    )
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "source": "baostock_single_history",
+        "ts_code": ts_code,
+        "market_rows": len(md_rows),
+        "basic_rows": min(len(basic_rows), 30),
+        "received_at": now_utc,
+    }
