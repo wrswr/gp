@@ -3,8 +3,8 @@
 接手研判开发请先读 [研判项目交接手册](docs/review_handoff.md)，包含启动、数据口径、代码入口、回归测试和待处理问题。
 
 <div align="center">
-  <p><strong>本地优先的 A 股智能投研工作站</strong></p>
-  <p>行情 · 资金 · 量化 · 风控 · 模拟盘 · 复盘</p>
+  <p><strong>本地优先的 A 股自选投研与风险排雷辅助工具</strong></p>
+  <p>36 只核心自选 · 无量纲方向排序 · 硬红线排雷 · 独立隔夜催化 · 一页纸汇总打印（100% 免费公开数据源）</p>
 
   <p>
     <a href="https://github.com/Lumonote/lumo_trade/actions/workflows/build.yml"><img src="https://github.com/Lumonote/lumo_trade/actions/workflows/build.yml/badge.svg" alt="Build status"></a>

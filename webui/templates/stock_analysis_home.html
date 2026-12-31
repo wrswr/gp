@@ -3978,6 +3978,18 @@
                 const bandStr = st.neutral_band_abs_pct != null ? `±${Number(st.neutral_band_abs_pct).toFixed(1)}%` : '±1.0%';
                 const mom5BaseStr = st.momentum_5d_baseline_hit_rate_pct != null
                     ? `${st.momentum_5d_baseline_hit_rate_pct}%` : '待样本';
+                const verMap = st.stats_by_formula_version && typeof st.stats_by_formula_version === 'object' ? st.stats_by_formula_version : {};
+                const curVerKey = String(td.formula_version || '');
+                const curVerStat = curVerKey && verMap[curVerKey] ? verMap[curVerKey] : null;
+                const verStatNote = curVerStat
+                    ? `当前版本(${curVerKey.split('#')[0]}): ${curVerStat.hit_rate_pct ?? '--'}% (${curVerStat.hits}/${curVerStat.evaluated})`
+                    : (curVerKey ? `公式版本 ${curVerKey}` : '');
+                const catEv = td.catalyst_event && typeof td.catalyst_event === 'object' ? td.catalyst_event : null;
+                const catEvBadge = catEv
+                    ? (catEv.state === 'matched'
+                        ? `独立催化：${catEv.label}${catEv.headline ? `（${catEv.headline.slice(0, 22)}）` : ''}${catEv.price_in_warning ? ` [${catEv.price_in_warning}]` : ''}`
+                        : (catEv.state === 'scanned_none' ? '独立催化：已扫描确认无催化' : '独立催化：未覆盖/未核验'))
+                    : '';
                 const gate = window.__marketTurnoverGate || null;
                 const actionAdvice = td.direction === '高危回避'
                     ? '触发硬风控红线 · 高危回避，严禁抄底'
@@ -4111,6 +4123,7 @@
                             <div style="font-size:11px;color:#64748b;">正式结论 · 方向与风控（阈值 ${escapeHtml(bandStr)}）</div>
                             <div style="margin-top:3px;font-size:16px;font-weight:800;color:${dirColor};">${escapeHtml(displayDir)}</div>
                             <div style="margin-top:2px;font-size:12px;font-weight:600;color:${adviceColor};">${escapeHtml(actionAdvice)}</div>
+                            ${catEvBadge ? `<div style="margin-top:4px;font-size:11px;color:#475569;">${escapeHtml(catEvBadge)}</div>` : ''}
                         </div>
                         <div style="padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;">
                             <div style="font-size:11px;color:#64748b;">ATR 波动参考带（非保证买卖点）</div>
@@ -4124,6 +4137,7 @@
                             <div style="font-size:11px;color:#64748b;">T+1 历史复盘（中性带 ${escapeHtml(bandStr)}）</div>
                             <div style="margin-top:3px;font-size:15px;font-weight:800;color:#0f172a;">命中率 ${hitRateStr} <span style="font-size:11px;font-weight:500;color:#64748b;">(已复盘 ${st.evaluated_count || 0}/${st.total_predictions || 0})</span></div>
                             <div style="margin-top:2px;font-size:11.5px;color:#475569;">T+1平均误差 ${errStr} · 同分母5日动量基线 ${mom5BaseStr}</div>
+                            ${verStatNote ? `<div style="margin-top:2px;font-size:11px;color:#64748b;">${escapeHtml(verStatNote)}</div>` : ''}
                         </div>
                     </div>
                     <div data-track-pane="3d">
@@ -5026,7 +5040,8 @@
                         const redline = review.redline_gates || {};
                         const redlineText = reviewRedlineStatusText(redline);
                         const stockName = stock.name || code;
-                        const admissionText = admission.label || (admission.eligible ? '当前准入通过' : '当前准入未通过');
+                        const verdict = admission.official_verdict && typeof admission.official_verdict === 'object' ? admission.official_verdict : null;
+                        const admissionText = verdict?.label || admission.label || (admission.eligible ? '当前准入通过' : '当前准入未通过');
                         const status = stock.processing_status || action.label || '状态未知';
                         const hasProcessingIssue = /异常|超时|失败|未完成|不可用|容量/i.test(String(status));
                         const displayRiskText = stock.risk == null

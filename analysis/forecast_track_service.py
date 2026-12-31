@@ -15,8 +15,8 @@ from typing import Any, Mapping
 logger = logging.getLogger(__name__)
 
 
-FORMULA_VERSION_ID = "lumo-lowvol-rev-v3"
-FORMULA_DIRECTION_SCORE_THRESHOLD = 0.25
+FORMULA_VERSION_ID = "lumo-lowvol-rev-v4"
+FORMULA_DIRECTION_SCORE_THRESHOLD = 0.12
 FORMULA_NEUTRAL_BAND_PCT = 1.0
 FORMULA_VERSION_HASH = hashlib.sha256(
     json.dumps(
@@ -643,8 +643,8 @@ def _load_research_context(
                     logger.warning("catalyst_contract_violation code=%s anchor=%s warning=%s", clean, anchor_iso, parsed.get("warning"))
             elif date_ok and not cutoff_ok:
                 ctx["catalyst_status"] = "stale_post_open"
-                ctx["catalyst_label"] = "盘后/盘中覆盖(超09:30窗)"
-                ctx["catalyst_warning"] = f"catalyst_updated_after_0930:{row_upd}>{cutoff_0930}"
+                ctx["catalyst_label"] = "盘后/盘中覆盖(超09:20窗)"
+                ctx["catalyst_warning"] = f"catalyst_updated_after_0920:{row_upd}>{cutoff_0930}"
             else:
                 ctx["catalyst_label"] = "历史缺失" if historical_replay else "催化过期"
                 ctx["catalyst_status"] = "missing" if historical_replay else "stale"
@@ -702,7 +702,7 @@ def _load_research_context(
                     ctx["external_label"] = f"外围中性(A50 {a50:+.1f}%/纳指 {nasdaq:+.1f}%)"
             elif date_ok and not cutoff_ok:
                 ctx["external_status"] = "stale_post_open"
-                ctx["external_label"] = "外围盘中覆盖(超09:30窗)"
+                ctx["external_label"] = "外围盘中覆盖(超09:20窗)"
             else:
                 ctx["external_status"] = "missing" if historical_replay else "stale"
                 ctx["external_label"] = "历史缺失" if historical_replay else "外围过期"
@@ -776,21 +776,10 @@ def compute_composite_3d_forecast(
     - Free-data scope (#3/#15): Uses 100% free public sources (Baostock/Tencent/Sina/CNInfo/Jin10);
       full-market 5,000-stock paid PIT financial restatement feeds & 1-min VWAP are intentionally out of scope.
     """
-    known_shadow_ablations = {
-        "current",
-        "remove_duplicate_ret5_keep_half_score_atr",
-        "score_times_atr_no_ret5",
-        "symmetric_market_depression",
-        "disable_market_depression_compression",
-        "remove_catalyst_keep_external",
-        "remove_external_keep_catalyst",
-        "remove_catalyst_external",
-        "combined",
-        "proposal_5_6_reference",
-    }
-    if shadow_ablation_id is not None and shadow_ablation_id not in known_shadow_ablations:
-        raise ValueError("shadow_ablation_id_unsupported")
-    shadow_variant = shadow_ablation_id or "current"
+    # Only "current" is active after decoupling catalyst/external/turnover-gate from the directional formula
+    # (retired identical shadow ablations removed so callers never mistake identical outputs for multi-variant agreement).
+    if shadow_ablation_id is not None and shadow_ablation_id != "current":
+        raise ValueError("shadow_ablation_id_retired_or_unsupported")
     if not bars_upto_anchor:
         raise ValueError("no_bars_available")
     last = bars_upto_anchor[-1]
@@ -1070,17 +1059,6 @@ def compute_composite_3d_forecast(
         },
         "summary": summary,
     }
-    if shadow_variant == "proposal_5_6_reference":
-        result["shadow_reference"] = {
-            "version": "lumo-forecast-5-6-8-reference-v1",
-            "raw_drift_before_market_compression": score * atr_pct,
-            "raw_drift_after_market_compression": raw_drift,
-            "market_depressed": market_depressed,
-            "compression_factor": 0.85 if market_depressed else 1.0,
-            "catalyst_label": str(ctx.get("catalyst_label") or "无"),
-            "catalyst_boost_applied": catalyst_boost,
-            "external_boost_applied": external_boost,
-        }
     return result
 
 
@@ -1249,7 +1227,8 @@ def ensure_frozen_forecast(
 
     research_ctx = _load_research_context(conn, code, actual_anchor, historical_replay=False)
     fc = compute_composite_3d_forecast(upto, code=code, research_ctx=research_ctx)
-    if (_is_current_shadow_freeze_window(fc["anchor_date"])
+    # Shadow ablation variants are retired in v4 (catalyst/external/turnover-gate are decoupled from the formula).
+    if False and (_is_current_shadow_freeze_window(fc["anchor_date"])
             and not _has_current_shadow_binding(conn, code, fc["anchor_date"], fc)):
         try:
             from analysis.forecast_shadow_experiment import run_five_pillar_shadow_ablation
@@ -1594,6 +1573,12 @@ def get_stock_forecast_track(
 
         available_anchors = [str(r["anchor_date"]) for r in reversed(track_rows)][:15]
 
+        live_ctx = _load_research_context(conn, clean_code, real_anchor, historical_replay=False)
+        raw_cat_st = str(live_ctx.get("catalyst_status") or "")
+        cat_state = (
+            "matched" if raw_cat_st in {"ok", "matched"} and (abs(float(live_ctx.get("catalyst_boost") or 0.0)) > 0 or str(live_ctx.get("catalyst_headline") or "").strip())
+            else ("scanned_none" if raw_cat_st in {"ok", "scanned_none"} else "unverified")
+        )
         return {
             "success": True,
             "code": clean_code,
@@ -1602,9 +1587,16 @@ def get_stock_forecast_track(
             "three_day": {
                 "anchor_date": real_anchor,
                 "created_at": frozen["created_at"],
+                "formula_version": frozen.get("formula_version") or "legacy_unversioned",
                 "direction": frozen["direction"],
                 "anchor_close": frozen["anchor_close"],
                 "support_price": frozen["support_price"],
+                "catalyst_event": {
+                    "state": cat_state,
+                    "label": str(live_ctx.get("catalyst_label") or ("已扫描确认无催化" if cat_state == "scanned_none" else "未覆盖/未核验")),
+                    "headline": str(live_ctx.get("catalyst_headline") or ""),
+                    "updated_at": live_ctx.get("catalyst_updated_at"),
+                },
                 "resistance_price": frozen["resistance_price"],
                 "summary": frozen["summary"],
                 "shadow_review": current_shadow_review,

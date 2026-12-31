@@ -2597,11 +2597,12 @@ def get_watchlist_print_summary_api(request: Request) -> Response:
                 })
     finally:
         conn.close()
+    from analysis.forecast_track_service import FORMULA_VERSION_HASH, FORMULA_VERSION_ID
     return _json_response({
         "success": True,
         "generated_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
         "anchor_date": latest_anchor,
-        "model_version": "Lumo-A股低波反转+隔夜催化v2(±1.0%统一阈值)",
+        "model_version": f"{FORMULA_VERSION_ID}#{FORMULA_VERSION_HASH}",
         "total": len(rows_out),
         "rows": rows_out,
     })

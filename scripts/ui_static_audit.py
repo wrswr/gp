@@ -1,24 +1,18 @@
 """Cold-blooded full-repo UI static auditor for Lumo Trade.
 
-Mechanically checks:
-  1. Conflicting legacy/demo/mystical templates & routes still present in repo
-  2. Missing DOM IDs referenced by JS (`$('#id')` / `getElementById('id')`) in stock_analysis_home.html
-  3. High-severity UI logic bugs:
-     - `高危回避` falling into neutral/else branch
-     - `td.direction || '震荡'` fabricating direction on missing backend field
-     - Old `跌破防守` or fabricated `量能达标 · 可结合支撑关注`
-     - Missing `#toast` element
-     - Fake redline verification when `items` is empty
+Exits non-zero (1) if ANY check fails so CI cannot silently pass on failure.
 """
 from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME_HTML = ROOT / "webui" / "templates" / "stock_analysis_home.html"
+C6_HTML = ROOT / "webui" / "templates" / "c6_research.html"
 ROBYN_APP = ROOT / "webui" / "robyn_app.py"
 
 FORBIDDEN_LEGACY_FILES = [
@@ -43,6 +37,7 @@ FORBIDDEN_LEGACY_ROUTES = [
 
 def run_audit() -> dict[str, Any]:
     html = HOME_HTML.read_text(encoding="utf-8")
+    live_html = html + (C6_HTML.read_text(encoding="utf-8") if C6_HTML.exists() else "")
     robyn = ROBYN_APP.read_text(encoding="utf-8")
 
     # 1. Legacy files & routes
@@ -52,13 +47,16 @@ def run_audit() -> dict[str, Any]:
         if f"@_native_get({r})" in robyn
     ]
 
-    # 2. DOM IDs vs JS IDs in stock_analysis_home.html
-    # Strip <script> blocks when scanning static HTML IDs, AND also collect dynamically created id="..."
+    # 2. Zero-referenced static JS files
+    static_js = sorted(p.name for p in (ROOT / "webui" / "static").glob("*.js"))
+    unused_static_js = [f for f in static_js if f not in live_html]
+
+    # 3. DOM IDs vs JS IDs in stock_analysis_home.html
     dom_ids = set(re.findall(r'\bid=["\']([A-Za-z0-9_-]+)["\']', html))
     js_ids = set(re.findall(r'(?:\$\(\s*["\']#|getElementById\(\s*["\'])([A-Za-z0-9_-]+)["\']', html))
     missing_ids = sorted(js_ids - dom_ids)
 
-    # 3. High-severity UI semantic checks
+    # 4. High-severity UI semantic & wiring checks
     checks = {
         "has_toast_dom": "toast" in dom_ids,
         "has_high_risk_advice_branch": "td.direction === '高危回避'" in html or 'td.direction === "高危回避"' in html,
@@ -70,12 +68,17 @@ def run_audit() -> dict[str, Any]:
         "no_fake_redline_verified_when_empty": "items.length === 0" in html or "未核验（缺少红线明细）" in html,
         "no_lying_formal_verified_heading": "正式验证通过 ${passedStocks.length} 只" not in html,
         "has_conclusion_hierarchy_note": "主从口径：" in html,
+        "wires_official_verdict_in_ui": "official_verdict" in html,
+        "wires_catalyst_event_in_ui": "catalyst_event" in html,
+        "wires_versioned_stats_in_ui": "stats_by_formula_version" in html,
+        "no_hardcoded_v2_model_version": "Lumo-A股低波反转+隔夜催化v2" not in robyn,
     }
     failed_checks = [k for k, v in checks.items() if not v]
 
     return {
         "legacy_files_remaining": present_legacy_files,
         "legacy_routes_remaining": present_legacy_routes,
+        "unused_static_js": unused_static_js,
         "dom_id_count": len(dom_ids),
         "js_id_count": len(js_ids),
         "missing_js_id_count": len(missing_ids),
@@ -85,6 +88,7 @@ def run_audit() -> dict[str, Any]:
         "pass": (
             not present_legacy_files
             and not present_legacy_routes
+            and not unused_static_js
             and len(missing_ids) == 0
             and not failed_checks
         ),
@@ -94,3 +98,4 @@ def run_audit() -> dict[str, Any]:
 if __name__ == "__main__":
     res = run_audit()
     print(json.dumps(res, ensure_ascii=False, indent=2))
+    sys.exit(0 if res["pass"] else 1)
