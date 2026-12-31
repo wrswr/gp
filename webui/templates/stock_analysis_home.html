@@ -6631,6 +6631,9 @@
             $('#predictionHistoryBtn')?.addEventListener('click', togglePredictionHistory);
             $('#quickStockCodes')?.addEventListener('input', updateQuickContextChoices);
             $('#quickWatchlistRefresh')?.addEventListener('click', loadQuickWatchlist);
+            $('#quickWatchlistAddInput')?.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); $('#quickWatchlistAddBtn')?.click(); }
+            });
             $('#quickWatchlistAddBtn')?.addEventListener('click', async () => {
                 const input = $('#quickWatchlistAddInput');
                 const code = String(input?.value || '').replace(/\D/g, '').slice(0, 6);

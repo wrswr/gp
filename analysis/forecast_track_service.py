@@ -533,6 +533,15 @@ def _load_daily_bars(conn: sqlite3.Connection, code: str, limit: int = 120) -> l
                     "volume": float(r["vol"] or 0.0),
                 }
             )
+    # Round 21 guard: normalize 100x hand-vs-share unit mismatches (e.g., Sina lots vs Baostock shares)
+    pos_vols = sorted(b["volume"] for b in bars if math.isfinite(b["volume"]) and b["volume"] > 0)
+    if len(pos_vols) >= 5:
+        med_vol = pos_vols[len(pos_vols) // 2]
+        if med_vol > 0:
+            for b in bars:
+                v = b["volume"]
+                if v > 0 and v < 0.03 * med_vol and 0.15 * med_vol <= v * 100.0 <= 6.0 * med_vol:
+                    b["volume"] = v * 100.0
     return bars
 
 
@@ -799,10 +808,13 @@ def compute_composite_3d_forecast(
     close = float(last["close"])
     anchor_date = str(last["date"])[:10]
 
-    closes = [b["close"] for b in bars_upto_anchor]
-    highs = [b["high"] for b in bars_upto_anchor]
-    lows = [b["low"] for b in bars_upto_anchor]
-    vols = [b["volume"] for b in bars_upto_anchor]
+    closes = [float(b["close"]) for b in bars_upto_anchor]
+    highs = [float(b["high"]) for b in bars_upto_anchor]
+    lows = [float(b["low"]) for b in bars_upto_anchor]
+    vols = [
+        float(b["volume"]) if (b.get("volume") is not None and math.isfinite(float(b["volume"])) and float(b["volume"]) >= 0) else 0.0
+        for b in bars_upto_anchor
+    ]
 
     n = len(closes)
     ma5 = sum(closes[-5:]) / min(5, n)
@@ -849,10 +861,13 @@ def compute_composite_3d_forecast(
     # Pillar 1: Short-Term Structure & Low-Volatility Stability (-0.60 ~ +0.60)
     # Empirical A-share IC audit (148 trading days) showed Low Volatility (-ATR%) is the
     # strongest positive factor (IC=+0.1004, t=+3.19); high-vol chasing is penalized.
+    # Never award low-vol stability bonus to zero-volume suspended stocks (vol5 <= 0).
     pv_ma5 = _smooth_step((close - ma5) / max(ma5, 1e-6), 1.5 * atr_pct, 0.20, deadzone=0.25 * atr_pct)
     pv_ma20 = _smooth_step((ma5 - ma20) / max(ma20, 1e-6), 2.0 * atr_pct, 0.15, deadzone=0.25 * atr_pct)
     pv_ret5 = max(-0.15, min(0.15, ret5 * 1.5))
-    if atr_pct <= 0.025:
+    if vol5 <= 0:
+        low_vol_adj = 0.0
+    elif atr_pct <= 0.025:
         low_vol_adj = 0.15 * min(1.0, (0.025 - atr_pct) / 0.015)
     elif atr_pct >= 0.045:
         low_vol_adj = -0.15 * min(1.0, (atr_pct - 0.045) / 0.030)

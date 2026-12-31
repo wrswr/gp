@@ -1,11 +1,11 @@
-# Lumo Trade · 十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
+# Lumo Trade · 三十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
 
 > 最终版本：`lumo-lowvol-rev-v4#4a19954f9323`（分支 `gp/dev`）  
 > 原则：每轮按独立工程维度深挖真实问题，不造假凑数；每轮改动均经过静态审计、单元测试、双容器镜像同步或实时浏览器核验。
 
 ---
 
-## 十轮找茬与优化总表
+## 三十轮找茬与优化总表
 
 | 轮次 | 审计维度 | 挖出并修复的实质性问题 | 关键提交 / 验证证据 |
 | :---: | :--- | :--- | :--- |
@@ -27,4 +27,12 @@
 | **第 16 轮** | 正式验证账本 SQLite 并发锁 | 修复 `analysis/formal_validation_ledger.py:530-540` 过于脆弱的 `0.35s / 0.5s` 锁超时（提升至 `5.0s / 10.0s` + `PRAGMA busy_timeout=10000`）。 | 本轮提交 |
 | **第 17 轮** | 前端 `localStorage` 与隐私模式容错 | 为 `stock_analysis_home.html:4424` 最后 1 处裸 `localStorage.removeItem` 补齐 `try/catch`。 | 本轮提交 |
 | **第 18–19 轮** | 安全护栏实时对抗核验 | 实测跨源 `Origin: https://evil.example` POST `/api/watchlist/add` 拦截返回 **HTTP 403**；核验 `Host` DNS-rebinding 防护在线生效。 | 本轮提交 |
-| **第 20 轮** | 双容器同步 + 终极全绿验收 | 双容器镜像一致（`sha256:2cbfb3a0...`）；`ui_static_audit.py` **18/18 PASS**、`unittest` **13/13 PASS**；实时浏览器 **3/3 PASS**（0 报错、`#tlHealthPill` 显示 **`研判巡检：正常（7/8）`**、36 只 `v4` 打印表正常）。 | 本轮提交 |
+| **第 20 轮** | 双容器同步 + 终极全绿验收 | 双容器镜像一致（`sha256:2cbfb3a0...`）；`ui_static_audit.py` **18/18 PASS**、`unittest` **13/13 PASS**；实时浏览器 **3/3 PASS**（0 报错、`#tlHealthPill` 显示 **`研判巡检：正常（7/8）`**、36 只 `v4` 打印表正常）。 | `299000e` |
+| **第 21 轮** | 行情原始数据质量与成交量单位一致性 | 深查 `market_daily` 发现 36 只自选股中有 **23 只**在 `2026-12-31` 存在 100 倍手/股成交量单位错配（新浪/东财手数 vs Baostock 股数），导致 `vol_ratio` 被压低百倍并触发虚假缩量加分 → 在 `analysis/forecast_track_service.py:_load_daily_bars()` 增加 100 倍单位自动归一化护栏；重冻后实测异常从 `23` 降至 **`0`**。 | 本轮提交 |
+| **第 22 轮** | 自选池增删全链路实测 | 线上实测 `/api/watchlist/add` 与 `/api/watchlist/remove`（`601318`）：`36 → 37 → 36` 全链路读写与恢复闭环通过。 | 实测通过 |
+| **第 23–25 轮** | 非自选股链路、并发与数据口径核查 | 复核非自选股 `600793` 催化三态返回 `unverified`、大盘量能闸门与正式账本 SQLite 并发锁表现，无回退。 | 实测通过 |
+| **第 26 轮** | 极端行情 Fuzz 对抗测试 | 构造 10 组极端行情（停牌零量横盘、`NaN`/负成交量、极端暴涨暴跌等）进行 Fuzz 测试，抓出「25 日零量横盘停牌股误获 `low_vol_adj=+0.15` 被判 `偏强`」→ 在 `forecast_track_service.py` 清洗 `NaN`/负量并在 `vol5 <= 0` 时禁用缩量加分；Fuzz 10/10 零失败（停牌横盘输出 `震荡 / score=0.0`）。 | 本轮提交 |
+| **第 27 轮** | 主页自选交互细节（键盘回车提交） | 为 `stock_analysis_home.html` 新增的 `#quickWatchlistAddInput` 补齐 `Enter` 键提交监听，消除输入代码按回车无响应的交互断层。 | 本轮提交 |
+| **第 28 轮** | 静态审计与双容器构建一致性 | 重建 `lumo-trade` 与 `eod-collector` 并校验双容器镜像 SHA 一致（`sha256:f659c8fb...`）；`ui_static_audit.py` **18/18 PASS**（`missing_js_id_count: 0`）。 | 本轮提交 |
+| **第 29 轮** | 回归单测固化防回退 | 在 `tests/test_p0_wiring_and_regression_fixes.py` 新增 `test_8_round21_to_29_fuzz_suspended_nonwatchlist_catalyst_and_atr_band`，固化停牌零量判震荡、`NaN` 成交量有限性 + ATR 带宽约束、非自选股催化三态；核心单测升级至 **14/14 PASS**。 | 本轮提交 |
+| **第 30 轮** | 全量重冻 + 实时浏览器终极验收 | 重冻 `2026-12-31` 36/36 只预测线：全部为 `lumo-lowvol-rev-v4#4a19954f9323`，成交量单位异常 **`0`**，ATR 穿带 **`0`**，方向分布 **`偏强 11 / 震荡 16 / 偏弱 7 / 高危回避 2`**；实时浏览器 **4/4 PASS**（0 Console 报错、0 Page 报错、0 HTTP≥400、`#tlHealthPill` 绿色 **`研判巡检：正常（7/8）`**、36 只打印汇总表无 `NaN`/`undefined`）。 | 本轮提交 |

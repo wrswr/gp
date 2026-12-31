@@ -185,6 +185,33 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         self.assertEqual(qual["official_verdict"]["tier"], "blocked")
         self.assertEqual(qual["official_verdict"]["direction_display"], "高危回避")
 
+    def test_8_round21_to_29_fuzz_suspended_nonwatchlist_catalyst_and_atr_band(self):
+        import math
+        from analysis.forecast_track_service import compute_composite_3d_forecast
+        from analysis.overnight_catalyst_service import parse_catalyst_payload_for_code
+
+        # Zero-volume flat suspended stock must NOT be rewarded as 偏强
+        flat_bars = [
+            {"date": f"2026-11-{(i % 28) + 1:02d}", "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 0.0}
+            for i in range(25)
+        ]
+        flat_fc = compute_composite_3d_forecast(flat_bars, code="600519")
+        self.assertEqual(flat_fc["direction"], "震荡")
+
+        # NaN volume must never produce NaN outputs
+        nan_bars = [
+            {"date": f"2026-11-{(i % 28) + 1:02d}", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": float("nan")}
+            for i in range(25)
+        ]
+        nan_fc = compute_composite_3d_forecast(nan_bars, code="600519")
+        self.assertTrue(math.isfinite(nan_fc["target_1d"]))
+        self.assertLessEqual(nan_fc["support_price"], min(nan_fc["anchor_close"], nan_fc["target_1d"]))
+        self.assertGreaterEqual(nan_fc["resistance_price"], max(nan_fc["anchor_close"], nan_fc["target_1d"]))
+
+        # Stock outside scanned_codes must be unverified (never scanned_none)
+        unv = parse_catalyst_payload_for_code({"matches": [], "scanned_codes": ["600519", "000538"]}, "600793")
+        self.assertEqual(unv["status"], "unverified")
+
 
 if __name__ == "__main__":
     unittest.main()
