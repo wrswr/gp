@@ -73,6 +73,7 @@ def run_audit() -> dict[str, Any]:
         "wires_versioned_stats_in_ui": "stats_by_formula_version" in html,
         "no_hardcoded_v2_model_version": "Lumo-A股低波反转+隔夜催化v2" not in robyn,
         "no_dead_desktop_links_in_home": "/desktop/" not in html,
+        "no_dead_desktop_links_in_c6": "/desktop/" not in (C6_HTML.read_text(encoding="utf-8") if C6_HTML.exists() else ""),
     }
     failed_checks = [k for k, v in checks.items() if not v]
 

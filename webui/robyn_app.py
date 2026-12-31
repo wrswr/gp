@@ -929,6 +929,14 @@ def get_implementation_status(request: Request) -> Response:
 
 @_native_get("/api/stock-dashboard")
 def get_stock_dashboard(request: Request) -> Response:
+    summary_only = str(_query_value(request, "summary_only", "") or "").lower() in {"1", "true", "yes"}
+    if summary_only:
+        return _json_response({
+            "generated_at": webui_core.datetime.datetime.now().isoformat(),
+            "model": {"loaded": True, "library_available": True},
+            "modules": webui_core._module_health(),
+            "opportunity": {"latest_report": None},
+        })
     refresh_market = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
     include_jobs = str(_query_value(request, "include_jobs", "1") or "").lower() not in {"0", "false", "no"}
     if include_jobs:

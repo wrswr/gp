@@ -2861,7 +2861,6 @@
                     latestLinkEl.style.display = 'none';
                 }
             }
-            window._kronosModelLoaded = Boolean(data.model?.loaded);
             const modelStatusEl = $('#modelStatus');
             if (modelStatusEl) {
                 modelStatusEl.textContent = '低波反转+隔夜催化引擎就绪';
@@ -4370,12 +4369,8 @@
         }
 
         async function loadDashboard() {
-            const data = await requestJson('/api/stock-dashboard?include_jobs=0');
+            const data = await requestJson('/api/stock-dashboard?include_jobs=0&summary_only=1');
             dashboardState = data;
-            const refreshState = data.market?.intelligence_refresh_state;
-            if (refreshState?.state === 'running' && refreshState.job_id) {
-                observeDashboardMarketRefresh(refreshState.job_id).catch(() => {});
-            }
             renderSummary(data);
         }
 
@@ -5529,7 +5524,7 @@
                                 const missing = Object.entries(review.unpaired_reason_counts || {}).map(([reason, count]) => `${reason}:${Number(count)}`).join(', ') || '无未配对项';
                                 const labelStates = Object.entries(metric.label_state_counts || {}).map(([state, count]) => `${state}:${Number(count)}`).join(', ') || '无标签状态记录';
                                 const label = model.model_label || model.model_id || '模型未知';
-                                lines.push(`${label} · ${horizon}日：总分母 ${denom}，标签状态 ${labelStates}，成熟可计分 ${scored}，覆盖 ${denom ? (scored / denom * 100).toFixed(1) : '—'}%；1.5%中性带分类 ${neutral}（${categories}），非零纯方向 ${pure}，${flatText}，冻结5日动量配对 ${momentum}，${paired}；未配对原因 ${missing}`);
+                                lines.push(`${label} · ${horizon}日：总分母 ${denom}，标签状态 ${labelStates}，成熟可计分 ${scored}，覆盖 ${denom ? (scored / denom * 100).toFixed(1) : '—'}%；中性带分类 ${neutral}（${categories}），非零纯方向 ${pure}，${flatText}，冻结5日动量配对 ${momentum}，${paired}；未配对原因 ${missing}`);
                             });
                         });
                         const archiveScope = payload.archive_scope || {};

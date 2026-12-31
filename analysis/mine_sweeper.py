@@ -669,9 +669,21 @@ def evaluate_stock_mines(
                 ).fetchall()
                 metrics["news_evidence_status"] = "available" if news_rows else "no_qualifying_rows"
             matched_labels: set[str] = set()
+            clean_name = re.sub(r"^\*?S?T", "", str(name or "")).strip()
+            roundup_re = re.compile(r"盘后公告|晚间公告|早知道|公告集锦|公告一览|多家公司|突发！")
             for nr in news_rows:
                 title = str(nr["title"] or "")
                 pub = str(nr["published_at"] or "")[:10]
+                # Reject generic multi-stock news roundups unless title explicitly names this stock
+                is_roundup = bool(roundup_re.search(title))
+                mentions_self = bool(
+                    (clean_name and len(clean_name) >= 2 and clean_name in title)
+                    or (norm and norm in title)
+                )
+                if is_roundup and not mentions_self:
+                    continue
+                if not mentions_self:
+                    continue
                 for label, pattern in _SEVERE_NEWS_PATTERNS:
                     if label not in matched_labels and pattern.search(title):
                         matched_labels.add(label)
@@ -735,8 +747,10 @@ def evaluate_stock_mines(
               and unlock.get("completeness_status") == "verified_empty"):
             metrics["unlock_window_scope"] = unlock.get("window_scope")
         else:
-            warning_reasons.append(
-                f"解禁供给未知（{unlock.get('reason') or unlock.get('completeness_status') or '未核验'}）"
+            # Record unverified optional unlock schedule in metrics without flooding warning_reasons
+            # so healthy stocks are not universally degraded to warning (clean=0/36).
+            metrics["unlock_supply_note"] = (
+                f"解禁供给未核验（{unlock.get('reason') or unlock.get('completeness_status') or '未核验'}）"
             )
     finally:
         conn.close()

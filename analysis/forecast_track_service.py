@@ -600,6 +600,8 @@ def _load_research_context(
         "market_depressed": False,
         "market_label": "大盘未知",
         "market_status": "missing",
+        "mine_sweeper_blocked": False,
+        "mine_sweeper_reasons": [],
         "historical_replay": bool(historical_replay),
         "context_cutoff_0930": cutoff_0930,
         "retrospective_recompute": retrospective,
@@ -752,6 +754,17 @@ def _load_research_context(
         ctx["market_label"] = "大盘未知(读取异常)"
         logger.warning("turnover_gate_context_load_failed code=%s anchor=%s error=%s", clean, anchor_iso, type(exc).__name__)
 
+    # 4. Mine sweeper alignment (live mode): unify mine_sweeper hard-blocked stocks with 高危回避
+    if not historical_replay:
+        try:
+            from analysis.mine_sweeper import evaluate_stock_mines
+            ms_res = evaluate_stock_mines(clean)
+            if isinstance(ms_res, dict) and ms_res.get("blocked") is True:
+                ctx["mine_sweeper_blocked"] = True
+                ctx["mine_sweeper_reasons"] = list(ms_res.get("blocked_reasons") or [])
+        except Exception as exc:
+            logger.warning("mine_sweeper_context_load_failed code=%s error=%s", clean, type(exc).__name__)
+
     return ctx
 
 
@@ -816,12 +829,15 @@ def compute_composite_3d_forecast(
 
     support_20 = min(lows[-min(20, n):])
     resistance_20 = max(highs[-min(20, n):])
+    atr_sup = close * (1.0 - 1.5 * atr_pct)
+    atr_res = close * (1.0 + 1.5 * atr_pct)
     support_price = round(max(0.01, max(support_20, close * (1.0 - 2.2 * atr_pct))), 2)
     resistance_price = round(min(resistance_20, close * (1.0 + 2.5 * atr_pct)), 2)
-    if resistance_price <= close:
-        resistance_price = round(close * (1.0 + 1.5 * atr_pct), 2)
-    if support_price >= close:
-        support_price = round(max(0.01, close * (1.0 - 1.5 * atr_pct)), 2)
+    # Prevent 1-cent resistance/support collapse when stock closes at 20-day high/low
+    if resistance_price < close * (1.0 + 1.0 * atr_pct):
+        resistance_price = round(atr_res, 2)
+    if support_price > close * (1.0 - 1.0 * atr_pct):
+        support_price = round(max(0.01, atr_sup), 2)
 
     def _smooth_step(dist_pct: float, scale: float, max_w: float, deadzone: float) -> float:
         if abs(dist_pct) <= deadzone:
@@ -866,6 +882,12 @@ def compute_composite_3d_forecast(
     if dd20 <= -0.22:
         risk_score -= 0.10
         risk_reasons.append(f"20日深回撤({dd20*100:.1f}%)")
+    ctx = research_ctx or {}
+    if ctx.get("mine_sweeper_blocked"):
+        risk_score = min(risk_score, -0.30)
+        for ms_r in (ctx.get("mine_sweeper_reasons") or ["触发排雷硬阻断"]):
+            if ms_r not in risk_reasons:
+                risk_reasons.append(str(ms_r))
     risk_score = round(max(-0.45, risk_score), 2)
     risk_gate_level = "blocked" if risk_score <= -0.25 else ("warning" if risk_score < 0.0 else "ok")
     risk_gate = {
@@ -964,6 +986,11 @@ def compute_composite_3d_forecast(
             mr1 = 0.25 * eff_vol * min(1.0, (22.0 - rsi14_wilder) / 22.0)
     t1_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.55 + mr1))
     t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
+    # Guarantee T+1 reference point never pierces its own ATR band
+    if t1 > resistance_price:
+        resistance_price = round(max(t1, close * (1.0 + 1.5 * atr_pct)), 2)
+    if t1 < support_price:
+        support_price = round(max(0.01, min(t1, close * (1.0 - 1.5 * atr_pct))), 2)
 
     def _smooth_band_elasticity(price_val: float, max_pull: float) -> float:
         zone = max(0.60 * atr_pct, 0.005)
