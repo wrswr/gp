@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from analysis.analysis_overlay.prompt import build_overlay_prompt, extract_overlay_json
@@ -27,7 +32,7 @@ def _default_llm_caller(prompt: str) -> Tuple[bool, str]:
 
 
 def _now_iso(now_iso: Optional[str]) -> str:
-    return now_iso if now_iso else _dt.datetime.now().isoformat(timespec="seconds")
+    return now_iso if now_iso else _cn_now().isoformat(timespec="seconds")
 
 
 def _unavailable(tier: str, reason: str, now_iso: Optional[str]) -> Dict[str, Any]:

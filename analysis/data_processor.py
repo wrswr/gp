@@ -5,6 +5,11 @@
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import warnings
 
 warnings.filterwarnings('ignore')
@@ -74,7 +79,7 @@ class DataProcessor:
 
             # 计算期望的交易日数量
             if required_days:
-                expected_end = datetime.now().date()
+                expected_end = _cn_now().date()
                 expected_start = expected_end - timedelta(days=int(required_days * 1.4))  # 考虑周末
                 trading_days = self.generate_trading_calendar(expected_start, expected_end)
                 expected_trading_days = len(trading_days)
@@ -196,7 +201,7 @@ class DataProcessor:
             return known_listing_dates[clean_code]
 
         # 默认假设是较新的股票（最近10年上市）
-        return datetime.now() - timedelta(days=3650)  # 10年前
+        return _cn_now() - timedelta(days=3650)  # 10年前
 
     def smart_data_completion(self, df, required_days, stock_code=None):
         """
@@ -213,7 +218,7 @@ class DataProcessor:
         # 检测股票上市日期
         if stock_code:
             listing_date = self.detect_listing_date(stock_code)
-            days_since_listing = (datetime.now() - listing_date).days
+            days_since_listing = (_cn_now() - listing_date).days
 
             print(f"📅 股票 {stock_code} 上市日期: {listing_date.date()}")
             print(f"📊 上市天数: {days_since_listing} 天")

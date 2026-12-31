@@ -7,6 +7,11 @@ import math
 import re
 import unicodedata
 from datetime import date, datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from difflib import SequenceMatcher
 from urllib.parse import urlparse
 from analysis.news_verification import classify_news_evidence
@@ -43,7 +48,7 @@ def _date(value):
         parsed = date(*(int(part) for part in match.groups())) if match else None
         # Reject impossible legacy/corrupt publication years such as 1761 or
         # 1850 before they can enter freshness logic or appear as valid dates.
-        if parsed and not 1990 <= parsed.year <= datetime.now().year + 1:
+        if parsed and not 1990 <= parsed.year <= _cn_now().year + 1:
             return None
         return parsed
     except ValueError:
@@ -218,7 +223,7 @@ def build_review_evidence(code, score_data=None, collected=None, *, as_of=None):
         # Keep a clock only for deterministic cleanup/age diagnostics when an
         # anchor is missing. It is explicitly not authoritative for evidence
         # eligibility; missing PIT anchors fail closed below.
-        today = resolved_as_of or datetime.now().date()
+        today = resolved_as_of or _cn_now().date()
     event_details = details.get('events') or {}
     events = event_details.get('event_evidence') or {}
     company_name = _text(event_details.get('company_name'))
@@ -597,7 +602,7 @@ def has_minimum_support(bundle):
     """Fail closed for legacy/partial bundles; recompute from unique counted items."""
     if not isinstance(bundle, dict) or bundle.get('version') != VERSION:
         return False
-    today = datetime.now().date()
+    today = _cn_now().date()
     valid = {item.get('id') for item in bundle.get('items', []) if isinstance(item, dict)
              and item.get('counted') and item.get('direction') == 'support'
              and item.get('is_verified') is True and item.get('directional_claim_verified') is True

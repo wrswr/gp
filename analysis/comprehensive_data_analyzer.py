@@ -21,6 +21,11 @@ import time
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Set, Tuple, Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
@@ -428,7 +433,7 @@ class ComprehensiveDataAnalyzer:
                         'source_category': category,
                         'site_reliability': site_config['reliability'],
                         'site_priority': site_config['priority'],
-                        'collection_time': datetime.now().isoformat()
+                        'collection_time': _cn_now().isoformat()
                     })
                 
                 category_data.extend(site_data)
@@ -871,7 +876,7 @@ class ComprehensiveDataAnalyzer:
         
         analysis_result = {
             'stock_code': stock_code,
-            'analysis_time': datetime.now().isoformat(),
+            'analysis_time': _cn_now().isoformat(),
             'data_summary': {},
             'key_findings': [],
             'sentiment_analysis': {},
@@ -1203,7 +1208,7 @@ class ComprehensiveDataAnalyzer:
     def _generate_comprehensive_report(self, analysis_result: Dict, stock_code: str) -> Dict:
         """生成综合报告"""
         
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         
         # 生成HTML报告
         html_path = os.path.join(self.output_dir, f"comprehensive_analysis_{stock_code}_{timestamp}.html")

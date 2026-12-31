@@ -11,6 +11,11 @@ import math
 import os
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import pandas as pd
 import numpy as np
 
@@ -42,7 +47,7 @@ class AdvancedAnalyzer:
         """
         result = {
             'stock_code': stock_code,
-            'analysis_time': datetime.now().isoformat(),
+            'analysis_time': _cn_now().isoformat(),
             'dimensions': {}
         }
         
@@ -1133,7 +1138,7 @@ class CapitalFlowAnalyzer:
         """Fetch only observations within the requested review date window."""
         import time as _time
 
-        anchor = self._as_date(as_of) or datetime.now().date()
+        anchor = self._as_date(as_of) or _cn_now().date()
         cache_key = (stock_code, anchor.isoformat(), int(days), int(max_age_days))
         now = _time.time()
         if cache_key in self._moneyflow_cache:
@@ -1206,7 +1211,7 @@ class CapitalFlowAnalyzer:
                 known_sources = {"pingan_terminal", "eastmoney"}
                 df = df.loc[df["source"].fillna("").astype(str).str.casefold().isin(known_sources)]
             df = self._filter_flow_window(
-                df, as_of or datetime.now().date(), max_age_days=max_age_days, limit=days
+                df, as_of or _cn_now().date(), max_age_days=max_age_days, limit=days
             )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"market_flow_daily read failed ({stock_code}): {e}")
@@ -1238,7 +1243,7 @@ class CapitalFlowAnalyzer:
             if not math.isfinite(main_inflow):
                 return None
             flow_date = self._as_date(cf.get('date') or cf.get('trade_date'))
-            anchor = self._as_date(as_of) or datetime.now().date()
+            anchor = self._as_date(as_of) or _cn_now().date()
             if flow_date is None or flow_date > anchor or (anchor - flow_date).days > max_age_days:
                 return None
             return {

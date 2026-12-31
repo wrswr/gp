@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import json
 import os
 import plistlib
@@ -21,7 +26,7 @@ DEFAULT_DISCOVERY_TTL = 30
 
 def _format_datetime(ts=None):
     if ts is None:
-        return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        return _cn_now().strftime('%Y-%m-%d %H:%M:%S')
     if isinstance(ts, (int, float)):
         return datetime.datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
     if isinstance(ts, datetime.datetime):

@@ -19,6 +19,11 @@ import json
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Set, Any, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
@@ -86,7 +91,7 @@ class DataRequest:
     
     def __post_init__(self):
         if self.created_at is None:
-            self.created_at = datetime.now()
+            self.created_at = _cn_now()
 
 
 @dataclass
@@ -104,7 +109,7 @@ class DataResponse:
     
     def __post_init__(self):
         if self.created_at is None:
-            self.created_at = datetime.now()
+            self.created_at = _cn_now()
 
 
 class SmartDataSourceScheduler:
@@ -526,7 +531,7 @@ class SmartDataSourceScheduler:
         
         if success:
             metrics.successful_requests += 1
-            metrics.last_success_time = datetime.now()
+            metrics.last_success_time = _cn_now()
         else:
             metrics.failed_requests += 1
             metrics.error_count += 1
@@ -716,7 +721,7 @@ class SmartDataSourceScheduler:
             
             # 检查最后成功时间
             if metrics.last_success_time:
-                time_since_success = (datetime.now() - metrics.last_success_time).total_seconds()
+                time_since_success = (_cn_now() - metrics.last_success_time).total_seconds()
                 if time_since_success > 3600:  # 1小时无成功
                     self.source_status[source_id] = DataSourceStatus.INACTIVE
                     logger.warning(f"数据源 {source_id} 长时间无响应")
@@ -907,7 +912,7 @@ class DataQualityMonitor:
     def _check_timeliness(self, data: List[Dict]) -> float:
         """检查数据时效性"""
         
-        current_time = datetime.now()
+        current_time = _cn_now()
         timely_items = 0
         
         for item in data:

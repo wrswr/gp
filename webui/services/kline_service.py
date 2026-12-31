@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import math
 import threading
 import time
@@ -354,7 +359,7 @@ class StockKlineService:
         # Fetch enough calendar days for the requested bars without asking the
         # library for the entire listing history on every fallback.
         days_by_interval = {1: 10, 5: 30, 15: 60, 30: 120, 60: 240, 101: 1460}
-        end_date = datetime.date.today()
+        end_date = _cn_now().date()
         start_date = end_date - datetime.timedelta(days=days_by_interval[klt])
         frame = fetch_efinance_ohlcv(
             stock_code,

@@ -25,6 +25,11 @@ import sys
 import time
 import threading
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Set
 import logging
 import json
@@ -145,7 +150,7 @@ class IntegratedDiscoveryEngine:
         Returns:
             综合发现结果
         """
-        start_time = datetime.now()
+        start_time = _cn_now()
         
         # 显示模式选择界面
         self._display_mode_selection()
@@ -295,7 +300,7 @@ class IntegratedDiscoveryEngine:
                         'stock_name': result.get('stock_name', ''),
                         **raw_data
                     },
-                    'discovery_time': datetime.now().isoformat(),
+                    'discovery_time': _cn_now().isoformat(),
                     'requires_drill_down': True
                 })
             
@@ -327,7 +332,7 @@ class IntegratedDiscoveryEngine:
                         'content': signal.get('signal_content', ''),
                         'source': f'forum_{signal_type}',
                         'raw_data': signal,
-                        'discovery_time': datetime.now().isoformat(),
+                        'discovery_time': _cn_now().isoformat(),
                         'requires_drill_down': True
                     })
             
@@ -359,7 +364,7 @@ class IntegratedDiscoveryEngine:
                     'content': event.get('evidence_summary', ''),
                     'source': 'news_mining',
                     'raw_data': event,
-                    'discovery_time': datetime.now().isoformat(),
+                    'discovery_time': _cn_now().isoformat(),
                     'requires_drill_down': True
                 })
             
@@ -411,7 +416,7 @@ class IntegratedDiscoveryEngine:
                         'stock_name': result.get('stock_name', ''),
                         'confidence': result.get('confidence', {}),
                     },
-                    'discovery_time': datetime.now().isoformat(),
+                    'discovery_time': _cn_now().isoformat(),
                     'requires_drill_down': True
                 })
             
@@ -452,7 +457,7 @@ class IntegratedDiscoveryEngine:
         
         analysis_result = {
             'deep_analysis_completed': True,
-            'analysis_timestamp': datetime.now().isoformat(),
+            'analysis_timestamp': _cn_now().isoformat(),
             'analysis_depth': drill_config['analysis_depth']
         }
         
@@ -593,7 +598,7 @@ class IntegratedDiscoveryEngine:
             'individual_scores': dict(zip(validation_methods, scores)),
             'overall_score': overall_score,
             'validation_passed': overall_score >= 60,
-            'validation_timestamp': datetime.now().isoformat()
+            'validation_timestamp': _cn_now().isoformat()
         }
     
     def _validate_with_keywords(self, stock_code: str) -> float:
@@ -697,7 +702,7 @@ class IntegratedDiscoveryEngine:
         sample_posts = discovery.get('sample_posts', [])
         
         drill_result = {
-            'drill_timestamp': datetime.now().isoformat(),
+            'drill_timestamp': _cn_now().isoformat(),
             'drill_rounds_completed': 0,
             'deep_insights': []
         }
@@ -832,7 +837,7 @@ class IntegratedDiscoveryEngine:
             'confidence_boost': total_confidence_adjustment,
             'drill_quality': quality,
             'analysis_type': 'professional',
-            'synthesis_timestamp': datetime.now().isoformat()
+            'synthesis_timestamp': _cn_now().isoformat()
         }
     
     def _execute_drill_round(self, discovery: Dict, round_num: int) -> Dict:
@@ -1024,7 +1029,7 @@ class IntegratedDiscoveryEngine:
             'comprehensive_findings': all_findings,
             'confidence_boost': total_confidence_adjustment,
             'drill_quality': 'high' if len(insights) >= 3 else 'medium',
-            'synthesis_timestamp': datetime.now().isoformat()
+            'synthesis_timestamp': _cn_now().isoformat()
         }
     
     def _should_perform_merger_analysis(self, discovery: Dict) -> bool:
@@ -1094,20 +1099,20 @@ class IntegratedDiscoveryEngine:
                     'top_acquirer_score': top_result.get('overall_score', 0),
                     'top_success_probability': top_result.get('success_probability', {}).get('probability_percentage', '未知'),
                     'acquirer_list': acquirer_list,
-                    'analysis_timestamp': datetime.now().isoformat()
+                    'analysis_timestamp': _cn_now().isoformat()
                 }
             else:
                 return {
                     'analysis_completed': False,
                     'reason': '未发现明确的并购信号',
-                    'analysis_timestamp': datetime.now().isoformat()
+                    'analysis_timestamp': _cn_now().isoformat()
                 }
                 
         except Exception as e:
             return {
                 'analysis_completed': False,
                 'error': str(e),
-                'analysis_timestamp': datetime.now().isoformat()
+                'analysis_timestamp': _cn_now().isoformat()
             }
     
     def _comprehensive_evaluation_phase(self, discoveries: List[Dict], start_time: datetime) -> Dict:
@@ -1125,9 +1130,9 @@ class IntegratedDiscoveryEngine:
         
         # 生成综合评估结果
         evaluation_result = {
-            'analysis_timestamp': datetime.now().isoformat(),
+            'analysis_timestamp': _cn_now().isoformat(),
             'total_discoveries': len(discoveries),
-            'analysis_duration': (datetime.now() - start_time).total_seconds(),
+            'analysis_duration': (_cn_now() - start_time).total_seconds(),
             'high_grade_count': len([d for d in discoveries if d.get('final_score', 0) >= 85]),
             'medium_grade_count': len([d for d in discoveries if 70 <= d.get('final_score', 0) < 85]),
             'low_grade_count': len([d for d in discoveries if d.get('final_score', 0) < 70]),
@@ -1292,7 +1297,7 @@ class IntegratedDiscoveryEngine:
             report_data.append(report_item)
         
         # 生成报告
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         report_title = f"一体化深度发现报告-{mode_info['name']}-{timestamp}"
         
         # 生成多格式报告（包括Markdown）
@@ -1352,7 +1357,7 @@ class IntegratedDiscoveryEngine:
             'news_type_name': categories[0] if categories else f'{mode_info["name"]}发现',
             'news_title': news_title,
             'news_content': self._generate_professional_content(discovery, professional),
-            'publish_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'publish_time': _cn_now().strftime('%Y-%m-%d %H:%M:%S'),
             'news_source': f'专业深度分析 ({drill_config["name"]})',
             'news_url': f'分析深度: {drill_config["analysis_depth"]}层',
             'investment_advice': investment_advice,

@@ -7,6 +7,11 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Any, Dict, List, Optional
 
 from data_store.connection import get_conn
@@ -31,7 +36,7 @@ def save_statements(
     statement_type = str(statement_type or "").strip()
     if not code or statement_type not in STATEMENT_TYPES:
         return 0
-    created_at = datetime.now().isoformat(timespec="seconds")
+    created_at = _cn_now().isoformat(timespec="seconds")
     conn = get_conn()
     payload = []
     for row in rows or []:

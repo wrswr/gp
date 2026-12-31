@@ -12,6 +12,11 @@ Tushare 不可用时所有函数安全降级(返回 0 / 空),调用方不受影�
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import logging
 import threading
 from typing import Dict, Iterable, List, Optional, Sequence
@@ -186,7 +191,7 @@ def ensure_pool_dates_background(since_date: Optional[str] = None,
         global _bg_running
         try:
             start = _compact(since_date) or _earliest_run_date()
-            end = _dt.date.today().strftime("%Y%m%d")
+            end = _cn_now().date().strftime("%Y%m%d")
             if not start or start > end:
                 return
             days = open_days(start, end)

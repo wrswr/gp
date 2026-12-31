@@ -17,6 +17,11 @@
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -126,7 +131,7 @@ def _default_quant_seats(days: int) -> Dict[str, bool]:
     try:
         from data_store import dragon_tiger_repo
 
-        end = _dt.date.today()
+        end = _cn_now().date()
         start = end - _dt.timedelta(days=max(days, 1) * 2 + 3)
         df = dragon_tiger_repo.get_quant_by_date(start.isoformat(), end.isoformat())
         if df is None or df.empty:
@@ -794,7 +799,7 @@ def screen(conditions: Optional[Dict[str, Any]] = None,
 
     payload = {
         "ok": True,
-        "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "updated_at": _cn_now().isoformat(timespec="seconds"),
         "applied": applied,
         "base_count": len(base),
         "excluded_from_universe": len(excluded_scope_codes),
@@ -861,7 +866,7 @@ def watchlist_alerts(items: List[Dict[str, Any]],
     radar_date = next(iter(radar_map.values()))["date"] if radar_map else ""
     return {
         "ok": True,
-        "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "updated_at": _cn_now().isoformat(timespec="seconds"),
         "items": rows,
         "alert_count": sum(len(r["alerts"]) for r in rows),
         "checked": len(rows),

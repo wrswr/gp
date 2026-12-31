@@ -7,6 +7,11 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -26,7 +31,7 @@ def save_snapshot(
     boards = list(boards or [])
     stocks = list(stocks or [])
     relations = list(relations or [])
-    created_at = str(meta.get("created_at") or datetime.now().isoformat(timespec="seconds"))
+    created_at = str(meta.get("created_at") or _cn_now().isoformat(timespec="seconds"))
     conn = get_conn()
     cur = conn.execute(
         """

@@ -8,6 +8,11 @@
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import requests
 from bs4 import BeautifulSoup
 import json
@@ -317,7 +322,7 @@ class EventAnalyzer:
             try:
                 from datetime import datetime
                 d = datetime.strptime(date[:10], '%Y-%m-%d')
-                days = ((self.as_of_date or datetime.now().date()) - d.date()).days
+                days = ((self.as_of_date or _cn_now().date()) - d.date()).days
                 if 0 <= days <= 3:
                     recency_bonus = 2
                 elif 0 <= days <= 7:
@@ -573,7 +578,7 @@ class EventAnalyzer:
             try:
                 from datetime import datetime
                 d = datetime.strptime(date[:10], '%Y-%m-%d')
-                days = ((self.as_of_date or datetime.now().date()) - d.date()).days
+                days = ((self.as_of_date or _cn_now().date()) - d.date()).days
                 if 0 <= days <= 3:
                     recency_bonus = 2
                 elif 0 <= days <= 7:
@@ -714,7 +719,7 @@ class EventAnalyzer:
 
         data = {
             'stock_code': self.stock_code,
-            'update_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'update_time': _cn_now().strftime('%Y-%m-%d %H:%M:%S'),
             'policy_events': {'positive': [], 'negative': [], 'score': 0},
             'corporate_events': {'positive': [], 'negative': [], 'score': 0},
             'industry_events': {'positive': [], 'negative': [], 'score': 0},

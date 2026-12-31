@@ -18,6 +18,11 @@ import json
 import logging
 import threading
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Callable, Any
 from collections import deque
 import hashlib
@@ -51,12 +56,12 @@ class AlertRule:
         stock_code = opportunity.get('stock_code', '')
         
         if stock_code in self.last_triggered:
-            elapsed = (datetime.now() - self.last_triggered[stock_code]).total_seconds() / 60
+            elapsed = (_cn_now() - self.last_triggered[stock_code]).total_seconds() / 60
             if elapsed < self.cooldown_minutes:
                 return False
 
         if self.condition(opportunity):
-            self.last_triggered[stock_code] = datetime.now()
+            self.last_triggered[stock_code] = _cn_now()
             return True
 
         return False
@@ -96,7 +101,7 @@ class AlertNotifier:
         print(f"   标题: {alert.get('title', '')[:50]}...")
 
     def _file_notify(self, alert: Dict):
-        date_str = datetime.now().strftime('%Y%m%d')
+        date_str = _cn_now().strftime('%Y%m%d')
         filepath = os.path.join(self.output_dir, f"alerts_{date_str}.json")
 
         alerts = []
@@ -209,7 +214,7 @@ class RealtimeMonitor:
             return
 
         self.is_running = True
-        self.stats['start_time'] = datetime.now()
+        self.stats['start_time'] = _cn_now()
 
         self.monitor_thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self.monitor_thread.start()
@@ -232,7 +237,7 @@ class RealtimeMonitor:
             time.sleep(self.check_interval)
 
     def _check_opportunities(self):
-        logger.info(f"\n🔄 [{datetime.now().strftime('%H:%M:%S')}] 执行监控检查...")
+        logger.info(f"\n🔄 [{_cn_now().strftime('%H:%M:%S')}] 执行监控检查...")
 
         self.stats['total_checks'] += 1
 
@@ -279,14 +284,14 @@ class RealtimeMonitor:
             'keywords': list(opportunity.get('keywords', [])),
             'sources': list(opportunity.get('sources', [])),
             'title': opportunity.get('news_title', ''),
-            'timestamp': datetime.now().isoformat(),
+            'timestamp': _cn_now().isoformat(),
             'posts_count': opportunity.get('posts_count', 0)
         }
 
     def get_stats(self) -> Dict:
         stats = self.stats.copy()
         if stats['start_time']:
-            elapsed = (datetime.now() - stats['start_time']).total_seconds()
+            elapsed = (_cn_now() - stats['start_time']).total_seconds()
             stats['running_time_minutes'] = round(elapsed / 60, 1)
         return stats
 

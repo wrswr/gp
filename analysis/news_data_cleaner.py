@@ -9,6 +9,11 @@ manual review.
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import hashlib
 import re
 from typing import Any, Iterable
@@ -34,7 +39,7 @@ def normalize_record_date(value: Any, *, now: datetime | None = None) -> tuple[s
     text = _text(value)
     if not text:
         return "", "missing", "missing_date"
-    current = (now or datetime.now()).date()
+    current = (now or _cn_now()).date()
     lowered = text.lower()
     if any(token in lowered for token in ("刚刚", "秒前", "分钟前", "小时前", "今天")):
         return current.isoformat(), "valid", None

@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import json
 import sqlite3
 from dataclasses import dataclass, field
@@ -117,7 +122,7 @@ class PatternStore:
                 float(fp.latest_close),
                 float(fp.latest_change_pct),
                 fp.snapshot_date.isoformat(),
-                datetime.datetime.now().isoformat(timespec="seconds"),
+                _cn_now().isoformat(timespec="seconds"),
             )
             for fp in records
         ]
@@ -241,7 +246,7 @@ class PatternStore:
                     snapshot_date, status, started_at
                 ) VALUES (?, 'running', ?)
                 """,
-                (snapshot_date.isoformat(), datetime.datetime.now().isoformat()),
+                (snapshot_date.isoformat(), _cn_now().isoformat()),
             )
             return int(cursor.lastrowid)
 
@@ -267,7 +272,7 @@ class PatternStore:
                     total,
                     succeeded,
                     failed,
-                    datetime.datetime.now().isoformat(),
+                    _cn_now().isoformat(),
                     error_log,
                     snapshot_id,
                 ),
@@ -366,7 +371,7 @@ class PatternStore:
         tags_json = json.dumps(tags, separators=(",", ":"), ensure_ascii=False) if tags else None
         qp_json = json.dumps(query_params, separators=(",", ":"), ensure_ascii=False) if query_params else None
         snap_json = json.dumps(result_snapshot, separators=(",", ":"), ensure_ascii=False) if result_snapshot else None
-        created = datetime.datetime.now().isoformat(timespec="seconds")
+        created = _cn_now().isoformat(timespec="seconds")
         with self._connect() as conn:
             cursor = conn.execute(
                 """

@@ -16,6 +16,11 @@ import sys
 import json
 import math
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import List, Dict, Tuple, Optional
 import pandas as pd
 from pathlib import Path
@@ -89,7 +94,7 @@ class ReportGeneratorV5:
         )
 
         # 保存文件
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
 
         html_file = self._save_html(html_content, timestamp)
         md_file = self._save_markdown(md_content, timestamp)
@@ -181,7 +186,7 @@ class ReportGeneratorV5:
     <div class="container">
         <div class="header">
             <h1>📊 {title}</h1>
-            <p>生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+            <p>生成时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}</p>
         </div>
 """
 
@@ -518,7 +523,7 @@ class ReportGeneratorV5:
         """HTML页脚"""
         return """
         <div class="footer">
-            <p>投资机会挖掘系统 v5 - 并发优化版 | 生成时间: """ + datetime.now().strftime(
+            <p>投资机会挖掘系统 v5 - 并发优化版 | 生成时间: """ + _cn_now().strftime(
             "%Y-%m-%d %H:%M:%S"
         ) + """</p>
         </div>
@@ -536,7 +541,7 @@ class ReportGeneratorV5:
 
         lines = [
             f"# {title}",
-            f"\n**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"\n**生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}",
             f"\n**系统版本**: v5.5 全维度增强版\n",
         ]
 

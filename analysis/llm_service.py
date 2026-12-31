@@ -14,6 +14,11 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import requests
 
 
@@ -612,7 +617,7 @@ class LLMAnalyzer:
 股票代码: {code}
 股票名称: {name}
 当前价格: {current_price}
-分析时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+分析时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}
 
 """
 

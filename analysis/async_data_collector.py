@@ -7,6 +7,11 @@
 
 import asyncio
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import logging
 from pathlib import Path
 import sys
@@ -297,7 +302,7 @@ class AsyncDataCollector:
                     "stock_code": stock_code,
                     "fundamental_data": fundamental_data or {},
                     "sentiment_data": sentiment_data or {},
-                    "collected_time": datetime.now().isoformat(),
+                    "collected_time": _cn_now().isoformat(),
                 }
 
             except asyncio.TimeoutError:

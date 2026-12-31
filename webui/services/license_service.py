@@ -29,6 +29,11 @@ import os
 import sys
 import threading
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Any, Optional
 
 from data_store import kv_repo
@@ -130,7 +135,7 @@ def activate(license_code: str) -> tuple[bool, str]:
         {
             "license_code": str(license_code).strip().upper(),
             "device_id": device_id,
-            "activated_at": datetime.now().isoformat(timespec="seconds"),
+            "activated_at": _cn_now().isoformat(timespec="seconds"),
         },
     )
     _activated_cache = True

@@ -30,6 +30,11 @@ import sys
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Set
 import logging
 import json
@@ -171,7 +176,7 @@ class DeepEventMiner:
         logger.info(f"🔍 深度事件挖掘系统启动 - 挖掘深度: {mining_depth}")
         logger.info("=" * 80)
         
-        start_time = datetime.now()
+        start_time = _cn_now()
         all_events = []
         
         try:
@@ -554,7 +559,7 @@ class DeepEventMiner:
                 'confirmation_signals': [s for s in merger_signals if s['type'] == 'confirmation'],
                 'evidence_summary': self._generate_evidence_summary(merger_signals),
                 'prediction': self._predict_event_development('merger_acquisition', merger_signals),
-                'timestamp': datetime.now().isoformat()
+                'timestamp': _cn_now().isoformat()
             }
         
         return None
@@ -606,7 +611,7 @@ class DeepEventMiner:
                 'confirmation_signals': [s for s in contract_signals if s['type'] == 'confirmation'],
                 'evidence_summary': self._generate_evidence_summary(contract_signals),
                 'prediction': self._predict_event_development('major_contract', contract_signals),
-                'timestamp': datetime.now().isoformat()
+                'timestamp': _cn_now().isoformat()
             }
         
         return None
@@ -658,7 +663,7 @@ class DeepEventMiner:
                 'confirmation_signals': [s for s in tech_signals if s['type'] == 'confirmation'],
                 'evidence_summary': self._generate_evidence_summary(tech_signals),
                 'prediction': self._predict_event_development('technology_breakthrough', tech_signals),
-                'timestamp': datetime.now().isoformat()
+                'timestamp': _cn_now().isoformat()
             }
         
         return None
@@ -856,7 +861,7 @@ class DeepEventMiner:
                 'predicted_timeline': '未来2-6个月',
                 'predicted_impact': '股价可能在重组成功后获得20-50%涨幅',
                 'risk_factors': ['监管审核风险', '市场环境变化', '重组方案调整'],
-                'timestamp': datetime.now().isoformat(),
+                'timestamp': _cn_now().isoformat(),
                 'is_prediction': True
             }
         
@@ -927,7 +932,7 @@ class DeepEventMiner:
                 logger.info(f"     评分: {score:.1f} | 阶段: {stage}")
                 logger.info(f"     预测: {event.get('prediction', '无')}")
         
-        elapsed_time = (datetime.now() - start_time).total_seconds()
+        elapsed_time = (_cn_now() - start_time).total_seconds()
         logger.info(f"\n深度挖掘总耗时: {elapsed_time:.2f}秒")
         logger.info("=" * 80)
     

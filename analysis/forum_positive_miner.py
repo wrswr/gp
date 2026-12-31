@@ -38,6 +38,11 @@ import sys
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple
 import re
 import logging
@@ -337,7 +342,7 @@ class ForumPositiveMiner:
                 'discussion_volume': guba_sentiment.get('posts_count', 0),
                 'key_keywords': posts_analysis.get('top_keywords', []),
                 'signal_details': posts_analysis.get('signal_details', {}),
-                'timestamp': datetime.now().isoformat(),
+                'timestamp': _cn_now().isoformat(),
                 'data_source': 'forum_sentiment'
             }
             
@@ -442,7 +447,7 @@ class ForumPositiveMiner:
             return {'concentration_score': 0}
         
         # 简化的时间集中度分析
-        now = datetime.now()
+        now = _cn_now()
         recent_posts = [
             post for post in posts 
             if 'time' in post and self._parse_post_time(post['time']) > now - timedelta(hours=24)
@@ -485,18 +490,18 @@ class ForumPositiveMiner:
             # 处理各种时间格式
             if '分钟前' in time_str:
                 minutes = int(re.search(r'(\d+)', time_str).group(1))
-                return datetime.now() - timedelta(minutes=minutes)
+                return _cn_now() - timedelta(minutes=minutes)
             elif '小时前' in time_str:
                 hours = int(re.search(r'(\d+)', time_str).group(1))
-                return datetime.now() - timedelta(hours=hours)
+                return _cn_now() - timedelta(hours=hours)
             elif '天前' in time_str:
                 days = int(re.search(r'(\d+)', time_str).group(1))
-                return datetime.now() - timedelta(days=days)
+                return _cn_now() - timedelta(days=days)
             else:
                 # 尝试解析具体日期
                 return datetime.strptime(time_str, '%Y-%m-%d %H:%M:%S')
         except Exception:
-            return datetime.now()
+            return _cn_now()
 
     def _calculate_signal_strength(self, guba_sentiment: Dict, posts_analysis: Dict) -> float:
         """计算信号强度"""

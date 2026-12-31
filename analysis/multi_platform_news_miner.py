@@ -23,6 +23,11 @@ import time
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Set
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1140,7 +1145,7 @@ class MultiPlatformNewsMiner:
                     'news_type_name': news_type,
                     'news_title': news_title,
                     'news_content': self._generate_news_summary(data),
-                    'publish_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'publish_time': _cn_now().strftime('%Y-%m-%d %H:%M:%S'),
                     'news_source': f"多平台挖掘 ({', '.join(list(data['platforms'])[:3])})",
                     'news_url': best_post.get('url', ''),
                     'investment_advice': self._generate_investment_advice(data),
@@ -1160,7 +1165,7 @@ class MultiPlatformNewsMiner:
                     'sources': list(data['sources']),
                     'platforms': list(data['platforms']),
                     'sample_posts': data['sample_posts'],
-                    'timestamp': datetime.now().isoformat(),
+                    'timestamp': _cn_now().isoformat(),
                     'data_source': 'multi_platform_mining'
                 })
         

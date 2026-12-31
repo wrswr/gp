@@ -9,6 +9,11 @@ import os
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import requests
 from bs4 import BeautifulSoup
 import json
@@ -837,7 +842,7 @@ class NewsProviderAdapter:
             reports = []
             
             # 计算时间范围 (过去2年)
-            end_date = datetime.now()
+            end_date = _cn_now()
             start_date = end_date - timedelta(days=365*2)
             
             begin_time = start_date.strftime('%Y-%m-%d')
@@ -1057,7 +1062,7 @@ class NewsProviderAdapter:
 
         data = {
             'stock_code': self.stock_code,
-            'update_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'update_time': _cn_now().strftime('%Y-%m-%d %H:%M:%S'),
             'announcements': self.get_latest_announcements(limit=10),
             'news': self.get_latest_news(limit=20),
             'research_reports': self.get_research_reports(limit=10),

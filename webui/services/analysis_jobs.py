@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Any
 
 from data_store.stock_universe import (
@@ -146,7 +151,7 @@ class AnalysisJobRequestParser:
             'candidate_requested_codes_normalized': list(stock_codes),
             'candidate_roster_complete': True,
             'excluded_stock_codes': rejected,
-            'candidate_query_received_at': datetime.now().astimezone().isoformat(timespec='microseconds'),
+            'candidate_query_received_at': _cn_now().astimezone().isoformat(timespec='microseconds'),
             'candidate_analysis_cap': 100,
             'data_types': data_types,
             'filter_strategy': filter_strategy,

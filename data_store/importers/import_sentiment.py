@@ -11,6 +11,11 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import json
 import os
 from pathlib import Path
@@ -50,7 +55,7 @@ def _payload_with_timestamp(raw: dict) -> Tuple[dict, str]:
         ts = float(raw["timestamp"])
         updated_at = _dt.datetime.fromtimestamp(ts).isoformat(timespec="seconds")
         return raw["data"], updated_at
-    return raw, _dt.datetime.now().isoformat(timespec="seconds")
+    return raw, _cn_now().isoformat(timespec="seconds")
 
 
 def run(cache_dir: Path, dry_run: bool = False) -> dict:

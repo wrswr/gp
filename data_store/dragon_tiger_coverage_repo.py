@@ -4,6 +4,11 @@ from __future__ import annotations
 import json
 import math
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Any
 
 from data_store.connection import get_conn
@@ -73,7 +78,7 @@ def save_query_result(code: str, result: dict[str, Any]) -> dict[str, Any]:
     successful_sources = [
         str(item.get("source_id")) for item in complete_sources if item.get("source_id")
     ]
-    captured_at = str(result.get("retrieved_at") or datetime.now().astimezone().isoformat(timespec="seconds"))
+    captured_at = str(result.get("retrieved_at") or _cn_now().astimezone().isoformat(timespec="seconds"))
     get_conn().execute(
         """INSERT INTO dragon_tiger_coverage
            (stock_code,window_start,window_end,status,record_count,query_complete,

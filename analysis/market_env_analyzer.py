@@ -16,6 +16,11 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Tuple, Optional
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import logging
 
 # 添加项目根目录到路径
@@ -239,7 +244,7 @@ class MarketEnvAnalyzer:
         
         self.current_env = selected_scheme
         self.current_weights = weights
-        self.last_update_time = datetime.now()
+        self.last_update_time = _cn_now()
         
         return selected_scheme, weights
     

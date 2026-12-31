@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 
 def extract_sina_article_date(href: str) -> str:
@@ -21,6 +26,6 @@ def extract_sina_article_date(href: str) -> str:
         parsed = datetime(*(int(part) for part in match.groups()))
     except ValueError:
         return ''
-    if parsed.date() > datetime.now().date():
+    if parsed.date() > _cn_now().date():
         return ''
     return parsed.strftime('%Y-%m-%d')

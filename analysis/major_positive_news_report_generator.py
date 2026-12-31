@@ -8,6 +8,11 @@
 import os
 import sys
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import List, Dict
 import json
 import logging
@@ -70,7 +75,7 @@ class MajorPositiveNewsReportGenerator:
         )
 
         # 保存文件
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
         filename = f"major_positive_news_{timestamp}.html"
         filepath = os.path.join(self.output_dir, filename)
 
@@ -104,7 +109,7 @@ class MajorPositiveNewsReportGenerator:
 
         md_content = f"""# {report_title}
 
-**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | **发现机会**: {total_count}个
+**生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')} | **发现机会**: {total_count}个
 
 ---
 
@@ -236,10 +241,10 @@ class MajorPositiveNewsReportGenerator:
 
         md_content += f"""---
 
-*报告生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Kronos 投资机会发现系统*
+*报告生成时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')} | Kronos 投资机会发现系统*
 """
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
         filename = f"major_positive_news_{timestamp}.md"
         filepath = os.path.join(self.output_dir, filename)
 
@@ -312,7 +317,7 @@ class MajorPositiveNewsReportGenerator:
         df = pd.DataFrame(data)
 
         # 保存CSV
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
         filename = f"major_positive_news_{timestamp}.csv"
         filepath = os.path.join(self.output_dir, filename)
 
@@ -334,7 +339,7 @@ class MajorPositiveNewsReportGenerator:
         """
         logger.info(f"开始生成Excel报表...")
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
         filename = f"major_positive_news_{timestamp}.xlsx"
         filepath = os.path.join(self.output_dir, filename)
 
@@ -731,7 +736,7 @@ class MajorPositiveNewsReportGenerator:
     <div class="container">
         <div class="header">
             <h1>🎯 {report_title}</h1>
-            <div class="subtitle">生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</div>
+            <div class="subtitle">生成时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}</div>
         </div>
 
         <div class="stats">

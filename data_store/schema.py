@@ -7,6 +7,11 @@ the new version. Safe to call repeatedly.
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import sqlite3
 from data_store.sqlite_atomic import atomic_savepoint, execute_statements
 from typing import List, Tuple
@@ -1562,7 +1567,7 @@ def migrate(conn: sqlite3.Connection) -> int:
                 execute_statements(conn, sql)
             conn.execute(
                 "INSERT INTO schema_version(version, applied_at) VALUES(?, ?)",
-                (version, _dt.datetime.now().isoformat(timespec="seconds")),
+                (version, _cn_now().isoformat(timespec="seconds")),
             )
             current = version
     return current

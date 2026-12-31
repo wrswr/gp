@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 from typing import Any, Dict
 
 from analysis.panel.engine import (
@@ -57,7 +62,7 @@ def build_panel(inputs: Dict[str, Any], sections: Dict[str, Any]) -> Dict[str, A
     indicators = build_indicators(features)
     return {
         "data_status": _overall_status(inputs, sections, analysts, indicators),
-        "last_updated": _dt.datetime.now().isoformat(timespec="seconds"),
+        "last_updated": _cn_now().isoformat(timespec="seconds"),
         "note": features.get("confidence_note"),  # 短历史低置信标注（E6/§6.7）
         "style": style,
         "consensus": compute_consensus(analysts, style),

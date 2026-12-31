@@ -7,6 +7,11 @@ It stores raw provider records plus provenance; callers own freshness policy.
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import hashlib
 import json
 from typing import Any
@@ -239,7 +244,7 @@ def get_range_coverage(
 
 def prune_older_than(days: int = 180) -> int:
     """Remove inactive cache keys; source data can be fetched again on demand."""
-    cutoff = (_dt.datetime.now() - _dt.timedelta(days=max(1, int(days)))).isoformat(
+    cutoff = (_cn_now() - _dt.timedelta(days=max(1, int(days)))).isoformat(
         timespec="seconds"
     )
     cur = get_conn().execute(

@@ -11,6 +11,11 @@ SQLite 关键字),``load_df``/``save_df`` 负责双向映射。存量 CSV 仅在
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import os
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -68,7 +73,7 @@ def _to_db_row(record: Dict[str, Any]) -> Optional[tuple]:
             values.append(code)
         else:
             values.append(_clean(record.get(col)))
-    values.append(_dt.datetime.now().isoformat(timespec='seconds'))  # updated_at
+    values.append(_cn_now().isoformat(timespec='seconds'))  # updated_at
     return tuple(values)
 
 

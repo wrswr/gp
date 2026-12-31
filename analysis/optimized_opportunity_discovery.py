@@ -29,6 +29,11 @@ import hashlib
 import asyncio
 import random
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Set, Any
 from collections import defaultdict, Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -274,7 +279,7 @@ class OptimizedOpportunityDiscovery:
         logger.info("🚀 优化版投资机会发现系统启动")
         logger.info("=" * 80)
         logger.info(f"📊 配置: 关键词数量={keyword_limit}, 最低置信度={min_confidence}")
-        logger.info(f"📅 分析时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logger.info(f"📅 分析时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info("=" * 80)
 
         logger.info("\n📡 阶段1: 多源数据收集 (真实网络请求)")
@@ -307,7 +312,7 @@ class OptimizedOpportunityDiscovery:
                 'filtered_opportunities': len(filtered_opportunities),
                 'processing_time_seconds': round(processing_time, 2)
             },
-            'discovery_time': datetime.now().isoformat(),
+            'discovery_time': _cn_now().isoformat(),
             'config': {
                 'keyword_limit': keyword_limit,
                 'min_confidence': min_confidence
@@ -521,7 +526,7 @@ class OptimizedOpportunityDiscovery:
                                 'keyword': keyword_info['keyword'],
                                 'keyword_weight': keyword_info['weight'],
                                 'keyword_category': keyword_info['category'],
-                                'collection_time': datetime.now().isoformat()
+                                'collection_time': _cn_now().isoformat()
                             }
                             if self._is_valid_post(post):
                                 content_hash = hashlib.md5(post['title'].encode()).hexdigest()
@@ -592,7 +597,7 @@ class OptimizedOpportunityDiscovery:
                                 'keyword': keyword_info['keyword'],
                                 'keyword_weight': keyword_info['weight'],
                                 'keyword_category': keyword_info['category'],
-                                'collection_time': datetime.now().isoformat()
+                                'collection_time': _cn_now().isoformat()
                             }
                             if self._is_valid_post(post):
                                 content_hash = hashlib.md5(post['title'].encode()).hexdigest()
@@ -699,7 +704,7 @@ class OptimizedOpportunityDiscovery:
                 'keyword': keyword_info['keyword'],
                 'keyword_weight': keyword_info['weight'],
                 'keyword_category': keyword_info['category'],
-                'collection_time': datetime.now().isoformat()
+                'collection_time': _cn_now().isoformat()
             }
 
         except Exception as e:
@@ -745,7 +750,7 @@ class OptimizedOpportunityDiscovery:
                 data['sources'].add(post['source'])
                 data['total_weight'] += post['keyword_weight']
 
-                now = datetime.now()
+                now = _cn_now()
                 if data['first_seen'] is None:
                     data['first_seen'] = now
                 data['latest_seen'] = now
@@ -820,7 +825,7 @@ class OptimizedOpportunityDiscovery:
             opp['news_title'] = self._generate_title(opp)
             opp['news_source'] = f"综合分析 ({', '.join(opp['sources'][:2])})"
             opp['news_url'] = f"关键词: {', '.join(opp['keywords'][:3])}"
-            opp['publish_time'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            opp['publish_time'] = _cn_now().strftime('%Y-%m-%d %H:%M:%S')
             opp['investment_advice'] = self._generate_advice(opp)
             opp['risk_warning'] = self._generate_risk_warning(opp)
 
@@ -893,7 +898,7 @@ class OptimizedOpportunityDiscovery:
 
     def _generate_reports(self, result: Dict) -> Dict[str, str]:
         """生成报告"""
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         report_paths = {}
 
         md_path = os.path.join(self.output_dir, f"opportunity_analysis_{timestamp}.md")
@@ -922,7 +927,7 @@ class OptimizedOpportunityDiscovery:
 
 ## 报告概览
 
-- **生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+- **生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}
 - **分析耗时**: {stats['processing_time_seconds']}秒
 - **数据请求**: {stats['total_requests']}次 (成功: {stats['successful_requests']}次)
 - **发现机会**: {stats['filtered_opportunities']}个 (筛选前: {stats['total_opportunities']}个)
@@ -1112,7 +1117,7 @@ class OptimizedOpportunityDiscovery:
     <div class="container">
         <div class="header">
             <h1>🎯 投资机会发现分析报告</h1>
-            <div class="meta">生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | 分析耗时: {stats['processing_time_seconds']}秒</div>
+            <div class="meta">生成时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')} | 分析耗时: {stats['processing_time_seconds']}秒</div>
         </div>
 
         <div class="stats">

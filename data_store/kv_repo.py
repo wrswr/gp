@@ -6,6 +6,11 @@ recorded but enforced by the caller (mirroring sentiment_repo semantics).
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import json
 from typing import Any, Optional, Tuple
 
@@ -40,7 +45,7 @@ def set_(namespace: str, key: str, payload: Any, ttl_seconds: int = 0) -> None:
             namespace,
             key,
             json.dumps(payload, ensure_ascii=False),
-            _dt.datetime.now().isoformat(timespec="seconds"),
+            _cn_now().isoformat(timespec="seconds"),
             int(ttl_seconds),
         ),
     )

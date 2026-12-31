@@ -21,6 +21,11 @@ import json
 import logging
 import requests
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Any
 from bs4 import BeautifulSoup
 import random
@@ -248,7 +253,7 @@ class ProfessionalStockAnalyzer:
                         'high_52w': data.get('f44', 0) / 100 if data.get('f44') else None,
                         'low_52w': data.get('f45', 0) / 100 if data.get('f45') else None,
                         'data_source': '东方财富实时数据',
-                        'fetch_time': datetime.now().isoformat()
+                        'fetch_time': _cn_now().isoformat()
                     }
             
         except Exception as e:
@@ -281,7 +286,7 @@ class ProfessionalStockAnalyzer:
             'turnover_rate': None,
             'industry': industry,
             'data_source': '行业估算值',
-            'fetch_time': datetime.now().isoformat()
+            'fetch_time': _cn_now().isoformat()
         }
     
     def fetch_capital_flow(self, stock_code: str) -> Dict:
@@ -321,7 +326,7 @@ class ProfessionalStockAnalyzer:
                         'net_inflow_5d': round((total_main_inflow + total_retail_inflow) / 100000000, 2),
                         'main_trend': '流入' if total_main_inflow > 0 else '流出',
                         'data_source': '东方财富资金流向',
-                        'fetch_time': datetime.now().isoformat()
+                        'fetch_time': _cn_now().isoformat()
                     }
             
         except Exception as e:
@@ -392,7 +397,7 @@ class ProfessionalStockAnalyzer:
                             'distance_to_high': round((current - recent_high) / recent_high * 100, 2),
                             'distance_to_low': round((current - recent_low) / recent_low * 100, 2),
                             'data_source': '东方财富K线数据',
-                            'fetch_time': datetime.now().isoformat()
+                            'fetch_time': _cn_now().isoformat()
                         }
             
         except Exception as e:
@@ -446,7 +451,7 @@ class ProfessionalStockAnalyzer:
             'financial_data': financial_data,
             'capital_flow': capital_flow,
             'technical_analysis': technical,
-            'analysis_time': datetime.now().isoformat()
+            'analysis_time': _cn_now().isoformat()
         }
         
         analysis['investment_thesis'] = self._generate_investment_thesis(
@@ -633,7 +638,7 @@ class ProfessionalStockAnalyzer:
             'risk_periods': [],
             'investment_windows': [],
             'prediction_confidence': 0,
-            'analysis_time': datetime.now().isoformat()
+            'analysis_time': _cn_now().isoformat()
         }
         
         if event_type == 'restructuring':
@@ -684,7 +689,7 @@ class ProfessionalStockAnalyzer:
     
     def _predict_restructuring_timeline(self, text: str, timeline: Dict) -> Dict:
         """预测重组事件时间线"""
-        now = datetime.now()
+        now = _cn_now()
         
         current_stage = '筹划阶段'
         stage_index = 0
@@ -766,7 +771,7 @@ class ProfessionalStockAnalyzer:
     
     def _predict_merger_timeline(self, text: str, timeline: Dict) -> Dict:
         """预测并购事件时间线"""
-        now = datetime.now()
+        now = _cn_now()
         
         current_stage = '意向阶段'
         stage_index = 0
@@ -817,7 +822,7 @@ class ProfessionalStockAnalyzer:
     
     def _predict_contract_timeline(self, text: str, timeline: Dict) -> Dict:
         """预测重大合同/订单时间线"""
-        now = datetime.now()
+        now = _cn_now()
         
         current_stage = '中标/签约阶段'
         
@@ -859,7 +864,7 @@ class ProfessionalStockAnalyzer:
     
     def _predict_earnings_timeline(self, text: str, timeline: Dict) -> Dict:
         """预测业绩相关时间线"""
-        now = datetime.now()
+        now = _cn_now()
         
         current_month = now.month
         current_year = now.year
@@ -906,7 +911,7 @@ class ProfessionalStockAnalyzer:
     
     def _predict_ipo_timeline(self, text: str, timeline: Dict) -> Dict:
         """预测IPO/上市时间线"""
-        now = datetime.now()
+        now = _cn_now()
         
         timeline['current_stage'] = '上市筹备阶段'
         
@@ -930,7 +935,7 @@ class ProfessionalStockAnalyzer:
     
     def _predict_policy_timeline(self, text: str, timeline: Dict) -> Dict:
         """预测政策利好时间线"""
-        now = datetime.now()
+        now = _cn_now()
         
         timeline['current_stage'] = '政策发布阶段'
         
@@ -959,7 +964,7 @@ class ProfessionalStockAnalyzer:
     
     def _predict_general_timeline(self, text: str, timeline: Dict) -> Dict:
         """预测一般事件时间线"""
-        now = datetime.now()
+        now = _cn_now()
         
         timeline['current_stage'] = '事件发酵阶段'
         

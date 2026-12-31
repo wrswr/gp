@@ -10,13 +10,18 @@
 from __future__ import annotations
 
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Any, Dict, List, Optional
 
 from data_store.connection import get_conn
 
 
 def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return _cn_now().isoformat(timespec="seconds")
 
 
 # ---- 种子映射:两张产业链图落到 A股可取数板块(真实 BK 码) ----

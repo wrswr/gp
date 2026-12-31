@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import logging
 import threading
 
@@ -45,8 +50,8 @@ class LhbProvider(BaseProvider):
     def _fetch_and_save(self, ts_code: str, *, purpose: str = "current_review") -> None:
         self._last_error = None
         symbol = ts_code.split(".")[0]
-        end = _dt.date.today().strftime("%Y%m%d")
-        start = (_dt.date.today() - _dt.timedelta(days=365)).strftime("%Y%m%d")
+        end = _cn_now().date().strftime("%Y%m%d")
+        start = (_cn_now().date() - _dt.timedelta(days=365)).strftime("%Y%m%d")
         try:
             require_source_rights(
                 "eastmoney", "sentiment", purpose, frequency="snapshot",
@@ -181,7 +186,7 @@ class LhbProvider(BaseProvider):
 
     def get(self, ts_code: str, days: int = 90, allow_fetch: bool = True, **kwargs) -> ProviderResult:
         purpose = str(kwargs.get("purpose") or "current_review")
-        since = (_dt.date.today() - _dt.timedelta(days=days)).isoformat()
+        since = (_cn_now().date() - _dt.timedelta(days=days)).isoformat()
         df = dragon_tiger_repo.get_by_code(ts_code)
         if df.empty and allow_fetch:
             self._fetch_and_save(ts_code, purpose=purpose)

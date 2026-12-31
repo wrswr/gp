@@ -8,6 +8,11 @@
 import os
 import pandas as pd
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import requests
 import json
 import time
@@ -382,7 +387,7 @@ class InvestorSentimentAnalyzer:
         Returns:
             dict: 资金流向数据
         """
-        anchor = self._parse_source_day(review_day) if review_day else datetime.now().date()
+        anchor = self._parse_source_day(review_day) if review_day else _cn_now().date()
         if anchor is None or max_age_days < 0:
             return self._get_default_capital_flow()
 
@@ -517,7 +522,7 @@ class InvestorSentimentAnalyzer:
             },
             "source_url": latest.get("source_url"),
             "last_date": latest.get("trade_date") or query_end or "N/A",
-            "retrieved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "retrieved_at": _cn_now().astimezone().isoformat(timespec="seconds"),
             "freshness_status": (
                 "source_date_available" if has_records else
                 "query_complete_no_records" if data_status == "verified_empty" else
@@ -631,7 +636,7 @@ class InvestorSentimentAnalyzer:
             if (isinstance(change, (int, float)) and not isinstance(change, bool)
                     and math.isfinite(float(change)) and isinstance(source, str) and source.strip()
                     and isinstance(as_of, str) and self._parse_source_day(as_of) is not None
-                    and self._parse_source_day(as_of) <= datetime.now().date()):
+                    and self._parse_source_day(as_of) <= _cn_now().date()):
                 score = max(0, min(100, round(50 + float(change) / 3.0 * 50, 1)))
                 bands = (
                     (65, '强势上涨', 'bullish'), (52, '偏强', 'slightly_bullish'),
@@ -793,7 +798,7 @@ class InvestorSentimentAnalyzer:
                         and isinstance(primary_source, str) and primary_source.strip()
                         and isinstance(primary_as_of, str)
                         and self._parse_source_day(primary_as_of) is not None
-                        and self._parse_source_day(primary_as_of) <= datetime.now().date()):
+                        and self._parse_source_day(primary_as_of) <= _cn_now().date()):
                     primary_change = float(pc)
                 else:
                     return self._get_default_overall_market_sentiment()
@@ -993,7 +998,7 @@ class InvestorSentimentAnalyzer:
             and source.strip().casefold() not in {'default', 'none'}
             and isinstance(as_of, str)
             and InvestorSentimentAnalyzer._parse_source_day(as_of) is not None
-            and InvestorSentimentAnalyzer._parse_source_day(as_of) <= datetime.now().date()
+            and InvestorSentimentAnalyzer._parse_source_day(as_of) <= _cn_now().date()
             and isinstance(score, (int, float)) and not isinstance(score, bool)
             and math.isfinite(float(score))
             and isinstance(sector_name, str)
@@ -1411,7 +1416,7 @@ class InvestorSentimentAnalyzer:
     @staticmethod
     def _attach_guba_proxy_metadata(result, data_source, posts, requested_count=None):
         """Attach provenance without implying authors' identities or positions."""
-        retrieved_at = datetime.now().astimezone().isoformat(timespec='seconds')
+        retrieved_at = _cn_now().astimezone().isoformat(timespec='seconds')
         source_dates = []
         for post in posts or []:
             if not isinstance(post, dict):
@@ -1612,7 +1617,7 @@ class InvestorSentimentAnalyzer:
         dragon_tiger["last_signal"] = None
         return {
             "stock_code": self.stock_code,
-            "update_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "update_time": _cn_now().strftime("%Y-%m-%d %H:%M:%S"),
             "guba_sentiment": guba,
             "overall_market_sentiment": market,
             "sector_sentiment": sector,
@@ -1691,7 +1696,7 @@ class InvestorSentimentAnalyzer:
 
         data = {
             'stock_code': self.stock_code,
-            'update_time': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'update_time': _cn_now().strftime('%Y-%m-%d %H:%M:%S'),
             'guba_sentiment': guba_sentiment,
             'overall_market_sentiment': overall_market_sentiment,
             'sector_sentiment': sector_sentiment,
@@ -1701,7 +1706,7 @@ class InvestorSentimentAnalyzer:
         guba_score = guba_sentiment.get('sentiment_score')
         guba_status = guba_sentiment.get('data_status')
         guba_meta_for_score = guba_sentiment.get('proxy_metadata') or {}
-        score_anchor_day = self._parse_source_day(review_day) if review_day else datetime.now().date()
+        score_anchor_day = self._parse_source_day(review_day) if review_day else _cn_now().date()
 
         def has_source_clock(source, as_of):
             observed_day = self._parse_source_day(as_of)
@@ -1905,7 +1910,7 @@ class InvestorSentimentAnalyzer:
                 if sentiment_base_basis else '没有带来源和时间戳的可评分分项，不生成综合分。'
             ),
             'as_of': None,  # components have different source clocks
-            'retrieved_at': datetime.now().astimezone().isoformat(timespec='seconds'),
+            'retrieved_at': _cn_now().astimezone().isoformat(timespec='seconds'),
             'freshness_status': 'component_specific; aggregate_as_of_not_defined',
             'proxy_type': 'market/sector state, discussion attention, order-size flow and public records; not investor identity or positions',
             'author_identity_observed': False,

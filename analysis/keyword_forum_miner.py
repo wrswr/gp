@@ -29,6 +29,11 @@ import re
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Set
 import logging
 from collections import Counter, defaultdict
@@ -858,7 +863,7 @@ class KeywordForumMiner:
                     'news_type_name': news_type,
                     'news_title': news_title,
                     'news_content': news_content,
-                    'publish_time': data['latest_mention_time'].strftime('%Y-%m-%d %H:%M:%S') if data['latest_mention_time'] else datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                    'publish_time': data['latest_mention_time'].strftime('%Y-%m-%d %H:%M:%S') if data['latest_mention_time'] else _cn_now().strftime('%Y-%m-%d %H:%M:%S'),
                     'news_source': f"论坛挖掘 ({', '.join(list(data['sources'])[:2])})",
                     'news_url': f"关键词搜索: {', '.join(list(data['keywords_used'])[:2])}",
                     'investment_advice': investment_advice,
@@ -883,7 +888,7 @@ class KeywordForumMiner:
                     'first_mention_time': data['first_mention_time'].isoformat() if data['first_mention_time'] else None,
                     'latest_mention_time': data['latest_mention_time'].isoformat() if data['latest_mention_time'] else None,
                     'sample_posts': data['sample_posts'],
-                    'timestamp': datetime.now().isoformat(),
+                    'timestamp': _cn_now().isoformat(),
                     'data_source': 'keyword_forum_mining'
                 })
 
@@ -988,7 +993,7 @@ class KeywordForumMiner:
         if not latest_time:
             return 30
         
-        hours_ago = (datetime.now() - latest_time).total_seconds() / 3600
+        hours_ago = (_cn_now() - latest_time).total_seconds() / 3600
         
         if hours_ago <= 2:
             return 90
@@ -1071,17 +1076,17 @@ class KeywordForumMiner:
             # 处理相对时间
             if '分钟前' in time_str:
                 minutes = int(re.search(r'(\d+)', time_str).group(1))
-                return datetime.now() - timedelta(minutes=minutes)
+                return _cn_now() - timedelta(minutes=minutes)
             elif '小时前' in time_str:
                 hours = int(re.search(r'(\d+)', time_str).group(1))
-                return datetime.now() - timedelta(hours=hours)
+                return _cn_now() - timedelta(hours=hours)
             elif '天前' in time_str:
                 days = int(re.search(r'(\d+)', time_str).group(1))
-                return datetime.now() - timedelta(days=days)
+                return _cn_now() - timedelta(days=days)
             elif '昨天' in time_str:
-                return datetime.now() - timedelta(days=1)
+                return _cn_now() - timedelta(days=1)
             elif '前天' in time_str:
-                return datetime.now() - timedelta(days=2)
+                return _cn_now() - timedelta(days=2)
             else:
                 # 尝试解析绝对时间
                 for fmt in ['%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d', '%m-%d %H:%M']:
@@ -1092,7 +1097,7 @@ class KeywordForumMiner:
         except Exception:
             pass
         
-        return datetime.now()
+        return _cn_now()
 
     def _calculate_confidence_score(self, opportunity: Dict) -> float:
         """计算置信度评分 (0-100)"""
@@ -1119,7 +1124,7 @@ class KeywordForumMiner:
         if latest_time_str:
             try:
                 latest_time = datetime.fromisoformat(latest_time_str.replace('Z', '+00:00'))
-                hours_ago = (datetime.now() - latest_time.replace(tzinfo=None)).total_seconds() / 3600
+                hours_ago = (_cn_now() - latest_time.replace(tzinfo=None)).total_seconds() / 3600
                 if hours_ago <= 24:
                     score += 5
                 elif hours_ago <= 48:

@@ -21,6 +21,11 @@
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import re
 import threading
 import time
@@ -326,7 +331,7 @@ def overview(force: bool = False) -> Dict[str, Any]:
         main = max(product["contracts"], key=lambda c: c["volume"], default=None)
         product["main"] = dict(main) if main else None
     payload = {
-        "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "updated_at": _cn_now().isoformat(timespec="seconds"),
         "live": any(not p["degraded"] and not p["stale"] for p in products),
         "products": products,
     }
@@ -348,7 +353,7 @@ def _recent_trade_dates(n: int) -> List[str]:
     except Exception:
         pass
     out: List[str] = []
-    day = _dt.date.today()
+    day = _cn_now().date()
     while len(out) < n:
         if day.weekday() < 5:
             out.append(day.strftime("%Y%m%d"))

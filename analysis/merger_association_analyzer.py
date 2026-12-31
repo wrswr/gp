@@ -29,6 +29,11 @@ import sys
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple, Set
 import logging
 import json
@@ -133,7 +138,7 @@ class MergerAssociationAnalyzer:
         logger.info(f"开始分析 {target_code} 的并购重组关联性")
         logger.info(f"分析深度: {analysis_depth}")
         
-        start_time = datetime.now()
+        start_time = _cn_now()
         
         try:
             # 第一步：识别潜在收购方
@@ -223,7 +228,7 @@ class MergerAssociationAnalyzer:
                                     'source': 'forum_analysis',
                                     'confidence': self._calculate_acquirer_confidence(post, code),
                                     'evidence': post.get('title', ''),
-                                    'timestamp': datetime.now().isoformat()
+                                    'timestamp': _cn_now().isoformat()
                                 })
                                 
                 except Exception as e:
@@ -240,7 +245,7 @@ class MergerAssociationAnalyzer:
                             'source': 'user_hint',
                             'confidence': 80,
                             'evidence': '用户提供线索',
-                            'timestamp': datetime.now().isoformat()
+                            'timestamp': _cn_now().isoformat()
                         })
                     # 如果提示是公司名称，尝试转换为股票代码
                     else:
@@ -251,7 +256,7 @@ class MergerAssociationAnalyzer:
                                 'source': 'user_hint_converted',
                                 'confidence': 70,
                                 'evidence': f'从公司名称 {hint} 转换',
-                                'timestamp': datetime.now().isoformat()
+                                'timestamp': _cn_now().isoformat()
                             })
             
             # 3. 去重和排序
@@ -926,8 +931,8 @@ class MergerAssociationAnalyzer:
             },
             'potential_acquirers': len(association_results),
             'top_acquirer': sorted_acquirers[0] if sorted_acquirers else None,
-            'analysis_timestamp': datetime.now().isoformat(),
-            'analysis_duration': (datetime.now() - start_time).total_seconds(),
+            'analysis_timestamp': _cn_now().isoformat(),
+            'analysis_duration': (_cn_now() - start_time).total_seconds(),
             'detailed_results': dict(sorted_acquirers)
         }
         

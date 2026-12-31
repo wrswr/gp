@@ -7,6 +7,11 @@ scripts/run_opportunity_discovery.OpportunityDiscovery(progress_hook=tracker)。
 from __future__ import annotations
 
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import threading
 import time as _time
 
@@ -108,7 +113,7 @@ class DiscoveryProgressTracker:
                 "stages": [dict(self._stages[k]) for k, _ in STAGES],
                 "workers": sorted(self._inflight.values(), key=lambda w: w["since_ts"]),
                 "counts": {**self._counts, "sources": dict(self._counts["sources"])},
-                "updated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+                "updated_at": _cn_now().isoformat(timespec="seconds"),
             }
 
     def _percent_locked(self):

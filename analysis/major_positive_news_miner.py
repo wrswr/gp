@@ -36,6 +36,11 @@ import sys
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple
 import re
 import logging
@@ -499,7 +504,7 @@ class MajorPositiveNewsMiner:
             if not publish_time:
                 return 50
 
-            now = datetime.now()
+            now = _cn_now()
             news_time = datetime.strptime(publish_time, '%Y-%m-%d %H:%M')
             
             hours_diff = (now - news_time).total_seconds() / 3600
