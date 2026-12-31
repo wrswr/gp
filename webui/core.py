@@ -665,9 +665,6 @@ MARKET_PULSE_SERVICE = MarketPulseService(
 )
 
 
-def market_pulse_payload(as_of=None):
-    """总览页「指数风向 + 板块机会与拐点」payload(见 MarketPulseService.payload)。"""
-    return MARKET_PULSE_SERVICE.payload(as_of=as_of)
 
 
 def _trading_plan_kline(code):
@@ -1489,20 +1486,6 @@ stock_push_scheduler_thread = None
 stock_push_scheduler_lock = threading.Lock()
 
 
-def next_stock_push_schedule_at(now=None):
-    """Return the next weekday half-hour stock-review slot in server local time."""
-    now = now or _cn_now()
-    schedule = ((9, 30), (10, 0), (10, 30), (11, 0),
-                (13, 0), (13, 30), (14, 0), (14, 30))
-    for day_offset in range(8):
-        day = now.date() + datetime.timedelta(days=day_offset)
-        if day.weekday() >= 5:
-            continue
-        for hour, minute in schedule:
-            candidate = datetime.datetime.combine(day, datetime.time(hour, minute))
-            if candidate > now:
-                return candidate
-    return None
 
 
 def _stock_push_scheduler_loop():
@@ -1535,76 +1518,6 @@ def _stock_push_scheduler_loop():
         time.sleep(20)
 
 
-def _build_market_sector_triage_plan(market_rows, candidate_codes, *, max_sectors=8, representative_count=4):
-    """Group screened shares by reported industry and pick liquid sector proxies.
-
-    Industry/price/turnover/flow values come from the market snapshot. Fund ownership
-    and state ownership are deliberately not inferred here because that snapshot does
-    not provide verified shareholder classifications.
-    """
-    candidate_set = {str(code).strip() for code in candidate_codes if str(code).strip()}
-    grouped = {}
-    for row in market_rows or []:
-        if not isinstance(row, dict):
-            continue
-        code = str(row.get('code') or '').strip()
-        industry = str(row.get('industry') or row.get('sector') or '').strip()
-        if code not in candidate_set or not industry:
-            continue
-        grouped.setdefault(industry, []).append(row)
-
-    plans = []
-    for industry, rows in grouped.items():
-        if len(rows) < representative_count + 1:
-            continue
-        changes = [_safe_float(row.get('change_pct'), None) for row in rows]
-        changes = [value for value in changes if value is not None]
-        flows = [_safe_float(row.get('main_net_inflow'), None) for row in rows]
-        flows = [value for value in flows if value is not None]
-        if not changes:
-            continue
-        positive_breadth = sum(value > 0 for value in changes) / len(changes) * 100
-        avg_change = sum(changes) / len(changes)
-        avg_flow = sum(flows) / len(flows) if flows else None
-
-        def numeric(row, key, fallback=-1e30):
-            value = _safe_float(row.get(key), None)
-            return fallback if value is None else value
-
-        # One liquid/large company, one with strong net inflow, and one with strong
-        # price action. They are sector thermometers, not final stock picks.
-        selectors = [
-            lambda row: (numeric(row, 'market_cap'), numeric(row, 'amount')),
-            lambda row: (numeric(row, 'main_net_inflow'), numeric(row, 'amount')),
-            lambda row: (numeric(row, 'change_pct'), numeric(row, 'amount')),
-            lambda row: (numeric(row, 'amount'), numeric(row, 'market_cap')),
-        ]
-        representatives = []
-        for selector in selectors:
-            ranked = sorted(rows, key=selector, reverse=True)
-            chosen = next((row for row in ranked if str(row.get('code') or '').strip()
-                           and str(row.get('code') or '').strip() not in representatives), None)
-            if chosen:
-                representatives.append(str(chosen.get('code')).strip())
-            if len(representatives) >= representative_count:
-                break
-        members = [str(row.get('code') or '').strip() for row in rows if str(row.get('code') or '').strip()]
-        plans.append({
-            'industry': industry,
-            'member_codes': members,
-            'representative_codes': representatives,
-            'candidate_count': len(members),
-            'positive_breadth_pct': round(positive_breadth, 1),
-            'avg_change_pct': round(avg_change, 3),
-            'avg_main_net_inflow': round(avg_flow, 2) if avg_flow is not None else None,
-            'source': str(rows[0].get('source') or 'market_snapshot'),
-        })
-    plans.sort(key=lambda item: (
-        item['positive_breadth_pct'], item['avg_change_pct'],
-        item['avg_main_net_inflow'] if item['avg_main_net_inflow'] is not None else -1e30,
-        item['candidate_count'],
-    ), reverse=True)
-    return plans[:max(1, int(max_sectors))]
 
 
 _stock_push_start_lock = threading.Lock()
@@ -1964,64 +1877,6 @@ def _run_empty_market_scan_job(job_id, params):
                     progress={'kind': 'stock_push_scan', **scan, 'phase': 'failed'})
 
 
-def start_existing_page_candidate_refresh() -> dict:
-    """Re-review only the currently displayed candidates; never screen the market."""
-    active = next((job for job in JOB_SERVICE.list_recent(50)
-                   if job.get("type") == "stock_push_scan"
-                   and job.get("status") in {"queued", "running"}), None)
-    if active:
-        return {"success": True, "already_running": True, "job": active}
-
-    snapshot = STOCK_PUSH_SERVICE.snapshot()
-    visible = (snapshot.get("items") or []) + (snapshot.get("fallback_items") or [])
-    rows_by_code = {}
-    for item in visible:
-        if not isinstance(item, dict):
-            continue
-        code = re.sub(r"\D", "", str(item.get("code") or ""))
-        if len(code) == 6:
-            rows_by_code.setdefault(code, item)
-    codes = list(rows_by_code)
-    if not codes:
-        return {"success": False, "error": "当前页面没有可复核的候选股票。"}
-
-    prior = next((job for job in JOB_SERVICE.list_recent(50)
-                  if job.get("type") == "stock_push_scan"
-                  and (job.get("params") or {}).get("scan_scope") == "existing_page_candidates"
-                  and (job.get("params") or {}).get("market_trade_date")), None)
-    trade_day = str((prior.get("params") or {}).get("market_trade_date") or "").strip() if prior else ""
-    if not trade_day:
-        return {"success": False, "error": "页面候选缺少已核验的行情日期，拒绝猜测日期后启动复核。"}
-
-    params, error = ANALYSIS_JOB_PARSER.batch_params({
-        "stock_codes": codes[:10],
-        # comprehensive already contains sentiment_data; keep one acquisition.
-        "data_types": ["comprehensive"],
-        "filter_strategy": "balanced",
-        "max_concurrent": 5,
-        "skip_scoring": False,
-    })
-    if not params or error:
-        return {"success": False, "error": error or "无法生成页面候选复核参数。"}
-    params.update({
-        "update_recommendations": True,
-        "manual_scan": True,
-        "market_expansion_codes": codes[1:],
-        "scan_scope": "existing_page_candidates",
-        "market_source": "existing_page_candidates",
-        "market_trade_date": trade_day,
-        "market_screen_count": len(codes),
-        "market_candidate_count": len(codes),
-        "candidate_supplement_count": 0,
-        "market_sector_plan": [],
-        "stock_names": {
-            code: str(item.get("name") or item.get("stock_name") or "").strip()
-            for code, item in rows_by_code.items()
-        },
-    })
-    job = JOB_SERVICE.start("stock_push_scan", params, _run_batch_analysis_job)
-    return {"success": True, "already_running": False, "scope": "existing_page_candidates",
-            "candidate_count": len(codes), "job": JOB_SERVICE.get(job["id"])}
 
 
 def start_stock_push_scheduler():
@@ -2037,22 +1892,6 @@ def start_stock_push_scheduler():
         return stock_push_scheduler_thread
 
 
-def load_data_files():
-    """Scan data directory and return available data files"""
-    data_dir = user_root() / 'data'
-    data_files = []
-
-    if data_dir.exists():
-        for path in data_dir.iterdir():
-            if path.suffix.lower() in ('.csv', '.feather'):
-                file_size = path.stat().st_size
-                data_files.append({
-                    'name': path.name,
-                    'path': str(path),
-                    'size': f"{file_size / 1024:.1f} KB" if file_size < 1024 * 1024 else f"{file_size / (1024 * 1024):.1f} MB"
-                })
-
-    return data_files
 
 
 def load_data_file(file_path):
@@ -5043,52 +4882,6 @@ def _run_pattern_refresh_job(job_id, params):
         )
 
 
-def _run_capital_backfill_job(job_id, params):
-    """后台回填资金榜单(主力净流入榜 moneyflow + 龙虎榜 dragon_tiger),最近 N 个交易日。"""
-    _update_job(job_id, status='running', started_at=_cn_now().isoformat())
-    days = int(params.get('days') or 30)
-    kinds = tuple(params.get('kinds') or ('moneyflow', 'dragon_tiger'))
-    _append_job_log(job_id, f'开始回填资金榜单 最近 {days} 个交易日 ({", ".join(kinds)})')
-    try:
-        summary = CAPITAL_RANKINGS_SERVICE.backfill(kinds=kinds, days=days)
-        from webui.services.capital_rankings_service import backfill_outcome
-        outcome = backfill_outcome(summary)
-        parts = [
-            f"{k} {s.get('ok_dates', 0)}/{s.get('dates', 0)}日 {s.get('rows', 0)}行"
-            + (f" 机构席位{s.get('inst_rows')}行" if s.get('inst_rows') else "")
-            + (f" 跳过已存在{s.get('skipped_dates')}日" if s.get('skipped_dates') else "")
-            for k, s in summary.items()
-        ]
-        if not outcome['ok']:
-            # 全部 0 行且有错误(最常见:Tushare Token 无效 / 缺失)→ 标记失败并显形,
-            # 不再静默成「回填完成」让用户对着「暂无数据」一脸懵。
-            msg = '; '.join(outcome['errors']) or '未获取到任何数据(请检查 Tushare Token)'
-            _append_job_log(job_id, '回填失败: ' + msg)
-            _update_job(
-                job_id,
-                status='failed',
-                finished_at=_cn_now().isoformat(),
-                error=msg,
-                result=summary,
-            )
-            return
-        _append_job_log(job_id, '回填完成: ' + '; '.join(parts))
-        if outcome['errors']:
-            _append_job_log(job_id, '部分日期失败: ' + '; '.join(outcome['errors']))
-        _update_job(
-            job_id,
-            status='finished',
-            finished_at=_cn_now().isoformat(),
-            result=summary,
-        )
-    except Exception as exc:
-        _append_job_log(job_id, f'资金榜单回填失败: {exc}')
-        _update_job(
-            job_id,
-            status='failed',
-            finished_at=_cn_now().isoformat(),
-            error=str(exc),
-        )
 
 
 # ----------------------------------------------------------------------------
@@ -5311,9 +5104,6 @@ def import_db_snapshot(uploaded_path):
     return DB_BACKUP_SERVICE.import_snapshot(uploaded_path, backup_dir=backup_dir)
 
 
-def validate_db_snapshot(path):
-    """校验上传库是否为合法 Kronos 库(供导入前预检/调试)。"""
-    return DB_BACKUP_SERVICE.validate_db(path)
 
 
 def _klines_to_ohlcv_df(klines):
@@ -5617,42 +5407,8 @@ def _run_opportunity_pattern_backtest_job(job_id, params):
                     finished_at=_cn_now().isoformat(), error=str(exc))
 
 
-def start_opportunity_pattern_backtest(run_id=None, date=None, top_n=20):
-    """启动机会挖掘形态回测后台 job,返回 job 快照。"""
-    params = {'run_id': run_id, 'date': date, 'top_n': top_n}
-    job = JOB_SERVICE.start('opportunity_pattern_backtest', params, _run_opportunity_pattern_backtest_job)
-    return {'success': True, 'job_id': job['id'], 'job': _get_job_snapshot(job['id'])}
 
 
-def _run_pattern_backtest_job(job_id, params):
-    _update_job(job_id, status='running', started_at=_cn_now().isoformat())
-    _append_job_log(job_id, '开始同类图形回测')
-    try:
-        def log_cb(message):
-            _append_job_log(job_id, message)
-
-        result = PATTERN_SEARCH_SERVICE.backtest(params, progress_callback=log_cb)
-        if not result.get('ok'):
-            raise RuntimeError(result.get('error') or '回测失败')
-        _append_job_log(
-            job_id,
-            f"回测完成: 命中 {result.get('sample_count', 0)} 个相似样本，"
-            f"成功扫描 {result.get('candidates_scanned', 0)}/{result.get('candidates_total', 0)} 只股票"
-        )
-        _update_job(
-            job_id,
-            status='finished',
-            finished_at=_cn_now().isoformat(),
-            result=result,
-        )
-    except Exception as exc:
-        _append_job_log(job_id, f'形态回测失败: {exc}')
-        _update_job(
-            job_id,
-            status='failed',
-            finished_at=_cn_now().isoformat(),
-            error=str(exc),
-        )
 
 
 DESKTOP_PAGES = {
@@ -5728,9 +5484,6 @@ DESKTOP_PAGE_ALIASES = {
 }
 
 
-def resolve_desktop_page(page):
-    """Resolve legacy desktop URLs to the visible desktop information architecture."""
-    return DESKTOP_PAGE_ALIASES.get(page, page)
 
 
 def desktop_mode_enabled():
