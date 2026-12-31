@@ -882,7 +882,6 @@ def build_short_term_data_driven_review(
             "verification": historical_data_status.get("verification"),
             "verified_contract": historical_data_status.get("verified_contract") is True,
             "coverage_status": historical_data_status.get("coverage_status"),
-            "bar_count": int(len(df)),
         },
         "redline_gates": {
             "blocked": bool(blocked_reasons),

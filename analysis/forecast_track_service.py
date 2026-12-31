@@ -1312,53 +1312,6 @@ def ensure_frozen_forecast(
 
     research_ctx = _load_research_context(conn, code, actual_anchor, historical_replay=False)
     fc = compute_composite_3d_forecast(upto, code=code, research_ctx=research_ctx)
-    # Shadow ablation variants are retired in v4 (catalyst/external/turnover-gate are decoupled from the formula).
-    if False and (_is_current_shadow_freeze_window(fc["anchor_date"])
-            and not _has_current_shadow_binding(conn, code, fc["anchor_date"], fc)):
-        try:
-            from analysis.forecast_shadow_experiment import run_five_pillar_shadow_ablation
-            verified_input = _match_frozen_input_to_verified_qfq(code, upto)
-            shadow = run_five_pillar_shadow_ablation(
-                code=code, bars_upto_anchor=upto, research_context=research_ctx,
-                verified_input_provenance=verified_input,
-            )
-            current_shadow = shadow["variants"]["current"]["targets"]
-            if current_shadow == {"1": fc["target_1d"], "2": fc["target_2d"], "3": fc["target_3d"]}:
-                frozen_payload = {key: fc.get(key) for key in (
-                    "anchor_date", "direction", "anchor_close", "target_1d", "target_2d", "target_3d",
-                    "support_price", "resistance_price", "summary")
-                }
-                production_sha = hashlib.sha256(json.dumps(
-                    frozen_payload, ensure_ascii=False, sort_keys=True,
-                    separators=(",", ":"), allow_nan=False,
-                ).encode("utf-8")).hexdigest()
-                shadow["production_forecast_sha256"] = production_sha
-                report_json = json.dumps(shadow, ensure_ascii=False, sort_keys=True,
-                                          separators=(",", ":"), allow_nan=False)
-                report_sha = hashlib.sha256(report_json.encode("utf-8")).hexdigest()
-                try:
-                    conn.execute("""INSERT OR IGNORE INTO stock_forecast_shadow_v2 (
-                        run_id,code,anchor_date,production_forecast_sha256,report_json,report_sha256,recorded_at
-                    ) VALUES (?,?,?,?,?,?,?)""", (
-                        shadow["run_id"], code, fc["anchor_date"], production_sha, report_json,
-                        report_sha, _cn_now().isoformat(timespec="seconds"),
-                    ))
-                except sqlite3.Error:
-                    _record_shadow_failure(conn, code, fc["anchor_date"], "shadow_sidecar_write_failed")
-                    logger.warning("five_pillar_shadow_sidecar_unavailable reason=shadow_sidecar_write_failed")
-            else:
-                _record_shadow_failure(conn, code, fc["anchor_date"], "current_variant_output_mismatch")
-                logger.warning("five_pillar_shadow_sidecar_unavailable reason=current_variant_output_mismatch")
-        except Exception as exc:
-            # Keep the production forecast path unchanged; persist only a bounded, redacted reason code.
-            if isinstance(exc, ImportError):
-                reason_code = "shadow_module_unavailable"
-            elif isinstance(exc, (TypeError, ValueError, OverflowError)):
-                reason_code = "shadow_input_invalid"
-            else:
-                reason_code = "shadow_compute_failed"
-            _record_shadow_failure(conn, code, fc["anchor_date"], reason_code)
-            logger.warning("five_pillar_shadow_sidecar_unavailable reason=%s", reason_code)
     now_iso = _cn_now().strftime("%Y-%m-%d %H:%M:%S")
     if existing is not None:
         conn.execute(

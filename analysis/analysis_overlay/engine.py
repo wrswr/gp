@@ -78,51 +78,6 @@ def build_overlay(
 ) -> Dict[str, Any]:
     """生成 overlay。lite 不调 LLM；medium/deep 调用 + 校验 + 至多 retries 次重试，全失败回退。"""
     return _unavailable(tier if tier in TIERS else "medium", "third_party_ai_judgment_disabled", now_iso)
-    if tier not in TIERS:
-        tier = "medium"
-    if tier == "lite":
-        return _unavailable("lite", "lite 档不调用 LLM（默认走规则文案）", now_iso)
-
-    caller = llm_caller or _default_llm_caller
-    base_prompt = build_overlay_prompt(panel or {}, payload or {}, tier)
-    last_reason = "LLM 覆盖层生成失败"
-    last_errors: List[str] = []
-
-    for attempt in range(max(1, retries)):
-        prompt = base_prompt
-        if attempt > 0 and last_errors:
-            prompt = base_prompt + "\n【上一次返回的问题，请修正后重新只输出 JSON】\n- " + "\n- ".join(last_errors)
-        try:
-            ok, text = caller(prompt)
-        except Exception as exc:  # noqa: BLE001
-            last_reason = f"LLM 调用异常：{exc}"
-            last_errors = [last_reason]
-            continue
-        if not ok:
-            last_reason = text or "LLM 调用失败"
-            if _looks_unconfigured(text):
-                return _unavailable(tier, last_reason, now_iso)  # 未配置 → 不重试
-            last_errors = [last_reason]
-            continue
-        obj = extract_overlay_json(text)
-        if obj is None:
-            last_errors = ["返回不是合法 JSON，请只输出 JSON 对象"]
-            last_reason = last_errors[0]
-            continue
-        errors = validate_overlay(obj, tier)
-        if not errors:
-            overlay = _success(obj, tier, now_iso)
-            report = evaluate_overlay(overlay, panel, payload, tier)
-            overlay["quality"] = report
-            if not report["passed"]:
-                # 🔴 critical → 降级 reviewed,复用既有回退链；前端按 quality.criticals 显红条
-                overlay["reviewed"] = False
-                overlay["reason"] = "质量门拦截：" + "；".join(report["criticals"])
-            return overlay
-        last_errors = errors
-        last_reason = "；".join(errors)
-
-    return _unavailable(tier, last_reason, now_iso)
 
 
 def merge_overlay(panel: Dict[str, Any], overlay: Optional[Dict[str, Any]]) -> Dict[str, Any]:

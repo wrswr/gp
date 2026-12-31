@@ -622,32 +622,6 @@ class StockAnalysisSuite:
     ) -> Dict[str, Any]:
         """Block third-party directional interpretation for stock research."""
         return {"success": False, "status": "disabled", "reason": "third_party_ai_judgment_disabled", "message": "股票研判只使用 Lumo 自有逻辑。"}
-        if force_refresh:
-            self.invalidate(code)
-        suite_data = self.get_full_payload(code)
-        payload = self.build_llm_payload(code, name or code, suite_data)
-        analyzer = LLMAnalyzer()
-        ok, text, tokens = analyzer.interpret_stock_markdown(payload, model_full_key)
-        now_iso = _cn_now().isoformat(timespec="seconds")
-        if not ok:
-            return {
-                "success": False,
-                "status": "failed",
-                "error": text,
-                "generated_at": now_iso,
-            }
-        self._reports_root.mkdir(parents=True, exist_ok=True)
-        ts = _cn_now().strftime("%Y%m%d_%H%M%S")
-        path = self._reports_root / f"{code}_{ts}.md"
-        path.write_text(text, encoding="utf-8")
-        return {
-            "success": True,
-            "status": "ready",
-            "report": text,
-            "token_usage": tokens,
-            "generated_at": now_iso,
-            "cached_path": str(path),
-        }
 
     def trigger_panel_overlay(
         self,
@@ -660,20 +634,6 @@ class StockAnalysisSuite:
         """Block third-party panel judgments before data fetch or cache access."""
         overlay = _unavailable_overlay(str(tier or "lite"), "third_party_ai_judgment_disabled")
         return {"success": False, "overlay": overlay, "merged_panel": {}}
-        if force_refresh:
-            self.invalidate(code)
-        suite_data = self.get_full_payload(code)
-        panel = suite_data.get("panel") or {}
-        overlay = build_overlay(panel, suite_data, tier, llm_caller=llm_caller)
-        try:
-            kv_repo.set_(_OVERLAY_NS, str(code), overlay)
-        except Exception:  # noqa: BLE001
-            pass
-        return {
-            "success": bool(overlay.get("reviewed")),
-            "overlay": overlay,
-            "merged_panel": merge_overlay(panel, overlay),
-        }
 
     def _compute_full_payload(self, code: str) -> Dict[str, Any]:
         """Assemble overview / risk_control / cached_reports + AI stub. Spec §5.1."""
@@ -1078,21 +1038,6 @@ class StockAnalysisSuite:
                 "tier": "lite", "great_divide_override": None, "risks": [],
                 "panel_insights": {}, "buy_zones": None, "narrative_override": None,
                 "reason": "third_party_ai_judgment_disabled; historical output retained but excluded"}
-        try:
-            hit = kv_repo.get(_OVERLAY_NS, str(code))
-        except Exception:  # noqa: BLE001
-            hit = None
-        if not hit:
-            return {
-                "data_status": "unavailable", "last_updated": None, "reviewed": False,
-                "tier": "lite", "great_divide_override": None, "risks": [],
-                "panel_insights": {}, "buy_zones": None, "narrative_override": None,
-                "reason": "尚未生成 AI 覆盖层（点击「AI 深度点评」生成）",
-            }
-        overlay, _epoch = hit
-        if isinstance(overlay, dict):
-            overlay = {**overlay, "data_status": "stale"}  # 读历史 → stale
-        return overlay
 
     def _collect_main_force_deep(self, ts_code: str) -> dict:
         """主力深度：龙虎榜 + 陆股通。provider 查库为空时自动经 akshare 拉取写库，仍无则降级 unavailable。"""

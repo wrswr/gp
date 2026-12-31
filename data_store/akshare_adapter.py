@@ -438,7 +438,8 @@ class AkshareAdapter:
                     detail = "provider subprocess exited without a result"
                     if os.path.exists(error_path):
                         try:
-                            detail = open(error_path, "r", encoding="utf-8").read()[:500]
+                            with open(error_path, "r", encoding="utf-8") as err_fh:
+                                detail = err_fh.read()[:500]
                         except OSError:
                             pass
                     raise RuntimeError(detail)

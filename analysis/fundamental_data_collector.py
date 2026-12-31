@@ -528,8 +528,6 @@ class FundamentalDataCollector:
                                 content.encode('utf-8', errors='replace')
                             ).hexdigest(),
                             'pe_contract_version': 'tencent_gtimg_qt_fields_v1',
-                            'pe_basis': 'ttm' if pe else 'unknown',
-                            'pe_value': float(pe) if pe else None,
                             'pe_forward': None,
                             'share_data_source': None,
                             'share_data_as_of': None,
