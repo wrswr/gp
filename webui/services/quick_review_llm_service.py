@@ -10,6 +10,13 @@ import json
 import re
 import threading
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Any
 
 
@@ -340,7 +347,7 @@ class QuickReviewLLMService:
             "claims": claims,
             "facts": facts,
             "model": "本地事实模板",
-            "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "generated_at": _cn_now().astimezone().isoformat(timespec="seconds"),
             "token_usage": None,
             "fallback": True,
             "fallback_reason": _text(reason, 240),
@@ -367,7 +374,7 @@ class QuickReviewLLMService:
         # only a representative subset is sent to the model.
         cache_material = f"{model_name}\n{prompt}\n{json.dumps(facts, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}"
         digest = hashlib.sha256(cache_material.encode("utf-8")).hexdigest()[:24]
-        now = datetime.now()
+        now = _cn_now()
         with self._lock:
             self._jobs = {key: value for key, value in self._jobs.items()
                           if value.get("updated_at", now) > now - timedelta(hours=2)}
@@ -410,7 +417,7 @@ class QuickReviewLLMService:
             if error:
                 raise RuntimeError(error)
             result = {"claims": claims, "facts": facts, "model": model_name,
-                      "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                      "generated_at": _cn_now().astimezone().isoformat(timespec="seconds"),
                       "token_usage": tokens}
             status, failure = "ready", None
         except Exception as exc:  # noqa: BLE001
@@ -423,7 +430,7 @@ class QuickReviewLLMService:
             if job:
                 job.update({"status": status, "result": result, "error": failure,
                             "_validated_selection": selection,
-                            "updated_at": datetime.now()})
+                            "updated_at": _cn_now()})
 
     @staticmethod
     def _facts_digest(facts: list[dict]) -> str:

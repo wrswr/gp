@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import re
 import threading
 import time
@@ -100,7 +107,7 @@ class PatternSearchService:
         if status.get('last_snapshot_date'):
             try:
                 snapshot_date = datetime.date.fromisoformat(status['last_snapshot_date'])
-                staleness_days = (datetime.date.today() - snapshot_date).days
+                staleness_days = (_cn_now().date() - snapshot_date).days
                 if staleness_days >= 3:
                     warning = f"指纹数据已陈旧 {staleness_days} 天，建议刷新"
             except ValueError:
@@ -229,7 +236,7 @@ class PatternSearchService:
             matched += 1
         if not matched:
             return False, None
-        return True, datetime.datetime.now().isoformat(timespec='seconds')
+        return True, _cn_now().isoformat(timespec='seconds')
 
     def search_stocks(self, query: str, limit: Any = 10) -> dict[str, Any]:
         query = str(query or '').strip()
@@ -595,7 +602,7 @@ class PatternSearchService:
 
         name = str(payload.get('name') or '').strip()
         if not name:
-            name = f"形态 {datetime.datetime.now().strftime('%m-%d %H:%M')}"
+            name = f"形态 {_cn_now().strftime('%m-%d %H:%M')}"
         window_days = _safe_int(payload.get('window_days'), default=None, minimum=2, maximum=DEFAULT_TARGET_LENGTH)
         source = str(payload.get('source') or 'draw').strip() or 'draw'
         tags = self._normalize_tags(payload.get('tags'))

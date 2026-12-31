@@ -8,6 +8,13 @@ async implementation without changing every route.
 from __future__ import annotations
 
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import hashlib
 import json
 import os
@@ -52,12 +59,12 @@ class BackgroundJobService:
 
     @staticmethod
     def _now() -> str:
-        return datetime.datetime.now().isoformat()
+        return _cn_now().isoformat()
 
     @staticmethod
     def _format_datetime(ts: datetime.datetime | float | int | None = None) -> str:
         if ts is None:
-            dt = datetime.datetime.now()
+            dt = _cn_now()
         elif isinstance(ts, (int, float)):
             dt = datetime.datetime.fromtimestamp(ts)
         elif isinstance(ts, datetime.datetime):

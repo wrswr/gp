@@ -8,6 +8,13 @@ Table: quant_radar_stock_daily (schema v18). One row per (trade_date, code) —
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import json
 import re
 from typing import Any, Dict, List
@@ -54,7 +61,7 @@ def upsert_day(trade_date: str, items: List[Dict[str, Any]]) -> int:
     date_iso = _date_key(trade_date)
     if not date_iso or not items:
         return 0
-    now = _dt.datetime.now().isoformat(timespec="seconds")
+    now = _cn_now().isoformat(timespec="seconds")
     values = []
     for item in items:
         code = str(item.get("code") or "").strip()
@@ -143,7 +150,7 @@ def _trade_days(limit: int) -> List[str]:
     try:
         from data_store import calendar_repo
 
-        today = _dt.date.today()
+        today = _cn_now().date()
         today_key = today.strftime("%Y%m%d")
         opens = [d for d in calendar_repo.open_days() if str(d) <= today_key]
         if opens:
@@ -156,7 +163,7 @@ def _trade_days(limit: int) -> List[str]:
                 return [str(d) for d in opens[-limit:][::-1]]
     except Exception:
         pass
-    day, out = _dt.date.today(), []
+    day, out = _cn_now().date(), []
     while len(out) < limit:
         if day.weekday() < 5:
             out.append(day.strftime("%Y%m%d"))

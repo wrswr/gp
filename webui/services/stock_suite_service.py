@@ -10,6 +10,13 @@ Responsibilities:
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import os
 import re
 import threading
@@ -241,7 +248,7 @@ class StockSuiteService:
     ) -> Dict[str, Any]:
         code = self._validate_code(code, name)
         meta = self._stock_meta(code, name)
-        now = _dt.datetime.now().isoformat(timespec="seconds")
+        now = _cn_now().isoformat(timespec="seconds")
         if is_st_security_name(meta.get("name")):
             return {
                 "success": False,
@@ -366,7 +373,7 @@ class StockSuiteService:
         batch = market_data_service.acquire_dataset(
             "stock_related_news", {"code": code, "per_source_limit": 20, "include_sector": True},
         )
-        fetched_at = str(batch.get("captured_at") or _dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+        fetched_at = str(batch.get("captured_at") or _cn_now().astimezone().isoformat(timespec="seconds"))
         count = stock_related_news_repo.merge_for_code(code, batch.get("records") or [], fetched_at)
         self._suite.invalidate(code)
         providers = batch.get("providers") or []
@@ -385,7 +392,7 @@ class StockSuiteService:
             "excluded_by_validity": metadata.get("excluded_by_validity") or {},
             "error": batch.get("error"),
         }
-        completed_at = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        completed_at = _cn_now().astimezone().isoformat(timespec="seconds")
         stock_related_news_repo.record_acquisition_for_code(
             code,
             started_at=started_at,
@@ -414,15 +421,15 @@ class StockSuiteService:
             ex = self._related_jobs.get(code)
             if ex and ex.get("status") == "running" and not force_refresh:
                 return {"success": True, "status": "running", "started_at": ex.get("started_at")}
-            started_at = _dt.datetime.now().isoformat(timespec="seconds")
+            started_at = _cn_now().isoformat(timespec="seconds")
             self._related_jobs[code] = {"status": "running", "started_at": started_at}
 
         def _worker():
             try:
                 res = self._run_related_news_job(code, started_at)
-                res["generated_at"] = _dt.datetime.now().isoformat(timespec="seconds")
+                res["generated_at"] = _cn_now().isoformat(timespec="seconds")
             except Exception as exc:  # noqa: BLE001
-                completed_at = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+                completed_at = _cn_now().astimezone().isoformat(timespec="seconds")
                 error = f"{type(exc).__name__}: {exc}"
                 try:
                     from data_store import stock_related_news_repo

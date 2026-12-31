@@ -6,6 +6,13 @@ TTL is enforced by callers — repo just records `updated_at`.
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import json
 from typing import Dict, Iterable, Optional, Tuple
 
@@ -41,7 +48,7 @@ def set_(cache_type: str, data: dict, identifier: str = "") -> None:
             cache_type,
             identifier,
             json.dumps(data, ensure_ascii=False),
-            _dt.datetime.now().isoformat(timespec="seconds"),
+            _cn_now().isoformat(timespec="seconds"),
         ),
     )
 
@@ -61,7 +68,7 @@ def clear_all() -> int:
 
 def clear_expired(ttl_by_type: Dict[str, int], default_ttl: int = 600) -> int:
     """Delete rows older than per-type TTL. Returns number removed."""
-    now = _dt.datetime.now()
+    now = _cn_now()
     removed = 0
     conn = get_conn()
     types = {r[0] for r in conn.execute("SELECT DISTINCT cache_type FROM sentiment_cache")}

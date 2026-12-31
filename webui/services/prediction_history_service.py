@@ -6,6 +6,13 @@ import json
 import threading
 import uuid
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 
 _RETIRED_WEIGHTED_SCORE_FIELDS = (
@@ -253,7 +260,7 @@ class PredictionHistoryService:
         feedback = {
             "score": score,
             "note": str(note or "").strip()[:500],
-            "rated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "rated_at": _cn_now().astimezone().isoformat(timespec="seconds"),
             "needs_review": score <= 2,
             "review_status": "待复盘" if score <= 2 else "已记录",
         }
@@ -285,7 +292,7 @@ class PredictionHistoryService:
         record = {
             "id": uuid.uuid4().hex,
             "job_id": str(job_id),
-            "created_at": created_at or datetime.now().astimezone().isoformat(timespec="seconds"),
+            "created_at": created_at or _cn_now().astimezone().isoformat(timespec="seconds"),
             "start_date": str(start_date or "").strip() or None,
             "end_date": str(end_date or "").strip() or None,
             "result": result if isinstance(result, dict) else {},

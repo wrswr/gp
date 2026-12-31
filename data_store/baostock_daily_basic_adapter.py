@@ -5,6 +5,13 @@ import math
 import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import Any
 
@@ -53,8 +60,8 @@ def sync_baostock_daily_basic(
     if not norm_codes:
         return {"ok": True, "source": "baostock_daily_basic", "requested": 0, "updated": 0, "failed": 0}
 
-    end_d = date.today().isoformat()
-    start_d = (date.today() - timedelta(days=max(5, int(lookback_days)))).isoformat()
+    end_d = _cn_now().date().isoformat()
+    start_d = (_cn_now().date() - timedelta(days=max(5, int(lookback_days)))).isoformat()
     now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     lg = bs.login()
@@ -172,8 +179,8 @@ def sync_baostock_single_stock_history(
 
     ts_code = _to_ts_code(code)
     target_db = Path(db_path) if db_path is not None else resolve_db_path()
-    end_d = date.today().isoformat()
-    start_d = (date.today() - timedelta(days=max(30, int(lookback_days)))).isoformat()
+    end_d = _cn_now().date().isoformat()
+    start_d = (_cn_now().date() - timedelta(days=max(30, int(lookback_days)))).isoformat()
     now_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     lg = bs.login()

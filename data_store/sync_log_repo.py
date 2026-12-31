@@ -6,6 +6,13 @@ Records each data-sync invocation for observability.
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import sqlite3
 from typing import Dict, Optional
 
@@ -29,7 +36,7 @@ def append(
 ) -> None:
     """Append a sync log entry."""
     if ran_at is None:
-        ran_at = _dt.datetime.now().isoformat(timespec="seconds")
+        ran_at = _cn_now().isoformat(timespec="seconds")
     get_conn().execute(
         f"""
         INSERT INTO sync_log({",".join(_FIELDS)}) VALUES(?,?,?,?,?,?)
@@ -47,7 +54,7 @@ def summary_last_24h(now_iso: Optional[str] = None) -> Dict[str, Dict[str, int]]
     If now_iso is not provided, uses current time.
     """
     if now_iso is None:
-        now_iso = _dt.datetime.now().isoformat(timespec="seconds")
+        now_iso = _cn_now().isoformat(timespec="seconds")
     # Compute 24h ago
     now_dt = _dt.datetime.fromisoformat(now_iso)
     since = (now_dt - _dt.timedelta(hours=24)).isoformat(timespec="seconds")
