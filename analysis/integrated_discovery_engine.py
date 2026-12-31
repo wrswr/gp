@@ -597,29 +597,24 @@ class IntegratedDiscoveryEngine:
         }
     
     def _validate_with_keywords(self, stock_code: str) -> float:
-        """关键词验证"""
-        # 简化验证逻辑
-        return np.random.uniform(60, 85)
+        """关键词验证（未接入实时数据源时返回 0.0，严禁生成随机分）"""
+        return 0.0
     
     def _validate_with_forums(self, stock_code: str) -> float:
-        """论坛验证"""
-        # 简化验证逻辑
-        return np.random.uniform(55, 80)
+        """论坛验证（未接入实时数据源时返回 0.0，严禁生成随机分）"""
+        return 0.0
     
     def _validate_with_news(self, stock_code: str) -> float:
-        """新闻验证"""
-        # 简化验证逻辑
-        return np.random.uniform(50, 75)
+        """新闻验证（未接入实时数据源时返回 0.0，严禁生成随机分）"""
+        return 0.0
     
     def _validate_historical_accuracy(self, stock_code: str) -> float:
-        """历史准确性验证"""
-        # 简化验证逻辑
-        return np.random.uniform(65, 85)
+        """历史准确性验证（未接入实时数据源时返回 0.0，严禁生成随机分）"""
+        return 0.0
     
     def _validate_market_consistency(self, stock_code: str) -> float:
-        """市场一致性验证"""
-        # 简化验证逻辑
-        return np.random.uniform(60, 80)
+        """市场一致性验证（未接入实时数据源时返回 0.0，严禁生成随机分）"""
+        return 0.0
     
     def _quality_filter_phase(self, discoveries: List[Dict], quality_threshold: float) -> List[Dict]:
         """质量筛选阶段"""

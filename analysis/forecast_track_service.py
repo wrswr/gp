@@ -464,21 +464,38 @@ def _normalize_date(raw: Any) -> str:
     return s[:10]
 
 
+def _resolve_a_share_ts_code(code: str) -> tuple[str, str]:
+    """Map a 6-digit A-share stock code to its exact exchange suffix (prevents 000001.SH index vs 000001.SZ stock collision)."""
+    clean = re.sub(r"\D", "", str(code or "")).zfill(6)
+    if clean.startswith(("6", "9")):
+        return clean, f"{clean}.SH"
+    if clean.startswith(("4", "8", "92")):
+        return clean, f"{clean}.BJ"
+    return clean, f"{clean}.SZ"
+
+
 def _load_daily_bars(conn: sqlite3.Connection, code: str, limit: int = 120) -> list[dict[str, Any]]:
+    clean, exact_ts = _resolve_a_share_ts_code(code)
     rows = conn.execute(
         """
         SELECT trade_date, open, high, low, close, vol
         FROM market_daily
-        WHERE ts_code IN (?, ?, ?, ?)
+        WHERE ts_code IN (?, ?)
         ORDER BY trade_date DESC
         LIMIT ?
         """,
-        (code, f"{code}.SH", f"{code}.SZ", f"{code}.BJ", int(limit)),
+        (clean, exact_ts, int(limit)),
     ).fetchall()
     bars = []
     seen_dates: set[str] = set()
     for r in reversed(rows):
         if r["close"] is not None and float(r["close"]) > 0:
+            o = float(r["open"] or 0.0)
+            h = float(r["high"] or 0.0)
+            l = float(r["low"] or 0.0)
+            c = float(r["close"])
+            if o <= 0 or h <= 0 or l <= 0 or h < l:
+                continue
             d = _normalize_date(r["trade_date"])
             if d in seen_dates:
                 continue
@@ -486,24 +503,40 @@ def _load_daily_bars(conn: sqlite3.Connection, code: str, limit: int = 120) -> l
             bars.append(
                 {
                     "date": d,
-                    "open": float(r["open"]),
-                    "high": float(r["high"]),
-                    "low": float(r["low"]),
-                    "close": float(r["close"]),
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
                     "volume": float(r["vol"] or 0.0),
                 }
             )
     return bars
 
 
-def _daily_price_limit_pct(code: str = "") -> float:
-    """Physical A-share daily price limit by board (no artificial 2% cap)."""
+def _daily_price_limit_pct(code: str = "", *, is_st: bool = False) -> float:
+    """Physical A-share daily price limit by board and ST status."""
+    if is_st:
+        return 0.05
     c = re.sub(r"\D", "", str(code or ""))
     if c.startswith(("30", "688")):
         return 0.20
     if c.startswith(("8", "4", "92")):
         return 0.30
     return 0.10
+
+
+def _next_session_0930_cutoff(anchor_iso: str) -> str:
+    """Return 'YYYY-MM-DD 09:30:00' for the next trading session after anchor_iso."""
+    try:
+        nxt = _forecast_target_sessions(anchor_iso, count=1)
+        if nxt:
+            return f"{nxt[0]['date']} 09:30:00"
+    except Exception:
+        pass
+    try:
+        return f"{(date.fromisoformat(anchor_iso[:10]) + timedelta(days=1)).isoformat()} 09:30:00"
+    except Exception:
+        return ""
 
 
 def _load_research_context(
@@ -517,42 +550,61 @@ def _load_research_context(
 
     P0-1: Uses shared overnight_catalyst_service.parse_catalyst_payload_for_code contract;
     malformed payloads or read failures set catalyst_status="unknown" + warning (no silent 0).
-    P0-2: When historical_replay=True, strictly truncates all context to anchor_date (never reads
-    future catalyst/windvane rows or live current turnover gate).
+    P0-2: When historical_replay=True, strictly truncates all context to anchor_date.
+    P0-6: Enforces upper-bound cutoff (updated_at <= next_session 09:30:00) so intraday
+    overwrites cannot pollute pre-open T+1 context.
+    P0-7: Explicitly distinguishes missing/stale/partial states instead of masking as neutral.
     """
+    clean = re.sub(r"\D", "", str(code or "")).zfill(6)
+    anchor_iso = str(anchor_date or "")[:10]
+    cutoff_0930 = _next_session_0930_cutoff(anchor_iso)
+    now_sh_str = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
+    retrospective = bool((not historical_replay) and cutoff_0930 and now_sh_str > cutoff_0930)
+
     ctx: dict[str, Any] = {
         "catalyst_boost": 0.0,
-        "catalyst_label": "无",
+        "catalyst_label": "数据缺失",
         "catalyst_status": "missing",
         "catalyst_strength": None,
         "catalyst_warning": None,
+        "catalyst_updated_at": None,
         "external_boost": 0.0,
-        "external_label": "中性",
+        "external_label": "外围缺失",
         "external_status": "missing",
+        "external_updated_at": None,
         "market_depressed": False,
-        "market_label": "正常",
+        "market_label": "大盘未知",
         "market_status": "missing",
         "historical_replay": bool(historical_replay),
+        "context_cutoff_0930": cutoff_0930,
+        "retrospective_recompute": retrospective,
     }
-    clean = re.sub(r"\D", "", str(code or "")).zfill(6)
-    anchor_iso = str(anchor_date or "")[:10]
 
-    # 1. Overnight catalyst (shared P0-1 contract; point-in-time truncated on replay)
+    # 1. Overnight catalyst (shared P0-1 contract + P0-6 09:30 upper-bound cutoff)
     try:
         from analysis.overnight_catalyst_service import parse_catalyst_payload_for_code
+        cat_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(overnight_catalyst_cache)").fetchall()}
+        has_cat_upd = "updated_at" in cat_cols
+        cat_sel = "trade_date, updated_at, payload_json" if has_cat_upd else "trade_date, NULL AS updated_at, payload_json"
+        cat_ord = "updated_at DESC" if has_cat_upd else "trade_date DESC"
         if historical_replay:
             row = conn.execute(
-                "SELECT trade_date, payload_json FROM overnight_catalyst_cache WHERE substr(trade_date, 1, 10) = ? ORDER BY trade_date DESC LIMIT 1",
+                f"SELECT {cat_sel} FROM overnight_catalyst_cache "
+                f"WHERE substr(trade_date, 1, 10) = ? ORDER BY {cat_ord} LIMIT 1",
                 (anchor_iso,),
             ).fetchone()
         else:
             row = conn.execute(
-                "SELECT trade_date, payload_json FROM overnight_catalyst_cache ORDER BY trade_date DESC LIMIT 1"
+                f"SELECT {cat_sel} FROM overnight_catalyst_cache "
+                f"ORDER BY {cat_ord} LIMIT 1"
             ).fetchone()
         if row and row["payload_json"]:
             row_day = str(row["trade_date"] or "")[:10]
+            row_upd = str(row["updated_at"] or "")[:19].replace("T", " ")
+            ctx["catalyst_updated_at"] = row_upd or None
             date_ok = (row_day == anchor_iso) if historical_replay else (row_day >= anchor_iso)
-            if date_ok:
+            cutoff_ok = (not cutoff_0930) or (not row_upd) or (row_upd <= cutoff_0930)
+            if date_ok and cutoff_ok:
                 payload = json.loads(row["payload_json"])
                 parsed = parse_catalyst_payload_for_code(payload, clean)
                 ctx["catalyst_boost"] = float(parsed["catalyst_boost"])
@@ -562,11 +614,15 @@ def _load_research_context(
                 ctx["catalyst_warning"] = parsed.get("warning")
                 if parsed["status"] == "unknown":
                     logger.warning("catalyst_contract_violation code=%s anchor=%s warning=%s", clean, anchor_iso, parsed.get("warning"))
-            elif historical_replay:
-                ctx["catalyst_label"] = "历史缺失"
-                ctx["catalyst_status"] = "missing"
-        elif historical_replay:
-            ctx["catalyst_label"] = "历史缺失"
+            elif date_ok and not cutoff_ok:
+                ctx["catalyst_status"] = "stale_post_open"
+                ctx["catalyst_label"] = "盘后/盘中覆盖(超09:30窗)"
+                ctx["catalyst_warning"] = f"catalyst_updated_after_0930:{row_upd}>{cutoff_0930}"
+            else:
+                ctx["catalyst_label"] = "历史缺失" if historical_replay else "催化过期"
+                ctx["catalyst_status"] = "missing" if historical_replay else "stale"
+        else:
+            ctx["catalyst_label"] = "历史缺失" if historical_replay else "催化缺失"
             ctx["catalyst_status"] = "missing"
     except Exception as exc:
         ctx["catalyst_status"] = "unknown"
@@ -574,42 +630,64 @@ def _load_research_context(
         ctx["catalyst_warning"] = f"catalyst_read_error:{type(exc).__name__}"
         logger.warning("catalyst_context_load_failed code=%s anchor=%s error=%s", clean, anchor_iso, type(exc).__name__)
 
-    # 2. External windvane (point-in-time truncated on replay)
+    # 2. External windvane (P0-6 09:30 upper-bound cutoff + P0-7 unified A50 & Nasdaq)
     try:
+        wv_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(external_windvane_history)").fetchall()}
+        has_wv_upd = "updated_at" in wv_cols
+        wv_sel = (
+            "trade_date, updated_at, a50_pct, nasdaq_pct, extreme_warning, signal"
+            if has_wv_upd
+            else "trade_date, NULL AS updated_at, a50_pct, nasdaq_pct, extreme_warning, signal"
+        )
+        wv_ord = "trade_date DESC, updated_at DESC" if has_wv_upd else "trade_date DESC"
         if historical_replay:
             wrow = conn.execute(
-                "SELECT trade_date, a50_pct, nasdaq_pct, extreme_warning, signal FROM external_windvane_history WHERE substr(trade_date, 1, 10) = ? ORDER BY trade_date DESC LIMIT 1",
+                f"SELECT {wv_sel} FROM external_windvane_history "
+                f"WHERE substr(trade_date, 1, 10) = ? ORDER BY {wv_ord} LIMIT 1",
                 (anchor_iso,),
             ).fetchone()
         else:
             wrow = conn.execute(
-                "SELECT trade_date, a50_pct, nasdaq_pct, extreme_warning, signal FROM external_windvane_history ORDER BY trade_date DESC LIMIT 1"
+                f"SELECT {wv_sel} FROM external_windvane_history ORDER BY {wv_ord} LIMIT 1"
             ).fetchone()
         if wrow:
             w_day = str(wrow["trade_date"] or "")[:10]
+            w_upd = str(wrow["updated_at"] or "")[:19].replace("T", " ")
+            ctx["external_updated_at"] = w_upd or None
             date_ok = (w_day == anchor_iso) if historical_replay else (w_day >= anchor_iso)
-            if date_ok:
+            cutoff_ok = (not cutoff_0930) or (not w_upd) or (w_upd <= cutoff_0930)
+            if date_ok and cutoff_ok:
                 ctx["external_status"] = "ok"
                 a50 = float(wrow["a50_pct"] or 0.0)
+                nasdaq = float(wrow["nasdaq_pct"] or 0.0)
                 ext_warn = bool(wrow["extreme_warning"])
                 if ext_warn and a50 < 0:
                     ctx["external_boost"] = -0.01
-                    ctx["external_label"] = f"外围预警({a50:+.1f}%)"
-                elif a50 >= 1.0:
+                    ctx["external_label"] = f"外围预警(A50 {a50:+.1f}%/纳指 {nasdaq:+.1f}%)"
+                elif a50 >= 1.0 or (a50 >= 0.5 and nasdaq >= 0.8):
                     ctx["external_boost"] = 0.005
-                    ctx["external_label"] = f"偏暖({a50:+.1f}%)"
-                elif a50 <= -1.0:
+                    ctx["external_label"] = f"外围顺风(A50 {a50:+.1f}%/纳指 {nasdaq:+.1f}%)"
+                elif a50 <= -1.0 or (a50 <= -0.5 and nasdaq <= -0.8):
                     ctx["external_boost"] = -0.005
-                    ctx["external_label"] = f"偏冷({a50:+.1f}%)"
-            elif historical_replay:
-                ctx["external_label"] = "历史缺失"
-        elif historical_replay:
-            ctx["external_label"] = "历史缺失"
+                    ctx["external_label"] = f"外围逆风(A50 {a50:+.1f}%/纳指 {nasdaq:+.1f}%)"
+                else:
+                    ctx["external_boost"] = 0.0
+                    ctx["external_label"] = f"外围中性(A50 {a50:+.1f}%/纳指 {nasdaq:+.1f}%)"
+            elif date_ok and not cutoff_ok:
+                ctx["external_status"] = "stale_post_open"
+                ctx["external_label"] = "外围盘中覆盖(超09:30窗)"
+            else:
+                ctx["external_status"] = "missing" if historical_replay else "stale"
+                ctx["external_label"] = "历史缺失" if historical_replay else "外围过期"
+        else:
+            ctx["external_status"] = "missing"
+            ctx["external_label"] = "历史缺失" if historical_replay else "外围缺失"
     except Exception as exc:
         ctx["external_status"] = "unknown"
+        ctx["external_label"] = "外围未知(读取异常)"
         logger.warning("external_windvane_load_failed code=%s anchor=%s error=%s", clean, anchor_iso, type(exc).__name__)
 
-    # 3. 1.5T Market turnover gate (point-in-time historical market_daily on replay; offline gate on live)
+    # 3. 1.5T Market turnover gate (explicit status; never masks partial/missing as normal)
     try:
         if historical_replay:
             anchor_compact = anchor_iso.replace("-", "")
@@ -623,23 +701,28 @@ def _load_research_context(
                 ctx["market_status"] = "historical_partial"
                 if trillion < 1.50:
                     ctx["market_depressed"] = True
-                    ctx["market_label"] = f"历史低迷({trillion:.2f}万亿)"
+                    ctx["market_label"] = f"历史低迷({trillion:.2f}万亿·partial)"
                 else:
-                    ctx["market_label"] = f"{trillion:.2f}万亿"
+                    ctx["market_label"] = f"{trillion:.2f}万亿(partial)"
             else:
                 ctx["market_status"] = "missing"
                 ctx["market_label"] = "历史未知"
         else:
             from analysis.market_turnover_gate import evaluate_market_turnover_gate
             gate = evaluate_market_turnover_gate(allow_online=False)
-            ctx["market_status"] = str(gate.get("data_status") or "unknown")
+            m_status = str(gate.get("data_status") or "unknown")
+            ctx["market_status"] = m_status
             if gate.get("enabled") and gate.get("is_depressed"):
                 ctx["market_depressed"] = True
-                ctx["market_label"] = "低迷"
+                ctx["market_label"] = f"低迷({m_status})" if m_status != "complete" else "低迷"
             elif gate.get("turnover_trillion") is not None:
-                ctx["market_label"] = f"{float(gate['turnover_trillion']):.2f}万亿"
+                tv = float(gate["turnover_trillion"])
+                ctx["market_label"] = f"{tv:.2f}万亿" if m_status == "complete" else f"{tv:.2f}万亿({m_status})"
+            else:
+                ctx["market_label"] = f"大盘未知({m_status})"
     except Exception as exc:
         ctx["market_status"] = "unknown"
+        ctx["market_label"] = "大盘未知(读取异常)"
         logger.warning("turnover_gate_context_load_failed code=%s anchor=%s error=%s", clean, anchor_iso, type(exc).__name__)
 
     return ctx
@@ -711,11 +794,18 @@ def compute_composite_3d_forecast(
     if support_price >= close:
         support_price = round(max(0.01, close * (1.0 - 1.5 * atr_pct)), 2)
 
-    # Pillar 1: Price-Volume Trend Structure (-0.80 ~ +0.80)
-    pv_score = 0.0
-    pv_score += 0.30 if close >= ma5 else -0.30
-    pv_score += 0.25 if ma5 >= ma20 else -0.25
-    pv_score += max(-0.25, min(0.25, ret5 * 2.5))
+    def _smooth_step(dist_pct: float, scale: float, max_w: float, deadzone: float) -> float:
+        if abs(dist_pct) <= deadzone:
+            return 0.0
+        eff = (abs(dist_pct) - deadzone) / max(scale, 1e-6)
+        val = min(1.0, eff) * max_w
+        return val if dist_pct > 0 else -val
+
+    # Pillar 1: Price-Volume Trend Structure (-0.80 ~ +0.80) — continuous ramp with deadzone (no 1-cent binary cliff)
+    pv_ma5 = _smooth_step((close - ma5) / max(ma5, 1e-6), 1.5 * atr_pct, 0.30, deadzone=0.25 * atr_pct)
+    pv_ma20 = _smooth_step((ma5 - ma20) / max(ma20, 1e-6), 2.0 * atr_pct, 0.25, deadzone=0.25 * atr_pct)
+    pv_ret5 = max(-0.25, min(0.25, ret5 * 2.5))
+    pv_score = round(max(-0.80, min(0.80, pv_ma5 + pv_ma20 + pv_ret5)), 2)
 
     # Pillar 2: Multi-Factor Technical/Volume Signals (-0.35 ~ +0.35)
     factor_score = 0.0
@@ -739,8 +829,9 @@ def compute_composite_3d_forecast(
             factor_score -= 0.10
     factor_score = round(max(-0.35, min(0.35, factor_score)), 2)
 
-    # Pillar 3: Risk Minefield & Red Flags (-0.45 ~ 0.0)
+    # Independent Risk Gate (P0-5: decoupled from directional score so risk never biases direction bearish)
     risk_score = 0.0
+    risk_reasons: list[str] = []
     limit_down_5d = 0
     for i in range(max(1, n - 5), n):
         dret = (closes[i] / max(closes[i - 1], 1e-6)) - 1.0
@@ -748,25 +839,34 @@ def compute_composite_3d_forecast(
             limit_down_5d += 1
     if limit_down_5d >= 2:
         risk_score -= 0.25
+        risk_reasons.append(f"近5日连续跌停{limit_down_5d}次")
     elif limit_down_5d == 1:
         risk_score -= 0.10
+        risk_reasons.append("近5日出现1次跌停")
     if close < 1.05 and ret5 < -0.05:
         risk_score -= 0.15
+        risk_reasons.append(f"低价破位({close:.2f}元)")
     peak20 = max(highs[-min(20, n):])
     dd20 = (close / max(peak20, 1e-6)) - 1.0
     if dd20 <= -0.22:
         risk_score -= 0.10
+        risk_reasons.append(f"20日深回撤({dd20*100:.1f}%)")
     risk_score = round(max(-0.45, risk_score), 2)
+    risk_gate_level = "blocked" if risk_score <= -0.25 else ("warning" if risk_score < 0.0 else "ok")
+    risk_gate = {
+        "level": risk_gate_level,
+        "risk_score": risk_score,
+        "reasons": risk_reasons,
+    }
 
-    # Composite directional score in [-1.0, +1.0]
-    score = max(-1.0, min(1.0, pv_score + factor_score + risk_score))
-
+    # Symmetric directional score in [-1.0, +1.0] (no asymmetric negative-only risk bias)
+    score = max(-1.0, min(1.0, pv_score + factor_score))
     if score >= 0.22:
-        direction = "偏强"
+        trend_direction = "偏强"
     elif score <= -0.22:
-        direction = "偏弱"
+        trend_direction = "偏弱"
     else:
-        direction = "震荡"
+        trend_direction = "震荡"
 
     # Pillar 4 & 5: Overnight catalyst + external windvane + 1.5T market turnover environment
     ctx = research_ctx or {}
@@ -779,12 +879,27 @@ def compute_composite_3d_forecast(
         external_boost = 0.0
     market_depressed = bool(ctx.get("market_depressed"))
 
-    # Unclamped real trend drift bounded ONLY by physical A-share daily price limit (10%/20%/30%)
-    # Horizon-specific (T+1 / T+2 / T+3) production formula:
-    # - T+1: 100% overnight catalyst + external windvane + damped short-term momentum + extreme RSI(6) guard
-    # - T+2: catalyst follow-through/digestion + MA5 bias mean-reversion + support/resistance elasticity
-    # - T+3: medium-term trend equilibrium (MA5 vs MA20) + cycle mean-reversion + S/R boundary damping
-    limit_pct = _daily_price_limit_pct(code)
+    # Standard Wilder 14-day smoothed RSI (P1-4: replaces extreme simple 6-day RSI)
+    def _calc_wilder_rsi(seq: list[float], period: int = 14) -> float:
+        if len(seq) < 3:
+            return 50.0
+        deltas = [seq[i] - seq[i - 1] for i in range(1, len(seq))]
+        p = min(period, len(deltas))
+        avg_gain = sum(max(0.0, d) for d in deltas[:p]) / p
+        avg_loss = sum(max(0.0, -d) for d in deltas[:p]) / p
+        for d in deltas[p:]:
+            avg_gain = (avg_gain * (p - 1) + max(0.0, d)) / p
+            avg_loss = (avg_loss * (p - 1) + max(0.0, -d)) / p
+        if avg_loss < 1e-12:
+            return 100.0 if avg_gain > 0 else 50.0
+        rs = avg_gain / avg_loss
+        return 100.0 - 100.0 / (1.0 + rs)
+
+    rsi14_wilder = round(_calc_wilder_rsi(closes, period=14), 1)
+
+    # Unclamped real trend drift bounded ONLY by physical A-share daily price limit (5%/10%/20%/30%)
+    is_st_flag = bool(ctx.get("is_st"))
+    limit_pct = _daily_price_limit_pct(code, is_st=is_st_flag)
     if shadow_variant == "remove_duplicate_ret5_keep_half_score_atr":
         raw_drift = 0.5 * (score * atr_pct)
         if market_depressed and raw_drift > 0:
@@ -800,32 +915,22 @@ def compute_composite_3d_forecast(
             raw_drift *= 0.85
         daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
 
-        # 6-day RSI for extreme overbought/oversold mean-reversion guard
-        if n >= 7:
-            _gains = [max(0.0, closes[i] - closes[i - 1]) for i in range(n - 6, n)]
-            _losses = [max(0.0, closes[i - 1] - closes[i]) for i in range(n - 6, n)]
-            _ag, _al = sum(_gains) / 6.0, sum(_losses) / 6.0
-            rsi6 = (100.0 if _ag > 0 else 50.0) if _al < 1e-9 else (100.0 - 100.0 / (1.0 + _ag / _al))
-        else:
-            rsi6 = 50.0
-
-        # T+1: overnight catalyst & external windvane hit 100% on next session;
-        # short-term momentum is damped (0.55x) with extreme RSI(6) guard
+        # T+1: 100% overnight catalyst & external windvane + damped short-term momentum + Wilder RSI(14) guard
         mr1 = 0.0
-        if rsi6 >= 82.0:
-            mr1 = -0.25 * atr_pct * ((rsi6 - 82.0) / 18.0)
-        elif rsi6 <= 18.0 and risk_score > -0.25:
-            mr1 = 0.25 * atr_pct * ((18.0 - rsi6) / 18.0)
+        if rsi14_wilder >= 78.0:
+            mr1 = -0.25 * atr_pct * min(1.0, (rsi14_wilder - 78.0) / 22.0)
+        elif rsi14_wilder <= 22.0 and risk_gate_level != "blocked":
+            mr1 = 0.25 * atr_pct * min(1.0, (22.0 - rsi14_wilder) / 22.0)
         t1_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.55 + mr1 + catalyst_boost + external_boost))
         t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
 
-        # T+2: catalyst follow-through (aligned) or digestion (counter-trend) + MA5 bias mean-reversion + S/R elasticity
+        # T+2: catalyst follow-through/digestion + MA5 bias mean-reversion + ATR band elasticity
         bias5_t1 = (t1 - ma5) / max(ma5, 1e-6)
         mr2 = (-0.28 * bias5_t1) if abs(bias5_t1) > 0.8 * atr_pct else (-0.10 * bias5_t1)
-        if risk_score <= -0.25 and mr2 > 0.0:
+        if risk_gate_level == "blocked" and mr2 > 0.0:
             mr2 = 0.0
         sr2 = 0.0
-        if t1 <= support_price * (1.0 + 0.35 * atr_pct) and risk_score > -0.25:
+        if t1 <= support_price * (1.0 + 0.35 * atr_pct) and risk_gate_level != "blocked":
             sr2 = 0.35 * atr_pct
         elif t1 >= resistance_price * (1.0 - 0.35 * atr_pct):
             sr2 = -0.35 * atr_pct
@@ -841,43 +946,68 @@ def compute_composite_3d_forecast(
         t2_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.20 + trend_med * 0.50 + mr2 + sr2 + cat_t2))
         t2 = round(max(0.01, t1 * (1.0 + t2_drift)), 2)
 
-        # T+3: single-event catalyst digested; medium-term trend equilibrium + cycle mean-reversion + S/R boundary
+        # T+3: single-event catalyst digested; medium-term trend equilibrium + cycle mean-reversion + boundary
         bias5_t2 = (t2 - ma5) / max(ma5, 1e-6)
         mr3 = (-0.30 * bias5_t2) if abs(bias5_t2) > 0.8 * atr_pct else (-0.12 * bias5_t2)
-        if risk_score <= -0.25 and mr3 > 0.0:
+        if risk_gate_level == "blocked" and mr3 > 0.0:
             mr3 = 0.0
         sr3 = 0.0
-        if t2 <= support_price * (1.0 + 0.35 * atr_pct) and risk_score > -0.25:
+        if t2 <= support_price * (1.0 + 0.35 * atr_pct) and risk_gate_level != "blocked":
             sr3 = 0.40 * atr_pct
         elif t2 >= resistance_price * (1.0 - 0.35 * atr_pct):
             sr3 = -0.40 * atr_pct
         t3_drift = max(-limit_pct, min(limit_pct, trend_med * 0.60 + mr3 + sr3))
         t3 = round(max(0.01, t2 * (1.0 + t3_drift)), 2)
 
+    # P0-4: Derive final direction AFTER catalyst/external/RSI so direction & target_1d never contradict
+    if t1_drift >= 0.002:
+        direction = "偏强"
+    elif t1_drift <= -0.002:
+        direction = "偏弱"
+    else:
+        direction = "震荡"
+
     trend_desc = "站稳5日线" if close >= ma5 else "承压5日线"
     ma_desc = "均线多头" if ma5 >= ma20 else "均线偏弱"
     vol_desc = f"量比{vol_ratio:.2f}"
     cat_ext_pct = (catalyst_boost + external_boost) * 100.0
-    cat_warn_suffix = "（催化契约异常）" if ctx.get("catalyst_status") == "unknown" else ""
-    mkt_label = str(ctx.get("market_label") or ("低迷" if market_depressed else "正常"))
+    cat_status = str(ctx.get("catalyst_status") or "missing")
+    cat_warn_suffix = (
+        f"（催化:{cat_status}）" if cat_status not in {"ok", ""} else ""
+    )
+    mkt_label = str(ctx.get("market_label") or ("低迷" if market_depressed else "大盘未知"))
+    risk_tag = f"风控:{risk_gate_level}({risk_score:+.2f})"
     breakdown_text = (
         f"预测拆解（按周期独立推演）：量价 {pv_score:+.2f} ｜ 有效因子 {factor_score:+.2f} ｜ "
-        f"风险排雷 {risk_score:+.2f} ｜ 隔夜/外围 {cat_ext_pct:+.1f}%{cat_warn_suffix} ｜ 大盘 {mkt_label}"
+        f"{risk_tag} ｜ Wilder RSI14 {rsi14_wilder:.1f} ｜ 隔夜/外围 {cat_ext_pct:+.1f}%{cat_warn_suffix} ｜ 大盘 {mkt_label}"
     )
     summary = (
-        f"综合研判（{direction}）：{trend_desc}、{ma_desc}、{vol_desc}，"
-        f"参考支撑 {support_price:.2f} / 压力 {resistance_price:.2f}。{breakdown_text}"
+        f"综合研判（{direction}，纯趋势:{trend_direction}）：{trend_desc}、{ma_desc}、{vol_desc}，"
+        f"ATR波动参考带 {support_price:.2f} ~ {resistance_price:.2f}。{breakdown_text}"
     )
 
     result = {
         "anchor_date": anchor_date,
         "direction": direction,
+        "trend_direction": trend_direction,
         "anchor_close": round(close, 2),
         "target_1d": t1,
         "target_2d": t2,
         "target_3d": t3,
         "support_price": support_price,
         "resistance_price": resistance_price,
+        "rsi14_wilder": rsi14_wilder,
+        "risk_gate": risk_gate,
+        "generated_at": _now_shanghai().isoformat(timespec="seconds"),
+        "retrospective_recompute": bool(ctx.get("retrospective_recompute")),
+        "context_statuses": {
+            "catalyst_status": ctx.get("catalyst_status"),
+            "catalyst_updated_at": ctx.get("catalyst_updated_at"),
+            "external_status": ctx.get("external_status"),
+            "external_updated_at": ctx.get("external_updated_at"),
+            "market_status": ctx.get("market_status"),
+            "context_cutoff_0930": ctx.get("context_cutoff_0930"),
+        },
         "summary": summary,
     }
     if shadow_variant == "proposal_5_6_reference":
