@@ -108,6 +108,15 @@ def run_audit() -> dict[str, Any]:
         "no_dead_batch_analysis_status_summary_js": "function batchAnalysisStatusSummary(" not in html,
         "explicit_cn_tz_in_schema_py": 'ZoneInfo("Asia/Shanghai")' in (ROOT / "data_store" / "schema.py").read_text(encoding="utf-8"),
         "explicit_cn_tz_in_investor_sentiment": 'ZoneInfo("Asia/Shanghai")' in (ROOT / "analysis" / "investor_sentiment.py").read_text(encoding="utf-8"),
+        "no_dead_opportunity_pattern_backtest_job": "def _run_opportunity_pattern_backtest_job(" not in (ROOT / "webui" / "core.py").read_text(encoding="utf-8"),
+        "no_bare_except_in_scripts_dir": all(
+            re.search(r"^[ \t]*except\s*:\s*$", p.read_text(encoding="utf-8", errors="ignore"), re.M) is None
+            for p in (ROOT / "scripts").rglob("*.py")
+        ),
+        "ci_runs_full_compileall": "compileall -q analysis data_store webui" in (ROOT / ".github" / "workflows" / "ci-core-tests.yml").read_text(encoding="utf-8"),
+        "ci_runs_ui_static_audit": "python scripts/ui_static_audit.py" in (ROOT / ".github" / "workflows" / "ci-core-tests.yml").read_text(encoding="utf-8"),
+        "no_duplicate_html_ids_in_c6": len(set(re.findall(r'\bid=["\']([A-Za-z0-9_-]+)["\']', re.sub(r"<script[\s\S]*?</script>", "", C6_HTML.read_text(encoding="utf-8"))))) == len(re.findall(r'\bid=["\']([A-Za-z0-9_-]+)["\']', re.sub(r"<script[\s\S]*?</script>", "", C6_HTML.read_text(encoding="utf-8")))),
+        "no_console_log_in_home_and_c6": "console.log(" not in live_html,
     }
     failed_checks = [k for k, v in checks.items() if not v]
 

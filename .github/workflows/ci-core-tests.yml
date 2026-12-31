@@ -29,7 +29,12 @@ jobs:
             tests.test_p0_7_and_item10_mine_sweeper \
             tests.test_p0_phase4_pipeline_and_ui_boundary \
             tests.test_p0_wiring_and_regression_fixes \
-            tests.test_formal_ledger_e2e_pipeline
+            tests.test_formal_ledger_e2e_pipeline \
+            tests.test_free_pipeline_no_tushare \
+            tests.test_watchlist_auto_recovery \
+            tests.test_prediction_history_memory \
+            tests.test_daily_forecast_maturity \
+            tests.test_daily_forecast_preview_service
       - name: Syntax check all core production modules
         run: |
           python -m compileall -q analysis data_store webui

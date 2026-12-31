@@ -304,11 +304,11 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
                     bare_hits.append(str(p.relative_to(repo)))
         self.assertEqual(bare_hits, [], f"Bare except found: {bare_hits}")
 
-        # 3. ui_static_audit passes all 36 gates
+        # 3. ui_static_audit passes all 42 gates
         from scripts.ui_static_audit import run_audit
         audit = run_audit()
         self.assertTrue(audit["pass"], f"Audit failed: {audit['failed_semantic_checks']}")
-        self.assertGreaterEqual(len(audit["semantic_checks"]), 36)
+        self.assertGreaterEqual(len(audit["semantic_checks"]), 42)
 
     def test_12_round191_to_370_dead_code_tz_and_ci_gates(self):
         from datetime import timedelta

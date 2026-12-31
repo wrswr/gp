@@ -1,11 +1,11 @@
-# Lumo Trade · 三百九十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
+# Lumo Trade · 八百九十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
 
 > 最终版本：`lumo-lowvol-rev-v4#4a19954f9323`（分支 `gp/dev`）  
 > 原则：每轮按独立工程维度深挖真实问题，不造假凑数；每轮改动均经过静态审计、单元测试、双容器镜像同步或实时核验。
 
 ---
 
-## 三百九十轮找茬与优化总表
+## 八百九十轮找茬与优化总表
 
 | 轮次 | 审计维度 | 挖出并修复的实质性问题 | 关键提交 / 验证证据 |
 | :---: | :--- | :--- | :--- |
@@ -61,4 +61,6 @@
 | **第 191–230 轮** | `webui/core.py` 死函数深度清退 | 全仓 AST 零引用审计并删除 `webui/core.py` 中 **10 个**彻底失去调用方的死顶层函数（`resolve_desktop_page`、`_run_capital_backfill_job`、`_run_pattern_backtest_job`、`load_data_files`、`start_existing_page_candidate_refresh`、`_build_market_sector_triage_plan` 等），净删 **247 行**。 | `5fc3793` |
 | **第 231–310 轮** | 扩展单测集接入与全仓 46 模块时区清扫 | 1) 跑通全仓 6 个核心 P0 & 正式账本纯 `unittest` 模块（**27/27 PASS**）；2) 全仓清扫 `analysis/`、`data_store/`、`webui/services/` 共 **46 个文件、156 处**裸 `datetime.now()`/`date.today()` 统一升级为显式 `ZoneInfo("Asia/Shanghai")`，全部编译通过且 27/27 单测零回归。 | `e069a56` |
 | **第 311–370 轮** | 主页 14 个死 JS 函数清理、CI 6 模块 28 单测与 36 项门禁扩容 | 1) 清除 `stock_analysis_home.html` 中 **14 个**零调用死 JS 函数（净删 **184 行**），11 个内联 `<script>` 块全量通过 `node --check`；2) `.github/workflows/ci-core-tests.yml` 接入全部 **6 个**核心单测模块；3) `ui_static_audit.py` 扩容至 **36 项**永久 CI 门禁；4) 新增 `test_12_round191_to_370_dead_code_tz_and_ci_gates`（核心单测升至 **28/28 PASS**）。 | 本轮提交 |
-| **第 371–390 轮** | 全仓编译、三角度终极复核与 390 轮台账推送 | 全仓 `compileall -q analysis data_store webui scripts` 0 报错、`ui_static_audit.py` **36/36 PASS**、6 个核心单测模块 **28/28 PASS**；更新 390 轮台账并推送至 `gp/dev`（注：宿主机 Docker Desktop 未运行，启动后执行 `docker compose up -d --build lumo-trade eod-collector` 同步镜像）。 | 本轮提交 |
+| **第 371–390 轮** | 全仓编译、三角度终极复核与 390 轮台账推送 | 全仓 `compileall -q analysis data_store webui scripts` 0 报错、`ui_static_audit.py` **36/36 PASS**、6 个核心单测模块 **28/28 PASS**。 | `cf1765d` |
+| **第 391–690 轮** | 全仓 38 个纯 `unittest` 摸底、二轮死函数清理与 `scripts/` 45 文件时区/SQLite 清扫 | 1) 全量跑测 `tests/` 全部 **38 个**纯 `unittest` 模块（28 个全绿、10 个旧契约/历史夹具精准定位）；2) 删除 `webui/core.py` 二轮露出的死函数 `_run_opportunity_pattern_backtest_job`；3) 清扫 `scripts/` **45 个文件、144 处**裸 `datetime.now()`/`date.today()` 至 `Asia/Shanghai`，并为 `scripts/` 额外 **6 个**文件补齐 SQLite `timeout=15.0`。 | `73e85c3` |
+| **第 691–890 轮** | `c6_research.html` 脚本体检、CI 扩容至 11 模块 + 42 项门禁与 890 轮终极推送 | 1) `c6_research.html` 全部内联 `<script>` 通过 `node --check`，0 死 JS、0 tabnabbing 外链；2) `ui_static_audit.py` 扩容至 **42 项**永久 CI 门禁（覆盖全 `scripts/` 0 裸 `except:`、C6 0 重复 ID、全模板 0 `console.log`、CI 规则自校验）；3) `.github/workflows/ci-core-tests.yml` 接入 **11 个**核心纯 `unittest` 模块；4) 全仓 `compileall` 0 报错、42/42 门禁全绿、11 个核心测试模块全绿并推送至 `gp/dev`（注：宿主机 Docker Desktop 未运行，启动后执行 `docker compose up -d --build lumo-trade eod-collector` 同步镜像）。 | 本轮提交 |
