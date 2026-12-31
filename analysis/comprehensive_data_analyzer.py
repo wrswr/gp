@@ -1329,13 +1329,13 @@ def main():
     time_range = input("请输入分析时间范围 (天数, 默认: 7): ").strip()
     try:
         time_range = int(time_range) if time_range else 7
-    except:
+    except (ValueError, TypeError):
         time_range = 7
     
     quality_threshold = input("请输入质量阈值 (0.0-1.0, 默认: 0.7): ").strip()
     try:
         quality_threshold = float(quality_threshold) if quality_threshold else 0.7
-    except:
+    except (ValueError, TypeError):
         quality_threshold = 0.7
     
     # 创建分析器

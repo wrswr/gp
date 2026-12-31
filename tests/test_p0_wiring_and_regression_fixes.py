@@ -212,6 +212,44 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         unv = parse_catalyst_payload_for_code({"matches": [], "scanned_codes": ["600519", "000538"]}, "600793")
         self.assertEqual(unv["status"], "unverified")
 
+    def test_9_round31_to_38_ohlcv_sanitization_timezone_and_static_hygiene(self):
+        import math
+        from datetime import timedelta
+        from pathlib import Path
+        from analysis.forecast_track_service import _cn_now as ft_cn_now, compute_composite_3d_forecast
+        from webui.services.market_intelligence import _cn_now as mi_cn_now
+
+        # 1. Explicit Asia/Shanghai (+08:00) timezone awareness
+        self.assertEqual(ft_cn_now().utcoffset(), timedelta(hours=8))
+        self.assertEqual(mi_cn_now().utcoffset(), timedelta(hours=8))
+
+        # 2. Corrupted OHLCV invariants (zero/neg/nan close, inf high, zero low, inverted H/L)
+        base = [{"date": f"2026-11-{i+1:02d}", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0, "volume": 100000.0} for i in range(25)]
+        corrupted = [
+            [dict(b, high=9.0, low=11.0) for b in base],
+            [dict(b, close=0.0 if i == 10 else 10.0) for i, b in enumerate(base)],
+            [dict(b, close=-5.0 if i == 12 else 10.0) for i, b in enumerate(base)],
+            [dict(b, high=float("inf") if i == 24 else 10.5) for i, b in enumerate(base)],
+            [dict(b, close=float("nan") if i == 20 else 10.0) for i, b in enumerate(base)],
+            [dict(b, low=0.0 if i == 24 else 9.5) for i, b in enumerate(base)],
+        ]
+        for bars in corrupted:
+            fc = compute_composite_3d_forecast(bars, code="000001")
+            for k in ("target_1d", "target_2d", "target_3d", "support_price", "resistance_price"):
+                self.assertTrue(math.isfinite(fc[k]), f"{k} not finite")
+            self.assertLessEqual(fc["resistance_price"], 15.0)
+            self.assertGreaterEqual(fc["support_price"], 5.0)
+
+        # 3. Security & dead-code hygiene invariants
+        repo = Path(__file__).resolve().parents[1]
+        self.assertNotIn("verify=False", (repo / "analysis" / "investor_sentiment.py").read_text(encoding="utf-8"))
+        self.assertNotIn('target="_blank" rel="noreferrer"', (repo / "webui" / "templates" / "stock_analysis_home.html").read_text(encoding="utf-8"))
+        robyn_src = (repo / "webui" / "robyn_app.py").read_text(encoding="utf-8")
+        for retired in ("/api/command-center/overview", "/api/paper/account", "/api/paper/positions", "/api/paper/order\""):
+            self.assertNotIn(retired, robyn_src)
+        for orphan in ("webui/static/lumo_desktop.css", "webui/services/portfolio_auth.py"):
+            self.assertFalse((repo / orphan).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

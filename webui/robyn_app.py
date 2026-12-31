@@ -7,6 +7,7 @@ handlers backed by shared services in ``webui.core``.
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import os
 import re
@@ -884,7 +885,7 @@ def get_stock_dashboard(request: Request) -> Response:
     summary_only = str(_query_value(request, "summary_only", "") or "").lower() in {"1", "true", "yes"}
     if summary_only:
         return _json_response({
-            "generated_at": webui_core.datetime.datetime.now().isoformat(),
+            "generated_at": webui_core._cn_now().isoformat(),
             "model": {"loaded": True, "library_available": True},
             "modules": webui_core._module_health(),
             "opportunity": {"latest_report": None},
@@ -913,7 +914,7 @@ def get_stock_dashboard(request: Request) -> Response:
                 "message": refresh_state.get("message") or "市场资讯正在后台刷新。",
             }
     dashboard = {
-        "generated_at": webui_core.datetime.datetime.now().isoformat(),
+        "generated_at": webui_core._cn_now().isoformat(),
         "market": market_dashboard,
         "opportunity": webui_core._load_latest_opportunities(),
         "batch": webui_core._load_batch_summary(),
@@ -1100,7 +1101,7 @@ def _run_daily_forecast_archive_evaluation(job_id: str, params: dict[str, Any]) 
             limit=int(params.get("limit", 1000)), on_progress=progress,
         )
         jobs.update(job_id, status="finished", result=result,
-                    finished_at=webui_core.datetime.datetime.now().isoformat(),
+                    finished_at=webui_core._cn_now().isoformat(),
                     progress={"kind": "daily_forecast_archive_evaluation",
                               "phase": "completed",
                               "completed": result.get("archive_scope", {}).get("total_validated_forecasts", 0),
@@ -1110,7 +1111,7 @@ def _run_daily_forecast_archive_evaluation(job_id: str, params: dict[str, Any]) 
     except Exception as exc:
         webui_core.logger.exception("Daily forecast archive evaluation failed")
         jobs.update(job_id, status="failed", error=f"{type(exc).__name__}: {exc}",
-                    finished_at=webui_core.datetime.datetime.now().isoformat(),
+                    finished_at=webui_core._cn_now().isoformat(),
                     progress={"kind": "daily_forecast_archive_evaluation", "phase": "failed"})
 
 
@@ -2618,7 +2619,7 @@ def _run_portfolio_build(job_id: str, params: dict[str, Any]) -> None:
         jobs = webui_core._account_proxy("JOB_SERVICE").for_user(trusted_user_id)
         if not _safe_portfolio_user_id(param_user_id) or param_user_id != trusted_user_id:
             jobs.update(job_id, status="failed", error="portfolio_job_tenant_identity_mismatch",
-                        finished_at=webui_core.datetime.datetime.now().isoformat())
+                        finished_at=webui_core._cn_now().isoformat())
             return
         raw_root_identity = params.get("_tenant_root_identity")
         if (not isinstance(raw_root_identity, (list, tuple)) or len(raw_root_identity) != 2
@@ -2705,7 +2706,7 @@ def _run_portfolio_build(job_id: str, params: dict[str, Any]) -> None:
             stages = result.get("stages")
             if isinstance(stages, dict):
                 stages["local_account_price_readers"] = reader_diagnostics
-            finished = webui_core.datetime.datetime.now().isoformat()
+            finished = webui_core._cn_now().isoformat()
             response = service.to_response(result)
             response["counts"] = result.get("counts", {})
             response["persistence_status"] = result.get("persistence_status", "confirmed"
@@ -2725,7 +2726,7 @@ def _run_portfolio_build(job_id: str, params: dict[str, Any]) -> None:
             if jobs is None:
                 jobs = webui_core._account_proxy("JOB_SERVICE").for_user(trusted_user_id)
             jobs.update(job_id, status="failed", error=f"portfolio_build_failed:{type(exc).__name__}",
-                        finished_at=webui_core.datetime.datetime.now().isoformat())
+                        finished_at=webui_core._cn_now().isoformat())
         except Exception as persist_exc:
             webui_core.logger.critical(
                 "C5 job %s failed and tenant-scoped terminal state could not be persisted "
@@ -2813,8 +2814,10 @@ def capital_flow_persistence(request: Request) -> Response:
     min_days = min(min_days, days)
     try:
         min_amount = float(_query_value(request, "min_daily_amount_wan") or 3000)
+        if not math.isfinite(min_amount):
+            min_amount = 3000.0
     except (TypeError, ValueError):
-        min_amount = 3000
+        min_amount = 3000.0
     min_amount = max(0, min(1000000, min_amount))
     limit = webui_core._safe_int(_query_value(request, "limit"), 12, minimum=1, maximum=100) or 12
     raw_codes = str(_query_value(request, "codes", "") or "")
@@ -2849,18 +2852,7 @@ def capital_rankings_backfill(request: Request) -> Response:
 
 
 
-# ----------------------------- 风险·机遇 作战大屏 command center -----------------------------
-
-@_native_get("/api/command-center/overview")
-def command_center_overview(request: Request) -> Response:
-    quotes_only = str(_query_value(request, "quotes_only", "") or "").lower() in {"1", "true", "yes"}
-    date = (_query_value(request, "date") or "").strip() or None
-    return _json_response(webui_core.command_center_overview(date=date, quotes_only=quotes_only))
-
-
-@_native_post("/api/command-center/recompute")
-def command_center_recompute(request: Request) -> Response:
-    return _json_response(webui_core.start_command_center_recompute(), status_code=410)
+# (Retired desktop command-center routes removed in Round 33)
 
 
 @_native_get("/api/market-pulse")
@@ -2871,110 +2863,7 @@ def market_pulse(request: Request) -> Response:
     return _json_response(webui_core.MARKET_PULSE_SERVICE.payload(as_of=as_of, force=force))
 
 
-# ----------------------------- 模拟盘 paper trading -----------------------------
-
-
-
-
-@_native_get("/api/paper/account")
-def paper_account(request: Request) -> Response:
-    return _json_response(webui_core.PAPER_TRADING_SERVICE.account_summary())
-
-
-@_native_get("/api/paper/positions")
-def paper_positions(request: Request) -> Response:
-    return _json_response({"positions": webui_core.PAPER_TRADING_SERVICE.positions()})
-
-
-@_native_get("/api/paper/orders")
-def paper_orders(request: Request) -> Response:
-    status = (_query_value(request, "status") or "").strip() or None
-    return _json_response({"orders": webui_core.PAPER_TRADING_SERVICE.orders(status=status)})
-
-
-@_native_get("/api/paper/trades")
-def paper_trades(request: Request) -> Response:
-    limit = webui_core._safe_int(_query_value(request, "limit"), 200, minimum=1, maximum=2000)
-    return _json_response({"trades": webui_core.PAPER_TRADING_SERVICE.trades(limit=limit)})
-
-
-@_native_get("/api/paper/stats")
-def paper_stats(request: Request) -> Response:
-    return _json_response(webui_core.PAPER_TRADING_SERVICE.stats())
-
-
-@_native_post("/api/paper/order")
-def paper_place_order(request: Request) -> Response:
-    body = _request_json(request) or {}
-    ts_code = str(body.get("ts_code") or body.get("code") or "").strip()
-    if not ts_code:
-        return _json_response({"error": "ts_code required"}, status_code=400)
-    order = webui_core.PAPER_TRADING_SERVICE.place_order(
-        ts_code,
-        str(body.get("side") or "buy"),
-        str(body.get("price_type") or "market"),
-        qty=body.get("qty"),
-        amount=body.get("amount"),
-        limit_price=body.get("limit_price"),
-        name=str(body.get("name") or ""),
-        signal_id=body.get("signal_id"),
-    )
-    return _json_response({"order": order, "account": webui_core.PAPER_TRADING_SERVICE.account_summary()})
-
-
-@_native_post("/api/paper/signal")
-def paper_record_signal(request: Request) -> Response:
-    body = _request_json(request) or {}
-    ts_code = str(body.get("ts_code") or body.get("code") or "").strip()
-    signal_id = str(body.get("signal_id") or "").strip()
-    if not ts_code or not signal_id:
-        return _json_response({"error": "ts_code and signal_id required"}, status_code=400)
-    try:
-        signal = webui_core.PAPER_TRADING_SERVICE.record_signal(
-            ts_code,
-            signal_id=signal_id,
-            emitted_at=body.get("emitted_at"),
-            valid_until=body.get("valid_until"),
-            model_version=body.get("model_version"),
-            rule_version=body.get("rule_version"),
-            prediction_id=body.get("prediction_id"),
-            evidence=body.get("evidence"),
-            source=str(body.get("source") or "internal"),
-        )
-    except ValueError as exc:
-        return _json_response({"error": str(exc)}, status_code=400)
-    return _json_response({"signal": signal})
-
-
-@_native_post("/api/paper/reconcile-lot")
-def paper_reconcile_lot(request: Request) -> Response:
-    body = _request_json(request) or {}
-    try:
-        result = webui_core.PAPER_TRADING_SERVICE.reconcile_legacy_position(
-            body.get("ts_code") or body.get("code"),
-            acquired_date=body.get("acquired_date"),
-            qty=body.get("qty"),
-            evidence_note=body.get("evidence_note") or "",
-        )
-    except ValueError as exc:
-        return _json_response({"error": str(exc)}, status_code=400)
-    return _json_response({"lot": result})
-
-
-@_native_post("/api/paper/history-buy")
-def paper_history_buy(request: Request) -> Response:
-    body = _request_json(request) or {}
-    ts_code = str(body.get("ts_code") or body.get("code") or "").strip()
-    if not ts_code:
-        return _json_response({"error": "ts_code required"}, status_code=400)
-    order = webui_core.PAPER_TRADING_SERVICE.import_historical_buy(
-        ts_code,
-        name=str(body.get("name") or ""),
-        price=body.get("price"),
-        qty=body.get("qty"),
-        trade_date=body.get("trade_date"),
-    )
-    return _json_response({"order": order, "account": webui_core.PAPER_TRADING_SERVICE.account_summary()})
+# (Retired desktop paper-trading CRUD routes removed in Round 33)
 
 
 @_native_post("/api/paper/order/:order_id/cancel")
@@ -3065,8 +2954,10 @@ def data_import(request: Request) -> Response:
         tmp = Path(fh.name)
     try:
         # Reject uploaded SQLite files containing triggers to prevent arbitrary SQL execution on open
-        check_conn = _sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+        check_conn = _sqlite3.connect(f"file:{tmp}?mode=ro", uri=True, timeout=15.0)
         try:
+            check_conn.execute("PRAGMA busy_timeout=15000")
+            check_conn.execute("PRAGMA query_only=ON")
             trig_cnt = int(check_conn.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"
             ).fetchone()[0] or 0)

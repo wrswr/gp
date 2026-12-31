@@ -97,7 +97,8 @@ class AuthService:
         path = Path(base_root) / "data" / "accounts.sqlite3"
         if not path.is_file():
             return []
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0)) as conn:
+            conn.execute("PRAGMA busy_timeout=15000")
             conn.execute("PRAGMA query_only=ON")
             return [row[0] for row in conn.execute("SELECT id FROM users ORDER BY id")]
 

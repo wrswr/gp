@@ -11,6 +11,13 @@ import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
+from zoneinfo import ZoneInfo
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _cn_now() -> datetime:
+    return datetime.now(_CN_TZ)
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +319,7 @@ def _record_shadow_failure(conn: sqlite3.Connection, code: str, anchor_date: str
             """INSERT OR IGNORE INTO stock_forecast_shadow_v2_failures
                (code,anchor_date,reason_code,recorded_at) VALUES (?,?,?,?)""",
             (code, anchor_date, safe_reason,
-             datetime.now().astimezone().isoformat(timespec="seconds")),
+             _cn_now().isoformat(timespec="seconds")),
         )
     except sqlite3.Error:
         logger.warning("five_pillar_shadow_receipt_write_failed reason=receipt_persist_failed")
@@ -804,17 +811,53 @@ def compute_composite_3d_forecast(
         raise ValueError("shadow_ablation_id_retired_or_unsupported")
     if not bars_upto_anchor:
         raise ValueError("no_bars_available")
-    last = bars_upto_anchor[-1]
-    close = float(last["close"])
-    anchor_date = str(last["date"])[:10]
 
-    closes = [float(b["close"]) for b in bars_upto_anchor]
-    highs = [float(b["high"]) for b in bars_upto_anchor]
-    lows = [float(b["low"]) for b in bars_upto_anchor]
-    vols = [
-        float(b["volume"]) if (b.get("volume") is not None and math.isfinite(float(b["volume"])) and float(b["volume"]) >= 0) else 0.0
-        for b in bars_upto_anchor
-    ]
+    # Round 36: Sanitize OHLCV invariants (drop non-finite or <=0 closes; normalize inverted/zero/inf high/low)
+    clean_bars: list[dict[str, Any]] = []
+    for b in bars_upto_anchor:
+        try:
+            c_val = float(b["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not math.isfinite(c_val) or c_val <= 0.0:
+            continue
+        try:
+            h_raw = float(b.get("high", c_val))
+        except (TypeError, ValueError):
+            h_raw = c_val
+        try:
+            l_raw = float(b.get("low", c_val))
+        except (TypeError, ValueError):
+            l_raw = c_val
+        if not math.isfinite(h_raw) or h_raw <= 0.0:
+            h_raw = c_val
+        if not math.isfinite(l_raw) or l_raw <= 0.0:
+            l_raw = c_val
+        h_val = max(h_raw, l_raw, c_val)
+        l_val = min(h_raw, l_raw, c_val)
+        try:
+            v_raw = float(b.get("volume", 0.0) or 0.0)
+            v_val = v_raw if (math.isfinite(v_raw) and v_raw >= 0.0) else 0.0
+        except (TypeError, ValueError):
+            v_val = 0.0
+        clean_bars.append({
+            "date": str(b.get("date") or "")[:10],
+            "close": c_val,
+            "high": h_val,
+            "low": l_val,
+            "volume": v_val,
+        })
+    if not clean_bars:
+        raise ValueError("no_valid_bars_available")
+
+    last = clean_bars[-1]
+    close = last["close"]
+    anchor_date = last["date"]
+
+    closes = [b["close"] for b in clean_bars]
+    highs = [b["high"] for b in clean_bars]
+    lows = [b["low"] for b in clean_bars]
+    vols = [b["volume"] for b in clean_bars]
 
     n = len(closes)
     ma5 = sum(closes[-5:]) / min(5, n)
@@ -1248,7 +1291,7 @@ def ensure_frozen_forecast(
     if existing is None and has_subsequent:
         replay_ctx = _load_research_context(conn, code, actual_anchor, historical_replay=True)
         fc_replay = compute_composite_3d_forecast(upto, code=code, research_ctx=replay_ctx)
-        now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_iso = _cn_now().strftime("%Y-%m-%d %H:%M:%S")
         return {
             "id": None,
             "code": code,
@@ -1298,7 +1341,7 @@ def ensure_frozen_forecast(
                         run_id,code,anchor_date,production_forecast_sha256,report_json,report_sha256,recorded_at
                     ) VALUES (?,?,?,?,?,?,?)""", (
                         shadow["run_id"], code, fc["anchor_date"], production_sha, report_json,
-                        report_sha, datetime.now().astimezone().isoformat(timespec="seconds"),
+                        report_sha, _cn_now().isoformat(timespec="seconds"),
                     ))
                 except sqlite3.Error:
                     _record_shadow_failure(conn, code, fc["anchor_date"], "shadow_sidecar_write_failed")
@@ -1316,7 +1359,7 @@ def ensure_frozen_forecast(
                 reason_code = "shadow_compute_failed"
             _record_shadow_failure(conn, code, fc["anchor_date"], reason_code)
             logger.warning("five_pillar_shadow_sidecar_unavailable reason=%s", reason_code)
-    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now_iso = _cn_now().strftime("%Y-%m-%d %H:%M:%S")
     if existing is not None:
         conn.execute(
             """

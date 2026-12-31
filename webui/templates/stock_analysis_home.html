@@ -2739,7 +2739,7 @@
                         const parsedUrl = new URL(item.url || '', window.location.origin);
                         if (['http:', 'https:'].includes(parsedUrl.protocol)) safeUrl = parsedUrl.href;
                     } catch (_) {}
-                    const link = safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noreferrer">${title}</a>` : title;
+                    const link = safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer">${title}</a>` : title;
                     return `<div><small>${escapeHtml(item.platform || '')}${item.status === 'external_link' ? ' · 检索入口' : ''}</small><br>${link}${summary}</div>`;
                 }).join('');
                 const boards = [...new Set([stock.sector, ...(stock.boards || [])].filter(Boolean))].join('、') || '暂无可用板块信息';
@@ -5089,7 +5089,7 @@
                             '<tr class="platform-rating-detail-row" data-platform-rating-row="' + escapeHtml(code) + '" hidden><td colspan="10"><div class="platform-rating-panel" data-platform-rating-panel="' + escapeHtml(code) + '"></div></td></tr>';
                     }).join('') + '</tbody></table></div>'
                 : '<p>本次没有返回研判结果行。请查看任务日志与详情文件。</p>';
-            const downloads = [result.csv_url ? `<a class="button secondary compact" href="${escapeHtml(result.csv_url)}" target="_blank" rel="noreferrer">下载 CSV</a>` : '', result.json_url ? `<a class="button secondary compact" href="${escapeHtml(result.json_url)}" target="_blank" rel="noreferrer">下载详情</a>` : ''].filter(Boolean).join(' ');
+            const downloads = [result.csv_url ? `<a class="button secondary compact" href="${escapeHtml(result.csv_url)}" target="_blank" rel="noopener noreferrer">下载 CSV</a>` : '', result.json_url ? `<a class="button secondary compact" href="${escapeHtml(result.json_url)}" target="_blank" rel="noopener noreferrer">下载详情</a>` : ''].filter(Boolean).join(' ');
             const scoredStockSummary = stocks.length ? `<div class="review-score-summary-list">${stocks.map((stock) => {
                 const shortAction = stock.short_term_data_driven?.action_summary || {};
                 const shortPrimary = stock.short_term_data_driven?.calibration?.[
@@ -5319,12 +5319,12 @@
                     const providers = Array.isArray(data.providers) ? data.providers : [];
                     const statusLabels = {ok:'已获取', no_data:'暂无记录', unavailable:'暂不可用', external_only:'站外检索'};
                     const cards = providers.map((provider) => {
-                        const records = (provider.items || []).map((item) => `<article class="platform-rating-item"><div class="platform-rating-item-head"><strong>${escapeHtml(item.rating || '未标注评级')}</strong><span>${escapeHtml(item.date || '日期未提供')}</span></div><p>${escapeHtml(item.institution || '机构未提供')}${item.analyst ? ` · ${escapeHtml(item.analyst)}` : ''}${item.target_price && item.target_price !== '-' ? ` · 目标价 ${escapeHtml(item.target_price)}` : ''}${item.eps ? ` · EPS ${escapeHtml(item.eps)}` : ''}${item.profit_forecast ? ` · 净利润预测 ${escapeHtml(item.profit_forecast)}` : ''}</p>${item.title ? `<p>${escapeHtml(item.title)}</p>` : ''}${item.report_url ? `<a href="${escapeHtml(item.report_url)}" target="_blank" rel="noreferrer">查看来源原文</a>` : ''}</article>`).join('');
+                        const records = (provider.items || []).map((item) => `<article class="platform-rating-item"><div class="platform-rating-item-head"><strong>${escapeHtml(item.rating || '未标注评级')}</strong><span>${escapeHtml(item.date || '日期未提供')}</span></div><p>${escapeHtml(item.institution || '机构未提供')}${item.analyst ? ` · ${escapeHtml(item.analyst)}` : ''}${item.target_price && item.target_price !== '-' ? ` · 目标价 ${escapeHtml(item.target_price)}` : ''}${item.eps ? ` · EPS ${escapeHtml(item.eps)}` : ''}${item.profit_forecast ? ` · 净利润预测 ${escapeHtml(item.profit_forecast)}` : ''}</p>${item.title ? `<p>${escapeHtml(item.title)}</p>` : ''}${item.report_url ? `<a href="${escapeHtml(item.report_url)}" target="_blank" rel="noopener noreferrer">查看来源原文</a>` : ''}</article>`).join('');
                         const countLabel = provider.status === 'external_only'
                             ? '站外检索入口'
                             : `展示 ${Number(provider.count || 0)} 条${Number(provider.total_count || 0) > Number(provider.count || 0) ? `（共 ${Number(provider.total_count || 0)} 条）` : ''}`;
                         const emptyLabel = provider.status === 'external_only' ? '' : '<p class="muted">当前没有可展示的条目。</p>';
-                        return `<section class="platform-rating-source"><div class="platform-rating-source-head"><div><strong>${escapeHtml(provider.provider || '数据来源')}</strong><small>${escapeHtml(provider.kind || '')} · ${countLabel}</small></div><span class="pill ${provider.status === 'ok' ? 'ok' : 'warn'}">${statusLabels[provider.status] || '状态未知'}</span></div><p>${escapeHtml(provider.message || '')}</p>${records || emptyLabel}<a href="${escapeHtml(provider.source_url || '#')}" target="_blank" rel="noreferrer">打开来源页面</a></section>`;
+                        return `<section class="platform-rating-source"><div class="platform-rating-source-head"><div><strong>${escapeHtml(provider.provider || '数据来源')}</strong><small>${escapeHtml(provider.kind || '')} · ${countLabel}</small></div><span class="pill ${provider.status === 'ok' ? 'ok' : 'warn'}">${statusLabels[provider.status] || '状态未知'}</span></div><p>${escapeHtml(provider.message || '')}</p>${records || emptyLabel}<a href="${escapeHtml(provider.source_url || '#')}" target="_blank" rel="noopener noreferrer">打开来源页面</a></section>`;
                     }).join('');
                     panel.innerHTML = `<div class="quick-result-heading"><h3>外部评级、研报与官方原文 · ${escapeHtml(code)}</h3><span class="muted">查询时间 ${escapeHtml(data.generated_at || '--')}</span></div><p class="quick-result-note">${escapeHtml(data.notice || '')}</p><div class="platform-rating-grid">${cards || '<p class="muted">当前暂无可用的平台观点数据。</p>'}</div>`;
                     panel.dataset.loaded = '1';
@@ -6031,8 +6031,8 @@
                 const geography = geo.available
                     ? `<p><b>定期报告地区收入</b>（${escapeHtml(geo.report_date)}）：外销/境外收入占比 ${geo.overseas_revenue_share_pct == null ? '未知' : `${Number(geo.overseas_revenue_share_pct).toFixed(2)}%`}，收入 ${formatCny(geo.overseas_revenue_cny)}。${geo.year_over_year_share_change_pp == null ? '暂无可比去年同期地区占比。' : `较去年同期占比变化 ${Number(geo.year_over_year_share_change_pp) > 0 ? '+' : ''}${Number(geo.year_over_year_share_change_pp).toFixed(2)} 个百分点。`}</p>`
                     : `<p><b>定期报告地区收入</b>：${escapeHtml(geo.reason || '暂无可用披露数据。')}</p>`;
-                const leads = (data.news_leads || []).map((item) => `<li>${item.url ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noreferrer">${escapeHtml(item.title)}</a>` : escapeHtml(item.title)} <span class="muted">${escapeHtml(item.time || '')} · ${escapeHtml(item.source || '')} · ${escapeHtml(item.clue || '')}</span></li>`).join('');
-                const sources = (data.sources || []).map((source) => `<a href="${escapeHtml(source.url)}" target="_blank" rel="noreferrer">${escapeHtml(source.name)}</a>`).join(' · ');
+                const leads = (data.news_leads || []).map((item) => `<li>${item.url ? `<a href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title)}</a>` : escapeHtml(item.title)} <span class="muted">${escapeHtml(item.time || '')} · ${escapeHtml(item.source || '')} · ${escapeHtml(item.clue || '')}</span></li>`).join('');
+                const sources = (data.sources || []).map((source) => `<a href="${escapeHtml(source.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(source.name)}</a>`).join(' · ');
                 panel.innerHTML = `${geography}<p><b>海外大客户/代工关系</b>：${escapeHtml(data.customer_dependency?.message || '尚未确认，需核验公告原文。')}</p><p><b>相关新闻线索</b></p>${leads ? `<ul>${leads}</ul>` : '<p>当前新闻搜索没有匹配到海外业务与客户/风险关键词的个股线索；这不代表公司没有海外业务或客户依赖。</p>'}<p>${sources}</p><p class="muted">${escapeHtml(data.disclaimer || '')}</p>`;
                 panel.dataset.loaded = '1';
             } catch (error) {
@@ -7896,10 +7896,10 @@
                 this.submitBtn.disabled = true;
                 if (this.favoriteBtn) this.favoriteBtn.disabled = true;
                 try {
-                    const res = await fetch('/api/pattern-search/stock-curve/' + code);
+                    const res = await fetch('/api/pattern-search/stock-curve/' + encodeURIComponent(code));
                     if (!res.ok) {
-                        const data = await res.json();
-                        this.previewEl.textContent = data.message || '未找到该股的指纹数据';
+                        const data = await res.json().catch(() => ({}));
+                        this.previewEl.textContent = data.message || `未找到该股的指纹数据（HTTP ${res.status}）`;
                         this.currentCurve = null;
                         this.currentMeta = null;
                         return;
@@ -8398,6 +8398,7 @@
             if (!bar || !badge || !summary) return;
             try {
                 const resp = await fetch('/api/market/external-windvane');
+                if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
                 const data = await resp.json();
                 window.__externalWindvane = data;
                 badge.textContent = data.signal || '外围中性';

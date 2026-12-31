@@ -28,6 +28,13 @@ import logging
 from collections import defaultdict
 from html import unescape
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _cn_now() -> datetime.datetime:
+    return datetime.datetime.now(_CN_TZ)
 
 import numpy as np
 import pandas as pd
@@ -624,9 +631,7 @@ def _market_pulse_index_quotes(symbols):
     from data_store.index_quote_fetch import fetch_index_quotes
 
     quotes = fetch_index_quotes(symbols)
-    # ⚠️ core.py 用的是 `import datetime`(模块),不是 `from datetime import datetime`,
-    # 因此这里必须写 datetime.datetime.now(),与本文件其余调用一致。
-    today = datetime.datetime.now().strftime("%Y-%m-%d")
+    today = _cn_now().strftime("%Y-%m-%d")
     return {sym: {**q, "date": today} for sym, q in quotes.items()}
 
 
@@ -3033,7 +3038,7 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
             parsed = None
         if parsed is None:
             return f'日期格式无效：{text}，请核对数据源'
-        today = datetime.date.today()
+        today = _cn_now().date()
         if parsed.year < 1990 or parsed > today + datetime.timedelta(days=366):
             return f'指标日期异常：{text}，可能是接口日期字段错误；请核实原始数据'
         return None
@@ -3103,7 +3108,7 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
         sector_as_of = clean_text(sector_detail.get('data_as_of') or sector_detail.get('as_of'))
         try:
             sector_day = datetime.date.fromisoformat(sector_as_of[:10])
-            sector_clock_valid = sector_day <= datetime.date.today()
+            sector_clock_valid = sector_day <= _cn_now().date()
         except (TypeError, ValueError):
             sector_clock_valid = False
         sector_error = clean_text(sector_detail.get('error'))

@@ -1,11 +1,11 @@
-# Lumo Trade · 三十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
+# Lumo Trade · 四十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
 
 > 最终版本：`lumo-lowvol-rev-v4#4a19954f9323`（分支 `gp/dev`）  
-> 原则：每轮按独立工程维度深挖真实问题，不造假凑数；每轮改动均经过静态审计、单元测试、双容器镜像同步或实时浏览器核验。
+> 原则：每轮按独立工程维度深挖真实问题，不造假凑数；每轮改动均经过静态审计、单元测试、双容器镜像同步或实时核验。
 
 ---
 
-## 三十轮找茬与优化总表
+## 四十轮找茬与优化总表
 
 | 轮次 | 审计维度 | 挖出并修复的实质性问题 | 关键提交 / 验证证据 |
 | :---: | :--- | :--- | :--- |
@@ -35,4 +35,14 @@
 | **第 27 轮** | 主页自选交互细节（键盘回车提交） | 为 `stock_analysis_home.html` 新增的 `#quickWatchlistAddInput` 补齐 `Enter` 键提交监听，消除输入代码按回车无响应的交互断层。 | 本轮提交 |
 | **第 28 轮** | 静态审计与双容器构建一致性 | 重建 `lumo-trade` 与 `eod-collector` 并校验双容器镜像 SHA 一致（`sha256:f659c8fb...`）；`ui_static_audit.py` **18/18 PASS**（`missing_js_id_count: 0`）。 | 本轮提交 |
 | **第 29 轮** | 回归单测固化防回退 | 在 `tests/test_p0_wiring_and_regression_fixes.py` 新增 `test_8_round21_to_29_fuzz_suspended_nonwatchlist_catalyst_and_atr_band`，固化停牌零量判震荡、`NaN` 成交量有限性 + ATR 带宽约束、非自选股催化三态；核心单测升级至 **14/14 PASS**。 | 本轮提交 |
-| **第 30 轮** | 全量重冻 + 实时浏览器终极验收 | 重冻 `2026-12-31` 36/36 只预测线：全部为 `lumo-lowvol-rev-v4#4a19954f9323`，成交量单位异常 **`0`**，ATR 穿带 **`0`**，方向分布 **`偏强 11 / 震荡 16 / 偏弱 7 / 高危回避 2`**；实时浏览器 **4/4 PASS**（0 Console 报错、0 Page 报错、0 HTTP≥400、`#tlHealthPill` 绿色 **`研判巡检：正常（7/8）`**、36 只打印汇总表无 `NaN`/`undefined`）。 | 本轮提交 |
+| **第 30 轮** | 全量重冻 + 实时浏览器终极验收 | 重冻 `2026-12-31` 36/36 只预测线：全部为 `lumo-lowvol-rev-v4#4a19954f9323`，成交量单位异常 **`0`**，ATR 穿带 **`0`**，方向分布 **`偏强 11 / 震荡 16 / 偏弱 7 / 高危回避 2`**；实时浏览器 **4/4 PASS**（0 Console 报错、0 Page 报错、0 HTTP≥400、`#tlHealthPill` 绿色 **`研判巡检：正常（7/8）`**、36 只打印汇总表无 `NaN`/`undefined`）。 | `a963a5f` |
+| **第 31 轮** | 核心模块时区与交易日边界（13 处） | 将 `webui/services/market_intelligence.py`（6 处）、`analysis/forecast_track_service.py`（4 处）、`webui/core.py`（3 处：指数日期、指标日期校验、板块时钟校验）全部裸 `datetime.now()` / `date.today()` 升级为显式 `ZoneInfo("Asia/Shanghai")` `_cn_now()`，彻底消除 UTC 容器/CI 下 8 小时日期错位。 | 本轮提交 |
+| **第 32 轮** | SQLite 并发锁与只读隔离（7 处） | 为 `db_backup_service.py`（3 处）、`auth_service.py`（1 处）、`daily_forecast_maturity.py`（1 处）、`unlock_schedule_repo.py`（1 处）及 `robyn_app.py` 上传库校验（1 处）统一补齐 `timeout=15/30s`、`PRAGMA busy_timeout` 及 `PRAGMA query_only=ON`。 | 本轮提交 |
+| **第 33 轮** | 死后端 API 路由深度瘦身（11 条） | AST 全仓零引用审计并下线 `robyn_app.py` 中已退役桌面端作战大屏与模拟盘 **11 条**死接口（`/api/command-center/overview`、`recompute` 及 `/api/paper/account`、`positions`、`orders`、`trades`、`stats`、`order`、`signal`、`reconcile-lot`、`history-buy`），净删 114 行。 | 本轮提交 |
+| **第 34 轮** | 裸 `except:` 吞异常清理（12 处） | 将 `fundamental_data_collector.py`（4 处）、`opportunity_filter.py`（3 处）、`comprehensive_data_analyzer.py`（2 处）、`opportunity_scorer.py`（3 处）共 **12 处**捕获 `BaseException` 的裸 `except:` 收窄为 `(ValueError, TypeError, IndexError)`。 | 本轮提交 |
+| **第 35 轮** | 前端安全与请求异常容错（9 处） | 1) 修复 `stock_analysis_home.html` 全部 **7 处** `target="_blank" rel="noreferrer"` 补齐 `noopener` 防 tabnabbing；2) `/api/pattern-search/stock-curve/` 补 `encodeURIComponent(code)` 与 `!res.ok` 时的 `.json().catch(() => ({}))`；3) `loadExternalWindvane` 补 `if (!resp.ok) throw`。 | 本轮提交 |
+| **第 36 轮** | 极端脏 OHLCV 数据防护（6 类） | Fuzz 抓出 `compute_composite_3d_forecast` 面对 6 类脏 K 线（`close=0` 致压力位飙至 `1125 万`、`close=-5` 致 `1660 万`、`high=inf` 输出 `inf` 崩 JSON、`close=NaN`、`low=0`、`high<low` 倒挂）全部失真 → 在入口强制清洗 OHLCV 不变量（`high >= close >= low > 0` 且有限），6/6 全部恢复正常有限输出。 | 本轮提交 |
+| **第 37 轮** | 零引用孤儿文件清理（7 个） | 物理删除全仓零引用的 **3 个**旧桌面 CSS（`lumo_desktop.css`、`lumo_operations.css`、`lumo_trading_plan.css`）及 **4 个**旧服务文件（`news_review_candidates_service.py`、`portfolio_auth.py`、`portfolio_w4_candidate_reader.py`、`screener_candidate_snapshot.py`）。 | 本轮提交 |
+| **第 38 轮** | TLS 校验、连接泄漏、NaN 参数与 API 时区（10 处） | 1) `analysis/investor_sentiment.py` 移除 `verify=False` 恢复 TLS 证书校验并用 `with requests.Session()` 消除套接字泄漏；2) `robyn_app.py` 7 处裸 `datetime.now()` 改用 `_cn_now()`；3) `/api/capital-flow/persistence` 补 `math.isfinite` 防 `NaN` 参数绕过并补齐缺失的 `import math`。 | 本轮提交 |
+| **第 39 轮** | 回归单测固化防回退（6 组断言） | 在 `test_p0_wiring_and_regression_fixes.py` 新增 `test_9_round31_to_38_ohlcv_sanitization_timezone_and_static_hygiene`，固化 `+08:00` 时区、6 类脏 OHLCV 清洗、TLS 校验、前端 `noopener`、退役路由与孤儿文件删除；核心单测升级至 **15/15 PASS**。 | 本轮提交 |
+| **第 40 轮** | 全量语法、静态审计、单测复核与推送 | 13 个改动模块 `py_compile` 0 报错、`ui_static_audit.py` **18/18 PASS**、`unittest` **15/15 PASS**；更新 40 轮全量台账并推送至 `gp/dev`（注：当前宿主机 Docker Desktop 守护进程未运行，本地容器需在启动 Docker Desktop 后执行 `docker compose up -d --build lumo-trade eod-collector` 同步最新镜像）。 | 本轮提交 |

@@ -669,7 +669,7 @@ class FundamentalDataCollector:
                     pe_ratio = f"亏损({pe_val})"
                 else:
                     pe_ratio = round(pe_val, 2)
-            except:
+            except (ValueError, TypeError):
                 pass
 
         # 处理PB
@@ -677,7 +677,7 @@ class FundamentalDataCollector:
         if pb != '-':
             try:
                 pb_ratio = round(float(pb), 2)
-            except:
+            except (ValueError, TypeError):
                 pass
 
         # 处理市值 (API通常返回的是元，需要确认)
@@ -686,14 +686,14 @@ class FundamentalDataCollector:
         if total_mv != '-':
             try:
                 total_market_cap = float(total_mv)
-            except:
+            except (ValueError, TypeError):
                 pass
                 
         circulation_market_cap = None
         if circ_mv != '-':
             try:
                 circulation_market_cap = float(circ_mv)
-            except:
+            except (ValueError, TypeError):
                 pass
 
         normalized_pe_basis = str(pe_basis or 'unknown').strip().lower()

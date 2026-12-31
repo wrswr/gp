@@ -3474,7 +3474,7 @@ class OpportunityScorer:
                     elif float(volume.iloc[-1]) > float(volume.iloc[-2]) > float(volume.iloc[-3]):
                          score += 8
                          signals.append('成交量逐级放大')
-            except:
+            except (ValueError, TypeError, IndexError):
                 pass
 
             # 8. [新增] 缩量回调检测 (Shrinking Volume on Drop) - 增强版
@@ -3493,7 +3493,7 @@ class OpportunityScorer:
                 if shrink_drop_count >= 2:
                     score += 10  # 连续缩量回调，加分
                     signals.append(f'近期缩量回调({shrink_drop_count}天)')
-            except:
+            except (ValueError, TypeError, IndexError):
                 pass
 
             # 9. [新增] 连续买入 (Continuous Buying) - 连续价涨量增
@@ -3515,7 +3515,7 @@ class OpportunityScorer:
                     buy_streak_score = 10 + (buy_streak - 2) * 5
                     score += buy_streak_score
                     signals.append(f'连续价涨量增({buy_streak}天)')
-            except:
+            except (ValueError, TypeError, IndexError):
                 pass
 
             # 10. [v4.5核心] 连续多日放量上涨检测 (Consecutive Volume-Up Price-Up)

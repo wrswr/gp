@@ -155,8 +155,9 @@ def _registered_repositories(base_user_root: str | Path | None = None) -> dict[s
         outcome["reason_codes"].append("account_registry_missing_or_unsafe")
         return outcome
     try:
-        connection = sqlite3.connect(registry.resolve(strict=True).as_uri() + "?mode=ro", uri=True)
+        connection = sqlite3.connect(registry.resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=15.0)
         try:
+            connection.execute("PRAGMA busy_timeout=15000")
             connection.execute("PRAGMA query_only=ON")
             rows = connection.execute("SELECT id FROM users ORDER BY id").fetchall()
         finally:

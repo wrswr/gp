@@ -1311,7 +1311,7 @@ class OpportunityFilter:
                 try:
                     pe_value = float(pe_ratio)
                     pe_ok = pe_value < max_pe
-                except:
+                except (ValueError, TypeError):
                     pass
 
             # 解析增长率
@@ -1324,7 +1324,7 @@ class OpportunityFilter:
                     revenue_growth = float(revenue_yoy)
                     if revenue_growth > 0:
                         growth_ok = True
-                except:
+                except (ValueError, TypeError):
                     pass
 
             if profit_yoy and profit_yoy != 'N/A':
@@ -1332,7 +1332,7 @@ class OpportunityFilter:
                     profit_growth = float(profit_yoy)
                     if profit_growth > 0:
                         growth_ok = True
-                except:
+                except (ValueError, TypeError):
                     pass
 
             # 如果两个增长率都无数据，默认通过

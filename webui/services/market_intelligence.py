@@ -12,6 +12,13 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from html import unescape
 from typing import Any
+from zoneinfo import ZoneInfo
+
+_CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _cn_now() -> datetime.datetime:
+    return datetime.datetime.now(_CN_TZ)
 
 from webui.services.http_client import request_json, request_json_post, request_text
 
@@ -68,9 +75,9 @@ def _fetch_akshare_global_news(ak_module: Any, provider: str):
 
 def _format_datetime(ts: datetime.datetime | float | int | None = None) -> str:
     if ts is None:
-        dt = datetime.datetime.now()
+        dt = _cn_now()
     elif isinstance(ts, (int, float)):
-        dt = datetime.datetime.fromtimestamp(ts)
+        dt = datetime.datetime.fromtimestamp(ts, tz=_CN_TZ)
     elif isinstance(ts, datetime.datetime):
         dt = ts
     else:
@@ -415,7 +422,7 @@ class MarketIntelligenceService:
 
     def _recent_tushare_trade_dates(self, pro: Any, max_back_days: int = 10) -> list[str]:
         """Resolve recent open trade dates for Tushare date-keyed snapshots."""
-        today = datetime.datetime.now().date()
+        today = _cn_now().date()
         start = today - datetime.timedelta(days=max(max_back_days * 2, 30))
         try:
             cal = pro.trade_cal(
@@ -802,7 +809,7 @@ class MarketIntelligenceService:
         data_date = re.sub(r'\D', '', str(first.get('trade_date') or ''))
         if len(data_date) != 8:
             return False
-        today = today or datetime.date.today()
+        today = today or _cn_now().date()
         if today.weekday() >= 5:
             return False
         return data_date != today.strftime('%Y%m%d')
@@ -814,7 +821,7 @@ class MarketIntelligenceService:
         ``quoted: True``。报价拉取失败或为空 → 原样返回(继续展示上一交易日,
         与旧行为一致,不能因兜底失败让云图整块变空)。
         """
-        today = datetime.date.today()
+        today = _cn_now().date()
         if not self._cloud_quotes_overlay_due(rows, today=today):
             return rows
         try:
@@ -1294,7 +1301,7 @@ class MarketIntelligenceService:
                 fetch = getattr(pro, 'moneyflow_dc', None) or getattr(pro, 'moneyflow_ths', None)
                 df = None
                 if fetch is not None:
-                    base = datetime.datetime.now()
+                    base = _cn_now()
                     for i in range(7):  # 回溯最近交易日(跳过周末/节假日空表)
                         day = (base - datetime.timedelta(days=i)).strftime('%Y%m%d')
                         try:
@@ -1419,7 +1426,7 @@ class MarketIntelligenceService:
 
     @staticmethod
     def _today() -> str:
-        return datetime.datetime.now().strftime('%Y-%m-%d')
+        return _cn_now().strftime('%Y-%m-%d')
 
     def industry_map(self) -> dict[str, str]:
         """{6位代码: 行业名} 只读快照(新浪行业分类,按天后台构建;未就绪时返回已有映射)。

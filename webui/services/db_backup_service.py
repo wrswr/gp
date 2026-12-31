@@ -41,7 +41,8 @@ class DbBackupService:
         if not dest_path:
             dest_path = str(Path(tempfile.gettempdir()) / self.default_export_name())
         Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
-        target = sqlite3.connect(str(dest_path))
+        target = sqlite3.connect(str(dest_path), timeout=30.0)
+        target.execute("PRAGMA busy_timeout=30000")
         try:
             get_conn().backup(target)          # source=live → target=文件
         finally:
@@ -60,7 +61,9 @@ class DbBackupService:
             result["error"] = "文件不存在"
             return result
         try:
-            conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"file:{p.resolve()}?mode=ro", uri=True, timeout=15.0)
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA query_only=ON")
         except sqlite3.Error as exc:
             result["error"] = f"无法打开数据库:{exc}"
             return result
@@ -103,7 +106,9 @@ class DbBackupService:
 
         # 灌库:把上传库内容通过 backup API 写进当前活连接(不换文件,WAL 安全)
         live = get_conn()
-        uploaded = sqlite3.connect(f"file:{Path(uploaded_path).resolve()}?mode=ro", uri=True)
+        uploaded = sqlite3.connect(f"file:{Path(uploaded_path).resolve()}?mode=ro", uri=True, timeout=30.0)
+        uploaded.execute("PRAGMA busy_timeout=30000")
+        uploaded.execute("PRAGMA query_only=ON")
         try:
             uploaded.backup(live)              # source=上传库 → target=活连接
         finally:

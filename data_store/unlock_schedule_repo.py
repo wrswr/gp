@@ -437,8 +437,14 @@ def _read_connection(
         if not path.is_file():
             yield None
             return
-        local_conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, isolation_level=None)
+        local_conn = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro",
+            uri=True,
+            isolation_level=None,
+            timeout=15.0,
+        )
         local_conn.row_factory = sqlite3.Row
+        local_conn.execute("PRAGMA busy_timeout=15000")
         local_conn.execute("PRAGMA query_only=ON")
         try:
             yield local_conn

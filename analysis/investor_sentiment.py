@@ -924,23 +924,22 @@ class InvestorSentimentAnalyzer:
         """
         for attempt in range(max_retries):
             try:
-                # 使用会话保持连接
-                session = requests.Session()
-                
-                # 设置完整的请求头
-                session.headers.update(self.headers)
-                
-                # 添加随机延迟，避免被识别为机器人
-                if attempt > 0:
-                    time.sleep(random.uniform(1, 3))
-                
-                response = session.get(
-                    url, 
-                    params=params, 
-                    timeout=timeout,
-                    verify=False,  # 忽略SSL证书验证
-                    allow_redirects=True
-                )
+                # 使用会话保持连接（上下文管理器确保连接释放，不泄漏套接字）
+                with requests.Session() as session:
+                    # 设置完整的请求头
+                    session.headers.update(self.headers)
+                    
+                    # 添加随机延迟，避免被识别为机器人
+                    if attempt > 0:
+                        time.sleep(random.uniform(1, 3))
+                    
+                    response = session.get(
+                        url, 
+                        params=params, 
+                        timeout=timeout,
+                        verify=True,
+                        allow_redirects=True
+                    )
                 
                 # 检查HTTP状态码
                 if response.status_code == 200:
