@@ -14,13 +14,21 @@ CATALYST_SCHEMA_VERSION = "overnight-catalyst-v2"
 CATALYST_STRENGTH_BOOST = {"强": 0.025, "中": 0.015, "弱": 0.008}
 
 def normalize_catalyst_strength(raw: Any) -> str | None:
-    """Normalize catalyst strength into canonical tier: 强 / 中 / 弱, or None if missing/invalid (Fail-Closed)."""
+    """Normalize catalyst strength into canonical tier: 强 / 中 / 弱, or None if missing/invalid (Fail-Closed).
+
+    Compound Chinese qualifiers are matched before single-character fallbacks so
+    "中性偏弱" -> "弱" and "中强"/"偏强" -> "中" instead of mis-escalating.
+    """
     text = str(raw or "").strip().lower()
     if not text:
         return None
+    if any(k in text for k in ("中性偏弱", "偏弱", "中弱", "较弱", "微弱", "mild", "slight")):
+        return "弱"
+    if any(k in text for k in ("中强", "偏强", "中等", "medium", "moderate", "mid")):
+        return "中"
     if any(k in text for k in ("强", "重", "高", "high", "strong")):
         return "强"
-    if any(k in text for k in ("中", "medium", "moderate", "mid")):
+    if "中" in text:
         return "中"
     if any(k in text for k in ("弱", "轻", "低", "low", "weak")):
         return "弱"
@@ -39,6 +47,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
             "catalyst_boost": 0.0,
             "catalyst_label": "催化未知(负载非对象)",
             "catalyst_strength": None,
+            "catalyst_headline": "",
+            "catalyst_logic": "",
             "warning": "catalyst_payload_not_dict",
         }
     items = None
@@ -53,6 +63,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
             "catalyst_boost": 0.0,
             "catalyst_label": "催化未知(缺少合同字段)",
             "catalyst_strength": None,
+            "catalyst_headline": "",
+            "catalyst_logic": "",
             "warning": "catalyst_payload_missing_matches_list",
         }
     for it in items:
@@ -62,6 +74,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
         if it_code != clean:
             continue
         impact = str(it.get("impact") or it.get("direction") or "").strip()
+        headline = str(it.get("catalyst") or it.get("headline") or "").strip()
+        logic = str(it.get("logic") or it.get("reason") or "").strip()
         raw_strength = it.get("strength") if it.get("strength") is not None else it.get("level")
         strength = normalize_catalyst_strength(raw_strength)
         # Strict polarity matching (avoid false hits on "非利好"/"无利空")
@@ -75,6 +89,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
                     "catalyst_boost": 0.0,
                     "catalyst_label": "催化未知(缺少强度字段)",
                     "catalyst_strength": None,
+                    "catalyst_headline": headline,
+                    "catalyst_logic": logic,
                     "warning": "catalyst_strength_missing_or_invalid",
                 }
             mag = CATALYST_STRENGTH_BOOST[strength]
@@ -85,6 +101,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
                     "catalyst_boost": mag,
                     "catalyst_label": label,
                     "catalyst_strength": strength,
+                    "catalyst_headline": headline,
+                    "catalyst_logic": logic,
                     "warning": None,
                 }
             label = "强利空" if strength == "强" else ("偏利空" if strength == "弱" else "利空")
@@ -93,6 +111,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
                 "catalyst_boost": -mag,
                 "catalyst_label": label,
                 "catalyst_strength": strength,
+                "catalyst_headline": headline,
+                "catalyst_logic": logic,
                 "warning": None,
             }
         return {
@@ -100,6 +120,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
             "catalyst_boost": 0.0,
             "catalyst_label": impact or "中性观察",
             "catalyst_strength": strength,
+            "catalyst_headline": headline,
+            "catalyst_logic": logic,
             "warning": None,
         }
     return {
@@ -107,6 +129,8 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
         "catalyst_boost": 0.0,
         "catalyst_label": "无",
         "catalyst_strength": None,
+        "catalyst_headline": "",
+        "catalyst_logic": "",
         "warning": None,
     }
 

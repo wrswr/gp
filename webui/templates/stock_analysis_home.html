@@ -2259,6 +2259,9 @@
                 <span id="lastUpdated" class="pill">更新时间 --</span>
             </div>
             <div class="status-right">
+                <button id="watchlistPrintBtn" class="button secondary" type="button" title="生成36只自选股一页纸汇总表并支持打印">
+                    打印36只汇总表
+                </button>
                 <button id="patternSearchBtn" class="button" type="button" title="画一条曲线/选一只股票，搜索全 A 股相似形态">
                     形态搜股
                 </button>
@@ -4347,7 +4350,7 @@
                         const sLabelX = sCollideRight ? (padL + 6) : (W - padR);
                         const sAnchor = sCollideRight ? 'start' : 'end';
                         svg += `<line x1="${padL}" y1="${sy.toFixed(1)}" x2="${W - padR}" y2="${sy.toFixed(1)}" stroke="#16a34a" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
-                        svg += `<text x="${sLabelX}" y="${(sy - 4).toFixed(1)}" text-anchor="${sAnchor}" font-size="10" fill="#15803d" paint-order="stroke" stroke="#ffffff" stroke-width="3">支撑 ${td.support_price.toFixed(2)}</text>`;
+                        svg += `<text x="${sLabelX}" y="${(sy - 4).toFixed(1)}" text-anchor="${sAnchor}" font-size="10" fill="#15803d" paint-order="stroke" stroke="#ffffff" stroke-width="3">ATR下沿 ${td.support_price.toFixed(2)}</text>`;
                     }
                     if (Number.isFinite(td.resistance_price)) {
                         const ry = yAt(td.resistance_price);
@@ -4356,7 +4359,7 @@
                         const rAnchor = rCollideRight ? 'start' : 'end';
                         const rLabelY = (ry < padT + 14) ? (ry + 12) : (ry - 4);
                         svg += `<line x1="${padL}" y1="${ry.toFixed(1)}" x2="${W - padR}" y2="${ry.toFixed(1)}" stroke="#dc2626" stroke-dasharray="3,3" stroke-width="1" opacity="0.55"/>`;
-                        svg += `<text x="${rLabelX}" y="${rLabelY.toFixed(1)}" text-anchor="${rAnchor}" font-size="10" fill="#b91c1c" paint-order="stroke" stroke="#ffffff" stroke-width="3">压力 ${td.resistance_price.toFixed(2)}</text>`;
+                        svg += `<text x="${rLabelX}" y="${rLabelY.toFixed(1)}" text-anchor="${rAnchor}" font-size="10" fill="#b91c1c" paint-order="stroke" stroke="#ffffff" stroke-width="3">ATR上沿 ${td.resistance_price.toFixed(2)}</text>`;
                     }
                     const anchorX = xAt(0);
                     const anchorY = yAt(td.anchor_close);
@@ -4618,11 +4621,11 @@
                             <div style="margin-top:2px;font-size:12px;font-weight:600;color:${adviceColor};">${escapeHtml(actionAdvice)}</div>
                         </div>
                         <div style="padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;">
-                            <div style="font-size:11px;color:#64748b;">3 个关键攻防价位</div>
+                            <div style="font-size:11px;color:#64748b;">ATR 波动参考带（非保证买卖点）</div>
                             <div style="margin-top:4px;font-size:12px;color:#0f172a;line-height:1.6;">
                                 基准收盘 <strong>${Number(td.anchor_close || 0).toFixed(2)}</strong><br/>
-                                <span style="color:#15803d;">支撑 ${td.support_price != null ? Number(td.support_price).toFixed(2) : '--'}</span>（跌破防守）<br/>
-                                <span style="color:#b91c1c;">压力 ${td.resistance_price != null ? Number(td.resistance_price).toFixed(2) : '--'}</span>（突破转强）
+                                <span style="color:#15803d;">ATR波动下沿（参考） ${td.support_price != null ? Number(td.support_price).toFixed(2) : '--'}</span><br/>
+                                <span style="color:#b91c1c;">ATR波动上沿（参考） ${td.resistance_price != null ? Number(td.resistance_price).toFixed(2) : '--'}</span>
                             </div>
                         </div>
                         <div style="padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;">
@@ -10889,6 +10892,138 @@
             loadOvernightCatalysts(false),
             loadWatchlistFreezeStatus(),
         ]).then(_syncTrafficLights);
+    })();
+    </script>
+
+    <style>
+        #watchlistPrintModal {
+            position: fixed; inset: 0; z-index: 9999;
+            background: rgba(15, 23, 42, 0.55);
+            display: flex; align-items: center; justify-content: center;
+            padding: 16px;
+        }
+        #watchlistPrintModal[hidden] { display: none !important; }
+        .watchlist-print-card {
+            background: #ffffff; color: #0f172a;
+            width: min(1120px, 96vw); max-height: 90vh;
+            border-radius: 12px; box-shadow: 0 20px 50px rgba(15,23,42,.25);
+            display: flex; flex-direction: column; overflow: hidden;
+        }
+        .watchlist-print-head {
+            padding: 14px 18px; border-bottom: 1px solid #e2e8f0;
+            display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+        }
+        .watchlist-print-scroll { padding: 12px 18px 18px; overflow: auto; }
+        .watchlist-print-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+        .watchlist-print-table th, .watchlist-print-table td {
+            border: 1px solid #cbd5e1; padding: 5px 8px;
+        }
+        .watchlist-print-table th { background: #f8fafc; color: #334155; font-weight: 700; }
+        @media print {
+            body > *:not(#watchlistPrintModal) { display: none !important; }
+            #watchlistPrintModal {
+                position: static !important; background: #fff !important;
+                padding: 0 !important; display: block !important;
+            }
+            .watchlist-print-card {
+                width: 100% !important; max-height: none !important;
+                box-shadow: none !important; border-radius: 0 !important;
+            }
+            .watchlist-print-actions { display: none !important; }
+            .watchlist-print-scroll { overflow: visible !important; padding: 4px 0 !important; }
+            .watchlist-print-table { font-size: 10.5px !important; }
+            .watchlist-print-table th, .watchlist-print-table td { padding: 3px 5px !important; }
+        }
+    </style>
+    <div id="watchlistPrintModal" hidden role="dialog" aria-label="36只自选股研判汇总打印表">
+        <div class="watchlist-print-card">
+            <div class="watchlist-print-head">
+                <div>
+                    <h3 style="margin:0;font-size:16px;color:#0f172a;">Lumo Trade · 自选股次日参考研判一页纸汇总</h3>
+                    <div id="watchlistPrintMeta" style="margin-top:4px;font-size:12px;color:#475569;">加载中…</div>
+                </div>
+                <div class="watchlist-print-actions" style="display:flex;gap:8px;">
+                    <button id="watchlistPrintDoBtn" type="button" class="button compact">立即打印 / 导出 PDF</button>
+                    <button id="watchlistPrintCloseBtn" type="button" class="button secondary compact">关闭</button>
+                </div>
+            </div>
+            <div class="watchlist-print-scroll">
+                <table class="watchlist-print-table">
+                    <thead>
+                        <tr>
+                            <th style="width:36px;">#</th>
+                            <th style="width:155px;">代码 / 名称</th>
+                            <th style="width:76px;text-align:right;">基准收盘</th>
+                            <th style="width:78px;text-align:center;">方向定性</th>
+                            <th style="width:130px;text-align:right;">T+1 参考价(幅)</th>
+                            <th style="width:135px;text-align:center;">ATR 波动参考带</th>
+                            <th>隔夜催化 / 事件说明</th>
+                        </tr>
+                    </thead>
+                    <tbody id="watchlistPrintBody"></tbody>
+                </table>
+                <div style="margin-top:8px;font-size:11px;color:#64748b;">
+                    免责说明：本表仅作内部投研与直播解读参考，方向阈值统一为 ±1.0%（含风险排雷“高危回避”提示）；ATR 波动带为统计学参考区间，不构成保证买卖点或收益承诺。
+                </div>
+            </div>
+        </div>
+    </div>
+    <script>
+    (function () {
+        const printBtn = document.getElementById('watchlistPrintBtn');
+        const printModal = document.getElementById('watchlistPrintModal');
+        const printCloseBtn = document.getElementById('watchlistPrintCloseBtn');
+        const printDoBtn = document.getElementById('watchlistPrintDoBtn');
+        const printBody = document.getElementById('watchlistPrintBody');
+        const printMeta = document.getElementById('watchlistPrintMeta');
+
+        async function openWatchlistPrintModal() {
+            if (!printModal || !printBody) return;
+            printModal.hidden = false;
+            printBody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:18px;color:#64748b;">正在加载 36 只自选股最新冻结研判汇总…</td></tr>';
+            try {
+                const res = await fetch('/api/market/watchlist-print-summary');
+                const data = await res.json();
+                if (!data?.success) throw new Error(data?.error || '加载失败');
+                if (printMeta) {
+                    printMeta.textContent = `基准日：${data.anchor_date || '--'} ｜ 模型：${data.model_version || '--'} ｜ 标的数：${data.total || 0} 只 ｜ 生成时间：${data.generated_at || '--'}`;
+                }
+                const rows = Array.isArray(data.rows) ? data.rows : [];
+                if (!rows.length) {
+                    printBody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:18px;color:#64748b;">暂无自选股数据</td></tr>';
+                    return;
+                }
+                const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+                printBody.innerHTML = rows.map((r, idx) => {
+                    const dirColor = r.direction === '偏强' ? '#b91c1c' : (r.direction === '高危回避' ? '#7f1d1d' : (r.direction === '偏弱' ? '#15803d' : '#334155'));
+                    const dirBg = r.direction === '高危回避' ? '#fee2e2' : 'transparent';
+                    const t1Str = r.target_1d != null
+                        ? `${Number(r.target_1d).toFixed(2)} (${r.target_1d_pct >= 0 ? '+' : ''}${Number(r.target_1d_pct || 0).toFixed(2)}%)`
+                        : '--';
+                    const bandStr = (r.support_price != null && r.resistance_price != null)
+                        ? `${Number(r.support_price).toFixed(2)} ~ ${Number(r.resistance_price).toFixed(2)}`
+                        : '--';
+                    const catStr = r.catalyst_headline
+                        ? `${r.catalyst_label}：${r.catalyst_headline}`
+                        : (r.catalyst_label || '无');
+                    return `<tr>
+                        <td style="text-align:center;">${idx + 1}</td>
+                        <td><strong>${esc(r.code)}</strong> ${esc(r.name)}</td>
+                        <td style="text-align:right;">${r.anchor_close != null ? Number(r.anchor_close).toFixed(2) : '--'}</td>
+                        <td style="text-align:center;font-weight:700;color:${dirColor};background:${dirBg};">${esc(r.direction)}</td>
+                        <td style="text-align:right;">${esc(t1Str)}</td>
+                        <td style="text-align:center;">${esc(bandStr)}</td>
+                        <td style="font-size:11.5px;color:#334155;">${esc(catStr)}</td>
+                    </tr>`;
+                }).join('');
+            } catch (err) {
+                printBody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:18px;color:#b91c1c;">加载失败：${String(err?.message || err)}</td></tr>`;
+            }
+        }
+        printBtn?.addEventListener('click', openWatchlistPrintModal);
+        printCloseBtn?.addEventListener('click', () => { if (printModal) printModal.hidden = true; });
+        printDoBtn?.addEventListener('click', () => window.print());
+        printModal?.addEventListener('click', (e) => { if (e.target === printModal) printModal.hidden = true; });
     })();
     </script>
 </body>

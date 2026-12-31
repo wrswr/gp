@@ -663,6 +663,40 @@ def assess_review_admission(item: dict, config: dict | None = None, *,
     )
     short_heat = stock.get('short_heat') if isinstance(stock.get('short_heat'), dict) else {}
     short_heat_blocked = bool(short_heat.get('block_recommendation'))
+    # Hard-wire mine_sweeper (blacklist / ST / PB<0 / severe 90d negative announcements)
+    mine_sweeper = (
+        stock.get('mine_sweeper') if isinstance(stock.get('mine_sweeper'), dict)
+        else review.get('mine_sweeper') if isinstance(review.get('mine_sweeper'), dict)
+        else {}
+    )
+    mine_sweeper_blocked = bool(
+        mine_sweeper and (
+            mine_sweeper.get('blocked') is True
+            or mine_sweeper.get('admissible') is False
+            or str(mine_sweeper.get('status') or '').strip().lower() in {'blocked', 'rejected', 'fail'}
+        )
+    )
+    mine_sweeper_reason = (
+        str(mine_sweeper.get('reason') or mine_sweeper.get('summary') or '触发基本面/黑名单排雷硬阻断')
+        if mine_sweeper_blocked else None
+    )
+    # Hard-wire 1.5T market turnover gate (allow_buy == False blocks formal long admission)
+    turnover_gate = (
+        stock.get('market_turnover_gate') if isinstance(stock.get('market_turnover_gate'), dict)
+        else review.get('market_turnover_gate') if isinstance(review.get('market_turnover_gate'), dict)
+        else stock.get('market_pulse') if isinstance(stock.get('market_pulse'), dict)
+        else {}
+    )
+    turnover_gate_blocked = bool(
+        turnover_gate and (
+            turnover_gate.get('allow_buy') is False
+            or (turnover_gate.get('enabled') is True and turnover_gate.get('is_depressed') is True)
+        )
+    )
+    turnover_gate_reason = (
+        str(turnover_gate.get('reason') or '大盘量能低于1.5万亿红线（低迷期已暂停买入准入）')
+        if turnover_gate_blocked else None
+    )
     redline_detail = '；'.join(
         str(row.get('detail') or row.get('label') or '')
         for row in gate_items
@@ -682,6 +716,8 @@ def assess_review_admission(item: dict, config: dict | None = None, *,
         ('cross_sectional_rank', rank_passed, rank_fail_reason),
         ('short_heat', not short_heat_blocked,
          str(short_heat.get('block_reason') or '触发短线热度防追高规则') if short_heat_blocked else None),
+        ('mine_sweeper', not mine_sweeper_blocked, mine_sweeper_reason),
+        ('market_turnover_gate', not turnover_gate_blocked, turnover_gate_reason),
         ('redline', redline_clear,
          redline_detail if redline_blocked else
          '；'.join(invalid_gate_reasons) if invalid_gate_reasons else

@@ -566,6 +566,8 @@ def _load_research_context(
         "catalyst_label": "数据缺失",
         "catalyst_status": "missing",
         "catalyst_strength": None,
+        "catalyst_headline": "",
+        "catalyst_logic": "",
         "catalyst_warning": None,
         "catalyst_updated_at": None,
         "external_boost": 0.0,
@@ -611,6 +613,8 @@ def _load_research_context(
                 ctx["catalyst_label"] = str(parsed["catalyst_label"])
                 ctx["catalyst_status"] = str(parsed["status"])
                 ctx["catalyst_strength"] = parsed.get("catalyst_strength")
+                ctx["catalyst_headline"] = str(parsed.get("catalyst_headline") or "")
+                ctx["catalyst_logic"] = str(parsed.get("catalyst_logic") or "")
                 ctx["catalyst_warning"] = parsed.get("warning")
                 if parsed["status"] == "unknown":
                     logger.warning("catalyst_contract_violation code=%s anchor=%s warning=%s", clean, anchor_iso, parsed.get("warning"))
@@ -814,33 +818,19 @@ def compute_composite_3d_forecast(
         val = min(1.0, eff) * max_w
         return val if dist_pct > 0 else -val
 
-    # Pillar 1: Price-Volume Trend Structure (-0.80 ~ +0.80) — continuous ramp with deadzone (no 1-cent binary cliff)
-    pv_ma5 = _smooth_step((close - ma5) / max(ma5, 1e-6), 1.5 * atr_pct, 0.30, deadzone=0.25 * atr_pct)
-    pv_ma20 = _smooth_step((ma5 - ma20) / max(ma20, 1e-6), 2.0 * atr_pct, 0.25, deadzone=0.25 * atr_pct)
-    pv_ret5 = max(-0.25, min(0.25, ret5 * 2.5))
-    pv_score = round(max(-0.80, min(0.80, pv_ma5 + pv_ma20 + pv_ret5)), 2)
-
-    # Pillar 2: Multi-Factor Technical/Volume Signals (-0.35 ~ +0.35)
-    factor_score = 0.0
-    if ret20 > 0.05:
-        factor_score += 0.15
-    elif ret20 < -0.05:
-        factor_score -= 0.15
+    # Pillar 1: Short-Term Structure & Low-Volatility Stability (-0.60 ~ +0.60)
+    # Empirical A-share IC audit (148 trading days) showed Low Volatility (-ATR%) is the
+    # strongest positive factor (IC=+0.1004, t=+3.19); high-vol chasing is penalized.
+    pv_ma5 = _smooth_step((close - ma5) / max(ma5, 1e-6), 1.5 * atr_pct, 0.20, deadzone=0.25 * atr_pct)
+    pv_ma20 = _smooth_step((ma5 - ma20) / max(ma20, 1e-6), 2.0 * atr_pct, 0.15, deadzone=0.25 * atr_pct)
+    pv_ret5 = max(-0.15, min(0.15, ret5 * 1.5))
+    if atr_pct <= 0.025:
+        low_vol_adj = 0.15 * min(1.0, (0.025 - atr_pct) / 0.015)
+    elif atr_pct >= 0.045:
+        low_vol_adj = -0.15 * min(1.0, (atr_pct - 0.045) / 0.030)
     else:
-        factor_score += ret20 * 2.0
-    if vol_ratio >= 1.15 and ret5 > 0:
-        factor_score += 0.10
-    elif vol_ratio >= 1.15 and ret5 < -0.02:
-        factor_score -= 0.10
-    high5 = max(highs[-min(5, n):])
-    low5 = min(lows[-min(5, n):])
-    if high5 > low5:
-        pos5 = (close - low5) / (high5 - low5)
-        if pos5 >= 0.75:
-            factor_score += 0.10
-        elif pos5 <= 0.25:
-            factor_score -= 0.10
-    factor_score = round(max(-0.35, min(0.35, factor_score)), 2)
+        low_vol_adj = 0.0
+    pv_score = round(max(-0.60, min(0.60, pv_ma5 + pv_ma20 + pv_ret5 + low_vol_adj)), 2)
 
     # Independent Risk Gate (P0-5: decoupled from directional score so risk never biases direction bearish)
     risk_score = 0.0
@@ -872,11 +862,47 @@ def compute_composite_3d_forecast(
         "reasons": risk_reasons,
     }
 
+    # Standard Wilder 14-day smoothed RSI (returns None when < 15 bars; never fakes 50.0)
+    def _calc_wilder_rsi(seq: list[float], period: int = 14) -> float | None:
+        if len(seq) < period + 1:
+            return None
+        deltas = [seq[i] - seq[i - 1] for i in range(1, len(seq))]
+        avg_gain = sum(max(0.0, d) for d in deltas[:period]) / period
+        avg_loss = sum(max(0.0, -d) for d in deltas[:period]) / period
+        for d in deltas[period:]:
+            avg_gain = (avg_gain * (period - 1) + max(0.0, d)) / period
+            avg_loss = (avg_loss * (period - 1) + max(0.0, -d)) / period
+        if avg_loss < 1e-12:
+            return 100.0 if avg_gain > 0 else 50.0
+        rs = avg_gain / avg_loss
+        return 100.0 - 100.0 / (1.0 + rs)
+
+    rsi14_raw = _calc_wilder_rsi(closes, period=14)
+    rsi14_wilder = round(rsi14_raw, 1) if rsi14_raw is not None else None
+
+    # Pillar 2: Empirically Grounded A-Share Mean-Reversion & Volume Contraction (-0.40 ~ +0.40)
+    # Fixes inverted 20d-momentum (IC=-0.0762, t=-3.21) & volume-spike (IC=-0.0450, t=-2.91) signs.
+    factor_score = 0.0
+    rev20_adj = max(-0.18, min(0.18, -ret20 * 1.2))
+    if risk_gate_level == "blocked" and rev20_adj > 0.0:
+        rev20_adj = 0.0
+    factor_score += rev20_adj
+    if vol_ratio <= 0.85:
+        factor_score += 0.10
+    elif vol_ratio >= 1.50:
+        factor_score -= 0.12
+    if rsi14_wilder is not None:
+        if rsi14_wilder <= 32.0 and risk_gate_level != "blocked":
+            factor_score += 0.12 * min(1.0, (32.0 - rsi14_wilder) / 15.0)
+        elif rsi14_wilder >= 70.0:
+            factor_score -= 0.12 * min(1.0, (rsi14_wilder - 70.0) / 15.0)
+    factor_score = round(max(-0.40, min(0.40, factor_score)), 2)
+
     # Symmetric directional score in [-1.0, +1.0] (no asymmetric negative-only risk bias)
     score = max(-1.0, min(1.0, pv_score + factor_score))
-    if score >= 0.22:
+    if score >= 0.25:
         trend_direction = "偏强"
-    elif score <= -0.22:
+    elif score <= -0.25:
         trend_direction = "偏弱"
     else:
         trend_direction = "震荡"
@@ -892,29 +918,13 @@ def compute_composite_3d_forecast(
         external_boost = 0.0
     market_depressed = bool(ctx.get("market_depressed"))
 
-    # Standard Wilder 14-day smoothed RSI (P1-4: replaces extreme simple 6-day RSI)
-    def _calc_wilder_rsi(seq: list[float], period: int = 14) -> float:
-        if len(seq) < 3:
-            return 50.0
-        deltas = [seq[i] - seq[i - 1] for i in range(1, len(seq))]
-        p = min(period, len(deltas))
-        avg_gain = sum(max(0.0, d) for d in deltas[:p]) / p
-        avg_loss = sum(max(0.0, -d) for d in deltas[:p]) / p
-        for d in deltas[p:]:
-            avg_gain = (avg_gain * (p - 1) + max(0.0, d)) / p
-            avg_loss = (avg_loss * (p - 1) + max(0.0, -d)) / p
-        if avg_loss < 1e-12:
-            return 100.0 if avg_gain > 0 else 50.0
-        rs = avg_gain / avg_loss
-        return 100.0 - 100.0 / (1.0 + rs)
-
-    rsi14_wilder = round(_calc_wilder_rsi(closes, period=14), 1)
-
-    # Unclamped real trend drift bounded ONLY by physical A-share daily price limit (5%/10%/20%/30%)
+    # Drift bounded by physical A-share daily price limit AND volatility-capped (eff_vol <= 3.0%)
+    # to prevent high-ATR noise amplification.
     is_st_flag = bool(ctx.get("is_st"))
     limit_pct = _daily_price_limit_pct(code, is_st=is_st_flag)
+    eff_vol = min(atr_pct, 0.030)
     if shadow_variant == "remove_duplicate_ret5_keep_half_score_atr":
-        raw_drift = 0.5 * (score * atr_pct)
+        raw_drift = 0.5 * (score * eff_vol)
         if market_depressed and raw_drift > 0:
             raw_drift *= 0.75
         daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
@@ -923,59 +933,60 @@ def compute_composite_3d_forecast(
         t2 = round(max(0.01, t1 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.85)))), 2)
         t3 = round(max(0.01, t2 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.70)))), 2)
     else:
-        raw_drift = score * atr_pct
+        raw_drift = score * eff_vol
         if market_depressed and shadow_variant != "disable_market_depression_compression":
             raw_drift *= 0.85
         daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
 
-        # T+1: 100% overnight catalyst & external windvane + damped short-term momentum + Wilder RSI(14) guard
+        # T+1: 100% overnight catalyst & external windvane + damped structure drift + Wilder RSI(14) guard
         mr1 = 0.0
-        if rsi14_wilder >= 78.0:
-            mr1 = -0.25 * atr_pct * min(1.0, (rsi14_wilder - 78.0) / 22.0)
-        elif rsi14_wilder <= 22.0 and risk_gate_level != "blocked":
-            mr1 = 0.25 * atr_pct * min(1.0, (22.0 - rsi14_wilder) / 22.0)
+        if rsi14_wilder is not None:
+            if rsi14_wilder >= 78.0:
+                mr1 = -0.25 * eff_vol * min(1.0, (rsi14_wilder - 78.0) / 22.0)
+            elif rsi14_wilder <= 22.0 and risk_gate_level != "blocked":
+                mr1 = 0.25 * eff_vol * min(1.0, (22.0 - rsi14_wilder) / 22.0)
         t1_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.55 + mr1 + catalyst_boost + external_boost))
         t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
 
-        # T+2: catalyst follow-through/digestion + MA5 bias mean-reversion + ATR band elasticity
+        def _smooth_band_elasticity(price_val: float, max_pull: float) -> float:
+            zone = max(0.60 * atr_pct, 0.005)
+            dist_sup = (price_val - support_price) / max(close, 1e-6)
+            dist_res = (resistance_price - price_val) / max(close, 1e-6)
+            if dist_sup < zone and risk_gate_level != "blocked":
+                return max_pull * eff_vol * max(0.0, min(1.0, (zone - dist_sup) / zone))
+            if dist_res < zone:
+                return -max_pull * eff_vol * max(0.0, min(1.0, (zone - dist_res) / zone))
+            return 0.0
+
+        # T+2 (参考推演): pure exponential catalyst decay (no arbitrary sign flip) + smooth MA5 & band elasticity
         bias5_t1 = (t1 - ma5) / max(ma5, 1e-6)
-        mr2 = (-0.28 * bias5_t1) if abs(bias5_t1) > 0.8 * atr_pct else (-0.10 * bias5_t1)
+        mr2 = (-0.22 * bias5_t1) if abs(bias5_t1) > 0.8 * atr_pct else (-0.08 * bias5_t1)
         if risk_gate_level == "blocked" and mr2 > 0.0:
             mr2 = 0.0
-        sr2 = 0.0
-        if t1 <= support_price * (1.0 + 0.35 * atr_pct) and risk_gate_level != "blocked":
-            sr2 = 0.35 * atr_pct
-        elif t1 >= resistance_price * (1.0 - 0.35 * atr_pct):
-            sr2 = -0.35 * atr_pct
-        cat_t2 = 0.0
-        if abs(catalyst_boost) >= 0.005:
-            if catalyst_boost * daily_drift >= 0:
-                cat_t2 = 0.25 * catalyst_boost
-            else:
-                cat_t2 = -0.20 * catalyst_boost
-        trend_med = 0.15 * atr_pct * (1.0 if ma5 >= ma20 else -1.0)
+        sr2 = _smooth_band_elasticity(t1, 0.30)
+        cat_t2 = 0.25 * catalyst_boost if abs(catalyst_boost) >= 0.005 else 0.0
+        trend_med = 0.12 * eff_vol * (1.0 if ma5 >= ma20 else -1.0)
         if market_depressed and shadow_variant != "disable_market_depression_compression":
             trend_med *= 0.85
         t2_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.20 + trend_med * 0.50 + mr2 + sr2 + cat_t2))
         t2 = round(max(0.01, t1 * (1.0 + t2_drift)), 2)
 
-        # T+3: single-event catalyst digested; medium-term trend equilibrium + cycle mean-reversion + boundary
+        # T+3 (参考推演): catalyst digested; smooth equilibrium + band elasticity
         bias5_t2 = (t2 - ma5) / max(ma5, 1e-6)
-        mr3 = (-0.30 * bias5_t2) if abs(bias5_t2) > 0.8 * atr_pct else (-0.12 * bias5_t2)
+        mr3 = (-0.24 * bias5_t2) if abs(bias5_t2) > 0.8 * atr_pct else (-0.10 * bias5_t2)
         if risk_gate_level == "blocked" and mr3 > 0.0:
             mr3 = 0.0
-        sr3 = 0.0
-        if t2 <= support_price * (1.0 + 0.35 * atr_pct) and risk_gate_level != "blocked":
-            sr3 = 0.40 * atr_pct
-        elif t2 >= resistance_price * (1.0 - 0.35 * atr_pct):
-            sr3 = -0.40 * atr_pct
+        sr3 = _smooth_band_elasticity(t2, 0.35)
         t3_drift = max(-limit_pct, min(limit_pct, trend_med * 0.60 + mr3 + sr3))
         t3 = round(max(0.01, t2 * (1.0 + t3_drift)), 2)
 
-    # P0-4: Derive final direction AFTER catalyst/external/RSI so direction & target_1d never contradict
-    if t1_drift >= 0.002:
+    # Unified ±1.0% direction threshold (100% aligned with review hit-rate neutral band ±1.0%)
+    # High-risk blocked minefield stocks explicitly emit "高危回避" instead of normal directional calls.
+    if risk_gate_level == "blocked":
+        direction = "高危回避"
+    elif t1_drift >= 0.010:
         direction = "偏强"
-    elif t1_drift <= -0.002:
+    elif t1_drift <= -0.010:
         direction = "偏弱"
     else:
         direction = "震荡"
@@ -983,19 +994,23 @@ def compute_composite_3d_forecast(
     trend_desc = "站稳5日线" if close >= ma5 else "承压5日线"
     ma_desc = "均线多头" if ma5 >= ma20 else "均线偏弱"
     vol_desc = f"量比{vol_ratio:.2f}"
-    cat_ext_pct = (catalyst_boost + external_boost) * 100.0
     cat_status = str(ctx.get("catalyst_status") or "missing")
-    cat_warn_suffix = (
-        f"（催化:{cat_status}）" if cat_status not in {"ok", ""} else ""
+    cat_headline = str(ctx.get("catalyst_headline") or "").strip()
+    cat_part = (
+        f"隔夜催化 {catalyst_boost * 100.0:+.1f}%（{cat_headline[:24]}）"
+        if cat_headline
+        else f"隔夜催化 {catalyst_boost * 100.0:+.1f}%" + (f"({cat_status})" if cat_status not in {"ok", ""} else "")
     )
+    ext_part = f"外围 {external_boost * 100.0:+.1f}%"
+    rsi_part = f"Wilder RSI14 {rsi14_wilder:.1f}" if rsi14_wilder is not None else "Wilder RSI14 样本不足(<15日)"
     mkt_label = str(ctx.get("market_label") or ("低迷" if market_depressed else "大盘未知"))
     risk_tag = f"风控:{risk_gate_level}({risk_score:+.2f})"
     breakdown_text = (
-        f"预测拆解（按周期独立推演）：量价 {pv_score:+.2f} ｜ 有效因子 {factor_score:+.2f} ｜ "
-        f"{risk_tag} ｜ Wilder RSI14 {rsi14_wilder:.1f} ｜ 隔夜/外围 {cat_ext_pct:+.1f}%{cat_warn_suffix} ｜ 大盘 {mkt_label}"
+        f"因子拆解（T+2/T+3为参考推演）：结构/低波 {pv_score:+.2f} ｜ 反转/量能 {factor_score:+.2f} ｜ "
+        f"{risk_tag} ｜ {rsi_part} ｜ {cat_part} ｜ {ext_part} ｜ 大盘 {mkt_label}"
     )
     summary = (
-        f"综合研判（{direction}，纯趋势:{trend_direction}）：{trend_desc}、{ma_desc}、{vol_desc}，"
+        f"综合研判（{direction}）：{trend_desc}、{ma_desc}、{vol_desc}，"
         f"ATR波动参考带 {support_price:.2f} ~ {resistance_price:.2f}。{breakdown_text}"
     )
 
@@ -1367,7 +1382,7 @@ def get_stock_forecast_track(
         filled_days = 0
         hit_days = 0
         anchor_close = float(frozen["anchor_close"])
-        pred_dir_sign = 1 if frozen["direction"] == "偏强" else (-1 if frozen["direction"] == "偏弱" else 0)
+        pred_dir_sign = 1 if frozen["direction"] == "偏强" else (-1 if frozen["direction"] in {"偏弱", "高危回避"} else 0)
         prior_target_bar_missing = False
 
         for idx, t in enumerate(targets):
@@ -1393,7 +1408,7 @@ def get_stock_forecast_track(
                 err_pct = (actual_close - t["target"]) / max(anchor_close, 1e-6) * 100.0
                 t["error_pct"] = round(err_pct, 2)
                 actual_ret_pct = (actual_close / max(anchor_close, 1e-6) - 1.0) * 100.0
-                actual_neutral = abs(actual_ret_pct) <= 1.5 + 1e-9
+                actual_neutral = abs(actual_ret_pct) <= 1.0 + 1e-9
                 t["actual_return_pct"] = actual_ret_pct
                 t["actual_neutral"] = actual_neutral
                 hit = actual_neutral if pred_dir_sign == 0 else (
@@ -1460,9 +1475,9 @@ def get_stock_forecast_track(
                 ac = float(actual_next["close"])
                 base = float(rd["anchor_close"])
                 err_pct = round((ac - float(rd["target_1d"])) / max(base, 1e-6) * 100.0, 2)
-                sign = 1 if rd["direction"] == "偏强" else (-1 if rd["direction"] == "偏弱" else 0)
+                sign = 1 if rd["direction"] == "偏强" else (-1 if rd["direction"] in {"偏弱", "高危回避"} else 0)
                 actual_ret_pct = (ac / max(base, 1e-6) - 1.0) * 100.0
-                actual_neutral = abs(actual_ret_pct) <= 1.5 + 1e-9
+                actual_neutral = abs(actual_ret_pct) <= 1.0 + 1e-9
                 hit = actual_neutral if sign == 0 else (
                     not actual_neutral and (actual_ret_pct > 0) == (sign > 0)
                 )
@@ -1485,7 +1500,7 @@ def get_stock_forecast_track(
                                 if math.isfinite(momentum5):
                                     directional_denominator += 1
                                     directional_hits += sign != 0 and ((actual_ret_pct > 0) == (sign > 0))
-                                    momentum_hits += abs(momentum5) > 1.5 + 1e-9 and ((actual_ret_pct > 0) == (momentum5 > 0))
+                                    momentum_hits += abs(momentum5) > 1.0 + 1e-9 and ((actual_ret_pct > 0) == (momentum5 > 0))
                             except (TypeError, ValueError, OverflowError):
                                 pass
 
@@ -1565,7 +1580,7 @@ def get_stock_forecast_track(
                     "evaluated_count": eval_count,
                     "hit_count": eval_hits,
                     "hit_rate_pct": round(eval_hits / eval_count * 100.0, 1) if eval_count > 0 else None,
-                    "neutral_band_abs_pct": 1.5,
+                    "neutral_band_abs_pct": 1.0,
                     "directional_population_excluding_actual_neutral": directional_population,
                     "directional_denominator_excluding_actual_neutral": directional_denominator,
                     "directional_hit_rate_excluding_actual_neutral_pct":

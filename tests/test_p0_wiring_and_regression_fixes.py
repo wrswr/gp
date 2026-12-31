@@ -75,24 +75,88 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
     def test_6_five_pillar_dedup_ret5_and_symmetric_compression(self):
         from analysis.forecast_track_service import compute_composite_3d_forecast
 
-        # Build 25 synthetic rising bars
+        # Build 25 synthetic low-vol steady bars + positive catalyst to test symmetric depression compression
         bars = []
         price = 10.0
         for i in range(25):
-            price = round(price * 1.006, 4)
+            # Mild pullback then stabilization (low vol, shrinking volume)
+            delta = 0.998 if i < 15 else 1.003
+            price = round(price * delta, 4)
             bars.append({
                 "date": f"2026-11-{(i % 28) + 1:02d}",
-                "open": price * 0.995,
-                "high": price * 1.01,
-                "low": price * 0.99,
+                "open": price * 0.996,
+                "high": price * 1.008,
+                "low": price * 0.992,
                 "close": price,
-                "volume": 1000000 + i * 20000,
+                "volume": 1200000 if i < 20 else 800000,
             })
-        normal = compute_composite_3d_forecast(bars, code="000538", research_ctx={"market_depressed": False})
-        depressed = compute_composite_3d_forecast(bars, code="000538", research_ctx={"market_depressed": True})
+        normal = compute_composite_3d_forecast(
+            bars, code="000538",
+            research_ctx={"market_depressed": False, "catalyst_boost": 0.015, "catalyst_status": "ok", "catalyst_headline": "行业景气回升"},
+        )
+        depressed = compute_composite_3d_forecast(
+            bars, code="000538",
+            research_ctx={"market_depressed": True, "catalyst_boost": 0.015, "catalyst_status": "ok", "catalyst_headline": "行业景气回升"},
+        )
         self.assertEqual(normal["direction"], "偏强")
         # Depressed market compresses upside symmetrically (target_1d <= normal target_1d)
         self.assertLessEqual(depressed["target_1d"], normal["target_1d"])
+        self.assertIn("行业景气回升", normal["summary"])
+
+    def test_7_catalyst_strength_short_bars_risk_blocked_and_admission_gates(self):
+        from analysis.overnight_catalyst_service import normalize_catalyst_strength, parse_catalyst_payload_for_code
+        from analysis.forecast_track_service import compute_composite_3d_forecast
+        from webui.services.stock_push_service import assess_review_admission
+
+        # Compound Chinese strength parsing
+        self.assertEqual(normalize_catalyst_strength("强"), "强")
+        self.assertEqual(normalize_catalyst_strength("中强"), "中")
+        self.assertEqual(normalize_catalyst_strength("偏强"), "中")
+        self.assertEqual(normalize_catalyst_strength("中性偏弱"), "弱")
+        self.assertEqual(normalize_catalyst_strength("偏弱"), "弱")
+        self.assertIsNone(normalize_catalyst_strength(""))
+
+        parsed = parse_catalyst_payload_for_code(
+            {"matches": [{"code": "600460", "impact": "利好", "strength": "中强", "catalyst": "半导体景气", "logic": "产能满载"}]},
+            "600460",
+        )
+        self.assertEqual(parsed["catalyst_strength"], "中")
+        self.assertEqual(parsed["catalyst_headline"], "半导体景气")
+        self.assertEqual(parsed["catalyst_logic"], "产能满载")
+
+        # <15 bars must return rsi14_wilder=None (no fake 50.0)
+        short_bars = [
+            {"date": f"2026-12-{i+1:02d}", "open": 10.0, "high": 10.2, "low": 9.8, "close": 10.0, "volume": 100000}
+            for i in range(10)
+        ]
+        short_fc = compute_composite_3d_forecast(short_bars, code="600519")
+        self.assertIsNone(short_fc["rsi14_wilder"])
+        self.assertIn("样本不足", short_fc["summary"])
+
+        # Consecutive limit-down minefield stock -> risk_gate blocked & direction == "高危回避"
+        crash_bars = []
+        p = 10.0
+        for i in range(20):
+            if i >= 17:
+                p = round(p * 0.90, 4)
+            crash_bars.append({"date": f"2026-12-{i+1:02d}", "open": p, "high": p * 1.01, "low": p * 0.99, "close": p, "volume": 500000})
+        crash_fc = compute_composite_3d_forecast(crash_bars, code="002269")
+        self.assertEqual(crash_fc["risk_gate"]["level"], "blocked")
+        self.assertEqual(crash_fc["direction"], "高危回避")
+
+        # Admission gate hard-wires mine_sweeper & market_turnover_gate (allow_buy=False)
+        qual = assess_review_admission(
+            {
+                "code": "000538",
+                "name": "云南白药",
+                "mine_sweeper": {"blocked": True, "reason": "立案调查黑名单"},
+                "market_turnover_gate": {"allow_buy": False, "is_depressed": True, "reason": "1.25万亿低于红线"},
+            },
+            review_mode="batch",
+        )
+        self.assertFalse(qual["eligible"])
+        self.assertFalse(qual["checks"]["mine_sweeper"])
+        self.assertFalse(qual["checks"]["market_turnover_gate"])
 
 
 if __name__ == "__main__":

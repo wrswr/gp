@@ -2559,6 +2559,100 @@ def get_watchlist_freeze_status_api(request: Request) -> Response:
     return _json_response(get_watchlist_freeze_status())
 
 
+@_native_get("/api/market/watchlist-print-summary")
+def get_watchlist_print_summary_api(request: Request) -> Response:
+    """Return a 1-page printable summary table of all watchlist stocks' latest frozen forecasts."""
+    import sqlite3 as _sqlite3
+    from datetime import datetime as _dt
+    from analysis.mine_sweeper import resolve_stock_names
+    from analysis.overnight_catalyst_service import parse_catalyst_payload_for_code
+    from data_store.connection import db_path as _db_path
+
+    wl_items = webui_core.WATCHLIST_SERVICE.list_items()
+    codes = [
+        "".join(ch for ch in str(it.get("code") or "") if ch.isdigit()).zfill(6)
+        for it in (wl_items or [])
+        if str(it.get("code") or "").strip()
+    ]
+    name_map = resolve_stock_names(codes) if codes else {}
+    rows_out: list[dict[str, Any]] = []
+    latest_anchor = ""
+    cat_payload: dict[str, Any] | None = None
+    conn = _sqlite3.connect(str(_db_path()), timeout=10.0)
+    conn.row_factory = _sqlite3.Row
+    try:
+        crow = conn.execute(
+            "SELECT payload_json FROM overnight_catalyst_cache ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        if crow and crow["payload_json"]:
+            try:
+                cat_payload = json.loads(crow["payload_json"])
+            except Exception:
+                cat_payload = None
+        for code in codes:
+            trow = conn.execute(
+                """
+                SELECT anchor_date, created_at, direction, anchor_close,
+                       target_1d, target_2d, target_3d,
+                       support_price, resistance_price, summary
+                FROM stock_forecast_tracks
+                WHERE code = ?
+                ORDER BY anchor_date DESC, created_at DESC
+                LIMIT 1
+                """,
+                (code,),
+            ).fetchone()
+            cat_info = parse_catalyst_payload_for_code(cat_payload, code) if cat_payload else {}
+            if trow:
+                ad = str(trow["anchor_date"] or "")
+                if ad > latest_anchor:
+                    latest_anchor = ad
+                ac = float(trow["anchor_close"] or 0.0)
+                t1 = float(trow["target_1d"] or 0.0)
+                t1_pct = round((t1 / ac - 1.0) * 100.0, 2) if ac > 0 else None
+                rows_out.append({
+                    "code": code,
+                    "name": name_map.get(code, code),
+                    "anchor_date": ad,
+                    "created_at": str(trow["created_at"] or ""),
+                    "anchor_close": round(ac, 2) if ac > 0 else None,
+                    "direction": str(trow["direction"] or "震荡"),
+                    "target_1d": round(t1, 2) if t1 > 0 else None,
+                    "target_1d_pct": t1_pct,
+                    "support_price": round(float(trow["support_price"]), 2) if trow["support_price"] is not None else None,
+                    "resistance_price": round(float(trow["resistance_price"]), 2) if trow["resistance_price"] is not None else None,
+                    "catalyst_label": str(cat_info.get("catalyst_label") or "无"),
+                    "catalyst_headline": str(cat_info.get("catalyst_headline") or ""),
+                    "summary": str(trow["summary"] or ""),
+                })
+            else:
+                rows_out.append({
+                    "code": code,
+                    "name": name_map.get(code, code),
+                    "anchor_date": "",
+                    "created_at": "",
+                    "anchor_close": None,
+                    "direction": "待冻结",
+                    "target_1d": None,
+                    "target_1d_pct": None,
+                    "support_price": None,
+                    "resistance_price": None,
+                    "catalyst_label": str(cat_info.get("catalyst_label") or "无"),
+                    "catalyst_headline": str(cat_info.get("catalyst_headline") or ""),
+                    "summary": "尚未冻结预测记录",
+                })
+    finally:
+        conn.close()
+    return _json_response({
+        "success": True,
+        "generated_at": _dt.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "anchor_date": latest_anchor,
+        "model_version": "Lumo-A股低波反转+隔夜催化v2(±1.0%统一阈值)",
+        "total": len(rows_out),
+        "rows": rows_out,
+    })
+
+
 _WATCHLIST_FREEZE_LOCK = threading.Lock()
 _WATCHLIST_FREEZE_RUNNING = False
 
