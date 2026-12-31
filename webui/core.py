@@ -321,9 +321,35 @@ def _get_job_snapshot(job_id=None):
         except Exception:
             evaluate_stock_mines = None
             _prod_bl_map = {}
+        _prod_fc_dir_map: dict[str, str] = {}
+        try:
+            import sqlite3 as _sq3
+            from data_store.connection import db_path as _fc_db_path
+            _fc_conn = _sq3.connect(str(_fc_db_path()), timeout=5.0)
+            try:
+                for _r in _fc_conn.execute(
+                    """
+                    SELECT t.code, t.direction
+                    FROM stock_forecast_tracks t
+                    INNER JOIN (
+                        SELECT code, MAX(anchor_date) AS max_ad
+                        FROM stock_forecast_tracks
+                        GROUP BY code
+                    ) m ON t.code = m.code AND t.anchor_date = m.max_ad
+                    """
+                ).fetchall():
+                    if _r[0] and _r[1]:
+                        _prod_fc_dir_map[str(_r[0]).strip().zfill(6)] = str(_r[1]).strip()
+            finally:
+                _fc_conn.close()
+        except Exception:
+            pass
 
         def _with_prod_gates(s: dict) -> dict:
             out = dict(s)
+            norm_c = "".join(ch for ch in str(out.get("code") or "") if ch.isdigit()).zfill(6) if out.get("code") else ""
+            if not out.get("forecast_direction") and norm_c and norm_c in _prod_fc_dir_map:
+                out["forecast_direction"] = _prod_fc_dir_map[norm_c]
             if not isinstance(out.get("mine_sweeper"), dict) and evaluate_stock_mines is not None and out.get("code"):
                 try:
                     out["mine_sweeper"] = evaluate_stock_mines(str(out["code"]), blacklist_map=_prod_bl_map)
@@ -3394,6 +3420,23 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
         # It must never promote this row into a formally validated recommendation.
         stocks[-1]['short_term_validation_status'] = 'research_only'
         stocks[-1]['short_term_validation_note'] = '历史回放和研究期样本外结果不替代冻结后的正式验证。'
+        if not stocks[-1].get('forecast_direction'):
+            try:
+                import sqlite3 as _sq3
+                from data_store.connection import db_path as _fc_db_path
+                _norm_c = "".join(ch for ch in str(code or "") if ch.isdigit()).zfill(6)
+                _fc_conn = _sq3.connect(str(_fc_db_path()), timeout=5.0)
+                try:
+                    _frow = _fc_conn.execute(
+                        "SELECT direction FROM stock_forecast_tracks WHERE code = ? ORDER BY anchor_date DESC LIMIT 1",
+                        (_norm_c,),
+                    ).fetchone()
+                    if _frow and _frow[0]:
+                        stocks[-1]['forecast_direction'] = str(_frow[0]).strip()
+                finally:
+                    _fc_conn.close()
+            except Exception:
+                pass
         if not isinstance(stocks[-1].get('mine_sweeper'), dict):
             try:
                 from analysis.mine_sweeper import evaluate_stock_mines

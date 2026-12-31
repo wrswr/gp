@@ -3712,10 +3712,11 @@ def main() -> int:
             return 0 if result.get("status") in {"ready", "partial", "not_ready", "waiting_for_candidate_list"} else 1
     logger.info("EOD worker started; collection is controlled by the persistent page setting")
     # Progress-bound heartbeat keeper: only renews heartbeat_at while main loop makes progress
-    # (stops renewing if main loop stalls > 15 min so deadlocks are never masked as healthy).
+    # (40 min window accommodates full 36-stock EOD QFQ+Baostock collection without false stall alarms,
+    # while still stopping renewal on genuine deadlocks).
     import threading
     _last_loop_progress = [time.monotonic()]
-    _max_stall_seconds = 900.0
+    _max_stall_seconds = 2400.0
     def _heartbeat_keeper() -> None:
         while True:
             time.sleep(30)

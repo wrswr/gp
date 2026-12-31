@@ -765,21 +765,6 @@ def knowledge_graph_post(request: Request, path=None) -> Response:
     return _knowledge_graph_dispatch(request, "POST")
 
 
-def _desktop_response(page: str = "features") -> Response:
-    page = webui_core.resolve_desktop_page(page)
-    if page not in webui_core.DESKTOP_PAGES:
-        return _text_response("Not Found", status_code=404)
-    return _render_template(
-        "desktop.html",
-        research_dashboard_url="/api/research/knowledge",
-        pages=webui_core.DESKTOP_PAGES,
-        active_page=page,
-        page_title=webui_core.DESKTOP_PAGES[page]["title"],
-        page_subtitle=webui_core.DESKTOP_PAGES[page]["subtitle"],
-        desktop_mode=webui_core.desktop_mode_enabled(),
-    )
-
-
 @_native_get("/static/*filename")
 def static_asset(request: Request, filename=None) -> Response:
     relative = _path_param(request, "filename", filename)
@@ -940,24 +925,6 @@ def get_implementation_status(request: Request) -> Response:
     from webui.services.implementation_status import implementation_status
 
     return _json_response(implementation_status())
-
-
-def _jvquant_settings_response(request: Request, *, save: bool = False) -> Response:
-    from webui.services.jvquant_settings_service import JvQuantSettingsService
-    from webui.services.user_context import tenant_root
-    try:
-        with _single_user_scope(request) as user:
-            service = JvQuantSettingsService(tenant_root(webui_core.USER_ROOT, user["id"]) / "config")
-            settings = service.save(_request_json(request)) if save else service.public()
-            response = _json_response({"success": True, "settings": settings})
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
-    except ValueError:
-        response = _json_response({"success": False, "error": "jvquant_settings_invalid"}, status_code=400)
-    except OSError:
-        response = _json_response({"success": False, "error": "jvquant_settings_storage_unavailable"}, status_code=503)
-    response.headers["Cache-Control"] = "no-store"
-    return response
 
 
 @_native_get("/api/stock-dashboard")
@@ -2575,7 +2542,8 @@ def get_watchlist_print_summary_api(request: Request) -> Response:
                     "target_1d_pct": t1_pct,
                     "support_price": round(float(trow["support_price"]), 2) if trow["support_price"] is not None else None,
                     "resistance_price": round(float(trow["resistance_price"]), 2) if trow["resistance_price"] is not None else None,
-                    "catalyst_label": str(cat_info.get("catalyst_label") or "无"),
+                    "catalyst_state": str(cat_info.get("status") or "unverified") if cat_payload else "unverified",
+                    "catalyst_label": str(cat_info.get("catalyst_label") or "未覆盖/未核验") if cat_payload else "未覆盖/未核验",
                     "catalyst_headline": str(cat_info.get("catalyst_headline") or ""),
                     "summary": str(trow["summary"] or ""),
                 })
@@ -2591,7 +2559,8 @@ def get_watchlist_print_summary_api(request: Request) -> Response:
                     "target_1d_pct": None,
                     "support_price": None,
                     "resistance_price": None,
-                    "catalyst_label": str(cat_info.get("catalyst_label") or "无"),
+                    "catalyst_state": str(cat_info.get("status") or "unverified") if cat_payload else "unverified",
+                    "catalyst_label": str(cat_info.get("catalyst_label") or "未覆盖/未核验") if cat_payload else "未覆盖/未核验",
                     "catalyst_headline": str(cat_info.get("catalyst_headline") or ""),
                     "summary": "尚未冻结预测记录",
                 })
