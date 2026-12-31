@@ -7224,3 +7224,7 @@ body[data-page="market_cloud"] .mc-empty {
 /* Customer UX polish: prevent sticky topbar covering #quantModels anchor and prevent bottom floating tickers covering page content */
 #quantModels, .panel { scroll-margin-top: 92px; }
 .content { padding-bottom: 112px !important; }
+
+/* Prevent bottom fixed tickers from covering sidebar bottom nav items & keep topbar subtitle crisp */
+.sidebar { padding-bottom: 96px !important; }
+.topbar p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 360px; }

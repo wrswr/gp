@@ -5545,7 +5545,7 @@ DESKTOP_PAGES = {
     },
     'quick_review': {
         'title': '快速研判',
-        'subtitle': '个股研判、全市场筛股与预测复盘',
+        'subtitle': '自选股五支柱研判与预测复盘',
     },
     'features': {
         'title': '总览',

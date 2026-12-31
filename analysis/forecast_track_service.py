@@ -22,8 +22,8 @@ def _resolve_db_path() -> Path:
 
 
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(_resolve_db_path()), timeout=15.0)
-    conn.execute("PRAGMA busy_timeout=15000")
+    conn = sqlite3.connect(str(_resolve_db_path()), timeout=30.0)
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA cache_size=-4096")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.row_factory = sqlite3.Row
@@ -1095,7 +1095,30 @@ def ensure_frozen_forecast(
                 fc["summary"],
             ),
         )
-    conn.commit()
+    try:
+        conn.commit()
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            logger.warning("ensure_frozen_forecast_db_locked code=%s anchor=%s fallback=memory", code, fc["anchor_date"])
+            return {
+                "code": code,
+                "anchor_date": fc["anchor_date"],
+                "created_at": now_iso,
+                "source": "composite_review",
+                "direction": fc["direction"],
+                "anchor_close": fc["anchor_close"],
+                "target_1d": fc["target_1d"],
+                "target_2d": fc["target_2d"],
+                "target_3d": fc["target_3d"],
+                "support_price": fc["support_price"],
+                "resistance_price": fc["resistance_price"],
+                "summary": fc["summary"],
+            }
+        raise
     saved = conn.execute(
         "SELECT * FROM stock_forecast_tracks WHERE code = ? AND anchor_date = ?",
         (code, fc["anchor_date"]),
