@@ -90,7 +90,8 @@ def upsert_daily_valuation_rows(rows: Iterable[Mapping[str, Any]]) -> dict[str, 
             skipped += 1
             continue
         pe_ttm, pb_mrq, ps_ttm, turnover_rate = values
-        if pb_mrq is not None and pb_mrq <= 0:
+        # Preserve negative PB (pb_mrq < 0) so mine_sweeper insolvency detection works.
+        if pb_mrq is not None and pb_mrq == 0:
             pb_mrq = None
         if ps_ttm is not None and ps_ttm <= 0:
             ps_ttm = None

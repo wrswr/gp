@@ -9952,12 +9952,17 @@
                 blTags.innerHTML = '<small style="color:#64748b;">当前永久黑名单为空（已启用自动排雷规则，拉黑任意代码后将从榜单和体检中拦截）。</small>';
                 return;
             }
-            blTags.innerHTML = `<span style="font-size:12px;color:#991b1b;font-weight:600;">已拉黑 (${list.length})：</span>` + list.map((it) => `
+            blTags.innerHTML = `<span style="font-size:12px;color:#991b1b;font-weight:600;">已拉黑 (${list.length})：</span>` + list.map((it) => {
+                const safeCode = escapeHtml(String(it.code || ''));
+                const safeName = it.name ? `${escapeHtml(String(it.name))} ` : '';
+                const safeReason = escapeHtml(String(it.reason || '手动拉黑'));
+                return `
                 <span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border:1px solid #fca5a5;border-radius:999px;background:#fef2f2;color:#991b1b;font-size:12px;">
-                    <b>${it.name ? `${it.name} ` : ''}${it.code}</b><span style="color:#7f1d1d;">（${it.reason || '手动拉黑'}）</span>
-                    <button type="button" data-unblock-code="${it.code}" style="border:none;background:none;color:#b91c1c;cursor:pointer;font-weight:700;padding:0 2px;" title="移出黑名单">×</button>
+                    <b>${safeName}${safeCode}</b><span style="color:#7f1d1d;">（${safeReason}）</span>
+                    <button type="button" data-unblock-code="${safeCode}" style="border:none;background:none;color:#b91c1c;cursor:pointer;font-weight:700;padding:0 2px;" title="移出黑名单">×</button>
                 </span>
-            `).join('');
+            `;
+            }).join('');
             blTags.querySelectorAll('button[data-unblock-code]').forEach((btn) => {
                 btn.addEventListener('click', () => {
                     const c = btn.getAttribute('data-unblock-code') || '';

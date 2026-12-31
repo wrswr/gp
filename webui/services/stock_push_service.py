@@ -707,6 +707,9 @@ def assess_review_admission(item: dict, config: dict | None = None, *,
              '未达到KG候选准入')
     return {
         'eligible': not reasons,
+        # Breaks chicken-and-egg deadlock (#18): formal validation ledger pre_gate evaluates all
+        # non-circular admission checks without requiring formal_validation to already be promoted.
+        'ledger_pre_gate_eligible': not other_failures,
         'label': label,
         'result_role': (
             'formal_recommendation_candidate' if not reasons else

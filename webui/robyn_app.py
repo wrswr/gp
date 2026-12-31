@@ -190,7 +190,7 @@ def _native_post(route: str):
             peer = getattr(request, "ip_addr", None)
             remote_peer = not request_peer_is_local(peer, trust_proxy_mode=proxy_mode_enabled())
             origin = request.headers.get("Origin")
-            if remote_peer and origin and not request_origin_is_same_host(request.headers):
+            if origin and not request_origin_is_same_host(request.headers):
                 return _json_response(
                     {"success": False, "error": "csrf_origin_rejected"}, status_code=403,
                 )
@@ -3885,7 +3885,7 @@ def data_export(request: Request) -> Response:
 
 @_native_post("/api/data/import")
 def data_import(request: Request) -> Response:
-    """整库导入(multipart 上传 .db):校验 → 自动备份当前库 → 灌库 → migrate。"""
+    """整库导入(multipart 上传 .db):大小限制 → 禁触发器校验 → 自动备份当前库 → 灌库 → migrate。"""
     files = getattr(request, "files", None) or {}
     if not files:
         return _json_response({"error": "未收到上传文件(需 multipart 上传 .db)"}, status_code=400)
@@ -3894,10 +3894,28 @@ def data_import(request: Request) -> Response:
         raw = raw.encode("latin-1", errors="ignore")
     if not raw:
         return _json_response({"error": "上传文件为空"}, status_code=400)
+    max_bytes = 200 * 1024 * 1024  # 200 MiB hard limit
+    if len(raw) > max_bytes:
+        return _json_response({"error": "上传文件超过 200MB 安全上限"}, status_code=413)
+    import sqlite3 as _sqlite3
     import tempfile
-    tmp = Path(tempfile.gettempdir()) / "kronos_import_upload.db"
-    tmp.write_bytes(raw)
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".db", prefix="lumo_import_") as fh:
+        fh.write(raw)
+        tmp = Path(fh.name)
     try:
+        # Reject uploaded SQLite files containing triggers to prevent arbitrary SQL execution on open
+        check_conn = _sqlite3.connect(f"file:{tmp}?mode=ro", uri=True)
+        try:
+            trig_cnt = int(check_conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'"
+            ).fetchone()[0] or 0)
+        finally:
+            check_conn.close()
+        if trig_cnt > 0:
+            return _json_response(
+                {"error": f"安全拦截：上传数据库包含 {trig_cnt} 个 SQLite 触发器，禁止导入"},
+                status_code=400,
+            )
         result = webui_core.import_db_snapshot(str(tmp))
     except Exception as exc:  # noqa: BLE001
         return _json_response({"error": f"导入失败:{exc}"}, status_code=500)

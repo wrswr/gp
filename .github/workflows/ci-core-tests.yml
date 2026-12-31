@@ -1,0 +1,38 @@
+name: Core Production Tests
+
+on:
+  push:
+    branches: [dev, main, master]
+  pull_request:
+    branches: [dev, main, master]
+
+jobs:
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install core runtime dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas requests httpx
+      - name: Run core P0 & E2E ledger tests
+        run: |
+          python -m unittest \
+            tests.test_p0_1_2_3_catalyst_and_replay \
+            tests.test_p0_wiring_and_regression_fixes \
+            tests.test_formal_ledger_e2e_pipeline
+      - name: Syntax check core production modules
+        run: |
+          python -m py_compile \
+            analysis/forecast_track_service.py \
+            analysis/formal_validation_ledger.py \
+            analysis/mine_sweeper.py \
+            analysis/overnight_catalyst_service.py \
+            analysis/research_health_watchdog.py \
+            analysis/ai_brief_service.py \
+            data_store/daily_valuation_repo.py \
+            webui/services/data_integrity_audit.py \
+            webui/robyn_app.py

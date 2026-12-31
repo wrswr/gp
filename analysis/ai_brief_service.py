@@ -65,6 +65,30 @@ CREATE TABLE IF NOT EXISTS ai_news_events_cache (
 """
 
 
+def validate_llm_base_url(raw_url: str) -> str:
+    """Enforce HTTPS and block private/loopback/metadata SSRF targets for LLM base_url."""
+    import ipaddress
+    from urllib.parse import urlparse
+
+    url = str(raw_url or "").strip().rstrip("/")
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme != "https" or not host:
+        raise ValueError("LLM base_url 必须使用合法的 https:// 地址")
+    allow_private = os.environ.get("LUMO_ALLOW_PRIVATE_LLM_URL", "").strip().lower() in {"1", "true", "yes"}
+    if not allow_private:
+        if host in {"localhost", "0.0.0.0", "::1"} or host.endswith((".local", ".internal")):
+            raise ValueError(f"安全拦截：禁止将 LLM base_url 指向本地/内网地址 ({host})")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                raise ValueError(f"安全拦截：禁止将 LLM base_url 指向私有/回环 IP ({host})")
+        except ValueError as exc:
+            if "安全拦截" in str(exc):
+                raise
+    return url
+
+
 def load_llm_config(config_path: str | Path = DEFAULT_LLM_CONFIG_PATH) -> dict[str, Any]:
     path = Path(config_path)
     cfg: dict[str, Any] = {}
@@ -74,7 +98,12 @@ def load_llm_config(config_path: str | Path = DEFAULT_LLM_CONFIG_PATH) -> dict[s
         except Exception:
             cfg = {}
     api_key = str(cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
-    base_url = str(cfg.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.deepseek.com/v1").rstrip("/")
+    raw_base_url = str(cfg.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.deepseek.com/v1").rstrip("/")
+    try:
+        base_url = validate_llm_base_url(raw_base_url)
+    except ValueError:
+        base_url = "https://api.deepseek.com/v1"
+        api_key = ""  # Fail-closed: never send existing Bearer key to an untrusted/SSRF base_url
     model = str(cfg.get("model") or os.environ.get("DEEPSEEK_MODEL") or "deepseek-chat").strip()
     provider = str(cfg.get("provider") or "deepseek").strip()
     timeout_sec = int(cfg.get("timeout_sec") or 25)

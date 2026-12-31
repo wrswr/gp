@@ -316,20 +316,33 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
                 "time": str(m.get("time") or "").strip(),
             })
 
+        completed_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         payload = {
             "schema_version": CATALYST_SCHEMA_VERSION,
             "source": "jin10_deepseek",
             "model": str(cfg.get("model") or ""),
-            "generated_at": now_str,
+            "generated_at": completed_str,
             "success": True,
             "trade_date": today,
-            "updated_at": now_str,
+            "updated_at": completed_str,
             "news_count": len(news),
             "watchlist_count": len(watchlist),
             "market_headline": market_headline,
             "matches": clean_matches,
             "cached": False,
         }
+        pre_open_cutoff = f"{today} 09:20:00"
+        existing_row = conn.execute(
+            "SELECT updated_at FROM overnight_catalyst_cache WHERE trade_date = ?",
+            (today,),
+        ).fetchone()
+        existing_upd = str(existing_row[0] or "")[:19].replace("T", " ") if existing_row else ""
+        # Preserve pre-open (<= 09:20) evidence row: intraday rescans must not overwrite it.
+        if existing_upd and existing_upd <= pre_open_cutoff and completed_str > pre_open_cutoff:
+            payload["preserved_pre_open_snapshot"] = True
+            payload["pre_open_updated_at"] = existing_upd
+            return payload
+
         conn.execute(
             """
             INSERT INTO overnight_catalyst_cache (trade_date, updated_at, news_count, watchlist_count, payload_json)
@@ -340,7 +353,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
                 watchlist_count=excluded.watchlist_count,
                 payload_json=excluded.payload_json
             """,
-            (today, now_str, len(news), len(watchlist), json.dumps(payload, ensure_ascii=False)),
+            (today, completed_str, len(news), len(watchlist), json.dumps(payload, ensure_ascii=False)),
         )
         conn.commit()
         return payload

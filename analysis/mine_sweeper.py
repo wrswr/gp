@@ -638,6 +638,13 @@ def evaluate_stock_mines(
                             and news_start <= published.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
                             <= evaluation_day.isoformat()):
                         news_rows.append(item)
+                    elif published is None:
+                        pub_day = _parse_day(item.get("published_at"))
+                        cutoff_day = cutoff.astimezone(ZoneInfo("Asia/Shanghai")).date()
+                        # Date-only announcements strictly before cutoff_day are guaranteed PIT-available.
+                        if (pub_day is not None and pub_day < cutoff_day
+                                and news_start <= pub_day.isoformat() <= evaluation_day.isoformat()):
+                            news_rows.append(item)
                 metrics["news_evidence_status"] = "available" if news_rows else "unavailable"
                 metrics["news_evidence_reason"] = snapshot.get("pit_status")
                 if not news_rows:

@@ -3711,12 +3711,18 @@ def main() -> int:
                 logger.exception("Manual post-backfill QFQ refreeze failed for %s", day)
             return 0 if result.get("status") in {"ready", "partial", "not_ready", "waiting_for_candidate_list"} else 1
     logger.info("EOD worker started; collection is controlled by the persistent page setting")
-    # Dedicated daemon heartbeat keeper so long-running collection tasks never expire heartbeat_at
+    # Progress-bound heartbeat keeper: only renews heartbeat_at while main loop makes progress
+    # (stops renewing if main loop stalls > 15 min so deadlocks are never masked as healthy).
     import threading
+    _last_loop_progress = [time.monotonic()]
+    _max_stall_seconds = 900.0
     def _heartbeat_keeper() -> None:
         while True:
             time.sleep(30)
             try:
+                if time.monotonic() - _last_loop_progress[0] > _max_stall_seconds:
+                    logger.warning("EOD main loop stalled > %.0fs; stopping heartbeat renewal", _max_stall_seconds)
+                    continue
                 write_worker_status()
             except Exception:  # noqa: BLE001
                 logger.debug("EOD heartbeat keeper tick failed", exc_info=True)
@@ -3725,6 +3731,7 @@ def main() -> int:
     next_track_check = 0.0
     next_health_check = 0.0
     while True:
+        _last_loop_progress[0] = time.monotonic()
         now = dt.datetime.now(tz)
         if time.monotonic() >= next_health_check:
             next_health_check = time.monotonic() + 900

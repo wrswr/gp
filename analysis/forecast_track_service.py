@@ -526,15 +526,15 @@ def _daily_price_limit_pct(code: str = "", *, is_st: bool = False) -> float:
 
 
 def _next_session_0930_cutoff(anchor_iso: str) -> str:
-    """Return 'YYYY-MM-DD 09:30:00' for the next trading session after anchor_iso."""
+    """Return 'YYYY-MM-DD 09:20:00' for the next trading session after anchor_iso (strictly before 09:25 opening auction)."""
     try:
         nxt = _forecast_target_sessions(anchor_iso, count=1)
         if nxt:
-            return f"{nxt[0]['date']} 09:30:00"
+            return f"{nxt[0]['date']} 09:20:00"
     except Exception:
         pass
     try:
-        return f"{(date.fromisoformat(anchor_iso[:10]) + timedelta(days=1)).isoformat()} 09:30:00"
+        return f"{(date.fromisoformat(anchor_iso[:10]) + timedelta(days=1)).isoformat()} 09:20:00"
     except Exception:
         return ""
 
