@@ -780,23 +780,79 @@ def compute_composite_3d_forecast(
     market_depressed = bool(ctx.get("market_depressed"))
 
     # Unclamped real trend drift bounded ONLY by physical A-share daily price limit (10%/20%/30%)
-    # Upgraded production formula: removes duplicate ret5 double-counting (ret5 is already in pv_score)
-    # and applies symmetric 0.85 depressed-market compression instead of one-sided 0.75 bearish bias.
+    # Horizon-specific (T+1 / T+2 / T+3) production formula:
+    # - T+1: 100% overnight catalyst + external windvane + damped short-term momentum + extreme RSI(6) guard
+    # - T+2: catalyst follow-through/digestion + MA5 bias mean-reversion + support/resistance elasticity
+    # - T+3: medium-term trend equilibrium (MA5 vs MA20) + cycle mean-reversion + S/R boundary damping
     limit_pct = _daily_price_limit_pct(code)
     if shadow_variant == "remove_duplicate_ret5_keep_half_score_atr":
         raw_drift = 0.5 * (score * atr_pct)
         if market_depressed and raw_drift > 0:
             raw_drift *= 0.75
+        daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
+        t1_drift = max(-limit_pct, min(limit_pct, daily_drift + catalyst_boost + external_boost))
+        t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
+        t2 = round(max(0.01, t1 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.85)))), 2)
+        t3 = round(max(0.01, t2 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.70)))), 2)
     else:
         raw_drift = score * atr_pct
         if market_depressed and shadow_variant != "disable_market_depression_compression":
             raw_drift *= 0.85
-    daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
+        daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
 
-    t1_drift = max(-limit_pct, min(limit_pct, daily_drift + catalyst_boost + external_boost))
-    t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
-    t2 = round(max(0.01, t1 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.85)))), 2)
-    t3 = round(max(0.01, t2 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.70)))), 2)
+        # 6-day RSI for extreme overbought/oversold mean-reversion guard
+        if n >= 7:
+            _gains = [max(0.0, closes[i] - closes[i - 1]) for i in range(n - 6, n)]
+            _losses = [max(0.0, closes[i - 1] - closes[i]) for i in range(n - 6, n)]
+            _ag, _al = sum(_gains) / 6.0, sum(_losses) / 6.0
+            rsi6 = (100.0 if _ag > 0 else 50.0) if _al < 1e-9 else (100.0 - 100.0 / (1.0 + _ag / _al))
+        else:
+            rsi6 = 50.0
+
+        # T+1: overnight catalyst & external windvane hit 100% on next session;
+        # short-term momentum is damped (0.55x) with extreme RSI(6) guard
+        mr1 = 0.0
+        if rsi6 >= 82.0:
+            mr1 = -0.25 * atr_pct * ((rsi6 - 82.0) / 18.0)
+        elif rsi6 <= 18.0 and risk_score > -0.25:
+            mr1 = 0.25 * atr_pct * ((18.0 - rsi6) / 18.0)
+        t1_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.55 + mr1 + catalyst_boost + external_boost))
+        t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
+
+        # T+2: catalyst follow-through (aligned) or digestion (counter-trend) + MA5 bias mean-reversion + S/R elasticity
+        bias5_t1 = (t1 - ma5) / max(ma5, 1e-6)
+        mr2 = (-0.28 * bias5_t1) if abs(bias5_t1) > 0.8 * atr_pct else (-0.10 * bias5_t1)
+        if risk_score <= -0.25 and mr2 > 0.0:
+            mr2 = 0.0
+        sr2 = 0.0
+        if t1 <= support_price * (1.0 + 0.35 * atr_pct) and risk_score > -0.25:
+            sr2 = 0.35 * atr_pct
+        elif t1 >= resistance_price * (1.0 - 0.35 * atr_pct):
+            sr2 = -0.35 * atr_pct
+        cat_t2 = 0.0
+        if abs(catalyst_boost) >= 0.005:
+            if catalyst_boost * daily_drift >= 0:
+                cat_t2 = 0.25 * catalyst_boost
+            else:
+                cat_t2 = -0.20 * catalyst_boost
+        trend_med = 0.15 * atr_pct * (1.0 if ma5 >= ma20 else -1.0)
+        if market_depressed and shadow_variant != "disable_market_depression_compression":
+            trend_med *= 0.85
+        t2_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.20 + trend_med * 0.50 + mr2 + sr2 + cat_t2))
+        t2 = round(max(0.01, t1 * (1.0 + t2_drift)), 2)
+
+        # T+3: single-event catalyst digested; medium-term trend equilibrium + cycle mean-reversion + S/R boundary
+        bias5_t2 = (t2 - ma5) / max(ma5, 1e-6)
+        mr3 = (-0.30 * bias5_t2) if abs(bias5_t2) > 0.8 * atr_pct else (-0.12 * bias5_t2)
+        if risk_score <= -0.25 and mr3 > 0.0:
+            mr3 = 0.0
+        sr3 = 0.0
+        if t2 <= support_price * (1.0 + 0.35 * atr_pct) and risk_score > -0.25:
+            sr3 = 0.40 * atr_pct
+        elif t2 >= resistance_price * (1.0 - 0.35 * atr_pct):
+            sr3 = -0.40 * atr_pct
+        t3_drift = max(-limit_pct, min(limit_pct, trend_med * 0.60 + mr3 + sr3))
+        t3 = round(max(0.01, t2 * (1.0 + t3_drift)), 2)
 
     trend_desc = "站稳5日线" if close >= ma5 else "承压5日线"
     ma_desc = "均线多头" if ma5 >= ma20 else "均线偏弱"
@@ -805,7 +861,7 @@ def compute_composite_3d_forecast(
     cat_warn_suffix = "（催化契约异常）" if ctx.get("catalyst_status") == "unknown" else ""
     mkt_label = str(ctx.get("market_label") or ("低迷" if market_depressed else "正常"))
     breakdown_text = (
-        f"预测拆解：量价 {pv_score:+.2f} ｜ 有效因子 {factor_score:+.2f} ｜ "
+        f"预测拆解（按周期独立推演）：量价 {pv_score:+.2f} ｜ 有效因子 {factor_score:+.2f} ｜ "
         f"风险排雷 {risk_score:+.2f} ｜ 隔夜/外围 {cat_ext_pct:+.1f}%{cat_warn_suffix} ｜ 大盘 {mkt_label}"
     )
     summary = (
