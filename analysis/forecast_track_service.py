@@ -1072,8 +1072,8 @@ def _is_before_next_open(anchor_date: str, has_subsequent_bar: bool) -> bool:
     today_str = now.strftime("%Y-%m-%d")
     if today_str <= anchor_date:
         return True
-    # Next calendar day(s) after anchor_date: allow refresh strictly before 09:30
-    return (now.hour, now.minute) < (9, 30)
+    # Next calendar day(s) after anchor_date: allow refresh strictly before 09:20 (before 09:25 opening auction)
+    return (now.hour, now.minute) < (9, 20)
 
 
 def _is_valid_frozen_track(row: dict[str, Any]) -> bool:
@@ -1475,15 +1475,18 @@ def get_stock_forecast_track(
                 ac = float(actual_next["close"])
                 base = float(rd["anchor_close"])
                 err_pct = round((ac - float(rd["target_1d"])) / max(base, 1e-6) * 100.0, 2)
-                sign = 1 if rd["direction"] == "偏强" else (-1 if rd["direction"] in {"偏弱", "高危回避"} else 0)
+                sign = 1 if rd["direction"] == "偏强" else (-1 if rd["direction"] == "偏弱" else 0)
+                is_risk_blocked_dir = rd["direction"] == "高危回避"
                 actual_ret_pct = (ac / max(base, 1e-6) - 1.0) * 100.0
                 actual_neutral = abs(actual_ret_pct) <= 1.0 + 1e-9
-                hit = actual_neutral if sign == 0 else (
-                    not actual_neutral and (actual_ret_pct > 0) == (sign > 0)
+                hit = None if is_risk_blocked_dir else (
+                    actual_neutral if sign == 0 else (
+                        not actual_neutral and (actual_ret_pct > 0) == (sign > 0)
+                    )
                 )
                 if not valid_frozen:
                     backfill_excluded_count += 1
-                else:
+                elif not is_risk_blocked_dir:
                     eval_count += 1
                     if hit:
                         eval_hits += 1

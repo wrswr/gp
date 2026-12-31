@@ -520,28 +520,13 @@ def _license_gate(request: Request):
     #     description="",
     # )
 
-    # 桌面端设备验证已关闭: 一律放行
+    # 桌面端设备验证已关闭: 一律放行（已移除遗留 /activate 假门禁页）
     return request
-
-
-@_native_get("/activate")
-def activate_page(request: Request) -> Response:
-    return _render_template("activation.html", status=license_service.activation_status())
 
 
 @_native_get("/api/license/status")
 def api_license_status(request: Request) -> Response:
     return _json_response(license_service.activation_status())
-
-
-@_native_post("/api/license/activate")
-def api_license_activate(request: Request) -> Response:
-    body = _request_json(request)
-    ok, message = license_service.activate(body.get("license_code", ""))
-    payload: dict[str, Any] = {"success": ok, "message": message}
-    if ok:
-        payload["status"] = license_service.activation_status()
-    return _json_response(payload, status_code=200 if ok else 400)
 
 
 def _model_status_payload() -> dict[str, Any]:
@@ -618,11 +603,6 @@ def index(request: Request) -> Response:
         desktop_mode=webui_core.desktop_mode_enabled(),
         desktop_embed=str(_query_value(request, "desktop_embed", "")).strip() == "1",
     )
-
-
-@_native_get("/prediction")
-def prediction_console(request: Request) -> Response:
-    return _render_template("index.html")
 
 
 @_native_get("/research/c6")
@@ -800,16 +780,6 @@ def _desktop_response(page: str = "features") -> Response:
     )
 
 
-@_native_get("/desktop")
-def desktop_home(request: Request) -> Response:
-    return _desktop_response("features")
-
-
-@_native_get("/desktop/:page")
-def desktop_page(request: Request, page=None) -> Response:
-    return _desktop_response(_path_param(request, "page", page))
-
-
 @_native_get("/static/*filename")
 def static_asset(request: Request, filename=None) -> Response:
     relative = _path_param(request, "filename", filename)
@@ -834,12 +804,6 @@ def assets(request: Request, filename=None) -> Response:
 @_native_get("/favicon.ico")
 def favicon(request: Request) -> Response:
     return _file_response(_safe_child_path(webui_core.PROJECT_ROOT / "assets", "lumo_ai_stock.ico"))
-
-
-@_native_get("/particles")
-def particles(request: Request) -> Response:
-    path = webui_core.PROJECT_ROOT / "webui" / "templates" / "market_particles.html"
-    return _file_response(path if path.is_file() else None)
 
 
 @_native_get("/analysis-reports/*subpath")
@@ -994,16 +958,6 @@ def _jvquant_settings_response(request: Request, *, save: bool = False) -> Respo
         response = _json_response({"success": False, "error": "jvquant_settings_storage_unavailable"}, status_code=503)
     response.headers["Cache-Control"] = "no-store"
     return response
-
-
-@_native_get("/api/settings/jvquant")
-def get_jvquant_settings(request: Request) -> Response:
-    return _jvquant_settings_response(request)
-
-
-@_native_post("/api/settings/jvquant")
-def save_jvquant_settings(request: Request) -> Response:
-    return _jvquant_settings_response(request, save=True)
 
 
 @_native_get("/api/stock-dashboard")

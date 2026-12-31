@@ -2315,10 +2315,10 @@
                 <div id="kpiWatchlistValue" class="cockpit-kpi-value">读取中…</div>
                 <div id="kpiWatchlistSub" class="cockpit-kpi-sub">点击展开自选池，一键填入研判</div>
             </div>
-            <div id="kpiShieldCard" class="cockpit-kpi kpi-shield cockpit-kpi-clickable" title="点击定位到垃圾股排雷与黑名单">
-                <div class="cockpit-kpi-label"><span>排雷护盾 · 自动研判</span><span>6条硬规则</span></div>
-                <div id="kpiShieldValue" class="cockpit-kpi-value">排雷护盾运行中</div>
-                <div id="kpiShieldSub" class="cockpit-kpi-sub">永久黑名单：读取中…</div>
+            <div id="kpiShieldCard" class="cockpit-kpi kpi-shield cockpit-kpi-clickable" title="点击展开全局研判逻辑与排雷风控巡检">
+                <div class="cockpit-kpi-label"><span>排雷护盾 · 准入风控</span><span>实时核验</span></div>
+                <div id="kpiShieldValue" class="cockpit-kpi-value">点击查看巡检状态</div>
+                <div id="kpiShieldSub" class="cockpit-kpi-sub">黑名单与红线以实时核验结果为准</div>
             </div>
         </section>
 
@@ -2523,7 +2523,6 @@
     </main>
 
     <script src="/static/lumo_eod_collector_control.js?v={{ asset_v('lumo_eod_collector_control.js') }}"></script>
-    <script src="/static/lumo_jvquant_settings.js?v={{ asset_v('lumo_jvquant_settings.js') }}"></script>
     <script>
         const $ = (selector) => document.querySelector(selector);
         const $$ = (selector) => Array.from(document.querySelectorAll(selector));
@@ -2704,8 +2703,7 @@
             const codes = getQuickReviewCodes();
             if (!codes.length) {
                 clearQuickStockContext();
-                renderQuickIntel(quickIntelGlobalData);
-                return;
+                    return;
             }
             const section = $('#quickStockContext');
             const select = $('#quickStockContextSelect');
@@ -2717,7 +2715,6 @@
                 select.addEventListener('change', () => { quickContextCode = select.value; loadQuickStockContext(); });
             }
             if (quickContextLoadedCode !== quickContextCode) loadQuickStockContext();
-            renderQuickIntel(quickIntelGlobalData);
         }
 
         async function loadQuickStockContext() {
@@ -2852,552 +2849,37 @@
         }
 
         function renderSummary(data) {
-            const market = data.market || {};
             const opportunity = data.opportunity || {};
-            const stats = opportunity.stats || {};
-            const first = opportunity.items?.[0];
-
-            $('#lastUpdated').textContent = `更新 ${new Date(data.generated_at).toLocaleString()}`;
-            const primaryIndex = market.primary_index || {};
-            if (primaryIndex.available) {
-                $('#marketIndex').textContent = Number(primaryIndex.price || 0).toFixed(2);
-                $('#marketChange').textContent = `${primaryIndex.name} ${formatChange(primaryIndex.change_pct)}`;
-                $('#marketChange').className = `pill ${Number(primaryIndex.change_pct || 0) >= 0 ? 'warn' : 'ok'}`;
-            } else {
-                $('#marketIndex').textContent = '不可用';
-                $('#marketChange').textContent = '指数实时行情暂未返回';
-                $('#marketChange').className = 'pill warn';
+            const lastUpdatedEl = $('#lastUpdated');
+            if (lastUpdatedEl) {
+                lastUpdatedEl.textContent = `更新 ${new Date(data.generated_at).toLocaleString()}`;
             }
-            $('#marketEnv').textContent = opportunity.market_env || '暂无市场摘要';
-            $('#quickCycleValue').textContent = opportunity.market_env || '暂无市场摘要';
-            $('#quickCycleIndex').textContent = primaryIndex.available
-                ? `${primaryIndex.name} ${formatChange(primaryIndex.change_pct)}`
-                : '指数数据暂不可用';
-            $('#strongCount').textContent = stats.strong_count ?? '--';
-            $('#topScore').textContent = stats.top_score ?? '--';
-            $('#topStockName').textContent = first ? `${first.name} ${first.code}` : '--';
-            $('#modelCount').textContent = opportunity.quant_models?.length || 0;
-            $('#monitorSummary').textContent = `${market.monitored_count || 0}只实盘监控，${market.limit_up_count || 0}只涨停`;
-            $('#opportunityMeta').textContent = opportunity.latest_report
-                ? `${opportunity.latest_report.file} · ${opportunity.latest_report.updated_at}`
-                : '暂无报告';
-            $('#quantModelMeta').textContent = `${opportunity.quant_models?.length || 0} 个模型在本期触发`;
-
-            if (opportunity.latest_report?.url && opportunity.latest_report.url !== '#') {
-                $('#latestReportLink').href = opportunity.latest_report.url;
-                $('#latestReportLink').target = '_blank';
-                $('#latestReportLink').rel = 'noreferrer';
-                $('#latestReportLink').style.display = 'inline-flex';
-            } else {
-                $('#latestReportLink').style.display = 'none';
+            const latestLinkEl = $('#latestReportLink');
+            if (latestLinkEl) {
+                if (opportunity.latest_report?.url && opportunity.latest_report.url !== '#') {
+                    latestLinkEl.href = opportunity.latest_report.url;
+                    latestLinkEl.target = '_blank';
+                    latestLinkEl.rel = 'noreferrer';
+                    latestLinkEl.style.display = 'inline-flex';
+                } else {
+                    latestLinkEl.style.display = 'none';
+                }
             }
-
             window._kronosModelLoaded = Boolean(data.model?.loaded);
-            $('#modelStatus').textContent = data.model?.loaded
-                ? 'Kronos模型已加载'
-                : (data.model?.library_available ? 'Kronos模型未加载' : '模型库不可用');
-            $('#modelStatus').className = `pill ${data.model?.loaded ? 'ok' : 'warn'}`;
-
+            const modelStatusEl = $('#modelStatus');
+            if (modelStatusEl) {
+                modelStatusEl.textContent = '低波反转+隔夜催化引擎就绪';
+                modelStatusEl.className = 'pill ok';
+            }
             const readyModules = (data.modules || []).filter((item) => item.status === 'ready').length;
-            $('#moduleStatus').textContent = `${readyModules}/${(data.modules || []).length} 模块就绪`;
-            $('#moduleStatus').className = `pill ${readyModules ? 'ok' : 'warn'}`;
-        }
-
-        function renderOpportunityHero(item, emptyMessage = '暂无机会数据') {
-            if (!item) {
-                $('#opportunityHero').innerHTML = `<div class="empty">${escapeHtml(emptyMessage)}</div>`;
-                return;
-            }
-            $('#opportunityHero').innerHTML = `
-                <div class="hero-top" data-stock-code="${escapeHtml(item.code)}" data-stock-name="${escapeHtml(item.name)}" data-sector="${escapeHtml(item.sector || '')}">
-                    <div>
-                        <h2 class="hero-name">${escapeHtml(item.name)}</h2>
-                        <p class="hero-code">${escapeHtml(item.code)} · 排名 ${item.rank}</p>
-                    </div>
-                    <div class="score-badge">
-                        <span class="score">${item.score == null || !Number.isFinite(Number(item.score)) ? '--' : Number(item.score).toFixed(2)}</span>
-                        <span class="rating">${escapeHtml(item.rating || '-')}</span>
-                    </div>
-                </div>
-                <div class="hero-facts">
-                    <div class="fact">
-                        <p class="fact-label">建议</p>
-                        <p class="fact-value">${escapeHtml(item.recommendation || '-')}</p>
-                    </div>
-                    <div class="fact" data-sector="${escapeHtml(item.sector || '')}">
-                        <p class="fact-label">板块</p>
-                        <p class="fact-value">${escapeHtml(item.sector || '-')}</p>
-                    </div>
-                    <div class="fact">
-                        <p class="fact-label">技术</p>
-                        <p class="fact-value">${escapeHtml(item.technical || '-')}</p>
-                    </div>
-                    <div class="fact">
-                        <p class="fact-label">风险</p>
-                        <p class="fact-value">${escapeHtml(item.risk || '-')}</p>
-                    </div>
-                </div>
-            `;
-        }
-
-        function renderOpportunities(items = []) {
-            const rows = items.map((item) => {
-                const tags = (item.quant_models || []).slice(0, 4).map((name) => `<span class="model-tag">${escapeHtml(name)}</span>`).join('');
-                return `<article class="stock-row" data-code="${escapeHtml(item.code)}" data-stock-code="${escapeHtml(item.code)}" data-stock-name="${escapeHtml(item.name)}" data-sector="${escapeHtml(item.sector || '')}">
-                    <div class="stock-row-main">
-                        <span class="rank">${item.rank}</span>
-                        <div>
-                            <h3 class="stock-title">${escapeHtml(item.name)} <span class="hero-code">${escapeHtml(item.code)}</span></h3>
-                            <p class="stock-sub">${escapeHtml(compact(item.sector || item.change || '-', 90))}</p>
-                        </div>
-                        <div class="row-score">${item.score == null || !Number.isFinite(Number(item.score)) ? '--' : Number(item.score).toFixed(2)}</div>
-                    </div>
-                    <div class="tag-row">
-                        ${item.has_local_kline ? '<span class="tag">本地K线</span>' : '<span class="tag">远程K线</span>'}
-                        ${tags || '<span class="tag">无模型标签</span>'}
-                    </div>
-                    <details class="stock-detail">
-                        <summary>展开信号</summary>
-                        <p>${escapeHtml(item.reason || '-')}</p>
-                        <p>${escapeHtml(item.quant || '-')}</p>
-                        <p>${escapeHtml(item.sentiment || '')}</p>
-                    </details>
-                </article>`;
-            });
-            $('#opportunityList').innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无机会榜数据</div>';
-            $$('.stock-row').forEach((row) => {
-                row.addEventListener('click', (event) => {
-                    if (event.target.tagName.toLowerCase() === 'summary') return;
-                    const stock = dashboardState.opportunity.items.find((item) => item.code === row.dataset.code);
-                    if (stock) selectStock(stock);
-                });
-            });
-        }
-
-        function renderSelectedModels(item) {
-            if (!item) {
-                $('#selectedModels').innerHTML = '<div class="empty">暂无选中股票</div>';
-                $('#selectedModelMeta').textContent = '--';
-                return;
-            }
-            const names = item.quant_models || [];
-            $('#selectedModelMeta').textContent = `${names.length} 个触发`;
-            const cards = names.map((name) => {
-                const meta = modelMeta(name);
-                return `<div class="model-card">
-                    <div class="model-card-top">
-                        <p class="model-name">${escapeHtml(name)}</p>
-                        <span class="pill">${escapeHtml(meta.category)}</span>
-                    </div>
-                    <p class="model-desc"><strong>${escapeHtml(meta.focus)}：</strong>${escapeHtml(meta.description)}</p>
-                </div>`;
-            });
-            $('#selectedModels').innerHTML = cards.length ? cards.join('') : '<div class="empty">该股未解析到量化模型标签</div>';
-        }
-
-        function setChartStock(item) {
-            const code = String(item?.code || '').trim();
-            if (!/^\d{6}$/.test(code)) return false;
-            chartStock = item;
-            saveChartStockCode(code);
-            const chartCodeInput = $('#chartStockCode');
-            const chartTitle = $('#chartTitle');
-            const intradayPanel = $('#intradayReview');
-            const chartPeriod = $('#klinePeriod');
-            const chartCanvas = $('#klineChart');
-            if (!chartCodeInput || !chartTitle || !intradayPanel || !chartPeriod || !chartCanvas) {
-                return true;
-            }
-            chartCodeInput.value = code;
-            chartTitle.textContent = formatChartTitle(item);
-            intradayPanel.dataset.loaded = '';
-            loadKline(code, item).catch((error) => renderKlineEmpty(error.message));
-            return true;
-        }
-
-        function selectStock(item) {
-            selectedStock = item;
-            renderOpportunityHero(item);
-            renderSelectedModels(item);
-            $$('.stock-row').forEach((row) => row.classList.toggle('active', row.dataset.code === item.code));
-            setChartStock(item);
-        }
-
-        function switchChartStock() {
-            const code = $('#chartStockCode').value.trim();
-            if (!/^\d{6}$/.test(code)) {
-                $('#chartStockCode').setCustomValidity('请输入六位股票代码');
-                $('#chartStockCode').reportValidity();
-                $('#chartStockCode').setCustomValidity('');
-                return;
-            }
-            const knownStock = dashboardState?.opportunity?.items?.find((item) => item.code === code);
-            chartStock = knownStock || { code, name: code, industry: '', sector: '' };
-            saveChartStockCode(code);
-            $('#chartTitle').textContent = formatChartTitle(chartStock);
-            $('#intradayReview').dataset.loaded = '';
-            loadKline(code, knownStock || null).catch((error) => renderKlineEmpty(error.message));
-        }
-
-        async function loadKline(code, stockContext = null) {
-            const requestId = ++klineRequestId;
-            const requestStockContext = stockContext && String(stockContext.code || '') === String(code)
-                ? stockContext : null;
-            const period = $('#klinePeriod').value;
-            window.__lumoC6KlineContext = { code, payload: null };
-            window.lumoC6DailyForecastContextChanged?.();
-            const intradayPanel = $('#intradayReview');
-            if (intradayPanel.dataset.code !== code) {
-                intradayPanel.dataset.code = code;
-                intradayPanel.dataset.loaded = '';
-                intradayPanel.innerHTML = '';
-            }
-            $('#threeDayScenario').hidden = period !== 'daily';
-            $('#intradayReview').hidden = period !== '5m';
-            $('#klineChart').className = 'chart-empty';
-            $('#klineChart').textContent = 'K线加载中';
-            $('#chartStats').innerHTML = '';
-            window.lumoC6RenderQuoteSnapshot?.(null);
-            const query = new URLSearchParams({period, limit: '120'});
-            if (period === 'daily') {
-                query.set('purpose', 'three_day_forecast');
-                query.set('prefer_adjusted', '1');
-            }
-            const data = await requestJson(`/api/stock-kline/${encodeURIComponent(code)}?${query.toString()}`);
-            if (requestId !== klineRequestId) return;
-            selectedKline = data.data;
-            if (period === 'daily') {
-                const contract = selectedKline?.adjustment_contract || {};
-                const parameters = contract.parameters || {};
-                const anchor = String(parameters.adjustment_anchor_date || '').slice(0, 10);
-                const references = selectedKline?.source_observation_refs;
-                const coverage = selectedKline?.range_coverage || {};
-                const qfqContractValid = selectedKline?.price_adjustment === 'qfq'
-                    && contract.adjustment_mode === 'qfq'
-                    && contract.basis_reference_status === 'known'
-                    && anchor
-                    && contract.basis_reference === `front_adjusted_as_of_${anchor}`
-                    && parameters.included_completed_session === anchor
-                    && String(selectedKline?.data_as_of || '').slice(0, 10) === anchor;
-                const provenanceValid = Boolean(selectedKline?.data_received_at)
-                    && Array.isArray(references) && references.length > 0
-                    && references.every((item) => item?.batch_id && item?.received_at);
-                const coverageValid = coverage.coverage_status === 'complete'
-                    && coverage.complete === true
-                    && Number(coverage.expected_bar_count) === (selectedKline?.records || []).length
-                    && Number(coverage.observed_bar_count) === (selectedKline?.records || []).length;
-                if (!selectedKline?.available || !qfqContractValid || !provenanceValid || !coverageValid) {
-                    window.__lumoC6KlineContext = {code, payload: selectedKline};
-                    window.lumoC6DailyForecastContextChanged?.();
-                    renderKlineEmpty(`日线未展示：${selectedKline?.message || '前复权基准、来源批次或完整覆盖未通过核验。'}`);
-                    return;
-                }
-            }
-            window.__lumoC6KlineContext = { code, payload: selectedKline };
-            window.lumoC6DailyForecastContextChanged?.();
-            window.lumoC6RenderQuoteSnapshot?.(selectedKline);
-            if (!selectedKline.available || !(selectedKline.records || []).length) {
-                renderKlineEmpty(selectedKline.message || '暂无K线数据');
-                if (period === '5m') {
-                    $('#threeDayScenario').hidden = true;
-                    refreshIntradayReview(code).catch((error) => renderIntradayReviewError(error.message));
-                }
-                return;
-            }
-            drawKline(selectedKline.records || []);
-            renderChartStats(selectedKline);
-            if (period === 'daily') {
-                await renderThreeDayScenario(selectedKline.records || [], selectedKline.source || '未知', $('#threeDayScenario'), null, requestStockContext, selectedKline);
-                $('#intradayReview').hidden = true;
-            } else {
-                $('#threeDayScenario').hidden = true;
-                refreshIntradayReview(code).catch((error) => renderIntradayReviewError(error.message));
+            const moduleStatusEl = $('#moduleStatus');
+            if (moduleStatusEl) {
+                moduleStatusEl.textContent = `${readyModules}/${(data.modules || []).length} 模块就绪`;
+                moduleStatusEl.className = `pill ${readyModules ? 'ok' : 'warn'}`;
             }
         }
 
-        function renderIntradayReviewError(message) {
-            const panel = $('#intradayReview');
-            panel.hidden = false;
-            panel.innerHTML = `<div class="intraday-review-head"><h3>5分钟盘中观察 · 规则信号（非未来K预测）</h3><span class="intraday-review-state unavailable">暂不可用</span></div><p class="intraday-review-summary">${escapeHtml(message || '盘中研判暂时不可用')}</p>`;
-        }
-
-        function renderIntradayReview(data) {
-            const panel = $('#intradayReview');
-            panel.hidden = false;
-            const finalAction = data.prediction_model?.action;
-            const state = data.prediction_model?.prediction_available ? String(data.state || 'watch') : finalAction ? 'blocked' : String(data.state || 'watch');
-            const displayLabel = finalAction?.label || data.label || '继续观察';
-            const displaySummary = finalAction
-                ? `量价规则观察：${data.label || '继续观察'}。最终操作结论：${finalAction.label}。${finalAction.reason || ''}`
-                : (data.summary || '');
-            const trendForecast = renderFiveMinuteTrendScenario(data.trend_records || selectedKline?.records || [], data.latest_bar_at, data);
-            const checks = (data.checks || []).map((item) => `<div class="intraday-review-card"><strong>${item.ok ? '✓' : '○'} ${escapeHtml(item.name || '')}</strong><br>${escapeHtml(item.detail || '')}</div>`).join('');
-            const risks = (data.risks || []).map((item) => `<div class="intraday-review-card">⚠ ${escapeHtml(item)}</div>`).join('');
-            const market = data.industry_market || {};
-            const industryText = market.name
-                ? `${escapeHtml(market.name)} ${market.change_pct != null && Number.isFinite(Number(market.change_pct)) ? `${Number(market.change_pct) > 0 ? '+' : ''}${Number(market.change_pct).toFixed(2)}%` : '板块涨跌数据缺失'} · ${escapeHtml(market.source || '板块行情')}`
-                : `未取得可核对的所属行业板块涨跌数据${data.industry ? `（行业：${escapeHtml(data.industry)}）` : ''}`;
-            const eventItems = (data.events || []).map((item) => {
-                const url = /^https?:\/\//i.test(String(item.url || '')) ? String(item.url) : '';
-                const title = escapeHtml(item.title || '无标题');
-                return `<article class="intraday-event"><div><strong>[${escapeHtml(item.category || '资讯')}]</strong> ${url ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${title}</a>` : title}</div><div class="intraday-event-meta">${escapeHtml(item.published_at || '日期未取得')} · ${escapeHtml(item.source || '来源未注明')}${item.direction_hint ? ` · ${escapeHtml(item.direction_hint)}` : ''}${item.verification_note ? ` · ${escapeHtml(item.verification_note)}` : ''}</div>${item.summary ? `<div>${escapeHtml(item.summary)}</div>` : ''}${item.direction_basis ? `<div class="intraday-event-meta">${escapeHtml(item.direction_basis)}</div>` : ''}</article>`;
-            }).join('');
-            const sourceErrors = (data.source_errors || []).map(escapeHtml).join('；');
-            panel.innerHTML = `
-                <div class="intraday-review-head"><h3>5分钟盘中观察 · 形态诊断（非买卖信号）</h3><span class="intraday-review-state ${escapeHtml(state)}">${escapeHtml(displayLabel)}</span></div>
-                <p class="intraday-review-summary">${escapeHtml(displaySummary)}</p>
-                ${trendForecast}
-                <div class="intraday-review-grid">
-                    ${(checks || '<div class="intraday-review-card">尚无足够当日 5 分钟 K 线完成量价判断。</div>')}
-                    <div class="intraday-review-card"><strong>政策、公告与产业链背景</strong><br>${data.event_status === 'refreshing' ? '正在后台收集带来源的政策/公告/行业消息，稍后自动刷新。' : data.event_status === 'no_matching_evidence' ? '当前未找到与该股/所属行业可匹配的事件证据，不以全市场新闻冒充个股依据。' : `已匹配 ${Number((data.events || []).length)} 条可追溯线索；消息仅作背景，需核验原文及发布时间。`}</div>
-                    <div class="intraday-review-card"><strong>所属行业/板块同步情况</strong><br>${industryText}</div>
-                    ${risks}
-                </div>
-                <div class="intraday-event-list">${eventItems || '<div class="intraday-review-note">目前没有可展示的政策、公司公告或上下游事件；系统不会编造证据。</div>'}</div>
-                ${sourceErrors ? `<p class="intraday-review-note">部分来源暂不可用：${sourceErrors}</p>` : ''}
-                <p class="intraday-review-note">${escapeHtml((data.data_notes || []).join(' '))}${data.event_note ? ` ${escapeHtml(data.event_note)}` : ''} 行情源：${escapeHtml(data.kline_source || '未知')}；最新分钟 K：${escapeHtml(data.latest_bar_at || '未知')}；报价快照：${data.quote_applied ? escapeHtml(data.quote_updated_at || '已叠加') : '未叠加到分钟 K'}。</p>`;
-            bindFiveMinuteTrendControls(panel);
-        }
-
-        function renderFiveMinuteTrendScenario(rawRecords, latestClosedAt, review = {}) {
-            const model = review.prediction_model || {};
-            const action = model.action || {};
-            const chartAnchorAt = model.frozen_snapshot && model.anchor_bar_at ? model.anchor_bar_at : latestClosedAt;
-            const generatedTime = String(model.generated_at || '').replace('T', ' ').slice(11, 19);
-            const frozenNotice = model.frozen_snapshot
-                ? `已留存预测，生成于${generatedTime || '时间待确认'}；以下保留原预测，不会随刷新重新计算。`
-                : '';
-            const bars = normalizeKlineRecords(rawRecords)
-                .filter((bar) => String(bar.date || '').replace('T', ' ') <= String(chartAnchorAt || '').replace('T', ' ').slice(0, 19))
-                .sort((a, b) => String(a.date || '').localeCompare(String(b.date || ''))).slice(-8);
-            const points = [5, 15, 30, 60].map((h) => ({h, ...(model.horizons?.[String(h)] || {})})).filter((p) => p.state === 'estimated' && p.point_available && p.price != null && Number.isFinite(Number(p.price)));
-            const validInterval = (item) => Array.isArray(item.interval_80_pct) && item.interval_80_pct.length === 2 && item.interval_80_pct.every((value) => value != null && Number.isFinite(Number(value)));
-            const probability = (value) => value != null && Number.isFinite(Number(value)) ? `${(Number(value) * 100).toFixed(1)}%` : '—';
-            const change = (value) => value == null || value === '' || !Number.isFinite(Number(value))
-                ? '—' : `${Number(value) >= 0 ? '+' : ''}${Number(value).toFixed(3)}%`;
-            const stateLabels = {
-                outside_session: '目标超出当日交易时段',
-                validation_failed: '该市场该周期未通过预测验收',
-                out_of_domain: '当前行情超出模型验证范围',
-                expired: '目标已到期，请复盘',
-                unavailable: '预测模块暂不可用',
-                collection_unavailable: '预测快照采集暂不可用',
-                data_stale: '分钟行情已过期',
-                data_insufficient: '有效分钟数据不足',
-                unknown_timestamp_convention: '分钟K线时间口径未确认',
-                model_unavailable: '当前没有可用模型',
-                collecting: '样本仍在收集，暂不显示概率',
-                collecting_unvalidated: '模型尚未通过独立验收，暂不显示概率',
-                stale_anchor: '预测锚点已过期，等待新收完的5分钟K',
-                unsupported_or_missing_anchor: '分钟预测锚点信息不足',
-                historical_anchor: '历史回看不生成实时预测',
-                model_expired: '当前模型版本已过期',
-                insufficient_contiguous_bars: '连续分钟K数量不足'
-            };
-            const checkpoints = [5, 15, 30, 60].map((minutes) => {
-                const item = model.horizons?.[String(minutes)] || {};
-                if (item.state === 'expired') return `<div class="intraday-review-card"><strong>原预测 +${minutes} 交易分钟 · ${escapeHtml(String(item.target_at || item.expired_at || '').slice(11, 16))}</strong><br>目标已到期，请复盘<br><small>原预测已留存；到期概率不作为当前判断展示。</small></div>`;
-                if (item.state !== 'estimated') {
-                    const status = stateLabels[item.state] || stateLabels[model.model_status] || '等待可用且通过验证的模型与新鲜行情';
-                    const note = item.note || model.note || '';
-                    return `<div class="intraday-review-card"><strong>未来 ${minutes} 分钟</strong><br>${escapeHtml(status)}${note && note !== status ? `<br><small>${escapeHtml(note)}</small>` : ''}</div>`;
-                }
-                const p = item.probability || {}, evidence = item.evaluation || {};
-                const interval = validInterval(item) ? item.interval_80_pct : [];
-                const neutralBand = item.neutral_band_pct == null || item.neutral_band_pct === '' || !Number.isFinite(Number(item.neutral_band_pct))
-                    ? '—' : `${Number(item.neutral_band_pct).toFixed(3)}%`;
-                return `<div class="intraday-review-card"><strong>${model.frozen_snapshot ? '原预测 +' : '未来 '}${minutes} 交易分钟 · ${escapeHtml(String(item.target_at || '').slice(11, 16))}</strong><br><span style="color:#dc2626">上涨 ${probability(p.up)}</span> · <span style="color:#047857">下跌 ${probability(p.down)}</span><br>震荡 ${probability(p.neutral)} · 中性带 ±${neutralBand}<br>${item.point_available ? `价格点估计 ${change(item.point_change_pct)}` : '价格点估计未达标，暂不输出趋势线'}<br>${interval.length === 2 ? `80%参考区间 ${change(interval[0])} 至 ${change(interval[1])}` : '区间覆盖尚未达标'}<br><small>回顾验证：候选价格MAE ${evidence.mae_pp == null ? '—' : Number(evidence.mae_pp).toFixed(3)}个百分点；区间实际覆盖 ${probability(evidence.interval_80_coverage)}</small></div>`;
-            }).join('');
-            let chart = '<div class="intraday-review-card">缺少已完成K线，等待行情。</div>';
-            if (bars.length > 1) {
-                const anchor = Number(model.anchor_price || bars.at(-1).close);
-                const width = 860, height = 300, left = 64, right = 44, top = 30, bottom = 42;
-                const forecastSteps = points.length ? Math.max(...points.map((p) => p.h / 5)) : 0;
-                const total = bars.length - 1 + forecastSteps;
-                const allPrices = bars.map((p) => p.close).concat(points.flatMap((p) => [p.price, ...(validInterval(p) ? p.interval_80_pct.map((v) => anchor * (1 + Number(v) / 100)) : [])]));
-                const low = Math.min(...allPrices), high = Math.max(...allPrices);
-                const padding = Math.max((high - low) * .12, anchor * .001);
-                const yMin = low - padding, yMax = high + padding;
-                const x = (index) => left + index / Math.max(1, total) * (width - left - right);
-                const y = (price) => top + (yMax - price) / (yMax - yMin) * (height - top - bottom);
-                const history = bars.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.close).toFixed(1)}`).join(' ');
-                const origin = bars.length - 1;
-                const forecast = [{h: 0, price: anchor}, ...points];
-                const central = forecast.map((p, i) => `${i ? 'L' : 'M'}${x(origin + p.h / 5).toFixed(1)},${y(p.price).toFixed(1)}`).join(' ');
-                const intervalPoints = points.filter(validInterval);
-                const bandPoints = [{h: 0, interval_80_pct: [0, 0]}, ...intervalPoints];
-                const upper = bandPoints.map((p) => `${x(origin + p.h / 5).toFixed(1)},${y(anchor * (1 + p.interval_80_pct[1] / 100)).toFixed(1)}`);
-                const lower = [...bandPoints].reverse().map((p) => `${x(origin + p.h / 5).toFixed(1)},${y(anchor * (1 + p.interval_80_pct[0] / 100)).toFixed(1)}`);
-                const grid = [0, 1, 2, 3].map((i) => {const price = yMin + (yMax - yMin) * i / 3; return `<line x1="${left}" y1="${y(price)}" x2="${width-right}" y2="${y(price)}" stroke="#e2e8f0"/><text x="${left-8}" y="${y(price)+4}" text-anchor="end" font-size="10" fill="#64748b">${formatPrice(price)}</text>`;}).join('');
-                const labels = bars.map((p, i) => i === 0 || i === origin ? `<text x="${x(i)}" y="${height-15}" text-anchor="middle" font-size="10" fill="#64748b">${escapeHtml(String(p.date).slice(11, 16))}</text>` : '').join('')
-                    + points.map((p) => `<text x="${x(origin+p.h/5)}" y="${height-15}" text-anchor="middle" font-size="10" fill="#334155">${escapeHtml(String(p.target_at).slice(11,16))}</text>`).join('');
-                const color = Number(points.at(-1)?.point_change_pct) < 0 ? '#047857' : '#dc2626';
-                const dots = points.map((p) => `<circle cx="${x(origin+p.h/5)}" cy="${y(p.price)}" r="4" fill="${color}"><title>${escapeHtml(String(p.target_at).slice(11,16))} ${change(p.point_change_pct)}</title></circle>`).join('');
-                chart = `<svg class="intraday-trend-chart" viewBox="0 0 ${width} ${height}" data-base-viewbox="0 0 ${width} ${height}" data-stock-code="${escapeHtml(chartStock?.code || '')}" data-trade-date="${escapeHtml(String(chartAnchorAt || '').slice(0,10))}" role="img" aria-label="历史行情与各周期独立模型预测点"><rect x="${left}" y="${top}" width="${width-left-right}" height="${height-top-bottom}" fill="#fff"/>${grid}<path d="${history}" fill="none" stroke="#94a3b8" stroke-width="2"/>${points.length ? `<line x1="${x(origin)}" x2="${x(origin)}" y1="${top}" y2="${height-bottom}" stroke="#64748b" stroke-dasharray="4 4"/>${intervalPoints.length ? `<polygon points="${upper.concat(lower).join(' ')}" fill="${color}" opacity=".1"/>` : ''}<path d="${central}" fill="none" stroke="${color}" stroke-width="3"/>${dots}` : ''}${labels}<text x="${left}" y="16" font-size="11" fill="#64748b">${model.frozen_snapshot ? '原预测锚点历史' : '历史参考'} · 截至 ${escapeHtml(String(chartAnchorAt || '').replace('T', ' ').slice(0, 19))}${points.length ? ' · 彩色点为分周期估计' : ''}${intervalPoints.length ? '，阴影为80%参考区间' : ''}</text></svg>`;
-            }
-            const validation = model.validation || {};
-            const sourceNote = model.prediction_available ? `已按时间先后划分训练、校准、验证和测试；研究样本 ${Number(validation.stocks || 0)} 只沪深主板。历史汇总报告已用于发现问题，因此这仍是回顾验证，后续准确性以真实前瞻快照为准。` : (model.note || '尚无通过当前范围验证的预测。');
-            return `<section class="intraday-trend-forecast"><div class="intraday-trend-head"><h4>5分钟量价研判 · 5 / 15 / 30 / 60 分钟</h4><div class="intraday-trend-tools"><button type="button" data-trend-zoom="out">−</button><button type="button" data-trend-zoom="in">+</button><button type="button" data-trend-reset>重置</button><button type="button" data-trend-fullscreen>全屏</button></div></div><small data-trend-fullscreen-note hidden></small>
-                ${frozenNotice ? `<p class="intraday-review-summary" role="status"><strong>${escapeHtml(frozenNotice)}</strong></p>` : ''}<div class="intraday-action-verdict" role="status"><div><strong>${escapeHtml(action.label || '等待预测验证')}</strong></div><div><p>${escapeHtml(action.reason || '')}</p></div></div><div class="intraday-review-grid">${checkpoints}</div>${chart}<p>${escapeHtml(sourceNote)}</p><p>每个周期分别估计上涨、下跌和震荡三类概率；三者合计100%。周期按交易分钟推进，跳过午休。连线用于阅读不同周期的价格点估计，不能据此判定中途先涨或先跌，也不能视为未来真实K线。</p><button type="button" data-trend-eod-review>复盘当日预测</button><div data-trend-review-result hidden></div></section>`;
-        }
-
-        function bindFiveMinuteTrendControls(panel) {
-            const svg = panel.querySelector('.intraday-trend-chart');
-            if (!svg) return;
-            const section = svg.closest('.intraday-trend-forecast');
-            const base = (svg.dataset.baseViewbox || svg.getAttribute('viewBox') || '0 0 860 300').split(/\s+/).map(Number);
-            const [baseX, baseY, baseWidth, baseHeight] = base;
-            const code = svg.dataset.stockCode || '';
-            const store = window.__fiveMinuteTrendView || (window.__fiveMinuteTrendView = {});
-            if (store.code !== code) Object.assign(store, { code, x: baseX, y: baseY, width: baseWidth, height: baseHeight });
-            const minWidth = baseWidth / 2.5, maxWidth = baseWidth * 1.15;
-            const apply = () => svg.setAttribute('viewBox', `${store.x} ${store.y} ${store.width} ${store.height}`);
-            const zoom = (factor) => {
-                const nextWidth = clamp(store.width * factor, minWidth, maxWidth);
-                const nextHeight = baseHeight * nextWidth / baseWidth;
-                const anchorX = store.x + store.width * 0.68;
-                const anchorY = store.y + store.height * 0.5;
-                store.x = anchorX - (anchorX - store.x) * nextWidth / store.width;
-                store.y = anchorY - (anchorY - store.y) * nextHeight / store.height;
-                store.width = nextWidth;
-                store.height = nextHeight;
-                apply();
-            };
-            panel.querySelector('[data-trend-zoom="in"]')?.addEventListener('click', () => zoom(0.8));
-            panel.querySelector('[data-trend-zoom="out"]')?.addEventListener('click', () => zoom(1.25));
-            panel.querySelector('[data-trend-reset]')?.addEventListener('click', () => {
-                Object.assign(store, { code, x: baseX, y: baseY, width: baseWidth, height: baseHeight });
-                apply();
-            });
-            const fullscreenButton = panel.querySelector('[data-trend-fullscreen]');
-            if (fullscreenButton && section) {
-                const updateFullscreenState = () => {
-                    const active = document.fullscreenElement === section;
-                    fullscreenButton.textContent = active ? '退出全屏' : '全屏';
-                    fullscreenButton.setAttribute('aria-label', active ? '退出全屏趋势图' : '全屏趋势图');
-                    svg.querySelectorAll('.intraday-trend-x-label.minor').forEach((label) => { label.style.display = active ? 'block' : 'none'; });
-                    const note = section.querySelector('[data-trend-fullscreen-note]');
-                    if (note) {
-                        note.hidden = !active;
-                        note.textContent = active ? '全屏保持画面；后台继续记快照，退出后刷新图表' : '';
-                    }
-                };
-                fullscreenButton.addEventListener('click', async () => {
-                    try {
-                        if (document.fullscreenElement === section) await document.exitFullscreen();
-                        else if (section.requestFullscreen) await section.requestFullscreen();
-                    } catch (_) { fullscreenButton.textContent = '全屏不可用'; }
-                });
-                section.addEventListener('fullscreenchange', updateFullscreenState);
-                updateFullscreenState();
-            }
-            panel.querySelector('[data-trend-eod-review]')?.addEventListener('click', async (event) => {
-                const button = event.currentTarget;
-                const resultBox = section?.querySelector('[data-trend-review-result]');
-                if (!resultBox) return;
-                button.disabled = true;
-                button.textContent = '正在对照真实行情…';
-                resultBox.hidden = false;
-                resultBox.textContent = '正在读取该交易日留存的预测快照与后续 5 分钟 K 线。';
-                try {
-                    const saved = await (window.__fiveMinuteSnapshotSave || Promise.resolve({ success: true }));
-                    if (saved && saved.success === false) throw new Error(saved.error || '当前预测快照没有保存成功');
-                    const response = await fetch(`/api/intraday-forecast-journal/${encodeURIComponent(svg.dataset.tradeDate || '')}`);
-                    const payload = await response.json();
-                    if (!response.ok) throw new Error(payload.error || '复盘请求失败');
-                    const data = payload.data || {};
-                    const horizons = [5, 15, 30, 60].map((minutes) => {
-                        const item = data.summary_by_horizon?.[String(minutes)] || {};
-                        const priceSamples = Number(item.price_scored || 0);
-                        const probabilitySamples = Number(item.probability_scored || 0);
-                        const error = priceSamples > 0 && item.mean_absolute_error_pp != null
-                            ? `价格 ${priceSamples} 个样本，平均绝对误差 ${Number(item.mean_absolute_error_pp).toFixed(3)} 个百分点`
-                            : '价格点估计未输出，不计价格误差';
-                        const brier = probabilitySamples > 0 && item.multiclass_brier != null
-                            ? `概率 ${probabilitySamples} 个样本，Brier ${Number(item.multiclass_brier).toFixed(4)}`
-                            : `概率 ${probabilitySamples} 个样本，Brier 待统计`;
-                        const interval = item.interval_80_coverage_pct == null
-                            ? '80%区间覆盖待统计' : `80%区间实际覆盖 ${Number(item.interval_80_coverage_pct).toFixed(1)}%`;
-                        const coverage = item.signal_coverage_pct == null ? '方向信号覆盖待统计' : `有方向信号 ${Number(item.signal_coverage_pct).toFixed(1)}%`;
-                        return `<span>+${minutes} 分：${Number(item.hit || 0)} 命中 / ${Number(item.direction_scored || 0)} 个有方向样本；${coverage}；${brier}；${interval}；${error}</span>`;
-                    }).join('　');
-                    const lines = (data.snapshots || []).map((snapshot) => {
-                        const pieces = [5, 15, 30, 60].map((minutes) => {
-                            const item = snapshot.evaluation?.[String(minutes)] || {};
-                            if (item.status === 'scored') {
-                                const metrics = [item.direction_hit == null ? '未确认方向' : item.direction_hit ? '方向命中' : '方向偏差'];
-                                if (item.brier != null) metrics.push(`概率Brier ${Number(item.brier).toFixed(4)}`);
-                                if (item.interval_80_hit != null) metrics.push(`80%区间${item.interval_80_hit ? '覆盖' : '未覆盖'}`);
-                                metrics.push(item.predicted_change_pct == null ? '价格点估计未启用' : `价格预测 ${Number(item.predicted_change_pct).toFixed(2)}%`);
-                                metrics.push(`实际 ${Number(item.actual_change_pct).toFixed(2)}%`);
-                                return `+${minutes}m ${metrics.join('，')}`;
-                            }
-                            if (item.status === 'direction_unconfirmed') return `+${minutes}m 无方向判断（不计入命中率；实际 ${Number(item.actual_change_pct).toFixed(2)}%）`;
-                            if (item.status === 'not_forward_prediction') return `+${minutes}m 生成时目标已发生，不计入预测成绩`;
-                            if (item.status === 'pending') return `+${minutes}m 等待至 ${item.target_at}`;
-                            if (item.status === 'outside_same_day_session') return `+${minutes}m 超出当日交易时段`;
-                            return `+${minutes}m 实际K线缺失`;
-                        }).join('；');
-                        return `<li>${escapeHtml(snapshot.code)} · ${escapeHtml(snapshot.anchor_bar_at)}，锚点 ${Number(snapshot.anchor_price).toFixed(2)} 元：${escapeHtml(pieces)}</li>`;
-                    }).join('');
-                    resultBox.innerHTML = `<strong>${escapeHtml(data.trade_date || '')} 5分钟预测复盘 · ${Number(data.snapshot_count || 0)} 个快照</strong><div style="display:flex;flex-wrap:wrap;gap:8px;margin:6px 0">${horizons}</div><small>概率Brier越低越好；80%区间的实际覆盖应接近80%，不代表涨跌命中率。未输出价格点估计时不计入价格误差。</small><ul style="margin:4px 0;padding-left:18px">${lines || '<li>本交易日还没有保存的预测快照。部署后首次生成模型概率时开始留存。</li>'}</ul><small>${escapeHtml(data.note || '')}</small>`;
-                } catch (error) {
-                    resultBox.textContent = `复盘失败：${error.message || error}`;
-                } finally {
-                    button.disabled = false;
-                    button.textContent = '复盘当日预测';
-                }
-            });
-            let drag = null;
-            svg.addEventListener('pointerdown', (event) => {
-                drag = { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, x: store.x, y: store.y };
-                svg.setPointerCapture(event.pointerId);
-            });
-            svg.addEventListener('pointermove', (event) => {
-                if (!drag || drag.pointerId !== event.pointerId) return;
-                const rect = svg.getBoundingClientRect();
-                store.x = drag.x - (event.clientX - drag.clientX) * store.width / Math.max(1, rect.width);
-                store.y = drag.y - (event.clientY - drag.clientY) * store.height / Math.max(1, rect.height);
-                apply();
-            });
-            const endDrag = () => { drag = null; };
-            svg.addEventListener('pointerup', endDrag);
-            svg.addEventListener('pointercancel', endDrag);
-            svg.addEventListener('wheel', (event) => {
-                event.preventDefault();
-                zoom(event.deltaY < 0 ? 0.9 : 1.1);
-            }, { passive: false });
-            apply();
-        }
-
-        async function refreshIntradayReview(code) {
-            const panel = $('#intradayReview');
-            panel.hidden = false;
-            if (!panel.dataset.loaded) {
-                panel.innerHTML = '<div class="intraday-review-head"><h3>5分钟盘中观察 · 规则信号（非未来K预测）</h3><span class="intraday-review-state">研判中</span></div><p class="intraday-review-summary">正在核对已收完的分钟量价、政策公告和行业背景…</p>';
-            }
-            const name = chartStock?.name || chartStock?.stock_name || '';
-            const industry = chartStock?.industry || chartStock?.sector || '';
-            const query = new URLSearchParams({ name, industry });
-            const response = await requestJson(`/api/intraday-review/${encodeURIComponent(code)}?${query.toString()}`);
-            if (chartStock?.code !== code || $('#klinePeriod').value !== '5m') return;
-            if (document.fullscreenElement?.classList.contains('intraday-trend-forecast')) {
-                // Keep the fullscreen DOM node alive; calculate and persist the
-                // new forecast snapshot in the background without replacing it.
-                renderFiveMinuteTrendScenario(response.data?.trend_records || [], response.data?.latest_bar_at, response.data || {});
-                return;
-            }
-            panel.dataset.loaded = 'true';
-            renderIntradayReview(response.data || {});
-        }
-
-        function renderKlineEmpty(message) {
-            $('#klineChart').className = 'chart-empty';
-            $('#klineChart').innerHTML = escapeHtml(message || '暂无K线数据');
-            $('#chartStats').innerHTML = '';
-            $('#threeDayScenario').hidden = true;
-            $('#threeDayScenario').innerHTML = '';
-        }
+        // Legacy opportunity/kline/intraday DOM panels removed; main flow uses quick-review & forecast-track.
 
         function estimateOhlcRangeVol(records) {
             const bars = normalizeKlineRecords(records).slice(-20);
@@ -3668,16 +3150,13 @@
             return { start, end, label: `${start} 至 ${end}` };
         }
 
-        async function renderThreeDayScenario(rawRecords, source, targetPanel = $('#threeDayScenario'), rangeOverride = null, stockContext = null, klineMetadata = null) {
+        async function renderThreeDayScenario(rawRecords, source, targetPanel = null, rangeOverride = null, stockContext = null, klineMetadata = null) {
             const panel = targetPanel;
+            if (!panel) return;
             const renderId = (panel._conditionalRenderId || 0) + 1;
             panel._conditionalRenderId = renderId;
             const scenarioStock = stockContext && typeof stockContext === 'object' ? stockContext : null;
             panel.hidden = false;
-            if ($('#klinePeriod') && $('#klinePeriod').value !== 'daily') {
-                panel.innerHTML = '<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3></div><p>请切换到日线，才能根据日线历史波动估算情景范围。</p>';
-                return;
-            }
             const forecastCode = String(scenarioStock?.code || chartStock?.code || selectedStock?.code || '').trim();
             let forecastKline = klineMetadata && typeof klineMetadata === 'object'
                 ? klineMetadata : (scenarioStock || selectedKline || {});
@@ -4295,12 +3774,14 @@
             const effectiveAnchor = forceReload
                 ? String(anchorDate || '').slice(0, 10)
                 : String(window.__selectedTrackAnchorByCode[codeKey] || '').slice(0, 10);
-            const box = document.createElement('div');
+            const existingBox = panel.querySelector('.composite-track-box');
+            const box = existingBox || document.createElement('div');
             box.className = 'composite-track-box';
-            box.style.cssText = 'margin:0;padding:12px 14px;border:1px solid #bfdbfe;border-radius:10px;background:#f8fbff;';
+            box.style.cssText = 'margin:0 0 12px;padding:12px 14px;border:1px solid #bfdbfe;border-radius:10px;background:#f8fbff;';
             box.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;"><strong style="font-size:14px;color:#0f172a;">综合研判 · 先标注后补线 &amp; 历史连续轨迹</strong><span class="pill">加载中…</span></div>';
-            panel.innerHTML = '';
-            panel.appendChild(box);
+            if (!existingBox) {
+                panel.prepend(box);
+            }
             try {
                 const qs = new URLSearchParams({ code: codeKey, days: '15' });
                 if (effectiveAnchor) qs.set('anchor_date', effectiveAnchor);
@@ -4312,10 +3793,16 @@
                 }
                 const td = data.three_day || {};
                 const ht = data.history_track || {};
-                const dirColor = td.direction === '偏强' ? '#dc2626' : (td.direction === '偏弱' ? '#16a34a' : '#2563eb');
+                const rawDir = String(td.direction || '').trim();
+                const displayDir = rawDir || '待研判';
+                const dirColor = rawDir === '高危回避' ? '#991b1b'
+                    : (rawDir === '偏强' ? '#dc2626'
+                        : (rawDir === '偏弱' ? '#16a34a'
+                            : (rawDir === '震荡' ? '#2563eb' : '#64748b')));
+                const dirBg = rawDir === '高危回避' ? '#fee2e2' : '#ffffff';
                 const filledText = td.filled_days > 0
-                    ? `已补线 ${td.filled_days}/3 日 · 方向命中 ${td.hit_days}/${td.filled_days}`
-                    : '待后续交易日收盘自动补线';
+                    ? `已补线 ${td.filled_days}/3 日（T+2/T+3为参考推演，非独立样本）`
+                    : '待后续交易日收盘自动补线（T+2/T+3为参考推演）';
 
                 const render3DaySvg = () => {
                     const targets = Array.isArray(td.targets) ? td.targets : [];
@@ -4488,13 +3975,18 @@
                 const st = ht.stats || {};
                 const hitRateStr = st.hit_rate_pct != null ? `${st.hit_rate_pct}%` : '待验证';
                 const errStr = st.avg_abs_error_pct != null ? `${st.avg_abs_error_pct}%` : '—';
+                const bandStr = st.neutral_band_abs_pct != null ? `±${Number(st.neutral_band_abs_pct).toFixed(1)}%` : '±1.0%';
+                const mom5BaseStr = st.momentum_5d_baseline_hit_rate_pct != null
+                    ? `${st.momentum_5d_baseline_hit_rate_pct}%` : '待样本';
                 const gate = window.__marketTurnoverGate || null;
-                const actionAdvice = td.direction === '偏弱'
-                    ? (gate && gate.is_depressed ? '大盘低迷且结构偏弱 · 坚决回避不抄底' : '结构偏弱 · 注意风控回避')
-                    : (gate && gate.is_depressed
-                        ? '大盘低迷期 · 暂观望不追高'
-                        : (td.direction === '偏强' ? '量能达标 · 可结合支撑关注' : '箱体震荡 · 高抛低吸为主'));
-                const adviceColor = gate && gate.is_depressed ? '#b91c1c' : dirColor;
+                const actionAdvice = td.direction === '高危回避'
+                    ? '触发硬风控红线 · 高危回避，严禁抄底'
+                    : (td.direction === '偏弱'
+                        ? (gate && gate.is_depressed ? '大盘低迷且结构偏弱 · 注意风控回避' : '结构偏弱 · 谨慎观察')
+                        : (td.direction === '偏强'
+                            ? (gate && gate.is_depressed ? '大盘低迷期 · 暂观望不追高' : '结构偏强 · 结合ATR波动带观察')
+                            : (td.direction === '震荡' ? '箱体震荡 · 等待方向确认' : '尚未产出方向结论 · 仅作数据观察')));
+                const adviceColor = (td.direction === '高危回避' || (gate && gate.is_depressed)) ? '#b91c1c' : dirColor;
 
                 const anchors = Array.isArray(data.available_anchors) ? data.available_anchors : [];
                 const anchorSelectHtml = anchors.length > 1
@@ -4615,9 +4107,9 @@
                         </div>
                     </div>
                     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;margin-bottom:10px;">
-                        <div style="padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;">
-                            <div style="font-size:11px;color:#64748b;">一句话定性与建议</div>
-                            <div style="margin-top:3px;font-size:16px;font-weight:800;color:${dirColor};">${escapeHtml(td.direction || '震荡')}</div>
+                        <div style="padding:9px 11px;border:1px solid ${rawDir === '高危回避' ? '#fca5a5' : '#e2e8f0'};border-radius:8px;background:${dirBg};">
+                            <div style="font-size:11px;color:#64748b;">正式结论 · 方向与风控（阈值 ${escapeHtml(bandStr)}）</div>
+                            <div style="margin-top:3px;font-size:16px;font-weight:800;color:${dirColor};">${escapeHtml(displayDir)}</div>
                             <div style="margin-top:2px;font-size:12px;font-weight:600;color:${adviceColor};">${escapeHtml(actionAdvice)}</div>
                         </div>
                         <div style="padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;">
@@ -4629,9 +4121,9 @@
                             </div>
                         </div>
                         <div style="padding:9px 11px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;">
-                            <div style="font-size:11px;color:#64748b;">历史预测战绩（客观复盘）</div>
-                            <div style="margin-top:3px;font-size:16px;font-weight:800;color:#0f172a;">命中率 ${hitRateStr}</div>
-                            <div style="margin-top:2px;font-size:12px;color:#475569;">已复盘 ${st.evaluated_count || 0} 次 · 平均误差 ${errStr}</div>
+                            <div style="font-size:11px;color:#64748b;">T+1 历史复盘（中性带 ${escapeHtml(bandStr)}）</div>
+                            <div style="margin-top:3px;font-size:15px;font-weight:800;color:#0f172a;">命中率 ${hitRateStr} <span style="font-size:11px;font-weight:500;color:#64748b;">(已复盘 ${st.evaluated_count || 0}/${st.total_predictions || 0})</span></div>
+                            <div style="margin-top:2px;font-size:11.5px;color:#475569;">T+1平均误差 ${errStr} · 同分母5日动量基线 ${mom5BaseStr}</div>
                         </div>
                     </div>
                     <div data-track-pane="3d">
@@ -4789,661 +4281,7 @@
             }).join('')}</ul>`;
         }
 
-        function drawKline(records) {
-            const host = $('#klineChart');
-            const cleanRecords = normalizeKlineRecords(records);
-            if (!cleanRecords.length) {
-                renderKlineEmpty('暂无K线数据');
-                return;
-            }
-
-            const width = Math.max(560, host.clientWidth || 720);
-            const height = 360;
-            const margin = { top: 26, right: 64, bottom: 26, left: 56 };
-            const mainHeight = 226;
-            const volumeGap = 18;
-            const volumeHeight = 62;
-            const mainBottom = margin.top + mainHeight;
-            const volumeTop = mainBottom + volumeGap;
-            const volumeBottom = volumeTop + volumeHeight;
-            const plotWidth = width - margin.left - margin.right;
-            const slotWidth = plotWidth / cleanRecords.length;
-            const candleWidth = Math.max(3, Math.min(12, slotWidth * 0.58));
-            const xForIndex = (index) => margin.left + index * slotWidth + slotWidth / 2;
-
-            const ma5 = movingAverage(cleanRecords, 5);
-            const ma10 = movingAverage(cleanRecords, 10);
-            const ma20 = movingAverage(cleanRecords, 20);
-            const pricePool = [
-                ...cleanRecords.map((item) => item.high),
-                ...cleanRecords.map((item) => item.low),
-                ...ma5,
-                ...ma10,
-                ...ma20,
-            ].filter(Number.isFinite);
-            let priceMin = Math.min(...pricePool);
-            let priceMax = Math.max(...pricePool);
-            if (priceMax === priceMin) {
-                const pad = priceMax ? Math.abs(priceMax) * 0.03 : 1;
-                priceMin -= pad;
-                priceMax += pad;
-            } else {
-                const pad = (priceMax - priceMin) * 0.06;
-                priceMin -= pad;
-                priceMax += pad;
-            }
-            const yForPrice = (value) => margin.top + (priceMax - value) / (priceMax - priceMin) * mainHeight;
-            const volMax = Math.max(1, ...cleanRecords.map((item) => item.volume || 0));
-            const yForVolume = (value) => volumeBottom - (value || 0) / volMax * volumeHeight;
-
-            const priceGrid = Array.from({ length: 5 }, (_, index) => {
-                const value = priceMax - index * ((priceMax - priceMin) / 4);
-                const y = yForPrice(value);
-                return `<g>
-                    <line x1="${margin.left}" y1="${y.toFixed(1)}" x2="${width - margin.right}" y2="${y.toFixed(1)}" stroke="#e2e8f0" stroke-width="1"/>
-                    <text x="${width - 10}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#64748b" font-size="11">${formatPrice(value)}</text>
-                </g>`;
-            }).join('');
-
-            const dateTickIndexes = Array.from(new Set([
-                0,
-                Math.floor((cleanRecords.length - 1) * 0.25),
-                Math.floor((cleanRecords.length - 1) * 0.5),
-                Math.floor((cleanRecords.length - 1) * 0.75),
-                cleanRecords.length - 1,
-            ])).filter((index) => index >= 0);
-            const dateTicks = dateTickIndexes.map((index) => {
-                const x = xForIndex(index);
-                const date = cleanRecords[index].date.replace(/^\d{4}-/, '');
-                return `<g>
-                    <line x1="${x.toFixed(1)}" y1="${volumeTop}" x2="${x.toFixed(1)}" y2="${volumeBottom + 4}" stroke="#e2e8f0" stroke-width="1"/>
-                    <text x="${x.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#64748b" font-size="11">${escapeHtml(date)}</text>
-                </g>`;
-            }).join('');
-
-            const candles = cleanRecords.map((item, index) => {
-                const x = xForIndex(index);
-                const yHigh = yForPrice(item.high);
-                const yLow = yForPrice(item.low);
-                const yOpen = yForPrice(item.open);
-                const yClose = yForPrice(item.close);
-                const up = item.close >= item.open;
-                const color = up ? '#dc2626' : '#059669';
-                const fill = up ? '#fff7f7' : '#059669';
-                const bodyY = Math.min(yOpen, yClose);
-                const bodyH = Math.max(2, Math.abs(yClose - yOpen));
-                const volumeY = yForVolume(item.volume);
-                return `<g>
-                    <line x1="${x.toFixed(1)}" y1="${yHigh.toFixed(1)}" x2="${x.toFixed(1)}" y2="${yLow.toFixed(1)}" stroke="${color}" stroke-width="1.2"/>
-                    <rect x="${(x - candleWidth / 2).toFixed(1)}" y="${bodyY.toFixed(1)}" width="${candleWidth.toFixed(1)}" height="${bodyH.toFixed(1)}" fill="${fill}" stroke="${color}" stroke-width="1.2" rx="1"/>
-                    <rect x="${(x - candleWidth / 2).toFixed(1)}" y="${volumeY.toFixed(1)}" width="${candleWidth.toFixed(1)}" height="${Math.max(1, volumeBottom - volumeY).toFixed(1)}" fill="${color}" opacity="0.32" rx="1"/>
-                </g>`;
-            }).join('');
-
-            const ma5Path = buildLinePath(ma5, xForIndex, yForPrice);
-            const ma10Path = buildLinePath(ma10, xForIndex, yForPrice);
-            const ma20Path = buildLinePath(ma20, xForIndex, yForPrice);
-            const first = cleanRecords[0];
-            const last = cleanRecords[cleanRecords.length - 1];
-            const lastY = yForPrice(last.close);
-            const ma5Last = ma5.findLast ? ma5.findLast(Number.isFinite) : ma5.filter(Number.isFinite).slice(-1)[0];
-            const ma10Last = ma10.findLast ? ma10.findLast(Number.isFinite) : ma10.filter(Number.isFinite).slice(-1)[0];
-            const ma20Last = ma20.findLast ? ma20.findLast(Number.isFinite) : ma20.filter(Number.isFinite).slice(-1)[0];
-
-            host.className = 'kline-chart-ready';
-            host.innerHTML = `<svg class="kline-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="标准K线图">
-                <rect width="${width}" height="${height}" fill="#ffffff"/>
-                <rect x="${margin.left}" y="${margin.top}" width="${plotWidth}" height="${mainHeight}" fill="#ffffff"/>
-                <rect x="${margin.left}" y="${volumeTop}" width="${plotWidth}" height="${volumeHeight}" fill="#fbfdff"/>
-                ${priceGrid}
-                <line x1="${margin.left}" y1="${mainBottom}" x2="${width - margin.right}" y2="${mainBottom}" stroke="#cbd5e1" stroke-width="1"/>
-                <line x1="${margin.left}" y1="${volumeTop}" x2="${width - margin.right}" y2="${volumeTop}" stroke="#cbd5e1" stroke-width="1"/>
-                ${dateTicks}
-                ${candles}
-                ${ma5Path ? `<path d="${ma5Path}" fill="none" stroke="#f59e0b" stroke-width="1.5"/>` : ''}
-                ${ma10Path ? `<path d="${ma10Path}" fill="none" stroke="#2563eb" stroke-width="1.5"/>` : ''}
-                ${ma20Path ? `<path d="${ma20Path}" fill="none" stroke="#7c3aed" stroke-width="1.5"/>` : ''}
-                <line x1="${margin.left}" y1="${lastY.toFixed(1)}" x2="${width - margin.right}" y2="${lastY.toFixed(1)}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="4 4"/>
-                <rect x="${width - margin.right + 5}" y="${(lastY - 9).toFixed(1)}" width="54" height="18" fill="#f8fafc" stroke="#cbd5e1" rx="4"/>
-                <text x="${width - margin.right + 32}" y="${(lastY + 4).toFixed(1)}" text-anchor="middle" fill="#334155" font-size="11">${formatPrice(last.close)}</text>
-                <text x="${margin.left}" y="17" fill="#475569" font-size="12">${escapeHtml(first.date)} - ${escapeHtml(last.date)}</text>
-                <text x="${margin.left + 190}" y="17" fill="#f59e0b" font-size="12">MA5 ${formatPrice(ma5Last)}</text>
-                <text x="${margin.left + 280}" y="17" fill="#2563eb" font-size="12">MA10 ${formatPrice(ma10Last)}</text>
-                <text x="${margin.left + 378}" y="17" fill="#7c3aed" font-size="12">MA20 ${formatPrice(ma20Last)}</text>
-                <text x="${margin.left}" y="${volumeTop - 6}" fill="#64748b" font-size="11">成交量 ${formatVolume(volMax)}</text>
-                <g id="klineCrosshair" style="display:none">
-                    <line id="klineCrossX" x1="0" y1="${margin.top}" x2="0" y2="${volumeBottom}" stroke="#64748b" stroke-width="1" stroke-dasharray="3 3"/>
-                    <line id="klineCrossY" x1="${margin.left}" y1="0" x2="${width - margin.right}" y2="0" stroke="#64748b" stroke-width="1" stroke-dasharray="3 3"/>
-                    <circle id="klineCrossPoint" cx="0" cy="0" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1.5"/>
-                </g>
-                <rect x="${margin.left}" y="${margin.top}" width="${plotWidth}" height="${volumeBottom - margin.top}" fill="transparent"/>
-            </svg><div class="kline-tooltip" hidden></div>`;
-
-            const svg = host.querySelector('.kline-svg');
-            const tooltip = host.querySelector('.kline-tooltip');
-            const crosshair = host.querySelector('#klineCrosshair');
-            const crossX = host.querySelector('#klineCrossX');
-            const crossY = host.querySelector('#klineCrossY');
-            const crossPoint = host.querySelector('#klineCrossPoint');
-
-            svg.addEventListener('mousemove', (event) => {
-                const rect = svg.getBoundingClientRect();
-                const viewX = (event.clientX - rect.left) * width / rect.width;
-                const index = clamp(Math.floor((viewX - margin.left) / slotWidth), 0, cleanRecords.length - 1);
-                const item = cleanRecords[index];
-                const x = xForIndex(index);
-                const y = yForPrice(item.close);
-                const up = item.close >= item.open;
-                crosshair.style.display = '';
-                crossX.setAttribute('x1', x.toFixed(1));
-                crossX.setAttribute('x2', x.toFixed(1));
-                crossY.setAttribute('y1', y.toFixed(1));
-                crossY.setAttribute('y2', y.toFixed(1));
-                crossPoint.setAttribute('cx', x.toFixed(1));
-                crossPoint.setAttribute('cy', y.toFixed(1));
-                crossPoint.setAttribute('fill', up ? '#dc2626' : '#059669');
-                tooltip.hidden = false;
-                tooltip.innerHTML = `
-                    <strong>${escapeHtml(item.date)}</strong><br>
-                    开 ${formatPrice(item.open)}　高 ${formatPrice(item.high)}<br>
-                    收 <span class="${up ? 'change-up' : 'change-down'}">${formatPrice(item.close)}</span>　低 ${formatPrice(item.low)}<br>
-                    涨跌 ${formatChange(item.pct_chg)}　量 ${formatVolume(item.volume)}
-                `;
-                const localX = x / width * rect.width;
-                const localY = y / height * rect.height;
-                tooltip.style.left = `${clamp(localX + 12, 8, rect.width - 178)}px`;
-                tooltip.style.top = `${clamp(localY - 42, 8, rect.height - 96)}px`;
-            });
-            svg.addEventListener('mouseleave', () => {
-                crosshair.style.display = 'none';
-                tooltip.hidden = true;
-            });
-        }
-
-        function renderChartStats(payload) {
-            const records = payload?.records || [];
-            if (!records.length) {
-                $('#chartStats').innerHTML = '';
-                return;
-            }
-            const first = records[0];
-            const last = records[records.length - 1];
-            const change = ((Number(last.close) - Number(first.close)) / Number(first.close) * 100) || 0;
-            const volumes = records.map((item) => Number(item.volume || 0));
-            const avgVolume = volumes.reduce((sum, item) => sum + item, 0) / Math.max(1, volumes.length);
-            const high = Math.max(...records.map((item) => Number(item.high)).filter(Number.isFinite));
-            const low = Math.min(...records.map((item) => Number(item.low)).filter(Number.isFinite));
-            const adjustmentContract = payload?.adjustment_contract || {};
-            const adjustmentParameters = adjustmentContract.parameters || {};
-            const adjustmentAnchor = String(adjustmentParameters.adjustment_anchor_date || '').slice(0, 10);
-            const adjustmentLabel = payload?.price_adjustment === 'qfq' && adjustmentContract.basis_reference_status === 'known'
-                ? `前复权 · 基准 ${adjustmentAnchor || '未知'}`
-                : `未核验（${payload?.price_adjustment || '口径未知'}）`;
-            $('#chartStats').innerHTML = `
-                <div class="mini-stat"><span>数据源 / 复权口径</span><strong>${escapeHtml(payload.source || '-')} · ${escapeHtml(adjustmentLabel)}</strong></div>
-                <div class="mini-stat"><span>区间涨跌</span><strong class="${changeClass(change)}">${formatChange(change)}</strong></div>
-                <div class="mini-stat"><span>最新收盘</span><strong>${formatPrice(last.close)}</strong></div>
-                <div class="mini-stat"><span>高/低</span><strong>${formatPrice(high)} / ${formatPrice(low)}</strong></div>
-                <div class="mini-stat"><span>均量</span><strong>${formatVolume(avgVolume)}</strong></div>
-            `;
-        }
-
-        function renderQuantModels(models = []) {
-            const maxCount = Math.max(1, ...models.map((item) => Number(item.count || 0)));
-            const cards = models.map((item) => {
-                const width = Math.max(6, Number(item.count || 0) / maxCount * 100);
-                const examples = (item.examples || []).map((stock) => `${stock.name}(${stock.code})`).join(' / ');
-                return `<div class="model-card">
-                    <div class="model-card-top">
-                        <p class="model-name">${escapeHtml(item.name)}</p>
-                        <span class="pill">${item.count}次</span>
-                    </div>
-                    <p class="model-desc"><strong>${escapeHtml(item.category)} · ${escapeHtml(item.focus)}</strong></p>
-                    <p class="model-desc">${escapeHtml(item.description)}</p>
-                    <div class="heat-meter"><span style="width:${width}%"></span></div>
-                    <p class="list-meta">${escapeHtml(examples || '暂无样本')}</p>
-                </div>`;
-            });
-            $('#quantModelGrid').innerHTML = cards.length ? cards.join('') : '<div class="empty">暂无模型触发数据</div>';
-        }
-
-        function renderTopMovers(items = []) {
-            const rows = items.map((stock) => `
-                <div class="list-item" data-stock-code="${escapeHtml(stock.code)}" data-stock-name="${escapeHtml(stock.name)}" data-sector="${escapeHtml(stock.sector || '')}">
-                    <div>
-                        <p class="list-title">${escapeHtml(stock.name)} <span class="hero-code">${escapeHtml(stock.code)}</span></p>
-                        <p class="list-meta">${escapeHtml(stock.sector || '')} · 最新价 ${Number(stock.price || 0).toFixed(2)}</p>
-                    </div>
-                    <span class="${changeClass(stock.change)}">${formatChange(stock.change)}</span>
-                </div>
-            `);
-            $('#topMovers').innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无异动数据</div>';
-        }
-
-        function renderSectors(sectors = []) {
-            const rows = sectors.map((sector) => {
-                const leader = sector.leader ? `${sector.leader.name} ${formatChange(sector.leader.change)}` : '暂无领涨样本';
-                return `<div class="list-item" data-sector="${escapeHtml(sector.name || '')}">
-                    <div>
-                        <p class="list-title">${escapeHtml(sector.name)}</p>
-                        <p class="list-meta">${escapeHtml(leader)} · 监控 ${sector.monitored_count} 只</p>
-                    </div>
-                    <span class="${changeClass(sector.avg_change)}">${formatChange(sector.avg_change)}</span>
-                </div>`;
-            });
-            $('#sectorList').innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无板块数据</div>';
-        }
-
-        function safeExternalUrl(url) {
-            const text = String(url || '').trim();
-            return /^https?:\/\//i.test(text) ? text : '';
-        }
-
-        function renderJinshiFeed(items = [], intelligence = {}) {
-            const rows = items.slice(0, 12).map((item) => {
-                const timeText = String(item.time || '').slice(11, 16) || '--:--';
-                const href = safeExternalUrl(item.url);
-                const tag = item.important ? '<span class="intel-badge important">重要</span>' : '';
-                const body = `
-                    <span class="intel-time">${escapeHtml(timeText)}</span>
-                    <div>
-                        <p class="intel-title">${escapeHtml(item.title || '')}</p>
-                        <div class="intel-meta">
-                            <span>${escapeHtml(item.source || '金十数据')}</span>
-                            ${tag}
-                        </div>
-                    </div>
-                `;
-                return href
-                    ? `<a class="intel-item" href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${body}</a>`
-                    : `<div class="intel-item">${body}</div>`;
-            });
-            $('#jinshiMeta').textContent = intelligence.updated_at ? `更新 ${String(intelligence.updated_at).slice(11, 16)}` : '实时';
-            $('#jinshiFeed').innerHTML = rows.length ? rows.join('') : '<div class="empty">金十快讯暂不可用</div>';
-        }
-
-        const NEWS_POSITIVE_TERMS = ['利好', '获批', '中标', '签约', '订单', '增长', '扭亏', '突破', '新高', '扩产', '回购', '增持', '上调', '支持', '鼓励', '补贴', '优惠', '试点', '纳入'];
-        const NEWS_NEGATIVE_TERMS = ['利空', '处罚', '立案', '调查', '诉讼', '亏损', '下滑', '减少', '减持', '问询', '违规', '整改', '风险', '下调', '暂停', '终止', '制裁', '限制'];
-        const POLICY_TERMS = ['政策', '国务院', '部委', '监管', '财政部', '发改委', '工信部', '证监会', '央行', '补贴', '产业规划', '指导意见', '实施方案', '通知', '办法', '条例', '试点', '目录', '印发'];
-
-        function classifyNewsItem(item) {
-            const text = `${item.title || ''} ${item.summary || ''}`;
-            const positive = NEWS_POSITIVE_TERMS.filter((term) => text.includes(term));
-            const negative = NEWS_NEGATIVE_TERMS.filter((term) => text.includes(term));
-            const policyTerms = POLICY_TERMS.filter((term) => text.includes(term));
-            let tone = '中性 / 无法判断';
-            let toneClass = '';
-            if (positive.length > negative.length) { tone = '偏利好线索'; toneClass = 'positive'; }
-            else if (negative.length > positive.length) { tone = '偏利空线索'; toneClass = 'negative'; }
-            else if (positive.length && negative.length) tone = '正负交织';
-            let policyDirection = '方向待核实';
-            if (policyTerms.length) {
-                const supportTerms = ['支持', '鼓励', '补贴', '优惠', '试点', '纳入', '推动', '扶持'];
-                const constraintTerms = ['限制', '禁止', '处罚', '收紧', '整改', '规范', '淘汰'];
-                const support = supportTerms.filter((term) => text.includes(term)).length;
-                const constraint = constraintTerms.filter((term) => text.includes(term)).length;
-                policyDirection = support > constraint ? '偏支持线索' : constraint > support ? '偏约束线索' : '方向待核实';
-            }
-            return { positive, negative, policyTerms, tone, toneClass, policyDirection };
-        }
-
-        function formatNewsPublishTime(item = {}) {
-            const raw = String(item.publish_date || item.publish_time || item.time || '').replace('T', ' ').trim();
-            const full = raw.match(/20\d{2}[-/.]\d{1,2}[-/.]\d{1,2}(?:\s+\d{1,2}:\d{2})?/);
-            return full ? full[0].replaceAll('/', '-').replaceAll('.', '-') : (raw.slice(11, 16) || '时间未标明');
-        }
-
-        function renderOfficialPolicyFeed(policy = {}) {
-            const sources = Array.isArray(policy.sources) ? policy.sources : [];
-            const items = Array.isArray(policy.items) ? policy.items : [];
-            const sourceTags = sources.map((source) => {
-                const failed = !['ok', 'empty'].includes(source.status);
-                const status = source.status === 'ok' ? `${Number(source.count || 0)} 条` : source.status === 'empty' ? '本次未提取到' : '抓取失败';
-                const label = `${source.platform || '政策官网'} ${status}`;
-                return `<a class="official-policy-source ${failed ? 'failed' : ''}" href="${escapeHtml(safeExternalUrl(source.url) || '#')}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(source.error || source.tier || '')}">${escapeHtml(label)}</a>`;
-            }).join('');
-            const cards = items.slice(0, 10).map((item) => {
-                const href = safeExternalUrl(item.url);
-                const title = href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(item.title || '查看政策原文')}</a>` : escapeHtml(item.title || '政策信息');
-                return `<article class="official-policy-item"><div>${title}</div><p>${escapeHtml(item.record_label || item.source_kind || '官方信息')} · ${escapeHtml(item.platform || item.source || '官网')} · ${escapeHtml(item.publish_date || '官网列表未识别日期')} · ${escapeHtml(item.stage || '阶段待核')}</p><p>${escapeHtml(item.stage_basis || '')}</p></article>`;
-            }).join('');
-            const updated = policy.updated_at ? String(policy.updated_at).replace('T', ' ').slice(0, 19) : '尚未更新';
-            const loading = !policy.sources ? '正在从政府及监管部门官网读取原文列表…' : '';
-            const error = policy.error ? `<p class="source-hierarchy-note">官网采集暂不可用：${escapeHtml(policy.error)}。以下官网入口仍可直接打开核对。</p>` : '';
-            return `<section class="official-policy-feed"><div class="official-policy-feed-head"><div><h4>官方政策、经济会议与宏观数据</h4><p class="source-hierarchy-note">接入政府网经济会议、国家统计局宏观数据、人民银行货币政策委员会及财政、商务、发改和工信等官方列表。来源状态与实际提取条数逐项显示。</p></div><span class="muted">实际提取 ${Number(policy.total_count || 0)} 条 · 更新 ${escapeHtml(updated)}</span></div><div class="official-policy-sources">${sourceTags || '<span class="official-policy-source">官网采集初始化中</span>'}</div>${loading ? `<p class="muted">${loading}</p>` : ''}${error}${cards ? `<div class="official-policy-list">${cards}</div>` : (sources.length ? '<p class="muted">本次官网列表未提取到可展示条目；请看各来源状态并可手动打开官网核对。</p>' : '')}<p class="source-hierarchy-note">宏观会议与统计数据只作市场背景，不自动计入个股支持依据，也不直接推出涨跌；政策阶段按标题初标，须核对原文、适用行业和实施日期。${escapeHtml(policy.note || '')}</p></section>`;
-        }
-
-        async function loadOfficialPolicyFeed(forceRefresh = false) {
-            const button = $('#refreshOfficialPolicyBtn');
-            if (button) button.disabled = true;
-            try {
-                const suffix = forceRefresh ? '?refresh=1' : '';
-                const policy = await requestJson(`/api/official-policy-feed${suffix}`);
-                quickIntelGlobalData = { ...quickIntelGlobalData, official_policy: policy };
-                renderQuickIntel(quickIntelGlobalData);
-            } catch (error) {
-                quickIntelGlobalData = { ...quickIntelGlobalData, official_policy: { sources: [], items: [], error: error.message || '官网来源读取失败' } };
-                renderQuickIntel(quickIntelGlobalData);
-            } finally {
-                if (button) button.disabled = false;
-            }
-        }
-
-        function renderNewsSummary(items = [], scope = '资讯') {
-            const usable = items.filter((item) => item.status !== 'external_link');
-            if (!usable.length) return '<section class="quick-intel-summary"><h4>资讯研判摘要</h4><p>目前没有已匹配的资讯可供判断；这不代表该股票没有利好或利空。</p><div class="quick-intel-policy"><b>政策信息</b><p>目前没有匹配到可归纳的政策资讯。</p></div></section>';
-            const classified = usable.map((item) => ({ item, result: classifyNewsItem(item) }));
-            const positiveCount = classified.filter(({ result }) => result.positive.length > result.negative.length).length;
-            const negativeCount = classified.filter(({ result }) => result.negative.length > result.positive.length).length;
-            const mixedCount = classified.filter(({ result }) => result.positive.length && result.negative.length).length;
-            let overall = '中性 / 方向不明';
-            if (positiveCount > negativeCount) overall = '偏利好线索';
-            else if (negativeCount > positiveCount) overall = '偏利空线索';
-            else if (positiveCount || negativeCount || mixedCount) overall = '多空交织';
-            const unclearCount = classified.length - positiveCount - negativeCount;
-            const policies = classified.filter(({ result }) => result.policyTerms.length);
-            const policyHtml = policies.length ? `<div class="quick-intel-policy"><b>政策信息摘要（${policies.length} 条）</b>${policies.map(({ item, result }) => {
-                const href = safeExternalUrl(item.url);
-                const title = item.title || item.summary || '政策相关信息';
-                const titleHtml = href ? `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a>` : escapeHtml(title);
-                const content = item.summary && item.summary !== title
-                    ? `内容摘要：${escapeHtml(item.summary)}`
-                    : '目前采集内容主要为标题，需打开原文核对政策范围、实施时间和适用对象。';
-                const source = item.platform || item.source || '来源未标明';
-                const stock = item.stockName ? `${escapeHtml(item.stockName)} ${escapeHtml(item.code || '')} · ` : '';
-                return `<div class="quick-intel-policy-item"><p><b>${stock}${titleHtml}</b> <span class="quick-intel-signal">${escapeHtml(result.policyDirection)}</span></p><p>${content}</p><p>来源：${escapeHtml(source)} · 关键词：${escapeHtml(result.policyTerms.join('、'))}</p></div>`;
-            }).join('')}</div>` : '<div class="quick-intel-policy"><b>政策信息</b><p>当前收集结果中未识别到明确政策类资讯。</p></div>';
-            return `<section class="quick-intel-summary"><h4>${escapeHtml(scope)} · ${overall}</h4><p>基于 ${classified.length} 条已匹配资讯关键词归纳：偏正面 ${positiveCount} 条、偏风险 ${negativeCount} 条、方向不明/交织 ${unclearCount} 条。此倾向只依据标题和摘要文字，不等同于股价影响结论。</p>${policyHtml}</section>`;
-        }
-
-        function renderQuickIntel(intelligence = {}) {
-            if (intelligence && Object.keys(intelligence).length) quickIntelGlobalData = intelligence;
-            const codes = getQuickReviewCodes();
-            if (codes.length) {
-                renderStockRelatedIntel(codes);
-                return;
-            }
-            quickIntelRequest += 1;
-            if (!$('#quickIntelTitle') || !$('#quickIntelFeed')) return;
-            $('#quickIntelTitle').textContent = '全市场快讯（背景参考）';
-            $('#quickIntelNote').textContent = '来源优先级：上市公司/交易所原文核验 ＞ 政府政策官网原文 ＞ 财经快讯 ＞ 社区情绪线索。已接入官方政策、经济会议与宏观数据来源；逐项状态见下方。上市公司公告的全站聚合尚未接入。快讯仅作线索，社区评论不计入已核实依据；标题关键词归类不等于股价判断。';
-            renderGlobalQuickIntel(quickIntelGlobalData);
-        }
-
-        async function renderStockRelatedIntel(codes) {
-            const requestId = ++quickIntelRequest;
-            const feed = $('#quickIntelFeed');
-            if (!feed || !$('#quickIntelTitle')) return;
-            $('#quickIntelTitle').textContent = `研判股票关联资讯（${codes.length} 只）`;
-            $('#quickIntelMeta').textContent = '正在匹配资讯…';
-            $('#quickIntelSources').innerHTML = codes.map((code) => `<span class="quick-source-tag connected">${escapeHtml(code)}</span>`).join('');
-            $('#quickIntelNote').textContent = '当前先核对上市公司/交易所原文，其次看政府政策官网，再用财经快讯补充；已接入官方政策、经济会议与宏观数据来源，上市公司公告全站聚合尚未接入。下方政策是全市场背景，未确认与本股关联前不计为个股依据。外部新闻/研报/社区检索入口不代表已抓取；社区评论不计入核实依据。';
-            feed.innerHTML = '<p class="muted">正在读取所输入股票的关联资讯…</p>';
-
-            const settled = [];
-            for (let index = 0; index < codes.length; index += 4) {
-                const batch = await Promise.all(codes.slice(index, index + 4).map(async (code) => {
-                    try { return { code, data: await fetchQuickStockContext(code) }; }
-                    catch (error) { return { code, error }; }
-                }));
-                settled.push(...batch);
-                if (requestId !== quickIntelRequest) return;
-            }
-
-            const matched = [];
-            const searchEntries = [];
-            const quoteEntries = [];
-            for (const item of settled) {
-                if (item.error) continue;
-                const stock = item.data.stock || {};
-                const quote = item.data.quote || {};
-                const name = stock.name || quote.name || item.code;
-                const price = quote.available === false || quote.price == null
-                    ? '行情暂无'
-                    : `${Number(quote.price).toFixed(2)}（${quote.change_pct == null ? '--' : `${Number(quote.change_pct) > 0 ? '+' : ''}${Number(quote.change_pct).toFixed(2)}%`}）`;
-                quoteEntries.push(`<span class="quick-source-tag">${escapeHtml(name)} ${escapeHtml(item.code)} · ${escapeHtml(price)}</span>`);
-                for (const entry of item.data.news || []) {
-                    const row = { ...entry, code: item.code, stockName: name };
-                    if (entry.status === 'external_link') searchEntries.push(row);
-                    else matched.push(row);
-                }
-            }
-
-            const uniqueMatched = [...new Map(matched.map((item) => [`${item.code}|${item.platform}|${item.title}`, item])).values()].slice(0, 20);
-            const matchedBySource = new Map();
-            uniqueMatched.forEach((item) => {
-                const platform = item.platform || item.source || '来源未标明';
-                matchedBySource.set(platform, (matchedBySource.get(platform) || 0) + 1);
-            });
-            const stockSourceTags = [...matchedBySource].map(([platform, count]) => `<span class="quick-source-tag connected">${escapeHtml(platform)} ${count} 条匹配</span>`);
-            const policy = quickIntelGlobalData.official_policy || {};
-            const policyContext = `${renderOfficialPolicyFeed(policy)}<p class="source-hierarchy-note">以上是全市场政策背景；系统尚未确认其适用于本次输入股票，不会自动计入个股的已核实利好/利空依据。</p>`;
-            const articleHtml = uniqueMatched.map((item) => {
-                const title = item.title || item.summary || '';
-                const signal = classifyNewsItem(item);
-                const href = safeExternalUrl(item.url);
-                const titleHtml = href
-                    ? `<a class="quick-intel-title" href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a>`
-                    : `<p class="quick-intel-title">${escapeHtml(title)}</p>`;
-                const time = formatNewsPublishTime(item);
-                const summary = item.summary ? `<p class="quick-result-note">${escapeHtml(item.summary)}</p>` : '';
-                return `<article class="quick-intel-item"><time class="quick-intel-time">${escapeHtml(time)}</time><div><span class="quick-intel-signal ${signal.toneClass}">${escapeHtml(signal.tone)}</span>${signal.policyTerms.length ? '<span class="quick-intel-signal">政策</span>' : ''}${titleHtml}${summary}<div class="quick-intel-source">${escapeHtml(item.stockName)} ${escapeHtml(item.code)} · ${escapeHtml(item.platform || item.source || '关联资讯')}</div></div></article>`;
-            });
-            const uniqueSearch = [...new Map(searchEntries.map((item) => [`${item.code}|${item.platform}|${item.url}`, item])).values()].slice(0, 24);
-            const searchHtml = uniqueSearch.map((item) => {
-                const href = safeExternalUrl(item.url);
-                return href ? `<a class="button secondary compact" href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(item.stockName)} ${escapeHtml(item.code)} · ${escapeHtml(item.platform || '外部检索')}</a>` : '';
-            }).filter(Boolean);
-            const failedCodes = settled.filter((item) => item.error).map((item) => escapeHtml(item.code));
-            feed.innerHTML = `${quoteEntries.length ? `<div class="quick-intel-sources">${quoteEntries.join('')}</div>` : ''}${stockSourceTags.length ? `<div class="quick-intel-sources"><b>个股匹配条数</b>${stockSourceTags.join('')}</div>` : '<p class="source-hierarchy-note">当前没有匹配到可计数的个股资讯。外部检索入口不代表系统已抓取到内容。</p>'}${renderNewsSummary(uniqueMatched, '个股资讯汇总')}${articleHtml.join('')}${policyContext}${searchHtml.length ? `<div class="quick-intel-sources"><b>外部检索入口（未计为抓取条数）</b>${searchHtml.join('')}</div>` : ''}${failedCodes.length ? `<p class="quick-result-note">以下代码暂时读取失败：${failedCodes.join('、')}</p>` : ''}`;
-            $('#quickIntelMeta').textContent = `${uniqueMatched.length} 条匹配资讯 · ${searchHtml.length} 个检索入口`;
-        }
-
-        function renderGlobalQuickIntel(intelligence = {}) {
-            const feed = $('#quickIntelFeed');
-            const sourceNames = [
-                ['金十', intelligence.jinshi],
-                ['同花顺', intelligence.ths_news],
-                ['新浪', intelligence.sina_news],
-                ['东方财富', intelligence.eastmoney_news]
-            ];
-            const activeSources = sourceNames.filter(([, items]) => Array.isArray(items) && items.length);
-            const officialPolicy = intelligence.official_policy || {};
-            $('#quickIntelMeta').textContent = intelligence.updated_at
-                ? `资讯刷新 ${String(intelligence.updated_at).replace('T', ' ').slice(11, 16)}`
-                : '暂无更新时间';
-            $('#quickIntelSources').innerHTML = sourceNames.map(([name, items]) =>
-                `<span class="quick-source-tag ${Array.isArray(items) && items.length ? 'connected' : ''}">${name} ${Array.isArray(items) && items.length ? `${items.length} 条` : '暂无数据'}</span>`
-            ).join('')
-                + (officialPolicy.sources || []).map((source) => `<span class="quick-source-tag ${['ok', 'empty'].includes(source.status) ? 'connected' : ''}">${escapeHtml(source.platform)} ${Number(source.count || 0)} 条</span>`).join('')
-                + '<span class="quick-source-tag">社区评论为情绪线索，不计入核实依据</span>';
-            const seen = new Set();
-            const items = sourceNames.flatMap(([fallbackSource, rows]) => (rows || []).map((row) => ({ ...row, source: row.source || fallbackSource })))
-                .filter((row) => {
-                    const title = String(row.title || row.summary || '').trim();
-                    if (!title || seen.has(title)) return false;
-                    seen.add(title);
-                    return true;
-                })
-                .sort((a, b) => String(b.time || b.publish_time || '').localeCompare(String(a.time || a.publish_time || '')))
-                .slice(0, 8);
-            feed.innerHTML = items.length ? `${renderNewsSummary(items, '全市场资讯汇总')}${items.map((item) => {
-                const title = item.title || item.summary || '';
-                const signal = classifyNewsItem(item);
-                const href = safeExternalUrl(item.url);
-                const titleHtml = href
-                    ? `<a class="quick-intel-title" href="${escapeHtml(href)}" target="_blank" rel="noreferrer">${escapeHtml(title)}</a>`
-                    : `<p class="quick-intel-title">${escapeHtml(title)}</p>`;
-                const time = formatNewsPublishTime(item);
-                return `<article class="quick-intel-item"><time class="quick-intel-time">${escapeHtml(time)}</time><div><span class="quick-intel-signal ${signal.toneClass}">${escapeHtml(signal.tone)}</span>${signal.policyTerms.length ? '<span class="quick-intel-signal">政策</span>' : ''}${titleHtml}<div class="quick-intel-source">${escapeHtml(item.source || '市场快讯')}</div></div></article>`;
-            }).join('')}${renderOfficialPolicyFeed(officialPolicy)}` : `${renderNewsSummary([], '全市场资讯汇总')}<p class="muted">当前没有可显示的快讯。行情源不可用时不会用模拟新闻填充。</p>${renderOfficialPolicyFeed(officialPolicy)}`;
-            if (!activeSources.length) $('#quickIntelMeta').textContent = '当前资讯源无返回';
-        }
-
-        function formatFlowAmount(value, unit = '万元') {
-            const number = Number(value);
-            if (!Number.isFinite(number)) return '--';
-            if (unit === '万元' && Math.abs(number) >= 10000) return `${(number / 10000).toFixed(2)}亿元`;
-            return `${number.toFixed(1)}${unit}`;
-        }
-
-        function renderFlowRadar(data = {}) {
-            const host = $('#flowRadarResults');
-            const meta = $('#flowRadarMeta');
-            if (!host || !meta) return;
-            if (data.status !== 'ready') {
-                meta.textContent = data.source ? `${data.source}${data.as_of ? ` · 截至 ${data.as_of}` : ''}` : (data.as_of ? `数据截至 ${data.as_of}` : '资金流数据不可用');
-                const coverage = data.coverage?.rows_per_day
-                    ? `<div style="margin-top:6px">每日入库行数：${Object.entries(data.coverage.rows_per_day).map(([date, count]) => `${escapeHtml(date)} ${count}`).join(' · ')}</div>` : '';
-                host.className = 'flow-radar-empty';
-                const missing = data.missing_codes?.length ? `<div style="margin-top:6px">未取得数据：${data.missing_codes.map(escapeHtml).join('、')}</div>` : '';
-                host.innerHTML = `${escapeHtml(data.reason || '暂无足够数据。')}${coverage}${missing}`;
-                return;
-            }
-            meta.textContent = `数据截至 ${data.as_of} · ${data.observed_days}/${data.window_days} 个完整交易日 · ${data.source}`;
-            const rows = data.items || [];
-            if (!rows.length) {
-                host.className = 'flow-radar-empty';
-                host.textContent = data.missing_codes?.length
-                    ? `这些股票在完整资金流快照中没有记录：${data.missing_codes.join('、')}。`
-                    : (data.requested_codes?.length ? '已查到这些股票，但没有达到所选连续净流入条件。' : '当前窗口内没有达到连续净流入天数的股票。可以输入代码查询单只股票。');
-                return;
-            }
-            const dates = data.coverage?.complete_dates || [];
-            host.className = 'flow-radar-table-wrap';
-            host.innerHTML = `<table class="flow-radar-table"><thead><tr><th>股票</th><th>连续达门槛</th><th>窗口净流入合计</th><th>最新日</th><th>逐日数据（万元）</th></tr></thead><tbody>${rows.map((item) => {
-                const dailyMap = new Map((item.daily || []).filter(Boolean).map((day) => [day.date, day]));
-                const timeline = dates.map((date) => {
-                    const day = dailyMap.get(date);
-                    if (!day) return `${escapeHtml(date.slice(5))}: --`;
-                    const amount = Number(day.net_amount);
-                    const arrow = amount > 0 ? '+' : '';
-                    return `${escapeHtml(date.slice(5))}: ${arrow}${Number.isFinite(amount) ? amount.toFixed(0) : '--'}`;
-                }).join(' · ');
-                return `<tr><td><strong>${escapeHtml(item.name || '')}</strong><br><span class="flow-days">${escapeHtml(item.code)}</span></td><td><span class="flow-streak">${Number(item.consecutive_days)} 天</span><br><span class="flow-days">窗口 ${Number(item.large_flow_days)}/${Number(item.window_days)} 天达门槛</span></td><td>${formatFlowAmount(item.cumulative_net_amount, item.amount_unit)}</td><td>${formatFlowAmount(item.latest_net_amount, item.amount_unit)}<br><span class="flow-days">${item.latest_pct_change == null ? '--' : `${Number(item.latest_pct_change).toFixed(2)}%`}</span></td><td class="flow-days">${timeline}</td></tr>`;
-            }).join('')}</tbody></table>${data.coverage?.partial_dates?.length ? `<p class="flow-radar-note">已跳过不完整快照：${data.coverage.partial_dates.map(escapeHtml).join('、')}</p>` : ''}${data.missing_codes?.length ? `<p class="flow-radar-note">未取得逐股资金流数据：${data.missing_codes.map(escapeHtml).join('、')}</p>` : ''}`;
-        }
-
-        async function loadFlowRadar() {
-            const button = $('#flowRadarRefreshBtn');
-            if (button) button.disabled = true;
-            const host = $('#flowRadarResults');
-            if (host) { host.className = 'flow-radar-empty'; host.textContent = '正在计算连续净流入候选…'; }
-            try {
-                const rawCodes = ($('#flowRadarCodes')?.value || '').trim();
-                const codes = rawCodes.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean);
-                if (codes.some((code) => !/^\d{6}(?:\.(?:SH|SZ|BJ))?$/i.test(code)) || codes.length > 30) {
-                    throw new Error('请输入有效的 6 位 A 股代码，一次最多 30 只。');
-                }
-                const params = new URLSearchParams({
-                    days: $('#flowRadarDays')?.value || '5',
-                    min_days: $('#flowRadarMinDays')?.value || '3',
-                    min_daily_amount_wan: $('#flowRadarMinAmount')?.value || '3000',
-                    limit: codes.length ? '30' : '12'
-                });
-                if (codes.length) params.set('codes', codes.join(','));
-                renderFlowRadar(await requestJson(`/api/capital-flow/persistence?${params.toString()}`));
-            } catch (error) {
-                if (host) { host.className = 'flow-radar-empty'; host.textContent = error.message || '资金流扫描失败。'; }
-                $('#flowRadarMeta').textContent = '扫描失败';
-            } finally {
-                if (button) button.disabled = false;
-            }
-        }
-
-        function renderHotColumn(title, items = [], mode = 'change') {
-            const rows = items.slice(0, 8).map((item, index) => {
-                const flowClass = Number(item.main_net_inflow || 0) >= 0 ? 'change-up' : 'change-down';
-                return `<div class="hot-card" data-board-code="${escapeHtml(item.code || '')}" data-board-name="${escapeHtml(item.name || '')}" data-sector="${escapeHtml(item.name || '')}">
-                    <div class="hot-card-top">
-                        <div>
-                            <p class="hot-name">${index + 1}. ${escapeHtml(item.name || '')}</p>
-                            <p class="hot-code">${escapeHtml(item.code || '')}</p>
-                        </div>
-                        <span class="${changeClass(item.change_pct)}">${formatChange(item.change_pct)}</span>
-                    </div>
-                    <div class="money-flow">主力净流入 <span class="${flowClass}">${escapeHtml(item.main_net_inflow_text || '--')}</span></div>
-                </div>`;
-            }).join('');
-            return `<div class="hot-column">
-                <h3>${escapeHtml(title)}</h3>
-                ${rows || '<div class="empty">暂无数据</div>'}
-            </div>`;
-        }
-
-        function renderEastmoneyHotBoards(eastmoney = {}) {
-            const columns = [
-                renderHotColumn('行业涨幅', eastmoney.industry_boards || []),
-                renderHotColumn('概念热点', eastmoney.concept_boards || []),
-                renderHotColumn('资金流入', eastmoney.money_boards || [], 'money'),
-            ];
-            $('#eastmoneyHotMeta').textContent = eastmoney.updated_at ? `更新 ${String(eastmoney.updated_at).slice(11, 16)}` : '板块 / 概念 / 资金';
-            $('#eastmoneyHotBoards').innerHTML = columns.join('');
-        }
-
-        function renderEastmoneyHotStocks(items = []) {
-            const rows = items.slice(0, 12).map((stock) => {
-                const flowClass = Number(stock.main_net_inflow || 0) >= 0 ? 'change-up' : 'change-down';
-                return `<div class="list-item" data-stock-code="${escapeHtml(stock.code)}" data-stock-name="${escapeHtml(stock.name)}">
-                    <div>
-                        <p class="list-title">${escapeHtml(stock.name)} <span class="hero-code">${escapeHtml(stock.code)}</span></p>
-                        <p class="list-meta">最新价 ${formatPrice(stock.price)} · 主力净流入 <span class="${flowClass}">${escapeHtml(stock.main_net_inflow_text || '--')}</span></p>
-                    </div>
-                    <span class="${changeClass(stock.change_pct)}">${formatChange(stock.change_pct)}</span>
-                </div>`;
-            });
-            $('#hotStockMeta').textContent = items.length ? `${items.length} 只` : '东方财富资金榜';
-            $('#eastmoneyHotStocks').innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无热门股票</div>';
-        }
-
-        function renderModules(modules = []) {
-            const rows = modules.map((item) => `
-                <div class="model-card">
-                    <div class="model-card-top">
-                        <p class="model-name">${escapeHtml(item.name)}</p>
-                        <span class="pill ${item.status === 'ready' ? 'ok' : 'warn'}">${item.status === 'ready' ? '就绪' : '降级'}</span>
-                    </div>
-                    <p class="model-desc">${escapeHtml(item.scope)}</p>
-                    <p class="list-meta">${escapeHtml(item.module)}</p>
-                </div>
-            `);
-            const moduleGrid = $('#moduleGrid');
-            if (moduleGrid) moduleGrid.innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无模块数据</div>';
-        }
-
-        function renderReports(reports = []) {
-            const rows = reports.map((report) => `
-                <a class="list-item" href="${escapeHtml(report.url || '#')}" target="_blank" rel="noreferrer">
-                    <div>
-                        <p class="list-title">${escapeHtml(report.file)}</p>
-                        <p class="list-meta">${escapeHtml(report.type)} · ${escapeHtml(report.updated_at)} · ${report.size_kb} KB</p>
-                    </div>
-                    <span class="pill">打开</span>
-                </a>
-            `);
-            $('#reportList').innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无报告</div>';
-        }
-
-        function renderBatch(batch = {}) {
-            const analysisRuns = batch.analysis_runs || [];
-            const predictionRuns = batch.prediction_runs || [];
-            $('#batchMeta').textContent = `${analysisRuns.length} 个分析 / ${predictionRuns.length} 个预测`;
-            const rows = [
-                ...analysisRuns.map((run) => ({ ...run, label: '分析' })),
-                ...predictionRuns.slice(0, 5).map((run) => ({ ...run, label: '预测' }))
-            ].map((run) => {
-                const statusLabels = { queued: '排队中', running: '运行中', finished: '完成', failed: '失败', cancelled: '已取消' };
-                const status = statusLabels[run.status] || run.status || '';
-                const detail = status
-                    ? `状态 ${status}`
-                    : (run.top_score != null ? `最高分 ${run.top_score}` : (run.rows != null ? `${run.rows} 行` : ''));
-                const body = `<div><p class="list-title">${escapeHtml(run.file || '任务')}</p><p class="list-meta">${escapeHtml(run.updated_at || '时间未知')}${detail ? ` · ${escapeHtml(detail)}` : ''}</p></div><span class="pill">${escapeHtml(run.label)}</span>`;
-                return run.url
-                    ? `<a class="list-item" href="${escapeHtml(run.url)}" target="_blank" rel="noreferrer">${body}</a>`
-                    : `<div class="list-item">${body}</div>`;
-            });
-            $('#batchRuns').innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无批量结果</div>';
-        }
+        // Legacy dashboard widgets (kline/quant/movers/jinshi/flowRadar/eastmoney/modules/reports/batch) removed.
 
         function batchAnalysisStatusSummary(job) {
             if (job?.type !== 'batch_analysis' || !job.result) return '';
@@ -5467,165 +4305,18 @@
         function reviewRedlineStatusText(redline) {
             const gate = redline && typeof redline === 'object' ? redline : {};
             if (gate.blocked === true) return '硬红线已拦截';
-            if (gate.blocked !== false || !Array.isArray(gate.items)) return '硬红线状态不完整';
+            if (gate.blocked !== false || !Array.isArray(gate.items) || gate.items.length === 0) return '未核验（缺少红线明细）';
             const hasBlockItem = gate.items.some((item) => item && item.status === 'block');
             if (hasBlockItem) return '硬红线状态冲突，按拦截处理';
+            const unverifiedCount = gate.items.filter((item) => !item || item.evidence_status !== 'verified').length;
+            if (unverifiedCount > 0) return `存在 ${unverifiedCount} 项未核验红线证据`;
             const warningCount = Number(gate.warn_count);
             if (Number.isFinite(warningCount) && warningCount > 0) return `存在风险警告 ${warningCount} 项（非硬拦截）`;
             if (gate.items.some((item) => item && item.status === 'warn')) return '存在风险警告（非硬拦截）';
             return '已核验未触发硬红线';
         }
 
-        function renderJobs(jobs = []) {
-            const rows = jobs.map((job) => {
-                const resultLink = job.result?.report_url || job.result?.csv_url || job.result?.json_url;
-                const typeLabel = job.type === 'opportunity_discovery' ? '机会挖掘' : (job.type === 'stock_push_scan' ? (job.params?.manual_scan ? '手动推荐研判' : '自选定时研判') : '批量分析');
-                const logs = (job.logs || []).slice(-30).map(escapeHtml).join('\n');
-                const batchSummary = batchAnalysisStatusSummary(job);
-                const scan = job.progress?.kind === 'stock_push_scan'
-                    ? job.progress
-                    : (job.result?.market_scan || job.params?.market_scan || null);
-                const scanLine = scan?.scope === 'full_market_eod'
-                    ? `<p class="list-meta">${escapeHtml(marketScanStatusText(job, scan))}</p>`
-                    : '';
-                return `<div class="model-card">
-                    <div class="model-card-top">
-                        <p class="model-name">${typeLabel} <span class="hero-code">${escapeHtml(job.id)}</span></p>
-                        <span class="pill ${job.status === 'failed' ? 'warn' : (job.status === 'finished' ? 'ok' : '')}">${escapeHtml(job.status)}</span>
-                    </div>
-                    ${resultLink ? `<a class="button secondary" href="${escapeHtml(resultLink)}" target="_blank" rel="noreferrer">查看结果</a>` : ''}
-                    ${batchSummary}
-                    ${scanLine}
-                    <div class="job-log">${logs || '暂无日志'}</div>
-                </div>`;
-            });
-            if ($('#jobList')) $('#jobList').innerHTML = rows.length ? rows.join('') : '<div class="empty">暂无后台任务</div>';
-            syncStockPushScanButton(jobs);
-        }
-
-        function marketScanStatusText(job, scan) {
-            const count = (value) => {
-                if (typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value.trim()))) return null;
-                const n = Number(value);
-                return Number.isInteger(n) && n >= 0 ? n : null;
-            };
-            const watchlist = count(scan.watchlist_count ?? job.params?.market_scan?.watchlist_count);
-            const queued = job.status === 'queued' || scan.phase === 'queued';
-            const scored = count(scan.review_accounting?.scored_count) ?? count(scan.processed_stock_count);
-            const liveProgress = job.status === 'running' && job.progress?.kind === 'watchlist_daily_forecast'
-                ? job.progress : null;
-            const liveProcessed = count(liveProgress?.processed_stock_count);
-            const liveTotal = count(liveProgress?.total_stock_count) ?? watchlist;
-            const phaseLabel = liveProgress?.phase === 'scoring' ? '自选评分进度'
-                : liveProgress?.phase === 'formal_prediction' ? '日线样本归档进度' : '自选处理进度';
-            const lastStatusLabels = {
-                produced: '最近结果已产出', abstained: '最近结果主动弃权', no_output: '最近结果无输出',
-                blocked_data: '最近结果受数据校验阻断', protocol_broken: '最近结果协议异常',
-                run_failed: '最近结果执行失败'
-            };
-            const lastStatusHint = lastStatusLabels[liveProgress?.last_status]
-                ? ` · ${lastStatusLabels[liveProgress.last_status]}` : '';
-            const scopeText = watchlist === null ? '名单数未核实' : `名单 ${watchlist} 只`;
-            const progressText = queued
-                ? (watchlist === null ? '待处理名单数未核实' : `待处理名单 ${watchlist} 只`)
-                : liveProgress && liveProcessed !== null && liveTotal !== null
-                    ? `${scopeText} · ${phaseLabel} ${liveProcessed}/${liveTotal}${lastStatusHint}`
-                    : `${scopeText} · ${scored === null ? '评分完成数未核实' : `评分完成 ${scored} 只`}`;
-            const failureText = job.status === 'failed' || scan.phase === 'failed' ? '；研判任务失败' : '';
-            if (queued) return `任务排队中 · ${progressText}${scan.status !== 'complete' && scan.reason ? ` · ${scan.reason}` : ''}`;
-            if (scan.status === 'complete') {
-                const a = scan.review_accounting;
-                const inputs = scan.candidate_input_coverage;
-                const inputText = inputs ? ` · 候选前复权 ${inputs.qfq_verified_count}/${inputs.target_count} · 身份 ${inputs.identity_verified_count}/${inputs.target_count} · 双项核验 ${inputs.both_verified_count}/${inputs.target_count}` : '';
-                const inputLabels = {verified: '已核验', unverified: '身份未核验', not_checked: '未检查',
-                    missing_local_qfq_or_calendar: '缺本地前复权或日历', incomplete_or_unverified_qfq: '前复权不完整或未核验',
-                    local_read_error: '本地读取失败'};
-                const gapText = inputs ? [...Object.entries(inputs.qfq_gap_reasons || {}).map(([r, n]) => `前复权${inputLabels[r] || r} ${n}只`),
-                    ...Object.entries(inputs.identity_gap_reasons || {}).map(([r, n]) => `${inputLabels[r] || r} ${n}只`)].join('、') : '';
-                const manifestIssue = scan.candidate_manifest_status && scan.candidate_manifest_status !== 'verified'
-                    ? `；候选清单校验失败（${scan.candidate_manifest_status}），保留原推荐快照` : '';
-                const reasonCounts = a?.unscored_reasons ? Object.entries(a.unscored_reasons).reduce((counts, [, reason]) => {
-                    counts[reason] = (counts[reason] || 0) + 1;
-                    return counts;
-                }, {}) : {};
-                const reasonText = Object.entries(reasonCounts).map(([reason, count]) => `${reason} ${count}只`).join('、');
-                const review = a ? ` · 候选研判完成 ${a.candidate_scored_count ?? '未核实'}/${a.screened_candidate_count ?? '未核实'} 只 · 全批评分 ${scored ?? '未核实'}/${a.requested_count ?? '未核实'} 只 · 候选正式准入 ${a.candidate_qualified_count ?? a.formal_qualified_count ?? '未核实'} 只 · 未评分 ${a.unscored_count ?? '未核实'} 只`
-                    : `${scored === null ? '' : ` · 评分完成 ${scored} 只`} · 研判覆盖尚未核验`;
-                return `盘后快照初筛完成 · 数据日 ${scan.as_of || '未知'} · 主板快照 ${count(scan.main_board_row_count) ?? '未核实'} 只 · 初筛 ${count(scan.candidate_count) ?? '未核实'} 只${inputText}${review}${gapText ? ` · ${gapText}` : ''}${reasonText ? ` · ${reasonText}` : ''}${manifestIssue}`
-                    + (job.status === 'failed' || scan.phase === 'failed' ? '；研判任务失败' : a && !(a.candidate_complete ?? a.complete) ? '；候选研判未完整，保留原推荐快照' : inputs && inputs.both_verified_count < inputs.target_count ? '；候选输入未齐，保留原推荐快照' : '')
-                    + (scan.recommendation_snapshot_replaced === true ? '；本轮推荐快照已更新' : '');
-            }
-            const reason = scan.reason || scan.reason_code || '盘后全市场快照不可用或不完整';
-            if (scan.status === 'coverage_unverified') {
-                const sampleRows = count(scan.source_row_count) ?? '未核实';
-                const researchCandidates = count(scan.research_candidate_count) ?? '未核实';
-                const coverageStatus = scan.target_universe_coverage?.status;
-                const coverageLabels = {
-                    not_connected: '名单来源未接入',
-                    not_collected: '目标日名单未采集',
-                    source_incomplete: '名单来源或点时身份不完整',
-                    source_error: '名单来源请求失败',
-                    incomplete: '名单与行情覆盖存在差异',
-                    unverified: '名单未核验'
-                };
-                const coverageLabel = coverageLabels[coverageStatus] || '名单未核验';
-                return `行情快照样本已返回 ${sampleRows} 条，目标日沪深主板非 ST ${coverageLabel}；关注范围 · ${progressText}；样本候选 ${researchCandidates} 只仅作研究，不进入或覆盖正式推荐。${reason}${failureText}`;
-            }
-            return `全市场筛选未完成 · ${progressText} · ${reason}${failureText}`;
-        }
-
-        function syncStockPushScanButton(jobs = []) {
-            const button = $('#runStockPushNow');
-            if (!button) return;
-            const activeJobs = jobs.filter((job) => job.type === 'stock_push_scan' && ['queued', 'running'].includes(job.status));
-            const activeManual = activeJobs.find((job) => job.params?.manual_scan === true);
-            const activeScheduled = activeJobs.find((job) => job.params?.manual_scan !== true);
-            if (activeManual) {
-                activeStockPushJobId = activeManual.id;
-                button.disabled = true;
-                button.innerHTML = '<span class="stock-push-button-spinner" aria-hidden="true"></span>正在分析…';
-                const started = Date.parse(activeManual.started_at || activeManual.created_at || '') || Date.now();
-                const elapsedSeconds = Math.max(0, Math.floor((Date.now() - started) / 1000));
-                const elapsed = `${String(Math.floor(elapsedSeconds / 60)).padStart(2, '0')}:${String(elapsedSeconds % 60).padStart(2, '0')}`;
-                const hasExpansion = (activeManual.params?.market_expansion_code_count || activeManual.params?.market_expansion_codes?.length || 0) > 0;
-                const estimate = hasExpansion ? '全市场候选逐批完整研判，耗时取决于候选数量及行情与资讯源响应；行业温度只调整顺序，不跳过候选，也不会凑够10只就提前停止' : '自选行情核验、研判与归档耗时随名单和数据情况变化';
-                const scan = activeManual.progress?.kind === 'stock_push_scan'
-                    ? activeManual.progress
-                    : activeManual.params?.market_scan;
-                const latestLog = (activeManual.logs || []).slice(-1)[0] || '正在准备候选股票';
-                const status = $('#stockPushStatus');
-                status.dataset.scanActive = 'true';
-                const scanNotice = scan?.scope === 'full_market_eod' && scan.status !== 'complete'
-                    ? ` ${marketScanStatusText(activeManual, scan)}。`
-                    : '';
-                status.textContent = `手动任务 ${activeManual.id} 运行中，已用时 ${elapsed} · ${estimate}。${latestLog}。${scanNotice}请勿重复点击。`;
-                return;
-            }
-            if (activeScheduled) {
-                activeStockPushJobId = null;
-                button.disabled = true;
-                button.innerHTML = '<span class="stock-push-button-spinner" aria-hidden="true"></span>定时研判中…';
-                $('#stockPushStatus').textContent = `自选定时研判任务 ${activeScheduled.id} 正在运行；它不是本次手动全市场筛股任务。`;
-                return;
-            }
-            activeStockPushJobId = null;
-            button.disabled = false;
-            button.textContent = '全市场筛股';
-            const status = $('#stockPushStatus');
-            const lastManual = jobs.find((job) => job.type === 'stock_push_scan' && job.params?.manual_scan === true);
-            const scan = lastManual?.progress?.kind === 'stock_push_scan'
-                ? lastManual.progress
-                : (lastManual?.result?.market_scan || lastManual?.params?.market_scan);
-            if (lastManual && scan?.scope === 'full_market_eod') {
-                status.dataset.scanActive = 'false';
-                status.textContent = `${lastManual.status === 'failed' ? '手动全市场筛股任务失败' : lastManual.status === 'finished' ? '最近一次手动全市场筛股' : '最近一次手动全市场筛股'}（${lastManual.id}）：${marketScanStatusText(lastManual, scan)}。`;
-            } else if (status?.dataset.scanActive === 'true') {
-                status.dataset.scanActive = 'false';
-                status.textContent = $('#stockPushEnabled').checked
-                    ? '已开启：自选沪深股优先；盘后全市场快照可用时再扩展筛选。'
-                    : '定时研判已关闭。';
-            }
-        }
+        function renderJobs() {}
 
         function observeDashboardMarketRefresh(jobId) {
             const cleanJobId = String(jobId || '').trim();
@@ -5676,49 +4367,6 @@
                 observeDashboardMarketRefresh(refreshState.job_id).catch(() => {});
             }
             renderSummary(data);
-            renderOpportunities(data.opportunity?.items || []);
-            renderQuantModels(data.opportunity?.quant_models || []);
-            renderTopMovers(data.market?.top_movers || []);
-            renderSectors(data.market?.sectors || []);
-            renderJinshiFeed(data.market?.intelligence?.jinshi || [], data.market?.intelligence || {});
-            renderQuickIntel(data.market?.intelligence || {});
-            loadOfficialPolicyFeed();
-            renderEastmoneyHotBoards(data.market?.intelligence?.eastmoney || {});
-            renderEastmoneyHotStocks(data.market?.intelligence?.eastmoney?.hot_stocks || []);
-            renderModules(data.modules || []);
-            renderReports(data.reports || []);
-            renderBatch(data.batch || {});
-            if (Array.isArray(data.jobs)) renderJobs(data.jobs);
-
-            const opportunityItems = data.opportunity?.items || [];
-            const savedChartCode = getSavedChartStockCode();
-            if (savedChartCode) {
-                const savedItem = opportunityItems.find((item) => item.code === savedChartCode);
-                if (savedItem) {
-                    selectStock(savedItem);
-                } else {
-                    selectedStock = null;
-                    renderOpportunityHero(null, '当前查看的股票不在本轮机会列表中。可从下方列表选择股票查看研判摘要。');
-                    renderSelectedModels(null);
-                    $$('.stock-row').forEach((row) => row.classList.remove('active'));
-                    chartStock = { code: savedChartCode, name: savedChartCode, industry: '', sector: '' };
-                    $('#chartStockCode').value = savedChartCode;
-                    $('#chartTitle').textContent = formatChartTitle(chartStock);
-                    loadKline(savedChartCode, null).catch((error) => renderKlineEmpty(error.message));
-                }
-                return;
-            }
-            const firstWithLocalKline = opportunityItems.find((item) => item.has_local_kline);
-            const current = selectedStock
-                ? opportunityItems.find((item) => item.code === selectedStock.code)
-                : (firstWithLocalKline || opportunityItems[0]);
-            if (current) selectStock(current);
-            else {
-                selectedStock = null;
-                renderOpportunityHero(null);
-                renderSelectedModels(null);
-                $('#chartTitle').textContent = 'K线';
-            }
         }
 
         let jobsRefreshInFlight = false;
@@ -5908,10 +4556,8 @@
                 technicalBars = anchor ? allBars.filter((bar) => String(bar.date || '').slice(0, 10) <= String(anchor.date || '').slice(0, 10)) : [];
                 technicalSource += anchor ? ` · 历史回看截至 ${String(anchor.date).slice(0, 10)}` : ' · 所选区间实际交易日不足';
             }
-            const previousPeriod = $('#klinePeriod')?.value;
             let scenarioHtml = '<p>没有可用日线，未生成走势情景。</p>';
             try {
-                if ($('#klinePeriod')) $('#klinePeriod').value = 'daily';
                 const scenarioStockContext = { ...stock, code: stock.code, name: stock.name || stock.code,
                     technical: stock.technical_summary || stock.technical };
                 const scenarioPanel = document.createElement('div');
@@ -5919,8 +4565,6 @@
                 scenarioHtml = scenarioPanel.innerHTML || scenarioHtml;
             } catch (error) {
                 scenarioHtml = `<p>走势情景生成失败：${escapeHtml(error.message || '未知错误')}</p>`;
-            } finally {
-                if ($('#klinePeriod') && previousPeriod) $('#klinePeriod').value = previousPeriod;
             }
             const technicalPanel = document.createElement('div');
             technicalPanel.innerHTML = renderLogicSupport(stock, technicalBars, technicalSource);
@@ -5987,7 +4631,8 @@
                  <h2>估值与财务指标</h2>${healthHtml}${sentimentProxyHtml}
                 <h2>次日预测收盘与实际日 K 线</h2>${scenarioHtml}
                 <section class="caution"><b>阅读边界</b><p>资讯方向和涨跌传导逻辑是项目基于保存材料给出的研判解释，不构成已证实的因果关系；信息可能已被市场提前计价。技术形态、历史频率和三日上下行情景均不是未来收益保证。排序分未经概率校准；缺失数据保持缺失，不代表零或利空。报告生成时间与行情时点可能不同，请讨论前核对原文和最新行情。</p></section>
-                <footer class="meta"><p>Lumo Trade · 仅供研究与讨论，不构成投资建议。</p></footer></main></body></html>`;
+                <footer class="meta"><p>Lumo Trade · 仅供研究与讨论，不构成投资建议。</p></footer></main>    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body></html>`;
             const blob = new Blob([report], { type: 'text/html;charset=utf-8' });
             const url = URL.createObjectURL(blob);
             const anchor = document.createElement('a');
@@ -6165,7 +4810,7 @@
             const reviewId = String(result.history_id || '').trim();
             if (targetHost === $('#quickReviewResult') && quickReviewBoardUpdatedFor !== job.id) {
                 quickReviewBoardUpdatedFor = job.id;
-                loadStockPushBoard().catch(() => {});
+                // Legacy stock-push board removed.
             }
             const stocks = result.stocks || [];
             if (targetHost === $('#quickReviewResult')) {
@@ -6339,7 +4984,7 @@
                 ? customerReviewReason
                 : (raw) => String(raw || '').trim();
             const table = stocks.length
-                ? '<div class="quick-result-table-wrap"><table class="quick-result-table quick-review-stock-table"><thead><tr><th>股票</th><th>准入状态</th><th>风险观察</th><th>行情与来源</th><th>风险与环境</th><th>研究筛选与因子</th><th>走势情景</th><th>基本面</th><th>查看详情</th></tr></thead><tbody>' +
+                ? '<div class="quick-result-table-wrap"><table class="quick-result-table quick-review-stock-table"><thead><tr><th>股票</th><th>方向 / T+1参考</th><th>准入状态</th><th>风险观察</th><th>行情与来源</th><th>风险与环境</th><th>研究筛选与因子</th><th>走势情景</th><th>基本面</th><th>查看详情</th></tr></thead><tbody>' +
                     stocks.map((stock) => {
                         const code = String(stock.code || '');
                         const review = stock.short_term_data_driven || {};
@@ -6390,7 +5035,12 @@
                         const resolvedRowName = (stockName && String(stockName).trim() !== String(code))
                             ? stockName
                             : ((window.__watchlistNameMap && window.__watchlistNameMap[String(code).trim()]) || stockName);
+                        const fcDir = String(stock.forecast_direction || stock.three_day_forecast?.direction || '').trim() || '待研判';
+                        const fcDirTone = fcDir === '高危回避' ? 'warn' : (fcDir === '偏强' ? 'ok' : '');
+                        const fcT1 = stock.three_day_forecast?.target_1d != null ? Number(stock.three_day_forecast.target_1d).toFixed(2) : null;
                         return '<tr><td class="table-code">' + escapeHtml(resolvedRowName) + ' <small>' + escapeHtml(code) + '</small></td>' +
+                            '<td class="summary-cell"><span class="pill ' + fcDirTone + '">' + escapeHtml(fcDir) + '</span>' +
+                            (fcT1 ? '<small>T+1参考 ' + escapeHtml(fcT1) + '</small>' : '<small>点击右侧查看走势</small>') + '</td>' +
                             '<td class="summary-cell"><span class="pill ' + (admission.eligible ? 'ok' : 'warn') + '">' + escapeHtml(admissionText) + '</span>' +
                             (hasProcessingIssue ? ' <span class="pill warn">评分异常</span>' : '') +
                             (reasons ? '<small class="review-rejection">' + escapeHtml(reasons) + '</small>' : '') +
@@ -6413,14 +5063,14 @@
                             '<button type="button" class="button secondary compact" data-logic-support="' + escapeHtml(code) + '">依据</button>' +
                             '<button type="button" class="button secondary compact" data-stock-report="' + escapeHtml(code) + '" title="下载本股完整 HTML 研判报告">下载报告</button>' +
                             '<button type="button" class="button secondary compact" data-platform-rating="' + escapeHtml(code) + '">平台观点</button></div></td></tr>' +
-                            '<tr class="research-chain-detail-row" data-research-chain-row="' + escapeHtml(code) + '" hidden><td colspan="9"><div class="research-chain-panel" data-research-chain-panel="' + escapeHtml(code) + '"></div></td></tr>' +
-                            '<tr class="three-day-detail-row" data-three-day-row="' + escapeHtml(code) + '" hidden><td colspan="9"><div class="three-day-row-panel three-day-scenario" data-three-day-panel="' + escapeHtml(code) + '"></div></td></tr>' +
-                            '<tr class="fundamentals-detail-row" data-fundamentals-row="' + escapeHtml(code) + '" hidden><td colspan="9"><div class="fundamentals-panel"><div class="fundamentals-source-summary" data-fundamentals-sources="' + escapeHtml(code) + '"></div>' +
+                            '<tr class="research-chain-detail-row" data-research-chain-row="' + escapeHtml(code) + '" hidden><td colspan="10"><div class="research-chain-panel" data-research-chain-panel="' + escapeHtml(code) + '"></div></td></tr>' +
+                            '<tr class="three-day-detail-row" data-three-day-row="' + escapeHtml(code) + '" hidden><td colspan="10"><div class="three-day-row-panel three-day-scenario" data-three-day-panel="' + escapeHtml(code) + '"></div></td></tr>' +
+                            '<tr class="fundamentals-detail-row" data-fundamentals-row="' + escapeHtml(code) + '" hidden><td colspan="10"><div class="fundamentals-panel"><div class="fundamentals-source-summary" data-fundamentals-sources="' + escapeHtml(code) + '"></div>' +
                             '<div class="fundamentals-grid"><section class="fundamentals-section"><h4>估值、财务与交易指标</h4><div class="health-detail" data-health-panel="' + escapeHtml(code) + '"></div></section>' +
                             '<section class="fundamentals-section"><h4>海外业务、客户与产业链影响</h4><div class="overseas-detail" data-overseas-panel="' + escapeHtml(code) + '">展开后按需读取公开资料</div></section></div>' +
                             '<section class="fundamentals-evidence" data-evidence-panel="' + escapeHtml(code) + '"></section></div></td></tr>' +
-                            '<tr class="logic-support-detail-row" data-logic-support-row="' + escapeHtml(code) + '" hidden><td colspan="9"><div class="logic-support-panel" data-logic-support-panel="' + escapeHtml(code) + '"><p class="muted">点击“依据”查看本股日线技术与量价依据。</p></div></td></tr>' +
-                            '<tr class="platform-rating-detail-row" data-platform-rating-row="' + escapeHtml(code) + '" hidden><td colspan="9"><div class="platform-rating-panel" data-platform-rating-panel="' + escapeHtml(code) + '"></div></td></tr>';
+                            '<tr class="logic-support-detail-row" data-logic-support-row="' + escapeHtml(code) + '" hidden><td colspan="10"><div class="logic-support-panel" data-logic-support-panel="' + escapeHtml(code) + '"><p class="muted">点击“依据”查看本股日线技术与量价依据。</p></div></td></tr>' +
+                            '<tr class="platform-rating-detail-row" data-platform-rating-row="' + escapeHtml(code) + '" hidden><td colspan="10"><div class="platform-rating-panel" data-platform-rating-panel="' + escapeHtml(code) + '"></div></td></tr>';
                     }).join('') + '</tbody></table></div>'
                 : '<p>本次没有返回研判结果行。请查看任务日志与详情文件。</p>';
             const downloads = [result.csv_url ? `<a class="button secondary compact" href="${escapeHtml(result.csv_url)}" target="_blank" rel="noreferrer">下载 CSV</a>` : '', result.json_url ? `<a class="button secondary compact" href="${escapeHtml(result.json_url)}" target="_blank" rel="noreferrer">下载详情</a>` : ''].filter(Boolean).join(' ');
@@ -6708,7 +5358,6 @@
                 // Re-read local EOD bars when reopened so the original forecast can be compared after close.
                 const scenarioStockContext = { ...stock, code, name: stock.name || code,
                     technical: stock.technical_summary || stock.technical };
-                if ($('#klinePeriod')) $('#klinePeriod').value = 'daily';
                 panel.innerHTML = '<div class="three-day-scenario-head"><h3>次日预测与实际日 K 线</h3><span class="pill">正在读取日线</span></div><p>正在加载该股票的日线数据…</p>';
                 row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                 button.disabled = true;
@@ -7392,55 +6041,26 @@
                 host.innerHTML = `<p>${invalid.length ? `代码格式不正确：${escapeHtml(invalid.join('、'))}。` : ''}${parsed.length > 100 ? '一次最多研判 100 只股票。' : ''}</p>`;
                 return;
             }
-            if ($('#batchCodes')) $('#batchCodes').value = parsed.join(', ');
-            // comprehensive includes sentiment_data, so avoid a duplicate network pass.
-            $$('input[name="dataType"]').forEach((item) => { item.checked = item.value === 'comprehensive'; });
-            if ($('#skipScoring')) $('#skipScoring').value = 'false';
             host.hidden = false;
             host.innerHTML = '<p>正在提交研判任务…</p>';
             quickReviewPending = true;
             await startBatch({ preventDefault() {} }, parsed.length === 1);
         }
 
-        async function startDiscovery(event) {
-            event.preventDefault();
-            const button = $('#startDiscoveryBtn');
-            button.disabled = true;
-            try {
-                const payload = {
-                    limit: $('#discoverLimit').value,
-                    source: $('#discoverSource').value,
-                    workers: $('#discoverWorkers').value,
-                    stock_codes: $('#discoverCodes').value
-                };
-                const data = await requestJson('/api/opportunity-discovery/start', {
-                    method: 'POST',
-                    body: JSON.stringify(payload)
-                });
-                setToast(`机会挖掘已启动：${data.job.id}`);
-                await refreshJobs();
-            } catch (error) {
-                setToast(error.message, 'error');
-            } finally {
-                button.disabled = false;
-            }
-        }
-
         async function startBatch(event, explicitSingleQuickReview = false) {
             event.preventDefault();
             await (window.lumoUiActionTriggerWriteQueue || Promise.resolve());
-            const button = $('#startBatchBtn') || $('#startQuickReviewBtn');
+            const button = $('#startQuickReviewBtn');
             if (button) button.disabled = true;
             try {
                 const historyRange = quickReviewPending ? quickHistoryDateRange() : null;
                 if (historyRange?.start && !historyRange.end) historyRange.end = shanghaiCalendarDate();
-                const checkedTypes = $$('input[name="dataType"]:checked').map((item) => item.value);
                 const payload = {
-                    stock_codes: ($('#batchCodes')?.value || $('#quickStockCodes')?.value || '').trim(),
-                    data_types: checkedTypes.length ? checkedTypes : ['comprehensive'],
-                    max_concurrent: $('#batchConcurrency')?.value || '3',
-                    filter_strategy: $('#filterStrategy')?.value || 'balanced',
-                    skip_scoring: $('#skipScoring')?.value === 'true',
+                    stock_codes: ($('#quickStockCodes')?.value || '').trim(),
+                    data_types: ['comprehensive'],
+                    max_concurrent: '3',
+                    filter_strategy: 'balanced',
+                    skip_scoring: false,
                     update_recommendations: quickReviewPending,
                     save_prediction_history: quickReviewPending,
                     history_start: historyRange?.start || '',
@@ -7449,10 +6069,9 @@
                 const endpoint = quickReviewPending && explicitSingleQuickReview
                     ? '/api/quick-review/start'
                     : '/api/batch-analysis/start';
-                const headers = { 'Content-Type': 'application/json' };
                 const data = await requestJson(endpoint, {
                     method: 'POST',
-                    headers,
+                    headers: { 'Content-Type': 'application/json' },
                     redirect: 'error',
                     body: JSON.stringify(payload)
                 });
@@ -7460,7 +6079,7 @@
                     rememberAcceptedQuickReviewJob(data.job);
                     renderQuickReviewJob(activeQuickJobSnapshot ? [activeQuickJobSnapshot] : []);
                 }
-                setToast(`批量分析已启动：${data.job.id}`);
+                setToast(`研判任务已启动：${data.job.id}`);
                 await refreshJobs();
             } catch (error) {
                 setToast(error.message, 'error');
@@ -7484,160 +6103,7 @@
             refreshJobs().catch(() => {});
         });
 
-        async function loadStockPushSettings(_retiredArg = null) { return; } async function _unused_fn_1() {
-            const data = await Promise.resolve({stock_push:{enabled:false}});
-            const cfg = data.stock_push || {};
-            $('#stockPushEnabled').checked = Boolean(cfg.enabled);
-            $('#stockPushMinRankPercentile').value = cfg.min_rank_percentile ?? 70;
-            $('#stockPushReplacementMode').value = cfg.replacement_mode || 'manual';
-            $('#stockPushStatus').textContent = data.scheduler_enabled === false
-                ? '后台定时调度已暂停；自选股定时设置已保留，手动研判可用。'
-                : cfg.enabled
-                    ? '已开启：自选沪深股优先，同时扫描沪深全市场；分批完整研判，达标后才推荐。'
-                    : '定时研判已关闭。';
-            updateStockPushNextRun(data.next_run_at, cfg.enabled, data.scheduler_enabled !== false);
-        }
-
-        function updateStockPushNextRun(nextRunAt, enabled, schedulerEnabled = true) {
-            const output = $('#stockPushNextRun');
-            const badge = $('#stockPushRunBadge');
-            const slider = $('#stockPushSlider');
-            const stateText = $('#stockPushConfigState');
-            if (slider) slider.classList.toggle('is-paused', Boolean(enabled) && !schedulerEnabled);
-            if (stateText) {
-                stateText.textContent = enabled ? (schedulerEnabled ? '配置：开' : '配置：开（已暂停）') : '配置：关';
-                stateText.className = `switch-state-text ${enabled ? (schedulerEnabled ? 'is-on' : 'is-paused') : ''}`;
-            }
-            if (badge) {
-                if (!schedulerEnabled) {
-                    badge.className = `sched-badge ${enabled ? 'is-paused' : 'is-off'}`;
-                    badge.textContent = enabled ? '已暂停（仅保存配置）' : '已关闭';
-                } else if (enabled) {
-                    badge.className = 'sched-badge is-running';
-                    badge.textContent = '运行中';
-                } else {
-                    badge.className = 'sched-badge is-off';
-                    badge.textContent = '已关闭';
-                }
-            }
-            if (!schedulerEnabled) {
-                output.textContent = '后台定时调度：已暂停';
-                output.title = '后台轮询、采集和定时写入当前已暂停；手动页面研判仍可使用。';
-                return;
-            }
-            if (!enabled) {
-                output.textContent = '下次自动研判：已关闭';
-                output.removeAttribute('title');
-                return;
-            }
-            output.textContent = nextRunAt
-                ? `下次自动研判：${nextRunAt}（北京时间）`
-                : '下次自动研判：时间暂不可用';
-            output.title = '工作日交易时段每 30 分钟调度；当前未接入法定节假日日历。';
-        }
-
-        async function loadStockPushBoard(_retiredArg = null) { return; } async function _unused_fn_2() {
-            const data = await Promise.resolve({slots:[],pending:[],scanned_count:0});
-            const slots = data.items || [];
-            const fallback = data.fallback_items || [];
-            const showingFallback = slots.length === 0 && fallback.length > 0;
-            const displayed = showingFallback ? fallback : slots;
-            const pending = data.pending || [];
-            const scanScopeLabel = data.scan_scope === 'existing_page_candidates'
-                ? '当前页面候选复核'
-                : data.scan_scope === 'submitted_batch'
-                    ? '本次提交候选研判'
-                    : '全市场研判';
-            $('#stockPushLastScan').textContent = data.updated_at
-                ? `上一次${scanScopeLabel}：${data.updated_at}${data.last_full_market_scan_id ? ` · 最近成功全市场批次 ${data.last_full_market_scan_id}（${data.last_full_market_scan_at || '时间未知'}）` : ''}`
-                : '上一次选股研判：尚无记录';
-            $('#stockPushBoardMeta').textContent = data.updated_at
-                ? `本轮扫描 ${data.scanned_count || 0} 只 · 达到正式准入 ${data.qualified_count || 0} 只 · ${showingFallback ? `研究观察 ${displayed.length}/10` : `正式推荐 ${slots.length}/10`}${data.admission_hidden_count ? ` · ${data.admission_hidden_count}条旧候选未达当前门槛，待重评` : ""}`
-                : `尚无研判记录 · 榜单 ${slots.length}/10`;
-            $('#stockPushSlots').innerHTML = displayed.length ? displayed.map((item, index) => {
-                const review = item.short_term_data_driven || {};
-                const calibration = review.calibration || {};
-                const primary = calibration[calibration.primary_horizon] || {};
-                const action = review.action_summary || {};
-                const input = review.input_data || {};
-                const admission = item.admission || {};
-                const percentile = item.rank_percentile != null && item.rank_percentile !== '' && Number.isFinite(Number(item.rank_percentile))
-                    ? Number(item.rank_percentile).toFixed(1) + '% 历史分位' : '历史分位不可用';
-                const trainN = primary.date_range?.realized_samples;
-                const oosDays = primary.walk_forward_oos?.oos_days;
-                const calibrationText = trainN == null
-                    ? '训练样本未记录'
-                    : '训练样本 ' + Number(trainN) + ' 条' + (oosDays == null ? '' : ' · 样本外 ' + Number(oosDays) + ' 日');
-                const reasons = Array.isArray(admission.reasons) ? admission.reasons.map(customerReviewReason).join('；') : '';
-                const cardClass = showingFallback ? 'stock-push-slot is-fallback' : 'stock-push-slot';
-                const stateLabel = showingFallback ? '研究观察 · 非推荐' : '正式验证通过';
-                return '<article class="' + cardClass + '"><span class="stock-push-rank">' + (index + 1) + '</span><div class="stock-push-main"><strong>' +
-                    escapeHtml(item.name || item.code) + ' <small>' + escapeHtml(item.code) + '</small></strong><span><b>' + stateLabel + '</b> · ' +
-                    escapeHtml(action.label || '1-5日结论未生成') + '</span><small>' + escapeHtml(percentile) + ' · ' +
-                    Number(primary.active_factor_count || 0) + '个有效因子 · ' + escapeHtml(primary.data_source || input.source || '来源未核验') +
-                    ' · 截止 ' + escapeHtml(primary.date_range?.as_of || input.data_as_of || '未知') + '</small><small>' +
-                    escapeHtml(calibrationText) + '</small><small>硬红线：' +
-                    (review.redline_gates?.blocked ? '已触发拦截' : '未触发或状态不完整') +
-                    (reasons ? ' · 准入原因：' + escapeHtml(reasons) : '') + '</small></div></article>';
-            }).join('') : '<p class="muted">今日暂无满足当前推荐条件的标的。可查看本轮研判结果中的观察项及其原因。</p>';
-            $('#stockPushPending').innerHTML = pending.length ? '<h4>待处理的更高历史分位候选</h4>' + pending.map((item) => {
-                const percentile = item.rank_percentile != null && item.rank_percentile !== '' && Number.isFinite(Number(item.rank_percentile))
-                    ? Number(item.rank_percentile).toFixed(1) + '% 历史分位' : '历史分位不可用';
-                return '<article class="stock-push-candidate"><div><strong>' + escapeHtml(item.name || item.code) +
-                    ' <small>' + escapeHtml(item.code) + '</small></strong><span>' + escapeHtml(percentile) +
-                    ' · 正式验证已通过</span></div><div class="stock-push-actions"><select aria-label="选择要替换的推荐位" data-replace-for="' +
-                    escapeHtml(item.code) + '">' + slots.map((slot) => '<option value="' + escapeHtml(slot.code) +
-                    '">替换 ' + escapeHtml(slot.name || slot.code) + '（' +
-                    (slot.rank_percentile != null && slot.rank_percentile !== '' && Number.isFinite(Number(slot.rank_percentile)) ? Number(slot.rank_percentile).toFixed(1) + '% 历史分位' : '历史分位未知') +
-                    '）</option>').join('') + '</select><button class="button compact" type="button" data-promote="' +
-                    escapeHtml(item.code) + '">确认替换</button><button class="button secondary compact" type="button" data-keep="' +
-                    escapeHtml(item.code) + '">保留原榜</button></div></article>';
-            }).join('') : '';
-            $('#stockPushPending').querySelectorAll('[data-promote]').forEach((button) => button.addEventListener('click', () => decideStockPush(button.dataset.promote, button.closest('.stock-push-candidate').querySelector('select').value, false)));
-            $('#stockPushPending').querySelectorAll('[data-keep]').forEach((button) => button.addEventListener('click', () => decideStockPush(button.dataset.keep, '', true)));
-        }
-
-        async function decideStockPush(candidateCode, replaceCode, keep) {
-            try {
-                const data = await requestJson('/api/push/top5/decision', { method: 'POST', body: JSON.stringify({ candidate_code: candidateCode, replace_code: replaceCode, keep }) });
-                if (!data.success) throw new Error(data.error || '操作失败');
-                await loadStockPushBoard();
-                setToast(keep ? '已保留现有推荐' : '推荐位已替换');
-            } catch (error) { setToast(error.message, 'error'); }
-        }
-
-        async function saveStockPushSettings() {
-            const button = $('#saveStockPushSettings');
-            button.disabled = true;
-            try {
-                const payload = {
-                    enabled: $('#stockPushEnabled').checked,
-                    min_rank_percentile: Number($('#stockPushMinRankPercentile').value),
-                    replacement_mode: $('#stockPushReplacementMode').value
-                };
-                const data = await requestJson('/api/settings/stock-push', {
-                    method: 'POST', body: JSON.stringify(payload)
-                });
-                const cfg = data.stock_push || {};
-                $('#stockPushStatus').textContent = data.scheduler_enabled === false
-                    ? '后台定时调度已暂停；自选股定时设置已保留，手动研判可用。'
-                    : cfg.enabled
-                        ? '已开启：自选沪深股优先，同时扫描沪深全市场；分批完整研判，达标后才推荐。'
-                        : '定时研判已关闭。';
-                updateStockPushNextRun(data.next_run_at, cfg.enabled, data.scheduler_enabled !== false);
-                setToast('研判设置已保存');
-            } catch (error) {
-                $('#stockPushStatus').textContent = `保存失败：${error.message}`;
-                setToast(error.message, 'error');
-            } finally {
-                button.disabled = false;
-            }
-        }
-
-        let sampleTimer;
-        let watchSampleStatusPromise = null;
-        let dataIntegrityPendingWatchRefresh = false;
-        let watchAutoArchiveLoadSequence = 0;
+        let watchAutoArchiveLoadSequence = 0, sampleTimer = null, watchSampleStatusPromise = null;
         async function loadWatchAutoArchive() {
             const sequence = ++watchAutoArchiveLoadSequence;
             const toggle = $('#watchAutoArchive'), status = $('#watchAutoArchiveStatus');
@@ -7770,40 +6236,6 @@
             }
         }
 
-        async function runStockPushNow() {
-            await (window.lumoUiActionTriggerWriteQueue || Promise.resolve());
-            const button = $('#runStockPushNow');
-            button.disabled = true;
-            button.innerHTML = '<span class="stock-push-button-spinner" aria-hidden="true"></span>正在筛股…';
-            $('#stockPushStatus').textContent = '正在提交后台研判任务，请稍候…';
-            try {
-                const data = await requestJson('/api/push/scan-now', { method: 'POST', body: '{}' });
-                if (!data.success) {
-                    if (data.manual_blocked_by_scheduled) {
-                        $('#stockPushStatus').dataset.scanActive = 'false';
-                        $('#stockPushStatus').textContent = data.error || '定时研判正在运行，本次手动全市场筛股未启动。';
-                        await refreshJobs();
-                        return;
-                    }
-                    throw new Error(data.error || '无法启动研判');
-                }
-                const jobId = data.job?.id;
-                if (data.job && data.job.params?.manual_scan === true && ['queued', 'running'].includes(data.job.status)) {
-                    syncStockPushScanButton([data.job]);
-                }
-                setToast(data.already_running ? '已有推荐研判任务运行中' : `手动研判已启动：${jobId}`);
-                await refreshJobs();
-            } catch (error) {
-                $('#stockPushStatus').dataset.scanActive = 'false';
-                $('#stockPushStatus').textContent = `手动研判启动失败：${error.message}`;
-                setToast(error.message, 'error');
-            } finally {
-                if (!activeStockPushJobId) {
-                    button.disabled = false;
-                    button.textContent = '全市场筛股';
-                }
-            }
-        }
 
         const DATA_INTEGRITY_STATE_META = {
             complete: { label: '已完成', color: '#16a34a' },
@@ -8177,10 +6609,6 @@
                 setToast('历史量价回看日期范围已应用');
             });
             $('#refreshBtn')?.addEventListener('click', () => loadDashboard().catch((error) => setToast(error.message, 'error')));
-            $('#refreshOfficialPolicyBtn')?.addEventListener('click', () => loadOfficialPolicyFeed(true));
-            $('#flowRadarRefreshBtn')?.addEventListener('click', loadFlowRadar);
-            $('#opportunityForm')?.addEventListener('submit', startDiscovery);
-            $('#batchForm')?.addEventListener('submit', startBatch);
             $('#startQuickReviewBtn')?.addEventListener('click', startQuickReview);
             $('#predictionHistoryBtn')?.addEventListener('click', togglePredictionHistory);
             $('#quickStockCodes')?.addEventListener('input', updateQuickContextChoices);
@@ -8215,7 +6643,6 @@
                 if (event.target.matches('input[data-watchlist-select-code]')) updateQuickWatchlistSelectionMeta();
             });
             loadQuickWatchlist();
-            $('#saveStockPushSettings')?.addEventListener('click', saveStockPushSettings);
             window.addEventListener('lumo-review-session-changed', () => {
                 activeQuickJobId = null;
                 activeQuickJobSnapshot = null;
@@ -8248,7 +6675,6 @@
             $('#watchAutoArchive')?.addEventListener('change', saveWatchAutoArchive);
             loadWatchAutoArchive();
             watchSamples(false);
-            loadStockPushBoard().catch((error) => { if ($('#stockPushBoardMeta')) $('#stockPushBoardMeta').textContent = `读取失败：${error.message}`; });
             const advancedTools = document.querySelector('.advanced-tools');
             const optionalCapitalFlow = document.querySelector('.capital-flow-optional');
             optionalCapitalFlow?.addEventListener('toggle', () => {
@@ -8267,53 +6693,13 @@
             }));
             window.addEventListener('hashchange', revealAdvancedAnchor);
             revealAdvancedAnchor();
-            $('#switchChartStockBtn')?.addEventListener('click', switchChartStock);
-            $('#chartStockCode')?.addEventListener('keydown', (event) => {
-                if (event.key === 'Enter') switchChartStock();
-            });
-            $('#reloadKlineBtn')?.addEventListener('click', () => {
-                if (chartStock) {
-                    const code = chartStock.code;
-                    const context = selectedStock && String(selectedStock.code || '') === String(code || '') ? selectedStock : null;
-                    loadKline(code, context).catch((error) => renderKlineEmpty(error.message));
-                }
-            });
-            $('#klinePeriod')?.addEventListener('change', () => {
-                if (chartStock) {
-                    const code = chartStock.code;
-                    const context = selectedStock && String(selectedStock.code || '') === String(code || '') ? selectedStock : null;
-                    loadKline(code, context).catch((error) => renderKlineEmpty(error.message));
-                }
-            });
-            window.setInterval(() => {
-                if (document.hidden || !chartStock || !$('#klinePeriod') || $('#klinePeriod').value !== '5m') return;
-                refreshIntradayReview(chartStock.code).catch((error) => renderIntradayReviewError(error.message));
-            }, 60_000);
-            window.addEventListener('resize', () => {
-                if (selectedKline?.records) drawKline(selectedKline.records);
-            });
-
             try {
                 await loadDashboard();
             } catch (error) {
                 setToast(error.message, 'error');
             }
             refreshJobs().catch(() => {});
-            loadStockPushSettings().catch((error) => {
-            if ($('#stockPushStatus')) $('#stockPushStatus').textContent = `设置读取失败：${error.message}`;
-            const badge = $('#stockPushRunBadge');
-            if (badge) { badge.className = 'sched-badge is-error'; badge.textContent = '连接异常'; }
-        });
-            window.setInterval(async () => {
-                if (document.hidden) return;
-                try {
-                    const data = await Promise.resolve({stock_push:{enabled:false}});
-                    updateStockPushNextRun(data.next_run_at, Boolean(data.stock_push?.enabled), data.scheduler_enabled !== false);
-                } catch (_) { /* Keep the last known schedule if the status refresh fails. */ }
-            }, 60000);
-
             window.setInterval(() => loadDashboard().catch(() => {}), 60000);
-            window.setInterval(() => loadStockPushBoard().catch(() => {}), 60000);
         });
 
         // ===== 形态搜股 Modal =====
@@ -9772,333 +8158,7 @@
     <script src="/static/provider_context_menu.js"></script>
     <script src="/static/lumo_open_external.js?v={{ asset_v('lumo_open_external.js') }}"></script>
     <script>
-    (function initForwardLedgerPanel() {
-        const metaEl = document.getElementById('forwardLedgerSummaryMeta');
-        const metricsEl = document.getElementById('forwardLedgerMetrics');
-        const top10El = document.getElementById('forwardLedgerTop10');
-        const runBtn = document.getElementById('forwardLedgerRunBtn');
-        // Forward-ledger workbench removed; keep remaining cockpit loaders active.
-
-        function fmtPct(v) {
-            if (v === null || v === undefined || !Number.isFinite(Number(v))) return '待成熟';
-            const n = Number(v);
-            return `${n >= 0 ? '+' : ''}${n.toFixed(2)}%`;
-        }
-
-        function renderLedger(ledger) {
-            if (!ledger || typeof ledger !== 'object') return;
-            const days = Number(ledger.signal_days || 0);
-            const total = Number(ledger.total_rows || 0);
-            const pending = Number(ledger.pending_rows || 0);
-            const filled = Number(ledger.filled_rows || 0);
-            const dt = ledger.latest_m1_signal_date || '暂无';
-            const breadth = ledger.market_above_ma20_pct != null ? `（站上MA20 ${ledger.market_above_ma20_pct}%）` : '';
-            metaEl.textContent = `最新 ${dt} · 大盘${ledger.market_regime_label || '未知'}${breadth} · 累计 ${days} 日（已到期 ${filled} / 待成熟 ${pending}）`;
-
-            const m1 = ledger.m1_top10_matured || {};
-            const pills = [
-                `<span class="pill">大盘状态：<b>${ledger.market_regime_label || '未知'}</b>${breadth}</span>`,
-                `<span class="pill">账本记录：<b>${total}</b> 条（${days} 日）</span>`,
-                m1.n > 0
-                    ? `<span class="pill">M1.0 Top10 到期(${m1.n})：毛 ${fmtPct(m1.mean_y2_pct)} · 扣25bps ${fmtPct(m1.mean_y3_25bps_pct)} · 超额 ${fmtPct(m1.pool_excess_pct)} · MAE ${fmtPct(m1.mean_mae_pct)}</span>`
-                    : `<span class="pill">M1.0 Top10 到期：暂无已成熟样本（需满 T+3 交易日自动回填）</span>`,
-            ];
-            metricsEl.innerHTML = pills.join('');
-
-            const top10 = Array.isArray(ledger.latest_top10) ? ledger.latest_top10 : [];
-            if (!top10.length) {
-                top10El.innerHTML = '<small style="color:#64748b;">尚无前瞻快照，点击右侧「记录 / 回填今日快照」即可生成。</small>';
-                return;
-            }
-            top10El.innerHTML = `<small style="color:#475569;font-weight:600;">最近 M1.0 Top10（${dt}，${ledger.latest_m1_is_current ? "已完成交易日" : "历史/待核，非今日排名"}，点击查看研判）：</small>` + top10.map((row, idx) => {
-                const code = String(row.code || '').replace(/[^0-9A-Za-z.]/g, '');
-                const name = String(row.name || '').trim();
-                const pct = row.rank_percentile != null ? `${Number(row.rank_percentile).toFixed(0)}%` : '--';
-                const retTag = row.y3_25bps_pct != null ? ` · 净${fmtPct(row.y3_25bps_pct)}` : '';
-                return `<button type="button" class="quick-watchlist-item" style="padding:4px 8px;font-size:12px;" data-ledger-code="${code}"><b>#${idx + 1} ${name ? `${name} ` : ''}${code}</b><small>分位 ${pct}${retTag}</small></button>`;
-            }).join('');
-
-            top10El.querySelectorAll('button[data-ledger-code]').forEach((btn) => {
-                btn.addEventListener('click', () => {
-                    const input = document.getElementById('quickStockCodes') || document.getElementById('quickCodes') || document.querySelector('input[name="codes"], textarea[id*="Code"], textarea[id*="code"]');
-                    if (input) {
-                        input.value = btn.getAttribute('data-ledger-code') || '';
-                        input.dispatchEvent(new Event('input', { bubbles: true }));
-                        input.focus();
-                        input.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }
-                });
-            });
-        }
-
-        async function loadSummary() {
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000);
-            try {
-                const res = await fetch('/api/forward-ledger/summary', { signal: controller.signal });
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const data = await res.json();
-                if (!data || !data.ledger || typeof data.ledger !== 'object') {
-                    throw new Error('invalid ledger summary');
-                }
-                if (metaEl && metricsEl && top10El) renderLedger(data.ledger);
-                syncCockpitKpis(data.ledger, null);
-            } catch (err) {
-                const message = err && err.name === 'AbortError' ? '读取超时' : '读取失败';
-                if (metaEl) metaEl.textContent = `前瞻账本${message}`;
-                const regVal = document.getElementById('kpiRegimeValue');
-                const regSub = document.getElementById('kpiRegimeSub');
-                const top1Val = document.getElementById('kpiTop1Value');
-                const top1Sub = document.getElementById('kpiTop1Sub');
-                if (regVal) regVal.textContent = message;
-                if (regSub) regSub.textContent = '前瞻账本摘要接口未能及时返回';
-                if (top1Val) top1Val.textContent = message;
-                if (top1Sub) top1Sub.textContent = '前瞻账本摘要接口未能及时返回';
-            } finally {
-                clearTimeout(timeoutId);
-            }
-        }
-
-        if (runBtn) {
-            runBtn.addEventListener('click', async () => {
-                runBtn.disabled = true;
-                runBtn.textContent = '记录中…';
-                try {
-                    const res = await fetch('/api/forward-ledger/run', { method: 'POST' });
-                    const data = await res.json();
-                    if (data && data.ledger) renderLedger(data.ledger);
-                } finally {
-                    runBtn.disabled = false;
-                    runBtn.textContent = '记录 / 回填今日快照';
-                }
-            });
-        }
-
-        // Holding rebalance check ("不合适才调仓")
-        const rbInput = document.getElementById('holdingRebalanceInput');
-        const rbBtn = document.getElementById('holdingRebalanceBtn');
-        const rbSum = document.getElementById('holdingRebalanceSummary');
-        const rbOut = document.getElementById('holdingRebalanceResults');
-        const STORAGE_KEY = 'lumo_holding_rebalance_codes_v1';
-
-        if (rbInput) {
-            try {
-                rbInput.value = localStorage.getItem(STORAGE_KEY) || '000538, 600460, 002242';
-            } catch (e) {
-                rbInput.value = '000538, 600460, 002242';
-            }
-        }
-
-        function renderRebalance(data) {
-            if (!rbOut || !rbSum) return;
-            const items = Array.isArray(data?.items) ? data.items : [];
-            if (!items.length) {
-                rbSum.textContent = '请输入至少一个 6 位股票代码';
-                rbOut.innerHTML = '';
-                return;
-            }
-            rbSum.textContent = `体检完成：继续持有 ${data.hold_count || 0} 只 · 建议调仓 ${data.rebalance_count || 0} 只${data.missing_count ? ` · 数据待补 ${data.missing_count} 只` : ''}`;
-            rbOut.innerHTML = items.map((it) => {
-                const pillCls = it.tone === 'ok' ? 'pill ok' : (it.tone === 'danger' ? 'pill danger' : 'pill warn');
-                const borderCol = it.tone === 'ok' ? '#bbf7d0' : (it.tone === 'danger' ? '#fecaca' : '#fde68a');
-                const bgCol = it.tone === 'ok' ? '#f0fdf4' : (it.tone === 'danger' ? '#fef2f2' : '#fffbeb');
-                const riskTxt = it.risk_score != null ? `本地价量风险分 ${it.risk_score}（未冻结完整风控）` : '风险分待核';
-                const rankTxt = it.m1_rank_pct != null ? `M1.0 分位 ${it.m1_rank_pct}% · ${it.m1_rank_date || '日期待核'}` : 'M1.0 目标日排名待核';
-                const closeTxt = it.latest_close != null ? `现价 ${it.latest_close} (${it.as_of || ''})` : '';
-                const reasons = Array.isArray(it.triggers) ? it.triggers.join('；') : '';
-                return `<div style="padding:8px 10px;border:1px solid ${borderCol};border-radius:8px;background:${bgCol};display:grid;gap:4px;font-size:12px;">
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                        <button type="button" data-rb-code="${it.code}" style="border:none;background:none;padding:0;font-weight:700;color:#0f172a;cursor:pointer;font-size:13px;">${it.name ? `${it.name} ` : ''}<span style="color:#475569;font-weight:600;">${it.code}</span></button>
-                        <div style="display:flex;align-items:center;gap:4px;">
-                            <span class="${pillCls}" style="font-size:11px;padding:2px 7px;">${it.action_label}</span>
-                            <span title="第三方 AI 判断不进入个股研判" style="border:1px solid #e2e8f0;background:#f8fafc;color:#64748b;border-radius:6px;padding:1px 6px;font-size:11px;">AI简报已停用</span>
-                            ${it.mine_blocked ? '' : `<button type="button" data-quick-blacklist="${it.code}" title="加入永久黑名单" style="border:1px solid #fecaca;background:#fff;color:#b91c1c;border-radius:6px;padding:1px 6px;font-size:11px;cursor:pointer;">拉黑</button>`}
-                        </div>
-                    </div>
-                    <div style="color:#475569;">${closeTxt}${closeTxt ? ' · ' : ''}${riskTxt} · ${rankTxt}</div>
-                    <div style="color:#334155;line-height:1.45;">${reasons}</div>
-                </div>`;
-            }).join('');
-
-            rbOut.querySelectorAll('button[data-rb-code]').forEach((btn) => {
-                btn.addEventListener('click', () => {
-                    const input = document.getElementById('quickStockCodes');
-                    if (input) {
-                        input.value = btn.getAttribute('data-rb-code') || '';
-                        input.dispatchEvent(new Event('input', { bubbles: true }));
-                        input.focus();
-                        input.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    }
-                });
-            });
-            rbOut.querySelectorAll('button[data-quick-blacklist]').forEach((btn) => {
-                btn.addEventListener('click', () => {
-                    const code = btn.getAttribute('data-quick-blacklist') || '';
-                    if (code) addBlacklistItem(code, '体检快捷拉黑');
-                });
-            });
-
-        }
-
-        const blCodeInput = document.getElementById('mineBlacklistCode');
-        const blReasonInput = document.getElementById('mineBlacklistReason');
-        const blAddBtn = document.getElementById('mineBlacklistAddBtn');
-        const blCheckBtn = document.getElementById('mineCheckBtn');
-        const blStatus = document.getElementById('mineSweeperStatus');
-        const blTags = document.getElementById('mineBlacklistTags');
-        const blCheckOut = document.getElementById('mineCheckResults');
-
-        function renderBlacklistTags(items) {
-            if (!blTags) return;
-            const list = Array.isArray(items) ? items : [];
-            if (!list.length) {
-                blTags.innerHTML = '<small style="color:#64748b;">当前永久黑名单为空（已启用自动排雷规则，拉黑任意代码后将从榜单和体检中拦截）。</small>';
-                return;
-            }
-            blTags.innerHTML = `<span style="font-size:12px;color:#991b1b;font-weight:600;">已拉黑 (${list.length})：</span>` + list.map((it) => {
-                const safeCode = escapeHtml(String(it.code || ''));
-                const safeName = it.name ? `${escapeHtml(String(it.name))} ` : '';
-                const safeReason = escapeHtml(String(it.reason || '手动拉黑'));
-                return `
-                <span style="display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border:1px solid #fca5a5;border-radius:999px;background:#fef2f2;color:#991b1b;font-size:12px;">
-                    <b>${safeName}${safeCode}</b><span style="color:#7f1d1d;">（${safeReason}）</span>
-                    <button type="button" data-unblock-code="${safeCode}" style="border:none;background:none;color:#b91c1c;cursor:pointer;font-weight:700;padding:0 2px;" title="移出黑名单">×</button>
-                </span>
-            `;
-            }).join('');
-            blTags.querySelectorAll('button[data-unblock-code]').forEach((btn) => {
-                btn.addEventListener('click', () => {
-                    const c = btn.getAttribute('data-unblock-code') || '';
-                    if (c) removeBlacklistItem(c);
-                });
-            });
-        }
-
-        async function loadBlacklist() {
-            try {
-                const res = await fetch('/api/mine-sweeper/blacklist');
-                const data = await res.json();
-                renderBlacklistTags(data.items || []);
-            } catch (e) {
-                if (blStatus) blStatus.textContent = '黑名单读取失败';
-            }
-        }
-
-        async function addBlacklistItem(code, reason) {
-            const c = String(code || '').trim();
-            if (!c) {
-                if (blStatus) blStatus.textContent = '请输入 6 位股票代码';
-                return;
-            }
-            try {
-                const res = await fetch('/api/mine-sweeper/blacklist/add', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ code: c, reason: String(reason || '').trim() }),
-                });
-                const data = await res.json();
-                if (!data.success) {
-                    if (blStatus) blStatus.textContent = data.error || '拉黑失败';
-                    return;
-                }
-                if (blCodeInput) blCodeInput.value = '';
-                if (blReasonInput) blReasonInput.value = '';
-                if (blStatus) blStatus.textContent = `已永久拉黑 ${data.item?.code || c}（当前共 ${data.count} 只）`;
-                renderBlacklistTags(data.items || []);
-                loadSummary();
-            } catch (e) {
-                if (blStatus) blStatus.textContent = '拉黑请求失败';
-            }
-        }
-
-        async function removeBlacklistItem(code) {
-            try {
-                const res = await fetch('/api/mine-sweeper/blacklist/remove', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ code }),
-                });
-                const data = await res.json();
-                if (blStatus) blStatus.textContent = `已将 ${code} 移出黑名单（剩余 ${data.count || 0} 只）`;
-                renderBlacklistTags(data.items || []);
-                loadSummary();
-            } catch (e) {
-                if (blStatus) blStatus.textContent = '移出黑名单失败';
-            }
-        }
-
-        async function runMineCheck() {
-            if (!blCheckBtn || !blCheckOut) return;
-            const raw = (blCodeInput?.value || '').trim() || (rbInput?.value || '').trim();
-            if (!raw) {
-                if (blStatus) blStatus.textContent = '请在代码框或持仓体检框输入至少一个股票代码';
-                return;
-            }
-            blCheckBtn.disabled = true;
-            blCheckBtn.textContent = '扫描中…';
-            try {
-                const res = await fetch('/api/mine-sweeper/check', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ codes: raw }),
-                });
-                const data = await res.json();
-                const items = Array.isArray(data.items) ? data.items : [];
-                if (blStatus) blStatus.textContent = `排雷完成：拦截 ${data.blocked_count || 0} 只 · 预警 ${data.warning_count || 0} 只 · 通过 ${data.clean_count || 0} 只`;
-                blCheckOut.innerHTML = items.map((it) => {
-                    const cls = it.blocked ? 'pill danger' : (it.severity === 'warning' ? 'pill warn' : 'pill ok');
-                    const lbl = it.blocked ? '硬排雷拦截' : (it.severity === 'warning' ? '风险预警' : '排雷通过');
-                    const border = it.blocked ? '#fecaca' : (it.severity === 'warning' ? '#fde68a' : '#bbf7d0');
-                    const bg = it.blocked ? '#fef2f2' : (it.severity === 'warning' ? '#fffbeb' : '#f0fdf4');
-                    const msg = (it.reasons && it.reasons.length) ? it.reasons.join('；') : '未命中低价、僵尸流动性、黑名单、资不抵债或近90天高危公告。';
-                    return `<div style="padding:8px 10px;border:1px solid ${border};border-radius:8px;background:${bg};font-size:12px;display:grid;gap:4px;">
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                            <b>${it.name ? `${it.name} ` : ''}${it.code}</b>
-                            <span class="${cls}" style="font-size:11px;padding:2px 7px;">${lbl}</span>
-                        </div>
-                        <div style="color:#334155;line-height:1.45;">${msg}</div>
-                    </div>`;
-                }).join('');
-            } catch (e) {
-                if (blStatus) blStatus.textContent = '排雷扫描请求失败';
-            } finally {
-                blCheckBtn.disabled = false;
-                blCheckBtn.textContent = '排雷扫描';
-            }
-        }
-
-        if (blAddBtn) blAddBtn.addEventListener('click', () => addBlacklistItem(blCodeInput?.value, blReasonInput?.value));
-        if (blCheckBtn) blCheckBtn.addEventListener('click', runMineCheck);
-
-        async function runRebalanceCheck() {
-            if (!rbInput || !rbBtn) return;
-            const raw = rbInput.value.trim();
-            try { localStorage.setItem(STORAGE_KEY, raw); } catch (e) {}
-            rbBtn.disabled = true;
-            rbBtn.textContent = '体检中…';
-            try {
-                const res = await fetch('/api/holding-rebalance/check', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ codes: raw }),
-                });
-                const data = await res.json();
-                renderRebalance(data);
-            } catch (err) {
-                if (rbSum) rbSum.textContent = '体检请求失败';
-            } finally {
-                rbBtn.disabled = false;
-                rbBtn.textContent = '一键体检';
-            }
-        }
-
-        if (rbBtn) rbBtn.addEventListener('click', runRebalanceCheck);
-        if (rbInput) {
-            rbInput.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') { e.preventDefault(); runRebalanceCheck(); }
-            });
-        }
-
+    (function initCockpitAndMarketControls() {
         function syncCockpitKpis(ledger, blacklistItems) {
             if (ledger && typeof ledger === 'object') {
                 const regVal = document.getElementById('kpiRegimeValue');
@@ -10127,7 +8187,7 @@
             }
             if (Array.isArray(blacklistItems)) {
                 const shSub = document.getElementById('kpiShieldSub');
-                if (shSub) shSub.textContent = `永久黑名单：${blacklistItems.length} 只 · 实时拦截榜单与体检`;
+                if (shSub) shSub.textContent = `永久黑名单：${blacklistItems.length} 只 · 实时拦截准入`;
             }
         }
 
@@ -10154,8 +8214,11 @@
         const kpiShieldCard = document.getElementById('kpiShieldCard');
         if (kpiShieldCard) {
             kpiShieldCard.addEventListener('click', () => {
-                const box = document.getElementById('mineSweeperBox');
-                if (box) box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                const panel = document.getElementById('researchHealthWatchdogPanel');
+                if (panel) {
+                    panel.hidden = false;
+                    panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
             });
         }
         const wlMetaEl = document.getElementById('quickWatchlistMeta');
@@ -10170,17 +8233,8 @@
             new MutationObserver(syncWatchlistKpi).observe(wlMetaEl, { childList: true, characterData: true, subtree: true });
             syncWatchlistKpi();
         }
-
-        const _origRenderLedger = renderLedger;
-        renderLedger = function(ledger) {
-            _origRenderLedger(ledger);
-            syncCockpitKpis(ledger, null);
-        };
-        const _origRenderBlacklistTags = renderBlacklistTags;
-        renderBlacklistTags = function(items) {
-            _origRenderBlacklistTags(items);
-            syncCockpitKpis(null, Array.isArray(items) ? items : []);
-        };
+        fetch('/api/forward-ledger/summary').then(r => r.json()).then(d => { if (d && d.success) syncCockpitKpis(d, null); }).catch(() => {});
+        fetch('/api/mine-sweeper/blacklist').then(r => r.json()).then(d => { if (d && Array.isArray(d.items)) syncCockpitKpis(null, d.items); }).catch(() => {});
 
         async function loadMarketTurnoverGate() {
             const bar = document.getElementById('marketTurnoverGateBar');
@@ -10744,12 +8798,7 @@
             clearUiActionTriggerState(`触发记录暂不可用：${error?.message || error}；当前数量未知。`);
         });
 
-        if ((metaEl && metricsEl && top10El)
-                || document.getElementById('kpiRegimeValue')
-                || document.getElementById('kpiTop1Value')) {
-            loadSummary();
-        }
-        loadBlacklist();
+
         async function loadResearchHealthWatchdog(forceRun = false) {
             const pill = document.getElementById('tlHealthPill');
             const panel = document.getElementById('researchHealthWatchdogPanel');
@@ -11026,6 +9075,7 @@
         printModal?.addEventListener('click', (e) => { if (e.target === printModal) printModal.hidden = true; });
     })();
     </script>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body>
 
 </html>
