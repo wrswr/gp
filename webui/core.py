@@ -2733,13 +2733,13 @@ def _read_local_unlock_supply(code, *, as_of_date=None, observation_cutoff_at=No
     }
 
 
-def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
+def _load_local_pit_bars_for_short_term(stock_code, as_of=None, *, allow_fetch_on_miss=False):
     """Read complete, locally persisted and verified QFQ bars for short-term review.
 
-    This is deliberately local-only: page rendering must not start an adapter
-    fetch.  The shared market-data service enforces the current-review source
-    contract and source-rights gate; this helper adds the exact cutoff and
-    coverage checks needed by the 1–5 day PIT engine.
+    Defaults to local-only (`allow_fetch_on_miss=False`) so page rendering never
+    blocks on network I/O.  Async review jobs pass `allow_fetch_on_miss=True` so
+    non-watchlist stocks (or stale local rows) automatically fetch & persist a
+    verified QFQ observation batch + Baostock daily history on demand (~1-2s).
     """
     from data_store.market_data_service import get_daily
 
@@ -2780,36 +2780,79 @@ def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
         cutoff = latest_completed_cutoff
 
     start = (datetime.date.fromisoformat(cutoff) - datetime.timedelta(days=730)).isoformat()
-    try:
-        frame, metadata = get_daily(
+
+    def _read_qfq(fetch_flag: bool):
+        return get_daily(
             code, start, cutoff,
-            purpose="current_review", allow_fetch=False,
+            purpose="current_review", allow_fetch=fetch_flag,
             as_of=cutoff, required_adjustment_mode="qfq", allow_partial=True,
         )
-    except Exception as exc:  # noqa: BLE001 — retain source/rights/calendar failure for the page
-        return [], "unknown", {
-            "status": "unavailable",
-            "reason_code": "local_verified_qfq_read_failed",
-            "reason": f"本地前复权行情未通过读取门禁：{type(exc).__name__}: {exc}",
-        }
 
-    metadata = metadata if isinstance(metadata, dict) else {}
-    contract = metadata.get("adjustment_contract")
-    contract = contract if isinstance(contract, dict) else {}
-    parameters = contract.get("parameters")
-    parameters = parameters if isinstance(parameters, dict) else {}
-    source = str(contract.get("source") or metadata.get("source") or "").strip()
-    anchor = str(parameters.get("adjustment_anchor_date") or "")[:10]
-    basis_reference = str(contract.get("basis_reference") or "")
-    verified_contract = bool(
-        source and source.lower() not in {"unknown", "none"}
-        and contract.get("adjustment_mode") == "qfq"
-        and contract.get("basis_reference_status") == "known"
-        and anchor and anchor <= cutoff
-        and basis_reference == f"front_adjusted_as_of_{anchor}"
-        and parameters.get("included_completed_session") == anchor
-        and contract.get("_basis_trust") == "verified_qfq_contract"
-    )
+    def _evaluate(frame_in, meta_in):
+        meta = meta_in if isinstance(meta_in, dict) else {}
+        contract = meta.get("adjustment_contract")
+        contract = contract if isinstance(contract, dict) else {}
+        params = contract.get("parameters")
+        params = params if isinstance(params, dict) else {}
+        src = str(contract.get("source") or meta.get("source") or "").strip()
+        anc = str(params.get("adjustment_anchor_date") or "")[:10]
+        basis_ref = str(contract.get("basis_reference") or "")
+        v_contract = bool(
+            src and src.lower() not in {"unknown", "none"}
+            and contract.get("adjustment_mode") == "qfq"
+            and contract.get("basis_reference_status") == "known"
+            and anc and anc <= cutoff
+            and basis_ref == f"front_adjusted_as_of_{anc}"
+            and params.get("included_completed_session") == anc
+            and contract.get("_basis_trust") == "verified_qfq_contract"
+        )
+        cov_ok = bool(
+            meta.get("coverage_status") == "complete"
+            and int(meta.get("missing_session_count") or 0) == 0
+            and not meta.get("unresolved_ranges")
+            and meta.get("data_stale") is not True
+        )
+        last_d = None
+        clean_df = None
+        if frame_in is not None and not getattr(frame_in, "empty", True) and "timestamps" in frame_in.columns:
+            tmp = frame_in.copy()
+            stamps = pd.to_datetime(tmp["timestamps"], errors="coerce")
+            tmp = tmp.loc[stamps.notna() & (stamps.dt.strftime("%Y-%m-%d") <= cutoff)].copy()
+            tmp["timestamps"] = pd.to_datetime(tmp["timestamps"], errors="coerce")
+            tmp = tmp.sort_values("timestamps").drop_duplicates("timestamps", keep="last")
+            if not tmp.empty:
+                last_d = tmp["timestamps"].iloc[-1].date().isoformat()
+                clean_df = tmp
+        ready = bool(v_contract and cov_ok and clean_df is not None and last_d == cutoff)
+        return ready, clean_df, meta, contract, params, src, anc, basis_ref, v_contract, cov_ok, last_d
+
+    try:
+        frame, metadata = _read_qfq(False)
+    except Exception as exc:  # noqa: BLE001 — retain source/rights/calendar failure for the page
+        if not allow_fetch_on_miss:
+            return [], "unknown", {
+                "status": "unavailable",
+                "reason_code": "local_verified_qfq_read_failed",
+                "reason": f"本地前复权行情未通过读取门禁：{type(exc).__name__}: {exc}",
+            }
+        frame, metadata = None, {}
+
+    ready, clean_df, metadata, contract, parameters, source, anchor, basis_reference, verified_contract, coverage_complete, last_date = _evaluate(frame, metadata)
+
+    if not ready and allow_fetch_on_miss:
+        try:
+            fetched_frame, fetched_meta = _read_qfq(True)
+            ready, clean_df, metadata, contract, parameters, source, anchor, basis_reference, verified_contract, coverage_complete, last_date = _evaluate(fetched_frame, fetched_meta)
+            frame = fetched_frame
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("On-demand QFQ fetch failed for %s: %s", code, exc)
+        # Best-effort backfill of market_daily + daily_basic so 5-pillar forecast track also works immediately
+        try:
+            from data_store.baostock_daily_basic_adapter import sync_baostock_single_stock_history
+            sync_baostock_single_stock_history(code, lookback_days=260)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("On-demand Baostock history backfill failed for %s: %s", code, exc)
+
     if not verified_contract:
         return [], source or "unknown", {
             "status": "unavailable",
@@ -2822,12 +2865,6 @@ def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
             "adjustment_anchor_date": anchor or None,
         }
 
-    coverage_complete = bool(
-        metadata.get("coverage_status") == "complete"
-        and int(metadata.get("missing_session_count") or 0) == 0
-        and not metadata.get("unresolved_ranges")
-        and metadata.get("data_stale") is not True
-    )
     if frame is None or getattr(frame, "empty", True):
         return [], source, {
             "status": "unavailable", "reason_code": "qfq_history_empty",
@@ -2838,18 +2875,12 @@ def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
             "adjustment_anchor_date": anchor,
         }
 
-    frame = frame.copy()
     if "timestamps" not in frame.columns:
         return [], source, {
             "status": "unavailable", "reason_code": "qfq_date_field_missing",
             "reason": "本地前复权日线没有交易日期字段。", "source": source,
         }
-    stamps = pd.to_datetime(frame["timestamps"], errors="coerce")
-    frame = frame.loc[stamps.notna() & (stamps.dt.strftime("%Y-%m-%d") <= cutoff)].copy()
-    frame["timestamps"] = pd.to_datetime(frame["timestamps"], errors="coerce")
-    frame = frame.sort_values("timestamps").drop_duplicates("timestamps", keep="last")
-    last_date = frame["timestamps"].iloc[-1].date().isoformat() if not frame.empty else None
-    if not coverage_complete or last_date != cutoff:
+    if not coverage_complete or last_date != cutoff or clean_df is None:
         return [], source, {
             "status": "unavailable",
             "reason_code": "qfq_history_incomplete_or_stale",
@@ -2867,7 +2898,7 @@ def _load_local_pit_bars_for_short_term(stock_code, as_of=None):
         }
 
     records = []
-    for row in frame.to_dict(orient="records"):
+    for row in clean_df.to_dict(orient="records"):
         stamp = row.pop("timestamps", None)
         row["date"] = stamp.date().isoformat() if hasattr(stamp, "date") else str(stamp)[:10]
         records.append(row)
@@ -3287,6 +3318,7 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
             from analysis.short_term_data_driven_engine import build_short_term_data_driven_review
             _st_bars, _st_src, _st_history_status = _load_local_pit_bars_for_short_term(
                 code, as_of=clean_text(srow.get('指标日期')),
+                allow_fetch_on_miss=True,
             )
             _st_unlock = _read_local_unlock_supply(
                 code,
