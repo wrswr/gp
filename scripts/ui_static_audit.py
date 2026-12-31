@@ -47,11 +47,16 @@ def run_audit() -> dict[str, Any]:
         if f"@_native_get({r})" in robyn
     ]
 
-    # 2. Zero-referenced static JS files
+    # 2. Zero-referenced static JS & CSS files
     static_js = sorted(p.name for p in (ROOT / "webui" / "static").glob("*.js"))
     unused_static_js = [f for f in static_js if f not in live_html]
+    static_css = sorted(p.name for p in (ROOT / "webui" / "static").glob("*.css"))
+    unused_static_css = [f for f in static_css if f not in live_html]
 
     # 3. DOM IDs vs JS IDs in stock_analysis_home.html
+    html_no_script = re.sub(r"<script[\s\S]*?</script>", "", html)
+    raw_dom_ids = re.findall(r'\bid=["\']([A-Za-z0-9_-]+)["\']', html_no_script)
+    duplicate_dom_ids = sorted({i for i in raw_dom_ids if raw_dom_ids.count(i) > 1})
     dom_ids = set(re.findall(r'\bid=["\']([A-Za-z0-9_-]+)["\']', html))
     js_ids = set(re.findall(r'(?:\$\(\s*["\']#|getElementById\(\s*["\'])([A-Za-z0-9_-]+)["\']', html))
     missing_ids = sorted(js_ids - dom_ids)
@@ -79,6 +84,15 @@ def run_audit() -> dict[str, Any]:
             for r in ("/api/license/status", "/api/market-cloud", "/api/trading-plans", "/api/quant-radar/overview")
         ),
         "has_watchlist_add_remove_ui": "quickWatchlistAddBtn" in dom_ids and "quickWatchlistRemoveBtn" in dom_ids,
+        "no_duplicate_html_ids_in_home": len(duplicate_dom_ids) == 0,
+        "no_unused_static_css": len(unused_static_css) == 0,
+        "no_tabnabbing_blank_links": 'target="_blank" rel="noreferrer"' not in live_html,
+        "no_retired_paper_and_star_orbit_routes": not any(
+            f'@_native_get("{r}")' in robyn or f'@_native_post("{r}")' in robyn
+            for r in ("/api/paper/account", "/api/star-orbit", "/api/futures/overview", "/api/ai-brief/status", "/api/command-center/overview")
+        ),
+        "no_ssl_verify_false_in_sentiment": "verify=False" not in (ROOT / "analysis" / "investor_sentiment.py").read_text(encoding="utf-8"),
+        "no_bare_except_in_forecast_track": re.search(r"^\s*except\s*:\s*$", (ROOT / "analysis" / "forecast_track_service.py").read_text(encoding="utf-8"), re.M) is None,
     }
     failed_checks = [k for k, v in checks.items() if not v]
 
@@ -86,6 +100,8 @@ def run_audit() -> dict[str, Any]:
         "legacy_files_remaining": present_legacy_files,
         "legacy_routes_remaining": present_legacy_routes,
         "unused_static_js": unused_static_js,
+        "unused_static_css": unused_static_css,
+        "duplicate_dom_ids": duplicate_dom_ids,
         "dom_id_count": len(dom_ids),
         "js_id_count": len(js_ids),
         "missing_js_id_count": len(missing_ids),

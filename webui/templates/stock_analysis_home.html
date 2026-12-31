@@ -6874,9 +6874,13 @@
 
             _pollRefreshStatus() {
                 if (!this.refreshJobId) return;
-                fetch('/api/jobs/' + this.refreshJobId)
-                    .then(r => r.json())
+                fetch('/api/jobs/' + encodeURIComponent(this.refreshJobId))
+                    .then(r => {
+                        if (!r.ok) throw new Error('HTTP ' + r.status);
+                        return r.json();
+                    })
                     .then(payload => {
+                        this._pollErrorCount = 0;
                         const job = payload.job || payload;
                         if (job.status === 'finished' || job.status === 'failed') {
                             this.refreshBtn.disabled = false;
@@ -6892,7 +6896,16 @@
                             setTimeout(() => this._pollRefreshStatus(), 3000);
                         }
                     })
-                    .catch(() => setTimeout(() => this._pollRefreshStatus(), 5000));
+                    .catch(() => {
+                        this._pollErrorCount = (this._pollErrorCount || 0) + 1;
+                        if (this._pollErrorCount >= 10) {
+                            this.refreshBtn.disabled = false;
+                            this.refreshBtn.textContent = '刷新指纹库';
+                            this.refreshJobId = null;
+                            return;
+                        }
+                        setTimeout(() => this._pollRefreshStatus(), 5000);
+                    });
             },
 
             init() {
@@ -8441,7 +8454,7 @@
             }
             try {
                 const resp = await fetch('/api/market/overnight-catalysts?refresh=' + (forceRefresh ? '1' : '0'));
-                const data = await resp.json();
+                const data = await resp.json().catch(() => null);
                 if (!resp.ok || !data || data.success !== true) {
                     const reason = String(data && data.reason_code || 'scan_unavailable');
                     const failureMessages = {
