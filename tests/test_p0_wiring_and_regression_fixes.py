@@ -250,6 +250,39 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         for orphan in ("webui/static/lumo_desktop.css", "webui/services/portfolio_auth.py"):
             self.assertFalse((repo / orphan).exists())
 
+    def test_10_round71_to_79_quant_fuzz_unsorted_dedup_and_fail_closed(self):
+        import math
+        from analysis.forecast_track_service import compute_composite_3d_forecast
+        from analysis.overnight_catalyst_service import parse_catalyst_payload_for_code
+        from webui.services.stock_push_service import assess_review_admission
+
+        # 1. Reverse-chronological bars must be sorted ascending -> anchor is latest date
+        bars_desc = [
+            {"date": f"2026-11-{25 - i:02d}", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0 + i * 0.1, "volume": 100000.0}
+            for i in range(25)
+        ]
+        fc_desc = compute_composite_3d_forecast(bars_desc, code="600519")
+        self.assertEqual(fc_desc["anchor_date"], "2026-11-25")
+
+        # 2. Duplicate date bars must be deduplicated cleanly
+        bars_dup = [{"date": "2026-11-01", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.0, "volume": 100000.0}] * 25
+        fc_dup = compute_composite_3d_forecast(bars_dup, code="600519")
+        self.assertTrue(math.isfinite(fc_dup["target_1d"]))
+        self.assertEqual(fc_dup["direction"], "震荡")
+
+        # 3. All-NaN bars raise clean ValueError
+        with self.assertRaises(ValueError):
+            compute_composite_3d_forecast([{"date": "2026-11-01", "close": float("nan")}], code="600519")
+
+        # 4. Corrupt non-dict gates & None item fail-closed without crashing
+        self.assertFalse(assess_review_admission(None, review_mode="batch")["eligible"])
+        self.assertFalse(assess_review_admission({"code": "600519", "mine_sweeper": "bad", "market_turnover_gate": 123}, review_mode="batch")["eligible"])
+
+        # 5. Malformed catalyst payloads fail-closed without crashing
+        for payload in (None, {"matches": "bad", "scanned_codes": ["600519"]}, {"matches": [None, 123], "scanned_codes": ["600519"]}):
+            res = parse_catalyst_payload_for_code(payload, "600519")
+            self.assertIn("status", res)
+
 
 if __name__ == "__main__":
     unittest.main()

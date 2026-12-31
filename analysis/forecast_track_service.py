@@ -850,6 +850,13 @@ def compute_composite_3d_forecast(
     if not clean_bars:
         raise ValueError("no_valid_bars_available")
 
+    # Round 76: Deduplicate by date (keeping latest entry) & ensure ascending chronological order
+    if all(b["date"] for b in clean_bars):
+        by_date: dict[str, dict[str, Any]] = {}
+        for b in clean_bars:
+            by_date[b["date"]] = b
+        clean_bars = [by_date[d] for d in sorted(by_date.keys())]
+
     last = clean_bars[-1]
     close = last["close"]
     anchor_date = last["date"]
