@@ -1,0 +1,21 @@
+# Lumo Trade · 十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
+
+> 最终版本：`lumo-lowvol-rev-v4#4a19954f9323`（分支 `gp/dev`）  
+> 原则：每轮按独立工程维度深挖真实问题，不造假凑数；每轮改动均经过静态审计、单元测试、双容器镜像同步或实时浏览器核验。
+
+---
+
+## 十轮找茬与优化总表
+
+| 轮次 | 审计维度 | 挖出并修复的实质性问题 | 关键提交 / 验证证据 |
+| :---: | :--- | :--- | :--- |
+| **第 1 轮** | 方向分布、前端断链、死代码与审计退出码 | 1) 方向阈值 `±0.25` 导致 90.3% 样本坍缩为震荡 → 升级 `v4` (`±0.12`，分布恢复 22.8%/57.6%/18.9%/0.7%)；2) 前端补接 `official_verdict`、`catalyst_event`、`stats_by_formula_version`；3) 打印接口移除硬编码 `v2`；4) 物理删除 12 个零引用 JS 与 9 个旧页死测试；5) `ui_static_audit.py` 补齐非零退出码；6) 退役 9 个恒等影子变体；7) 对齐 `README.md`；8) 修正 `超09:30窗` -> `超09:20窗`；9) 停用恒等影子旁路调用。 | `8143b92`（净删 4,363 行） |
+| **第 2 轮** | 双容器一致性、生产调用链、死链与心跳 | 1) `eod-collector` 未同步重建导致今晚 35/36 只落库为 `NULL` → 双容器同步同一镜像并全量重冻 36/36 `v4`；2) `core.py` 两处生产组装点注入 `forecast_direction` 使三维真值表生效；3) 清除主页 5 条 `/desktop/` 404 死链；4) 打印汇总接口移除 `"无"` 兜底改为严格三态；5) 删除死函数 `_desktop_response`、`_jvquant_settings_response`；6) 调整 EOD 心跳卡死阈值至 2400s 消除 20 分钟正常采集误报。 | `cd53f2a` |
+| **第 3 轮** | 排雷误杀、ATR 穿带、跨页死链与慢接口 | 1) 排雷新闻匹配增加本股简称/代码主体校验，解除 `002466 天齐锂业` 泛新闻立案误杀；2) 可选未核验解禁改记 `metrics` 解除 `clean=0/36` 告警麻木（恢复 `clean=32, blocked=2`）；3) 修复 `600031`/`000792` T+1 穿透 ATR 上沿（实测 0 穿带、0 方向矛盾）；4) 联动 `mine_sweeper` 拦截到 `高危回避`（`002269` + `605277`）；5) 清除 `c6_research.html` 3 条 `/desktop/` 死链；6) 清理旧文案并新增 `summary_only=1` 快路径（载荷 38KB→841B）。 | `ddfc1aa` |
+| **第 4 轮** | 主页自选管理、催化上限、巡检与运维配置 | 1) 主页自选区新增内联 `加入自选` / `移除已选` 按钮（补回删除 `/desktop/watchlist` 后的管理入口）；2) 隔夜催化快讯上限 25→60、自选上限 40→100、命中上限 6→20、`max_tokens` 800→1600；3) 催化负载落库 `scanned_codes` 防止新增股误标 `已扫描确认无催化`；4) 巡检卡片改名 `低波反转预测引擎与自选冻结线` 并补全 A50/纳指实数与时间；5) `compose.yaml` 清除已退役平安终端环境变量。 | 本轮提交 |
+| **第 5 轮** | 前端安全（XSS）与异常处理 | 1) `stock_analysis_home.html` 补齐 `code` 下拉与打印弹窗错误分支 `escapeHtml`/`esc` 转义；2) 打印弹窗补 `!res.ok` HTTP 异常拦截并消除最后 1 处 `'无'` 兜底。 | 本轮提交 |
+| **第 6 轮** | 后端 API 瘦身（旧宇宙物理退场） | AST 精准下线 `robyn_app.py` 中 **25 条**前端零引用的旧宇宙后端 API（`/api/license/*`、`/api/market-cloud`、`/api/holding-rebalance/*`、`/api/quant-radar/*`、`/api/trading-plans*`、`/api/portfolio/*`、`/api/opportunity*`），净删 556 行并 `py_compile` 通过；实测返回 HTTP `404`。 | 本轮提交 |
+| **第 7 轮** | 失效测试清理与 CI 门禁 | 1) 清理剩余 7 个断言已删 `/desktop` 页面的失效测试文件；2) `.github/workflows/ci-core-tests.yml` 正式接入 `python scripts/ui_static_audit.py`（失败即阻断 CI）与 `core.py`/`stock_push_service.py` 语法检查；3) `ui_static_audit.py` 升级至 **18 项**全量检查。 | 本轮提交 |
+| **第 8 轮** | 数据层与 SQLite 并发稳定性 | 1) 核验 Windows Docker 绑定挂载下 `DELETE` 模式与 `busy_timeout=30000` 保护；2) 修复 `analysis/pattern_store.py:84` 缺失 `timeout` 与 `PRAGMA busy_timeout` 的锁风险。 | 本轮提交 |
+| **第 9 轮** | 时间边界、节假日与时区一致 | 1) 核验 `2026-12-31` 元旦假期后下一交易日精确解析为 `2027-01-04`、`09:20` 截断窗准确；2) 将 `overnight_catalyst_service.py` 与 `external_market_service.py` 全部 7 处裸 `datetime.now()` 改为显式 `ZoneInfo("Asia/Shanghai")`，消除 UTC 环境（CI）下 8 小时时差漂移。 | 本轮提交 |
+| **第 10 轮** | 全站性能压测、双容器同步与端到端验收 | 1) 同步重建 `lumo-trade` 与 `eod-collector` 为同一镜像（`sha256:c2347c9b...`）；2) 14 个核心接口全量压测：全部 **HTTP 200** 且均 **`<= 589ms`**（零 >1s 慢接口）；3) `ui_static_audit.py` **18/18 PASS**、`unittest` **13/13 PASS**；4) 实时浏览器 E2E 4/4 PASS（0 Console/Page/HTTP `>=400` 报错，新增自选管理按钮、巡检新文案、36 只 v4 打印表全部正常）。 | 本轮提交 |

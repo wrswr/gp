@@ -524,9 +524,6 @@ def _license_gate(request: Request):
     return request
 
 
-@_native_get("/api/license/status")
-def api_license_status(request: Request) -> Response:
-    return _json_response(license_service.activation_status())
 
 
 def _model_status_payload() -> dict[str, Any]:
@@ -984,16 +981,6 @@ def get_official_policy_feed(request: Request) -> Response:
     return _json_response(webui_core.OFFICIAL_POLICY_SERVICE.load(force_refresh=force_refresh))
 
 
-@_native_get("/api/market-cloud")
-def get_market_cloud(request: Request) -> Response:
-    refresh_market = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
-    limit = webui_core._safe_int(_query_value(request, "limit"), 5000, minimum=100, maximum=6000) or 5000
-    trade_date = _query_value(request, "date", "")
-    return _json_response(webui_core._market_cloud_payload(
-        force_refresh=refresh_market,
-        limit=limit,
-        trade_date=trade_date,
-    ))
 
 
 @_native_get("/api/stock-kline/:stock_code")
@@ -1423,14 +1410,6 @@ def run_forward_ledger_snapshot(request: Request) -> Response:
     })
 
 
-@_native_post("/api/holding-rebalance/check")
-def check_holding_rebalance(request: Request) -> Response:
-    from analysis.forward_ledger import evaluate_holding_rebalance
-    payload = _request_json(request)
-    codes = payload.get("codes") if isinstance(payload, dict) else []
-    db_path = _resolved_app_db_path()
-    result = evaluate_holding_rebalance(codes, db_path=db_path)
-    return _json_response({"success": bool(result.get("ok")), **result})
 
 
 @_native_get("/api/mine-sweeper/blacklist")
@@ -2259,12 +2238,6 @@ def post_stock_analysis_suite_panel_overlay(request: Request, stock_code=None) -
     }, status_code=410)
 
 
-@_native_post("/api/opportunity-discovery/start")
-def start_opportunity_discovery(request: Request) -> Response:
-    params, error = webui_core.ANALYSIS_JOB_PARSER.opportunity_params(_request_json(request))
-    if error:
-        return _json_response({"error": error}, status_code=400)
-    return _json_response(webui_core.start_command_center_recompute(), status_code=410)
 
 
 @_native_post("/api/batch-analysis/start")
@@ -3070,139 +3043,8 @@ def _portfolio_preview_rows(rows: Any, fields: tuple[str, ...]) -> list[dict[str
     return sanitized
 
 
-@_native_get("/api/portfolio/query-save-history")
-def list_portfolio_query_save_history(request: Request) -> Response:
-    """List explicit tenant history IDs; never choose a default/latest source."""
-    from webui.services.portfolio_local_readers import HISTORY_ID_PATTERN, POOL_SCHEMA
-
-    from webui.services.user_context import current_user_id
-    user_id = current_user_id()
-    root_ref = _portfolio_readonly_tenant_root_ref(user_id)
-    if root_ref is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["tenant_history_root_unavailable"]}, status_code=503)
-    root, tenant_root_identity = root_ref
-    pairs = _iter_query_pairs(getattr(request, "query_params", None))
-    limits = [value for key, value in pairs if key == "limit"]
-    offsets = [value for key, value in pairs if key == "offset"]
-    if len(limits) > 1 or len(offsets) > 1 or any(key not in {"limit", "offset"}
-                                                   for key, _value in pairs):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["history_pagination_parameter_invalid_or_duplicate"]},
-                              status_code=400)
-    try:
-        limit = int(limits[0]) if limits else 50
-        offset = int(offsets[0]) if offsets else 0
-    except (TypeError, ValueError, OverflowError):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["history_pagination_parameter_invalid"]}, status_code=400)
-    if not 1 <= limit <= 100 or not 0 <= offset <= 100000:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["history_pagination_parameter_out_of_bounds"]}, status_code=400)
-    try:
-        rows = _portfolio_history_rows_readonly(root, tenant_root_identity)
-    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["tenant_history_read_unavailable"]}, status_code=503)
-    items = []
-    seen_ids: set[str] = set()
-    duplicate_ids: set[str] = set()
-    for row in rows:
-        history_id = row.get("id")
-        if isinstance(history_id, str) and HISTORY_ID_PATTERN.fullmatch(history_id):
-            if history_id in seen_ids:
-                duplicate_ids.add(history_id)
-            seen_ids.add(history_id)
-        pool = row.get("portfolio_candidate_pool")
-        pool = pool if isinstance(pool, dict) else {}
-        requested = pool.get("requested_codes")
-        evidence_rows = pool.get("records")
-        items.append({
-            "history_id": history_id if isinstance(history_id, str) else None,
-            "job_id": row.get("job_id") if isinstance(row.get("job_id"), str) else None,
-            "created_at": row.get("created_at") if isinstance(row.get("created_at"), str) else None,
-            "start_date": row.get("start_date") if isinstance(row.get("start_date"), str) else None,
-            "end_date": row.get("end_date") if isinstance(row.get("end_date"), str) else None,
-            "history_schema": pool.get("schema_version") if isinstance(pool.get("schema_version"), str) else None,
-            "candidate_pool_versioned": pool.get("schema_version") == POOL_SCHEMA,
-            "requested_count": len(requested) if isinstance(requested, list) else None,
-            "saved_record_count": len(evidence_rows) if isinstance(evidence_rows, list) else None,
-            "selection_status": "blocked_duplicate_history_id" if history_id in duplicate_ids else (
-                "explicit_selection_required" if isinstance(history_id, str)
-                and HISTORY_ID_PATTERN.fullmatch(history_id) else "history_id_invalid"),
-            "effect_status": "not_confirmed",
-        })
-    for item in items:
-        if item["history_id"] in duplicate_ids:
-            item["selection_status"] = "blocked_duplicate_history_id"
-    return _json_response({"success": True, "items": items[offset:offset + limit],
-                           "total_history_records": len(items), "offset": offset,
-                           "limit": limit, "has_more": offset + limit < len(items),
-                           "invalid_history_id_count": sum(item["selection_status"] == "history_id_invalid"
-                                                            for item in items),
-                           "duplicate_history_id_count": len(duplicate_ids),
-                           "effect_status": "not_confirmed"})
 
 
-@_native_get("/api/portfolio/query-save-history/:history_id/preview")
-def preview_portfolio_query_save_history(request: Request, history_id=None) -> Response:
-    from webui.services.portfolio_local_readers import HISTORY_ID_PATTERN
-    from webui.services.user_context import current_user_id
-    user_id = current_user_id()
-    root_ref = _portfolio_readonly_tenant_root_ref(user_id)
-    if root_ref is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["tenant_history_root_unavailable"]}, status_code=503)
-    root, tenant_root_identity = root_ref
-    selected_id = _path_param(request, "history_id", history_id)
-    if not isinstance(selected_id, str) or not HISTORY_ID_PATTERN.fullmatch(selected_id):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["history_id_invalid"]}, status_code=400)
-    as_of = _portfolio_query_as_of(request)
-    pairs = _iter_query_pairs(getattr(request, "query_params", None))
-    if (len([value for key, value in pairs if key == "as_of"]) != 1
-            or any(key != "as_of" for key, _value in pairs) or as_of is None):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["preview_requires_one_explicit_as_of"]}, status_code=400)
-    try:
-        binding = _portfolio_query_candidate_binding(
-            user_id=user_id, root=root, tenant_root_identity=tenant_root_identity,
-            history_id=selected_id, as_of=as_of)
-    except (OSError, ValueError, TypeError, RuntimeError, OverflowError, RecursionError):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["query_save_preview_unavailable"]}, status_code=503)
-    evidence = binding["evidence"]
-    snapshot = binding["candidate_snapshot"]
-    return _json_response({
-        "success": True,
-        "history_id": selected_id,
-        "source_id": f"query-save:{selected_id}",
-        "source_kind": "batch",
-        "as_of": snapshot.get("as_of"),
-        "candidate_snapshot_id": snapshot.get("snapshot_id"),
-        "candidate_input_hash": snapshot.get("input_hash"),
-        "status": "blocked" if not evidence.get("c1_ready") else snapshot.get("status"),
-        "complete": evidence.get("complete") is True,
-        "c1_ready": evidence.get("c1_ready") is True,
-        "counts": snapshot.get("counts", {}),
-        "requested_codes": evidence.get("requested_codes", []),
-        "requested_dispositions": evidence.get("requested_dispositions", []),
-        "candidates": _portfolio_preview_rows(evidence.get("candidates"), (
-            "ordinal", "requested_code", "parser_normalized_code", "code", "disposition",
-            "reason_codes", "record_version", "assessment_ref", "assessment_sha256",
-            "assessment_hash_integrity", "assessment_status", "score", "decision_score",
-            "score_validation_status", "source_refs", "received_at", "first_available_at",
-            "first_available_semantics",
-        )),
-        "record_row_count": evidence.get("record_row_count"),
-        "record_row_dispositions": _portfolio_preview_rows(evidence.get("record_row_dispositions"), (
-            "ordinal", "code", "disposition", "reason_codes",
-        )),
-        "result_row_summary": evidence.get("result_row_summary", {}),
-        "diagnostics": evidence.get("diagnostics", []),
-        "trust": evidence.get("trust", {}),
-        "effect_status": "not_confirmed",
-    })
 
 
 def _portfolio_service_for(root, *, candidate_reader=None, account_reader=None, price_reader=None):
@@ -3360,194 +3202,12 @@ def _run_portfolio_build(job_id: str, params: dict[str, Any]) -> None:
                 job_id, trusted_user_id, type(exc).__name__, type(persist_exc).__name__)
 
 
-@_native_post("/api/portfolio/build")
-def build_portfolio(request: Request) -> Response:
-    """Queue an isolated C5 research build; missing evidence remains blocked."""
-    user_id, _root = _portfolio_user_context()
-    if user_id is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["trusted_user_scope_required"]}, status_code=503)
-    payload = _request_json(request)
-    if any(field in payload for field in _PORTFOLIO_IDENTITY_OVERRIDE_FIELDS):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["request_identity_override_forbidden"]}, status_code=400)
-    candidate_snapshot_id = payload.get("candidate_snapshot_id")
-    candidate_input_hash = payload.get("candidate_input_hash")
-    if candidate_snapshot_id is None or candidate_input_hash is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["candidate_binding_pair_incomplete"]}, status_code=422)
-
-    binding_errors: list[str] = []
-    snapshot_id_valid = (
-        isinstance(candidate_snapshot_id, str)
-        and re.fullmatch(r"candidate-v1:[0-9a-f]{64}", candidate_snapshot_id) is not None
-    )
-    input_hash_valid = (
-        isinstance(candidate_input_hash, str)
-        and re.fullmatch(r"[0-9a-f]{64}", candidate_input_hash) is not None
-    )
-    if not snapshot_id_valid:
-        binding_errors.append("candidate_snapshot_id_format_invalid")
-    if not input_hash_valid:
-        binding_errors.append("candidate_input_hash_format_invalid")
-    if (snapshot_id_valid and input_hash_valid
-            and candidate_snapshot_id != f"candidate-v1:{candidate_input_hash}"):
-        binding_errors.append("candidate_binding_id_hash_disagree")
-    if binding_errors:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": binding_errors}, status_code=422)
-
-    required = ("source_id", "source_kind", "as_of", "returns", "risk_config",
-                "constraints", "search", "allocation_method", "forecast_inputs", "scenario_inputs")
-    if any(key not in payload for key in required):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["portfolio_request_fields_missing"]}, status_code=422)
-    objects = ("returns", "risk_config", "constraints", "search", "forecast_inputs", "scenario_inputs")
-    if (not all(isinstance(payload.get(key), dict) for key in objects)
-            or not all(isinstance(payload.get(key), str) and payload[key].strip()
-                       for key in ("source_id", "source_kind", "as_of", "allocation_method"))):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["portfolio_request_fields_invalid"]}, status_code=422)
-
-    query_source_match = re.fullmatch(r"query-save:([0-9a-f]{32})", payload["source_id"])
-    if query_source_match is None or payload["source_kind"] != "batch":
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["explicit_query_save_history_source_required"]},
-                              status_code=422)
-    readonly_root_ref = _portfolio_readonly_tenant_root_ref(user_id)
-    if readonly_root_ref is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["tenant_history_root_unavailable"]}, status_code=503)
-    readonly_root, tenant_root_identity = readonly_root_ref
-    try:
-        bound = _portfolio_query_candidate_binding(
-            user_id=user_id, root=readonly_root, tenant_root_identity=tenant_root_identity,
-            history_id=query_source_match.group(1), as_of=payload["as_of"])
-    except (OSError, ValueError, TypeError, RuntimeError, OverflowError, RecursionError):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["query_save_candidate_binding_unavailable"]}, status_code=503)
-    actual_candidate = bound["candidate_snapshot"]
-    if (actual_candidate.get("snapshot_id") != candidate_snapshot_id
-            or actual_candidate.get("input_hash") != candidate_input_hash):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["candidate_binding_does_not_match_selected_history"]},
-                              status_code=409)
-    evidence = bound["evidence"]
-    if (evidence.get("complete") is not True or evidence.get("c1_ready") is not True
-            or evidence.get("c1_adapter_usable") is not True
-            or bound.get("candidate_complete") is not True):
-        return _json_response({
-            "success": False,
-            "status": "blocked",
-            "reason_codes": ["selected_query_save_is_not_a_c1_ready_candidate_source"],
-            "candidate_diagnostics": evidence.get("diagnostics", []),
-            "effect_status": "not_confirmed",
-        }, status_code=422)
-
-    import hashlib
-    attempt_id = payload.get("retry_attempt_id")
-    if attempt_id is not None and (not isinstance(attempt_id, str) or not attempt_id.strip()
-                                   or len(attempt_id) > 128):
-        return _json_response({"success": False, "reason_codes": ["retry_attempt_id_invalid"]}, status_code=422)
-    identity_request = {key: value for key, value in payload.items() if key != "retry_attempt_id"}
-    identity_request["candidate_snapshot_id"] = candidate_snapshot_id
-    identity_request["candidate_input_hash"] = candidate_input_hash
-    identity_request["_tenant_root_identity"] = list(tenant_root_identity)
-    identity = {"user_id": user_id, "request": identity_request}
-    request_hash = hashlib.sha256(json.dumps(
-        identity, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
-        default=str).encode("utf-8")).hexdigest()
-    params = {**payload,
-              "candidate_snapshot_id": candidate_snapshot_id,
-              "candidate_input_hash": candidate_input_hash,
-              "max_age_seconds": payload.get("max_age_seconds", 86400),
-              "_user_id": user_id, "_request_hash": request_hash,
-              "_tenant_root_identity": list(tenant_root_identity),
-              "_query_save_history_id": (query_source_match.group(1)
-                                         if query_source_match is not None else None)}
-    idempotency_identity = request_hash + ":" + (attempt_id or "initial")
-    params["_idempotency_identity"] = idempotency_identity
-    jobs = webui_core._account_proxy("JOB_SERVICE").for_user(user_id)
-    job, created = jobs.start_idempotent(
-        "portfolio_c5_build", params, _run_portfolio_build,
-        key_name="_idempotency_identity", key_value=idempotency_identity,
-    )
-    if not created and job.get("status") in {"failed", "cancelled"}:
-        return _json_response({"success": False, "status": "failed",
-                               "job_id": job["id"],
-                               "reason_codes": ["retry_attempt_id_required" if attempt_id is None
-                                                else "new_retry_attempt_id_required"],
-                               "retry_field": "retry_attempt_id"}, status_code=409)
-    return _json_response({"success": True, "job_id": job["id"], "status": job["status"],
-                           "reused": not created, "attempt_id": attempt_id or "initial",
-                           "status_url": f"/api/portfolio/jobs/{job['id']}"},
-                          status_code=202)
 
 
-@_native_get("/api/portfolio/jobs/:job_id")
-def get_portfolio_job(request: Request, job_id=None) -> Response:
-    """Read only portfolio jobs from the caller's trusted tenant store."""
-    user_id, root = _portfolio_user_context()
-    if user_id is None or root is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["trusted_user_scope_or_tenant_root_unavailable"]},
-                              status_code=503)
-    job = webui_core._account_proxy("JOB_SERVICE").for_user(user_id).get(
-        _path_param(request, "job_id", job_id))
-    if not job or job.get("type") != "portfolio_c5_build":
-        return _json_response({"success": False, "reason_codes": ["portfolio_job_not_found"]}, status_code=404)
-    result = job.get("result") if isinstance(job.get("result"), dict) else None
-    portfolio_id = result.get("portfolio_id") if result else None
-    return _json_response({"success": True, "job": {
-        "id": job.get("id"), "status": job.get("status"),
-        "progress": job.get("progress"), "progress_message": job.get("progress_message"),
-        "portfolio_id": portfolio_id, "result": result,
-        "error": job.get("error"), "created_at": job.get("created_at"),
-        "finished_at": job.get("finished_at"),
-    }})
 
 
-@_native_get("/api/portfolio/:portfolio_id")
-def get_portfolio(request: Request, portfolio_id=None) -> Response:
-    user_id, root = _portfolio_user_context()
-    if user_id is None or root is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["trusted_user_scope_or_tenant_root_unavailable"]},
-                              status_code=503)
-    service = _portfolio_service_for(root)
-    result = service.get(_path_param(request, "portfolio_id", portfolio_id))
-    if result.get("status") == "unavailable":
-        return _json_response({"success": False, "portfolio": result}, status_code=404)
-    return _json_response({"success": True, "portfolio": service.to_response(result)})
 
 
-@_native_post("/api/portfolio/:portfolio_id/review")
-def append_portfolio_review(request: Request, portfolio_id=None) -> Response:
-    user_id, root = _portfolio_user_context()
-    if user_id is None or root is None:
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["trusted_user_scope_or_tenant_root_unavailable"]},
-                              status_code=503)
-    headers = getattr(request, "headers", None)
-    key = headers.get("Idempotency-Key") if headers is not None and hasattr(headers, "get") else None
-    payload = _request_json(request)
-    if any(field in payload for field in _PORTFOLIO_IDENTITY_OVERRIDE_FIELDS):
-        return _json_response({"success": False, "status": "blocked",
-                               "reason_codes": ["request_identity_override_forbidden"]}, status_code=400)
-    review_payload = dict(payload)
-    review_payload["actor_id"] = user_id
-    if not isinstance(key, str) or not key.strip():
-        import hashlib
-        key_material = json.dumps({"portfolio_id": _path_param(request, "portfolio_id", portfolio_id),
-                                   "review": review_payload}, sort_keys=True, separators=(",", ":"),
-                                  ensure_ascii=False, default=str).encode("utf-8")
-        key = hashlib.sha256(key_material).hexdigest()
-    service = _portfolio_service_for(root)
-    result = service.append_review(_path_param(request, "portfolio_id", portfolio_id),
-                                   review_payload, key.strip())
-    if result.get("status") != "appended":
-        return _json_response({"success": False, **result}, status_code=422)
-    return _json_response({"success": True, **result})
 
 
 
@@ -3654,51 +3314,8 @@ def capital_rankings_backfill(request: Request) -> Response:
     })
 
 
-@_native_get("/api/opportunity-report")
-def opportunity_report_cards(request: Request) -> Response:
-    file = (_query_value(request, "file") or "").strip()
-    payload = webui_core.load_opportunity_report_cards(file)
-    if payload is None:
-        return _json_response({"error": "Report not found"}, status_code=404)
-    return _json_response(payload)
 
 
-@_native_get("/api/opportunity-canvas")
-def opportunity_canvas(request: Request) -> Response:
-    """投资机会画布按日切换:?run_id=N 优先,否则 ?date=YYYY-MM-DD 当日最新 run。"""
-    run_id_raw = (_query_value(request, "run_id") or "").strip()
-    date = (_query_value(request, "date") or "").strip()
-    run_id = None
-    if run_id_raw:
-        try:
-            run_id = int(run_id_raw)
-        except (TypeError, ValueError):
-            run_id = None
-    fn = getattr(webui_core, "opportunity_canvas_payload", None)
-    if not callable(fn):
-        return _json_response({
-            "nodes": [],
-            "edges": [],
-            "run": None,
-            "meta": {"message": "全市场机会扫描已下线，请前往分析首页查看自选股研判"},
-        })
-    try:
-        payload = fn(run_id=run_id, date=date or None)
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({
-            "nodes": [],
-            "edges": [],
-            "run": None,
-            "meta": {"message": f"历史快照暂不可用：{exc}"},
-        })
-    if payload is None:
-        return _json_response({
-            "nodes": [],
-            "edges": [],
-            "run": None,
-            "meta": {"message": "该日暂无机会画布记录"},
-        })
-    return _json_response(payload)
 
 
 # ----------------------------- 风险·机遇 作战大屏 command center -----------------------------
@@ -3725,31 +3342,8 @@ def market_pulse(request: Request) -> Response:
 
 # ----------------------------- 模拟盘 paper trading -----------------------------
 
-@_native_get("/api/trading-plans")
-def trading_plans(request: Request) -> Response:
-    try:
-        payload = webui_core.TRADING_PLAN_SERVICE.overview(
-            scope=_query_value(request, "scope", "watchlist"),
-            code=_query_value(request, "code") or None,
-            offset=webui_core._safe_int(_query_value(request, "offset"), 0, minimum=0) or 0,
-            limit=webui_core._safe_int(_query_value(request, "limit"), 10, minimum=1, maximum=20) or 10,
-        )
-        return _json_response(payload)
-    except ValueError as exc:
-        return _json_response({"error": str(exc)}, status_code=400)
-    except Exception as exc:
-        return _json_response({"error": str(exc)}, status_code=500)
 
 
-@_native_post("/api/trading-plans/lock")
-def trading_plan_lock(request: Request) -> Response:
-    try:
-        payload, status = webui_core.TRADING_PLAN_SERVICE.lock_plan(_request_json(request))
-        return _json_response(payload, status_code=status)
-    except ValueError as exc:
-        return _json_response({"error": str(exc)}, status_code=400)
-    except Exception as exc:
-        return _json_response({"error": str(exc)}, status_code=500)
 
 @_native_get("/api/paper/account")
 def paper_account(request: Request) -> Response:
@@ -4007,14 +3601,6 @@ def pattern_search_backtest(request: Request) -> Response:
     return _json_response({"job_id": job["id"], "status": "queued", "job": webui_core._get_job_snapshot(job["id"])})
 
 
-@_native_post("/api/opportunity/pattern-backtest")
-def opportunity_pattern_backtest(request: Request) -> Response:
-    """机会挖掘形态回测:对某次 run 的 Top-N 股票做形态自回测打分(后台 job)。"""
-    body = _request_json(request) or {}
-    run_id = body.get("run_id")
-    date = (str(body.get("date") or "").strip() or None)
-    top_n = body.get("top_n") or 20
-    return _json_response(webui_core.start_opportunity_pattern_backtest(run_id=run_id, date=date, top_n=top_n))
 
 
 @_native_post("/api/pattern-search/save")
@@ -4318,68 +3904,14 @@ def _quant_kline_fetcher(code: str, limit: int) -> list:
     return ((payload or {}).get("records")) or []
 
 
-@_native_get("/api/quant-radar/overview")
-def quant_radar_overview(request: Request) -> Response:
-    """量化雷达总览:市场温度计/活跃股票榜/板块榜/高危预警/知识卡。``?refresh=1`` 跳过 60s 缓存。
-
-    ``?date=YYYY-MM-DD`` 回看历史(kv 快照优先,按日榜单表重建兜底,纯本地不发网络);
-    休市或盘后异动为空时自动回退最近快照(payload 标 ``fallback_date``),不会 404。
-    """
-    force = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
-    date = (_query_value(request, "date", "") or "").strip()
-    return _json_response(quant_radar_service.overview(force=force, date=date))
 
 
-@_native_get("/api/quant-radar/day")
-def quant_radar_day(request: Request) -> Response:
-    """按日榜单搜索:``?date=YYYY-MM-DD&q=代码/名称/行业&min_activity=&limit=``。
-
-    date 留空 = 最新有数据的交易日;数据源 quant_radar_stock_daily(当日全量评分行)。
-    limit 缺省 0 = 返回全量(前端分页展示)。
-    """
-    date = (_query_value(request, "date", "") or "").strip()
-    if not date:
-        dates = quant_radar_repo.list_dates(limit=1)
-        date = dates[0] if dates else ""
-    q = (_query_value(request, "q", "") or "").strip()
-    direction = (_query_value(request, "direction", "") or "").strip()
-    min_activity = webui_core._safe_int(
-        _query_value(request, "min_activity"), 0, minimum=0, maximum=100) or 0
-    limit = webui_core._safe_int(_query_value(request, "limit"), 0, minimum=0, maximum=5000) or 0
-    rows = (quant_radar_repo.get_day(date, limit=limit, q=q, min_activity=min_activity,
-                                     direction=direction) if date else [])
-    return _json_response({"ok": True, "date": date, "q": q, "direction": direction,
-                           "count": len(rows), "rows": rows})
 
 
-@_native_get("/api/quant-radar/dates")
-def quant_radar_dates(request: Request) -> Response:
-    """有按日榜单数据的日期列表(最新在前),供日期选择器。"""
-    return _json_response({"ok": True, "dates": quant_radar_repo.list_dates()})
 
 
-@_native_get("/api/quant-radar/stock/:stock_code")
-def quant_radar_stock(request: Request, stock_code=None) -> Response:
-    """个股量化行为深评:五机制评分 + 异动统计 + 量化席位 + 资金结构 + 行为预测。"""
-    code = _safe_unquote_plus(stock_code or _query_value(request, "stock_code", "") or "").strip()
-    payload = quant_radar_service.stock_analysis(code, kline_fetcher=_quant_kline_fetcher)
-    return _json_response(payload, status_code=200 if payload.get("ok") else 400)
 
 
-@_native_get("/api/quant-radar/accumulation")
-def quant_radar_accumulation(request: Request) -> Response:
-    """吸筹埋伏榜:主力持续净流入+量价背离的疑似吸筹股(``?window=20/40/60&date=&refresh=1``)。
-
-    date 留空 = 最新交易日(实时增强);传历史日期走 kv 快照/本地 as-of 重算,不发网络。
-    """
-    window = webui_core._safe_int(_query_value(request, "window"), 40) or 40
-    if window not in (20, 40, 60):  # 白名单,非法一律回退默认(不做 min/max 钳制)
-        window = 40
-    date = (_query_value(request, "date", "") or "").strip()
-    force = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
-    no_quant = str(_query_value(request, "no_quant", "") or "").lower() in {"1", "true", "yes"}
-    return _json_response(quant_radar_service.accumulation_payload(
-        window=window, date=date, force=force, no_quant=no_quant))
 
 
 @_native_get("/api/screener/meta")
@@ -4624,51 +4156,10 @@ def scoring_health(request: Request) -> Response:
         return _json_response({"available": False, "message": str(exc)}, status_code=500)
 
 
-@_native_get("/api/opportunity-runs")
-def opportunity_runs(request: Request) -> Response:
-    """机会挖掘入库 run 列表（?date=YYYY-MM-DD 过滤单日；?days=1 返回按天聚合）。"""
-    try:
-        from data_store import opportunity_repo
-        if str(_query_value(request, "days") or "").strip() in ("1", "true", "yes"):
-            return _json_response({"days": opportunity_repo.runs_by_day(limit=60)})
-        run_date = str(_query_value(request, "date") or "").strip() or None
-        limit = webui_core._safe_int(_query_value(request, "limit"), 50, minimum=1, maximum=200) or 50
-        return _json_response({"runs": opportunity_repo.list_runs(run_date=run_date, limit=limit)})
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"runs": [], "error": str(exc)}, status_code=500)
 
 
-@_native_get("/api/opportunity-runs/:run_id/items")
-def opportunity_run_items(request: Request, run_id=None) -> Response:
-    """单次挖掘 run 的全量评分明细（按名次升序）。"""
-    try:
-        from data_store import opportunity_repo
-        rid = webui_core._safe_int(_path_param(request, "run_id", run_id), 0, minimum=1)
-        if not rid:
-            return _json_response({"items": [], "error": "invalid run_id"}, status_code=400)
-        return _json_response({"items": opportunity_repo.items_for_run(rid)})
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"items": [], "error": str(exc)}, status_code=500)
 
 
-@_native_get("/api/opportunity/stock-scores/:stock_code")
-def opportunity_stock_scores(request: Request, stock_code=None) -> Response:
-    """投资机会挖掘·个股深度评分(懒加载):形态回测 + 多空评审团 + 资金榜单。
-
-    按需现算(联网拉日K,约 5–15 秒),三块分值各自降级互不影响。
-    """
-    code = _path_param(request, "stock_code", stock_code)
-    name = _query_value(request, "name", "")
-    scope_error = _stock_universe_rejection_response(code, name)
-    if scope_error:
-        return scope_error
-    window_days = webui_core._safe_int(_query_value(request, "window_days"), 30, minimum=5, maximum=120) or 30
-    try:
-        payload = webui_core._opportunity_stock_scores(code, name=name, window_days=window_days)
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"ok": False, "error": str(exc)}, status_code=500)
-    status = 200 if payload.get("ok") else 400
-    return _json_response(payload, status_code=status)
 
 
 @_native_get("/api/hot-sector-snapshot")
@@ -4688,38 +4179,6 @@ def hot_sector_snapshots(request: Request) -> Response:
     return _json_response({"snapshots": webui_core.list_hot_sector_snapshots(limit)})
 
 
-@_native_get("/api/opportunity-stock-pool")
-def opportunity_stock_pool(request: Request) -> Response:
-    """跨 run 聚合的股票池（入选次数/首末入选/重复入选日期/最佳分等）。
-
-    ``since``/``until`` (YYYY-MM-DD, 闭区间) 限定统计的 run 日期区间;
-    缺省不过滤(全部历史)。前端默认传最近一个月。
-
-    「入选后涨幅」要按交易日取全市场开盘/收盘价,这里顺带触发一次**后台**补数
-    (见 data_store.market_daily_fetch),不阻塞本次响应:缺的日期会在随后几次
-    刷新里补齐,也可以直接跑 scripts/backfill_market_daily.py 一次补完。
-    """
-    try:
-        from data_store import opportunity_repo
-        from data_store.market_data_service import (
-            ensure_market_daily_pool_dates_background,
-            latest_market_daily_date,
-        )
-        limit = webui_core._safe_int(_query_value(request, "limit"), 300, minimum=1, maximum=2000) or 300
-        since = str(_query_value(request, "since") or "").strip() or None
-        until = str(_query_value(request, "until") or "").strip() or None
-        try:
-            ensure_market_daily_pool_dates_background(since)
-        except Exception:  # noqa: BLE001 — 补数是锦上添花,不能影响榜单返回
-            pass
-        return _json_response({
-            "stocks": opportunity_repo.stock_pool(limit=limit, since_date=since, until_date=until),
-            "since": since,
-            "until": until,
-            "price_date": latest_market_daily_date(),
-        })
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"stocks": [], "error": str(exc)}, status_code=500)
 
 
 @_native_get("/api/hot-sector-pool")
@@ -4766,21 +4225,6 @@ def hot_sector_snapshot_export(request: Request, snapshot_id=None) -> Response:
     return _json_response({"success": True, "revealed": revealed, **payload})
 
 
-@_native_post("/api/opportunity-canvas/export")
-def opportunity_canvas_export(request: Request) -> Response:
-    """导出当前投资机会画布为多 sheet Excel；没有热门板块快照也可用。"""
-    fn = getattr(webui_core, "export_opportunity_canvas_excel", None)
-    if not callable(fn):
-        return _json_response({
-            "success": False,
-            "message": "全市场机会画布已下线，当前无可导出快照，请前往分析首页查看自选股研判。",
-        })
-    try:
-        payload = fn()
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"success": False, "message": f"导出暂不可用：{exc}"})
-    revealed = webui_core.reveal_in_file_manager(payload.get("path"))
-    return _json_response({"success": True, "revealed": revealed, **payload})
 
 
 @_native_get("/api/stock/financial-statements")

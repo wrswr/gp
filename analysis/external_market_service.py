@@ -7,6 +7,13 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _now_shanghai() -> datetime:
+    return datetime.now(_SHANGHAI_TZ)
 
 
 def _save_windvane_snapshot(payload: dict[str, Any]) -> None:
@@ -18,7 +25,7 @@ def _save_windvane_snapshot(payload: dict[str, Any]) -> None:
         return
     try:
         items = payload.get("items") or {}
-        trade_date = str(payload.get("updated_at") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+        trade_date = str(payload.get("updated_at") or "")[:10] or _now_shanghai().strftime("%Y-%m-%d")
         with sqlite3.connect(str(target), timeout=15.0) as conn:
             conn.execute("PRAGMA busy_timeout=15000")
             conn.execute(
@@ -39,7 +46,7 @@ def _save_windvane_snapshot(payload: dict[str, Any]) -> None:
                 """
             )
             pre_open_cutoff = f"{trade_date} 09:20:00"
-            new_upd = str(payload.get("updated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))[:19].replace("T", " ")
+            new_upd = str(payload.get("updated_at") or _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"))[:19].replace("T", " ")
             existing_row = conn.execute(
                 "SELECT updated_at FROM external_windvane_history WHERE trade_date = ?",
                 (trade_date,),
@@ -143,7 +150,7 @@ def fetch_external_windvane() -> dict[str, Any]:
             "warning_text": "",
             "summary": "暂未获取到外围行情数据。",
             "items": {},
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
         }
 
     nasdaq_pct = items.get("nasdaq", {}).get("pct")
@@ -205,7 +212,7 @@ def fetch_external_windvane() -> dict[str, Any]:
         "warning_text": warning_text,
         "summary": summary,
         "items": items,
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "updated_at": _now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
     }
     _save_windvane_snapshot(result)
     return result

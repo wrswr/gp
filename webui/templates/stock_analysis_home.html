@@ -2435,6 +2435,11 @@
                         <button id="quickWatchlistClearSelection" class="button secondary compact" type="button">清空选择</button>
                         <span id="quickWatchlistSelectedMeta" class="quick-watchlist-selected-meta" aria-live="polite">已选 0 只</span>
                         <button id="quickWatchlistReviewSelected" class="button compact" type="button" disabled>批量研判已选</button>
+                        <span style="margin-left:auto;display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;">
+                            <input id="quickWatchlistAddInput" type="text" placeholder="输入6位代码加入自选" maxlength="6" style="width:140px;padding:4px 8px;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;" />
+                            <button id="quickWatchlistAddBtn" class="button secondary compact" type="button">加入自选</button>
+                            <button id="quickWatchlistRemoveBtn" class="button secondary compact" type="button" title="从自选移除当前勾选的股票">移除已选</button>
+                        </span>
                     </div>
                     <div id="quickWatchlistItems" class="quick-watchlist-items" aria-live="polite"><p class="quick-watchlist-empty">正在读取自选股…</p></div>
                 </section>
@@ -2705,7 +2710,7 @@
             const select = $('#quickStockContextSelect');
             section.hidden = false;
             if (!codes.includes(quickContextCode)) quickContextCode = codes[0];
-            select.innerHTML = codes.map((code) => `<option value="${code}" ${code === quickContextCode ? 'selected' : ''}>${code}</option>`).join('');
+            select.innerHTML = codes.map((code) => `<option value="${escapeHtml(code)}" ${code === quickContextCode ? 'selected' : ''}>${escapeHtml(code)}</option>`).join('');
             if (select.dataset.bound !== '1') {
                 select.dataset.bound = '1';
                 select.addEventListener('change', () => { quickContextCode = select.value; loadQuickStockContext(); });
@@ -6626,6 +6631,48 @@
             $('#predictionHistoryBtn')?.addEventListener('click', togglePredictionHistory);
             $('#quickStockCodes')?.addEventListener('input', updateQuickContextChoices);
             $('#quickWatchlistRefresh')?.addEventListener('click', loadQuickWatchlist);
+            $('#quickWatchlistAddBtn')?.addEventListener('click', async () => {
+                const input = $('#quickWatchlistAddInput');
+                const code = String(input?.value || '').replace(/\D/g, '').slice(0, 6);
+                if (code.length !== 6) {
+                    setToast('请输入6位 A 股代码后再加入自选', 'error');
+                    input?.focus();
+                    return;
+                }
+                const btn = $('#quickWatchlistAddBtn');
+                if (btn) btn.disabled = true;
+                try {
+                    const res = await requestJson('/api/watchlist/add', { method: 'POST', body: JSON.stringify({ code }) });
+                    if (res?.error) throw new Error(res.error);
+                    if (input) input.value = '';
+                    setToast(`已将 ${code} 加入自选（后台自动补拉180日历史）`);
+                    await loadQuickWatchlist();
+                } catch (err) {
+                    setToast(`加入自选失败：${err?.message || err}`, 'error');
+                } finally {
+                    if (btn) btn.disabled = false;
+                }
+            });
+            $('#quickWatchlistRemoveBtn')?.addEventListener('click', async () => {
+                const codes = $$('#quickWatchlistItems input[data-watchlist-select-code]:checked').map((i) => i.dataset.watchlistSelectCode);
+                if (!codes.length) {
+                    setToast('请先勾选要移除的自选股', 'error');
+                    return;
+                }
+                const btn = $('#quickWatchlistRemoveBtn');
+                if (btn) btn.disabled = true;
+                try {
+                    for (const code of codes) {
+                        await requestJson('/api/watchlist/remove', { method: 'POST', body: JSON.stringify({ code }) });
+                    }
+                    setToast(`已从自选移除 ${codes.length} 只股票`);
+                    await loadQuickWatchlist();
+                } catch (err) {
+                    setToast(`移除自选失败：${err?.message || err}`, 'error');
+                } finally {
+                    if (btn) btn.disabled = false;
+                }
+            });
             $('#quickWatchlistSelectAll')?.addEventListener('click', () => {
                 $$('#quickWatchlistItems input[data-watchlist-select-code]').forEach((input) => { input.checked = true; });
                 updateQuickWatchlistSelectionMeta();
@@ -9068,8 +9115,10 @@
             if (!printModal || !printBody) return;
             printModal.hidden = false;
             printBody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:18px;color:#64748b;">正在加载 36 只自选股最新冻结研判汇总…</td></tr>';
+            const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
             try {
                 const res = await fetch('/api/market/watchlist-print-summary');
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
                 if (!data?.success) throw new Error(data?.error || '加载失败');
                 if (printMeta) {
@@ -9080,7 +9129,6 @@
                     printBody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:18px;color:#64748b;">暂无自选股数据</td></tr>';
                     return;
                 }
-                const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
                 printBody.innerHTML = rows.map((r, idx) => {
                     const dirColor = r.direction === '偏强' ? '#b91c1c' : (r.direction === '高危回避' ? '#7f1d1d' : (r.direction === '偏弱' ? '#15803d' : '#334155'));
                     const dirBg = r.direction === '高危回避' ? '#fee2e2' : 'transparent';
@@ -9092,7 +9140,7 @@
                         : '--';
                     const catStr = r.catalyst_headline
                         ? `${r.catalyst_label}：${r.catalyst_headline}`
-                        : (r.catalyst_label || '无');
+                        : (r.catalyst_label || '未覆盖/未核验');
                     return `<tr>
                         <td style="text-align:center;">${idx + 1}</td>
                         <td><strong>${esc(r.code)}</strong> ${esc(r.name)}</td>
@@ -9104,7 +9152,7 @@
                     </tr>`;
                 }).join('');
             } catch (err) {
-                printBody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:18px;color:#b91c1c;">加载失败：${String(err?.message || err)}</td></tr>`;
+                printBody.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:18px;color:#b91c1c;">加载失败：${esc(err?.message || err)}</td></tr>`;
             }
         }
         printBtn?.addEventListener('click', openWatchlistPrintModal);

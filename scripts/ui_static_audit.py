@@ -74,6 +74,11 @@ def run_audit() -> dict[str, Any]:
         "no_hardcoded_v2_model_version": "Lumo-A股低波反转+隔夜催化v2" not in robyn,
         "no_dead_desktop_links_in_home": "/desktop/" not in html,
         "no_dead_desktop_links_in_c6": "/desktop/" not in (C6_HTML.read_text(encoding="utf-8") if C6_HTML.exists() else ""),
+        "no_retired_legacy_api_routes": not any(
+            f'@_native_get("{r}")' in robyn or f'@_native_post("{r}")' in robyn
+            for r in ("/api/license/status", "/api/market-cloud", "/api/trading-plans", "/api/quant-radar/overview")
+        ),
+        "has_watchlist_add_remove_ui": "quickWatchlistAddBtn" in dom_ids and "quickWatchlistRemoveBtn" in dom_ids,
     }
     failed_checks = [k for k, v in checks.items() if not v]
 

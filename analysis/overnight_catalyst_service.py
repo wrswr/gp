@@ -9,6 +9,13 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _now_shanghai() -> datetime:
+    return datetime.now(_SHANGHAI_TZ)
 
 CATALYST_SCHEMA_VERSION = "overnight-catalyst-v2"
 CATALYST_STRENGTH_BOOST = {"强": 0.025, "中": 0.015, "弱": 0.008}
@@ -124,6 +131,19 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
             "catalyst_logic": logic,
             "warning": None,
         }
+    scanned_codes = payload.get("scanned_codes")
+    if isinstance(scanned_codes, list) and scanned_codes:
+        norm_scanned = {re.sub(r"\D", "", str(x or "")).zfill(6) for x in scanned_codes}
+        if clean not in norm_scanned:
+            return {
+                "status": "unverified",
+                "catalyst_boost": 0.0,
+                "catalyst_label": "未覆盖/未核验(不在本轮扫描池)",
+                "catalyst_strength": None,
+                "catalyst_headline": "",
+                "catalyst_logic": "",
+                "warning": "code_not_in_scanned_codes",
+            }
     return {
         "status": "scanned_none",
         "catalyst_boost": 0.0,
@@ -234,7 +254,7 @@ def _failed_scan(today: str, now_str: str, watchlist_count: int, reason_code: st
 
 def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
     """Scan Jin10 flash news and map industry/overseas catalysts to user's watchlist via DeepSeek-V3."""
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = _now_shanghai().strftime("%Y-%m-%d")
     conn = _connect()
     try:
         if not force_refresh:
@@ -253,7 +273,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
                     pass
 
         watchlist = _load_watchlist_pairs()
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        now_str = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
 
         from analysis.ai_brief_service import _call_deepseek_json, load_llm_config
         cfg = load_llm_config(_llm_config_path())
@@ -263,7 +283,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
                 "隔夜催化未扫描，当前单用户数据目录未配置 DeepSeek。",
             )
 
-        news = fetch_jin10_flash_news(limit=25)
+        news = fetch_jin10_flash_news(limit=60)
 
         if not news:
             return _failed_scan(
@@ -272,7 +292,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
                 news_count=0,
             )
 
-        wl_text = "、".join(f"{name}({code})" for code, name in watchlist[:40])
+        wl_text = "、".join(f"{name}({code})" for code, name in watchlist[:100])
         news_text = "\n".join(f"{i+1}. [{n['time']}] {n['content']}" for i, n in enumerate(news))
 
         system_prompt = (
@@ -291,12 +311,12 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
             '"catalyst": "简短新闻催化点(<=25字)", "logic": "产业链映射逻辑(<=35字)", "time": "快讯时间"}\n'
             "  ]\n"
             "}\n"
-            "matches 最多返回 6 条最相关的记录；若无明确关联则返回空数组 []。"
+            "matches 最多返回 20 条最相关的记录；若无明确关联则返回空数组 []。"
         )
 
         try:
             llm_res, _usage = _call_deepseek_json(
-                cfg, system_prompt, user_prompt, max_tokens=800, temperature=0.0,
+                cfg, system_prompt, user_prompt, max_tokens=1600, temperature=0.0,
             )
         except Exception as exc:
             cause = exc if isinstance(exc, urllib.error.HTTPError) else getattr(exc, "__cause__", None)
@@ -324,7 +344,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
 
         clean_matches = []
         valid_codes = {c for c, _ in watchlist}
-        for m in matches[:6]:
+        for m in matches[:20]:
             if not isinstance(m, dict):
                 continue
             code = str(m.get("code") or "").strip()
@@ -340,7 +360,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
                 "time": str(m.get("time") or "").strip(),
             })
 
-        completed_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        completed_str = _now_shanghai().strftime("%Y-%m-%d %H:%M:%S")
         payload = {
             "schema_version": CATALYST_SCHEMA_VERSION,
             "source": "jin10_deepseek",
@@ -351,6 +371,7 @@ def scan_overnight_catalysts(*, force_refresh: bool = False) -> dict[str, Any]:
             "updated_at": completed_str,
             "news_count": len(news),
             "watchlist_count": len(watchlist),
+            "scanned_codes": [c for c, _ in watchlist[:100]],
             "market_headline": market_headline,
             "matches": clean_matches,
             "cached": False,

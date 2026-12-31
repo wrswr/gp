@@ -377,7 +377,7 @@ def _check_forecast_engine_and_tracks(session: dict[str, Any]) -> dict[str, Any]
     except Exception as exc:
         return {
             "id": "forecast_tracks",
-            "name": "五支柱预测引擎与自选冻结线",
+            "name": "低波反转预测引擎与自选冻结线",
             "status": "error",
             "summary": f"读取预测轨迹表失败（{type(exc).__name__}）",
             "remediation": "请检查数据库完整性后点击重新自检。",
@@ -415,7 +415,7 @@ def _check_forecast_engine_and_tracks(session: dict[str, Any]) -> dict[str, Any]
     if not probe_ok:
         return {
             "id": "forecast_tracks",
-            "name": "五支柱预测引擎与自选冻结线",
+            "name": "低波反转预测引擎与自选冻结线",
             "status": "error",
             "summary": f"预测引擎试算异常（标的 {probe_code}：{probe_err}）。",
             "remediation": "先确认当日盘后日线已入库，再点击「立即补跑自选冻结」重算预测线。",
@@ -428,7 +428,7 @@ def _check_forecast_engine_and_tracks(session: dict[str, Any]) -> dict[str, Any]
         if session["mode"] in {"post_close_eod_window", "post_close_freeze_window"}:
             return {
                 "id": "forecast_tracks",
-                "name": "五支柱预测引擎与自选冻结线",
+                "name": "低波反转预测引擎与自选冻结线",
                 "status": "pending",
                 "summary": f"预测引擎试算正常（{probe_code}），基准日 {expected_iso} 自选冻结 {frozen_count}/{len(wl_codes)} 只（默认每晚 22:00 自动冻结）。",
                 "remediation": "可等待每晚 22:00 自动执行，或现在点击「立即补跑自选冻结」提前生成明日预测线。",
@@ -438,7 +438,7 @@ def _check_forecast_engine_and_tracks(session: dict[str, Any]) -> dict[str, Any]
             }
         return {
             "id": "forecast_tracks",
-            "name": "五支柱预测引擎与自选冻结线",
+            "name": "低波反转预测引擎与自选冻结线",
             "status": "error",
             "summary": f"基准日 {expected_iso} 自选预测线缺失（已冻结 {frozen_count}/{len(wl_codes)} 只，最新冻结日 {latest_track_anchor or '无'}）。",
             "remediation": "点击「立即补跑自选冻结」生成并锁定全量自选三日预测线。",
@@ -449,9 +449,9 @@ def _check_forecast_engine_and_tracks(session: dict[str, Any]) -> dict[str, Any]
 
     return {
         "id": "forecast_tracks",
-        "name": "五支柱预测引擎与自选冻结线",
+        "name": "低波反转预测引擎与自选冻结线",
         "status": "ok",
-        "summary": f"五支柱引擎试算通过（{probe_code}），基准日 {expected_iso} 自选预测线已冻结 {frozen_count}/{len(wl_codes)} 只。",
+        "summary": f"低波反转预测引擎(v4)试算通过（{probe_code}），基准日 {expected_iso} 自选预测线已冻结 {frozen_count}/{len(wl_codes)} 只。",
         "remediation": "",
         "action_key": None,
         "action_label": None,
@@ -851,7 +851,17 @@ def _check_windvane_and_catalyst() -> dict[str, Any]:
             wind_ok = True
             details["windvane_signal"] = wv.get("signal")
             details["windvane_updated_at"] = wv.get("updated_at")
-            notes.append(f"外围风向标：{wv.get('signal')}")
+            wv_items = wv.get("items") if isinstance(wv.get("items"), dict) else {}
+            a50_pct = (wv_items.get("a50") or {}).get("pct")
+            ndq_pct = (wv_items.get("nasdaq") or {}).get("pct")
+            wv_extra = []
+            if a50_pct is not None:
+                wv_extra.append(f"A50 {float(a50_pct):+.2f}%")
+            if ndq_pct is not None:
+                wv_extra.append(f"纳指 {float(ndq_pct):+.2f}%")
+            wv_ts = str(wv.get("updated_at") or "")[:16]
+            wv_detail = f"（{' / '.join(wv_extra)}{' · ' + wv_ts if wv_ts else ''}）" if (wv_extra or wv_ts) else ""
+            notes.append(f"外围风向标：{wv.get('signal')}{wv_detail}")
         else:
             notes.append("外围风向标暂未拉取")
     except Exception as exc:
