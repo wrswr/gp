@@ -38,6 +38,16 @@ def _save_windvane_snapshot(payload: dict[str, Any]) -> None:
                 )
                 """
             )
+            pre_open_cutoff = f"{trade_date} 09:20:00"
+            new_upd = str(payload.get("updated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))[:19].replace("T", " ")
+            existing_row = conn.execute(
+                "SELECT updated_at FROM external_windvane_history WHERE trade_date = ?",
+                (trade_date,),
+            ).fetchone()
+            existing_upd = str(existing_row[0] or "")[:19].replace("T", " ") if existing_row else ""
+            # Preserve pre-open (<= 09:20) evidence row: intraday refreshes must not overwrite it (#8).
+            if existing_upd and existing_upd <= pre_open_cutoff and new_upd > pre_open_cutoff:
+                return
             conn.execute(
                 """
                 INSERT INTO external_windvane_history

@@ -735,7 +735,20 @@ def compute_composite_3d_forecast(
     *,
     shadow_ablation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compute the unchanged production forecast or one explicit shadow ablation."""
+    """Compute the 3-day horizon-specific reference forecast or one explicit shadow ablation.
+
+    [BUSINESS DESIGN / AUDIT ANNOTATION]
+    - Target scenario: Internal stock consulting & live-stream real-time lookup/interpretation
+      for a ~30-person financial advisory team (36-stock core watchlist + on-demand single-stock lookup).
+    - Role of T+1/T+2/T+3 curve: Visual reference band & horizon-specific trend/catalyst breakdown
+      for analyst interpretation (NOT an institutional automated high-frequency execution engine).
+    - Entry/cutoff contract (#21 Option A): Pre-open freeze cutoff is strictly 09:20:00 Asia/Shanghai
+      (before 09:25 opening auction), preventing lookahead bias.
+    - Risk decoupling (#P0-5): `risk_gate` is decoupled from directional `score`; minefield/delisting
+      stocks are flagged explicitly rather than distorting directional symmetry.
+    - Free-data scope (#3/#15): Uses 100% free public sources (Baostock/Tencent/Sina/CNInfo/Jin10);
+      full-market 5,000-stock paid PIT financial restatement feeds & 1-min VWAP are intentionally out of scope.
+    """
     known_shadow_ablations = {
         "current",
         "remove_duplicate_ret5_keep_half_score_atr",

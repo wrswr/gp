@@ -155,6 +155,16 @@ def _native_route(method: str, route: str):
             def scoped(request, *args, **kwargs):
                 peer = getattr(request, "ip_addr", None)
                 local_peer = request_peer_is_local(peer, trust_proxy_mode=proxy_mode_enabled())
+                # [AUDIT #27 FIX] Block DNS-rebinding on direct loopback requests by enforcing local Host header.
+                if local_peer and not proxy_mode_enabled():
+                    raw_host = str(request.headers.get("Host") or "").strip().lower()
+                    if raw_host:
+                        host_only = raw_host.split("]")[0].lstrip("[") if raw_host.startswith("[") else raw_host.split(":")[0]
+                        if host_only not in {"127.0.0.1", "localhost", "::1"}:
+                            return _json_response(
+                                {"success": False, "error": "invalid_host_header"},
+                                status_code=403,
+                            )
                 if normalized_method == "GET" and (not local_peer or api_auth_required()):
                     if not remote_write_is_authorized(
                         peer, request.headers.get("Authorization") or "",

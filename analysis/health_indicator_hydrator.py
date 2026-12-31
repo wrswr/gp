@@ -226,9 +226,10 @@ def hydrate_stocks_health_indicators(stocks: list[dict[str, Any]]) -> list[dict[
             h["debt_ratio_pct"] = fin["debt_ratio_pct"]
             h.setdefault("financial_report_date", fin.get("financial_report_date"))
 
+        # Fail-closed (#6): never rewrite missing/unverified unlock data into a fake "no unlock" claim.
         unlock_lbl = str(h.get("unlock_supply_label") or "")
         if "unlock_as_of_date_missing" in unlock_lbl or not unlock_lbl:
-            h["unlock_supply_label"] = "近期无大额解禁记录（本地快照）"
+            h["unlock_supply_label"] = "解禁数据未核验（免费源暂无排期快照）"
 
         # Recompute available_count out of 15
         keys_check = [

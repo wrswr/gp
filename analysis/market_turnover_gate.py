@@ -624,19 +624,22 @@ def evaluate_market_turnover_gate(*, allow_online: bool = True) -> dict[str, Any
     verified_snapshot = next((item for item in attempted if item.get("data_status") == "complete"), None)
     rank = {"complete": 6, "partial": 5, "unverified": 4, "stale": 3, "invalid": 2, "unavailable": 1}
     contract_snapshot = max(attempted, key=lambda item: rank.get(item.get("data_status"), 0))
+    # [AUDIT #9 FIX] Prioritize verified complete source (e.g. Baostock sh.000001+sz.399001)
+    # for production turnover gate decisions before falling back to legacy diagnostic totals.
     legacy_turnover = legacy_snapshot.get("diagnostic_turnover_trillion")
-    decision_turnover = legacy_turnover
     turnover_trillion = verified_snapshot.get("turnover_trillion") if verified_snapshot else None
     verified_turnover = turnover_trillion
     verified_source = verified_snapshot.get("source") if verified_snapshot else None
     verified_trade_date = verified_snapshot.get("trade_date") if verified_snapshot else None
-    production_decision_source = legacy_snapshot.get("source")
-    production_decision_trade_date = legacy_snapshot.get("trade_date")
-    if verified_snapshot is not None and legacy_snapshot is verified_snapshot:
+    if verified_snapshot is not None and turnover_trillion is not None:
+        decision_turnover = turnover_trillion
+        production_decision_source = verified_source
+        production_decision_trade_date = verified_trade_date
         gate_decision_basis = "verified_source"
-    elif verified_snapshot is not None:
-        gate_decision_basis = "legacy_compatibility_source_differs_from_verified"
     else:
+        decision_turnover = legacy_turnover
+        production_decision_source = legacy_snapshot.get("source")
+        production_decision_trade_date = legacy_snapshot.get("trade_date")
         gate_decision_basis = "legacy_compatibility_partial_or_unknown"
     trade_date = contract_snapshot.get("trade_date")
     source = contract_snapshot.get("source", "unavailable")
