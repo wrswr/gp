@@ -3,6 +3,11 @@ import json
 import os
 import pandas as pd
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(PROJECT_ROOT, 'results', 'dongxin_institution_analysis')
@@ -82,7 +87,7 @@ def main():
     # Build report
     lines = []
     L = lines.append
-    today = datetime.now().strftime('%Y-%m-%d')
+    today = _cn_now().strftime('%Y-%m-%d')
 
     L(f'# 东芯股份 (688110.SH) 主力机构/操盘公司深度挖掘报告')
     L('')
@@ -528,7 +533,7 @@ def main():
     for fn, desc, n in files_info:
         L(f'| `{fn}` | {desc} | {n} |')
     L('')
-    L(f'**报告生成时间**: {datetime.now().strftime("%Y-%m-%d %H:%M:%S")}  ')
+    L(f'**报告生成时间**: {_cn_now().strftime("%Y-%m-%d %H:%M:%S")}  ')
     L(f'**数据源**: Tushare Pro API  ')
     L(f'**生成工具**: `scripts/analyze_dongxin_institutions.py` + `scripts/generate_dongxin_report.py`')
 

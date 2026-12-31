@@ -8,6 +8,11 @@
 import os
 import sys
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 # 添加项目根目录到路径
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -18,7 +23,7 @@ from scripts.opportunity_report_generator import OpportunityReportGenerator
 
 def build_dummy_analysis_results():
     """构造最小可用的虚拟分析结果用于报告生成"""
-    now_date = datetime.now().strftime("%Y-%m-%d")
+    now_date = _cn_now().strftime("%Y-%m-%d")
 
     stock1 = {
         'passed': True,

@@ -8,6 +8,11 @@ Lumo 数据处理模块
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Any, Optional, Union
 import json
 import re
@@ -123,7 +128,7 @@ class DataProcessor:
                 traceback.print_exc()
         else:
             # 如果没有时间戳，使用当前时间
-            current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            current_time = _cn_now().strftime('%Y-%m-%d %H:%M:%S')
             df['timestamps'] = current_time
             print("⚠️  缺少timestamps列，使用当前时间")
 
@@ -205,7 +210,7 @@ class DataProcessor:
         """处理东方财富实时数据"""
         # 东方财富实时数据字段映射
         # f43: 最新价, f44: 最高价, f45: 最低价, f46: 今开, f47: 成交量, f48: 成交额
-        current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        current_time = _cn_now().strftime('%Y-%m-%d %H:%M:%S')
 
         df_data = {
             'timestamp': [current_time],
@@ -308,7 +313,7 @@ class DataProcessor:
         """处理同花顺字典格式数据"""
         try:
             from datetime import datetime
-            current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            current_time = _cn_now().strftime('%Y-%m-%d %H:%M:%S')
 
             # 检查数据类型
             if isinstance(data, str):
@@ -473,7 +478,7 @@ class DataProcessor:
 
     def _process_xueqiu_standard_format(self, data: Dict[str, Any]) -> pd.DataFrame:
         """处理雪球爬虫返回的标准格式数据"""
-        current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        current_time = _cn_now().strftime('%Y-%m-%d %H:%M:%S')
 
         df_data = {
             'timestamp': [current_time],
@@ -490,7 +495,7 @@ class DataProcessor:
 
     def _process_xueqiu_realtime(self, data: Dict[str, Any], symbol: str) -> pd.DataFrame:
         """处理雪球实时数据"""
-        current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        current_time = _cn_now().strftime('%Y-%m-%d %H:%M:%S')
 
         df_data = {
             'timestamp': [current_time],
@@ -832,7 +837,7 @@ class DataProcessor:
             code = symbol
 
         # 生成文件名
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         filename = f"{exchange_code}_{freq}_{code}_{source}_{timestamp}.csv"
         filepath = output_dir / filename
 

@@ -9,6 +9,11 @@ import sys
 import asyncio
 import pandas as pd
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 import logging
@@ -118,7 +123,7 @@ class ZeroDataAnalyzer:
             }
 
             # 检查是否为未来日期
-            now = datetime.now()
+            now = _cn_now()
             if start_dt > now:
                 analysis['reasons'].append("🔮 未来日期：该时间段尚未到来")
                 analysis['category'] = 'future_date'
@@ -221,7 +226,7 @@ class ZeroDataAnalyzer:
             建议的时间范围列表
         """
         suggestions = []
-        now = datetime.now()
+        now = _cn_now()
 
         # 策略1: 最近的有效交易期
         recent_end = now - timedelta(days=1)  # 避免当天数据不完整

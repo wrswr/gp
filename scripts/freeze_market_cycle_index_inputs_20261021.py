@@ -1,6 +1,11 @@
 """Freeze two-index OHLC input rows for the preregistered cycle audit."""
 import hashlib, json, sqlite3
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 import pandas as pd
 
@@ -36,7 +41,7 @@ data_path = OUT / "frozen_index_ohlc.csv"
 frame.to_csv(data_path, index=False, lineterminator="\n")
 sha = hashlib.sha256(data_path.read_bytes()).hexdigest().upper()
 db_sha = hashlib.sha256(DB.read_bytes()).hexdigest().upper()
-manifest = {"study_id": prereg["study_id"], "frozen_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+manifest = {"study_id": prereg["study_id"], "frozen_at": _cn_now().astimezone().isoformat(timespec="seconds"),
             "source_database": str(DB), "database_sha256_at_freeze": db_sha,
             "registered_database_sha256": prereg["data"]["database_sha256_at_registration"],
             "selected_table": "market_daily", "indices": sorted(frame["ts_code"].unique().tolist()),

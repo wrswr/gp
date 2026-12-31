@@ -9,6 +9,11 @@ import os
 import sys
 import pandas as pd
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 import glob
@@ -118,7 +123,7 @@ class DataCompletenessChecker:
                 'start_time': start_time,
                 'end_time': end_time,
                 'time_span_days': time_span_days,
-                'data_age_days': (datetime.now() - end_time).days,
+                'data_age_days': (_cn_now() - end_time).days,
             }
 
             # 检查数据新鲜度
@@ -421,7 +426,7 @@ def main():
         try:
             import json
             report_data = {
-                'timestamp': datetime.now().isoformat(),
+                'timestamp': _cn_now().isoformat(),
                 'data_dir': args.data_dir,
                 'analysis_results': analysis_results,
                 'completion_plan': plan

@@ -71,7 +71,7 @@ def _fetch_bs_raw(code: str, start_date: str, end_date: str) -> pd.DataFrame:
 
 def main() -> None:
     jobs_db = Path("/data/user/data/webui_jobs.sqlite")
-    jcon = sqlite3.connect(jobs_db.as_uri() + "?mode=ro", uri=True)
+    jcon = sqlite3.connect(jobs_db.as_uri() + "?mode=ro", uri=True, timeout=15.0)
     codes = json.loads(
         jcon.execute("SELECT params_json FROM webui_jobs WHERE id=?", (ROSTER_JOB_ID,)).fetchone()[0]
     )["stock_codes"]

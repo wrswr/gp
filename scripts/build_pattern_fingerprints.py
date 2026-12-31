@@ -15,6 +15,11 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import json
 import os
 import sys
@@ -465,7 +470,7 @@ def build_all(
     data_source: str = "auto",
     progress_callback=None,
 ) -> dict:
-    snapshot_date = snapshot_date or datetime.date.today()
+    snapshot_date = snapshot_date or _cn_now().date()
     store.init_schema()
     if limit is None and store.successful_snapshot_exists(snapshot_date):
         if progress_callback:
@@ -618,7 +623,7 @@ def main() -> None:
     store = PatternStore(Path(args.db))
 
     def log(msg: str) -> None:
-        print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {msg}")
+        print(f"[{_cn_now().strftime('%H:%M:%S')}] {msg}")
 
     result = build_all(
         store,

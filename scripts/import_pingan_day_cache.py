@@ -180,7 +180,7 @@ def main() -> int:
     manifest_material='\n'.join(f"{code}|{item['sha256']}|{payload_hash}" for code,(item,_,payload_hash) in sorted(prepared.items())).encode('utf-8')
     manifest_hash=hashlib.sha256(manifest_material).hexdigest()
     db_uri='file:'+args.db.resolve().as_posix()+'?mode=ro'
-    conn=sqlite3.connect(db_uri,uri=True)
+    conn=sqlite3.connect(db_uri,uri=True, timeout=15.0)
     canonical_before=conn.execute("select count(*),sum(case when amount is null then 1 else 0 end) from ohlcv where frequency='1d'").fetchone()
     existing={(row[0],row[1]) for row in conn.execute("select code,payload_sha256 from ohlcv_observation_batch where source='pingan_terminal' and frequency='1d' and fetch_status='success'")}
     conn.close()
@@ -216,7 +216,7 @@ def main() -> int:
             journal.write(json.dumps(event,ensure_ascii=False,sort_keys=True)+'\n')
         if index%100==0:
             print(f'progress={index}/{len(new_codes)} imported={imported} failed={failed}',flush=True)
-    verify=sqlite3.connect(db_uri,uri=True)
+    verify=sqlite3.connect(db_uri,uri=True, timeout=15.0)
     canonical_after=verify.execute("select count(*),sum(case when amount is null then 1 else 0 end) from ohlcv where frequency='1d'").fetchone()
     pingan_totals=verify.execute("select count(*),coalesce(sum(row_count),0),count(distinct code),sum(case when persist_status='raw_only' then 1 else 0 end),sum(case when adjustment_contract_status='known' then 1 else 0 end) from ohlcv_observation_batch where source='pingan_terminal' and frequency='1d' and fetch_status='success'").fetchone()
     verify.close()

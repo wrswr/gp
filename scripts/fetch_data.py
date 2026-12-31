@@ -11,6 +11,11 @@ import sys
 import json
 import argparse
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 import time
@@ -326,9 +331,9 @@ class BaostockFetcher:
         try:
             # 处理日期格式
             if not start_date:
-                start_date = (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d')
+                start_date = (_cn_now() - timedelta(days=30)).strftime('%Y-%m-%d')
             if not end_date:
-                end_date = datetime.now().strftime('%Y-%m-%d')
+                end_date = _cn_now().strftime('%Y-%m-%d')
 
             # Baostock字段
             fields = "date,time,open,high,low,close,volume,amount"
@@ -529,13 +534,13 @@ class MultiSourceDataFetcher:
 
         # 如果没有明确的时间范围且提供了min_days，则根据min_days计算时间范围
         if not start_date and not end_date and min_days:
-            end_date = datetime.now().strftime('%Y-%m-%d')
-            start_date = (datetime.now() - timedelta(days=min_days)).strftime('%Y-%m-%d')
+            end_date = _cn_now().strftime('%Y-%m-%d')
+            start_date = (_cn_now() - timedelta(days=min_days)).strftime('%Y-%m-%d')
             print(f"📅 根据min_days({min_days}天)设置时间范围: {start_date} - {end_date}")
         elif not start_date and not end_date:
             # 只有在没有任何时间参数时才使用默认的365天
-            end_date = datetime.now().strftime('%Y-%m-%d')
-            start_date = (datetime.now() - timedelta(days=365)).strftime('%Y-%m-%d')
+            end_date = _cn_now().strftime('%Y-%m-%d')
+            start_date = (_cn_now() - timedelta(days=365)).strftime('%Y-%m-%d')
             print(f"📅 使用默认一年时间范围: {start_date} - {end_date}")
 
         # 设置数据源尝试顺序
@@ -677,7 +682,7 @@ class MultiSourceDataFetcher:
                 if end_date:
                     end_dt = pd.to_datetime(end_date)
                 else:
-                    end_dt = datetime.now()
+                    end_dt = _cn_now()
 
                 new_end = (end_dt + timedelta(days=extend_days)).strftime('%Y-%m-%d')
                 print(f"📅 向后扩展到: {new_end}")
@@ -985,7 +990,7 @@ async def main():
 
     if args.days:
         # 如果指定了 --days，计算起始日期
-        end_date = end_date or datetime.now().strftime("%Y%m%d")
+        end_date = end_date or _cn_now().strftime("%Y%m%d")
 
         # 解析结束日期
         try:
@@ -994,7 +999,7 @@ async def main():
             else:
                 end_dt = datetime.strptime(end_date, "%Y%m%d")
         except ValueError:
-            end_dt = datetime.now()
+            end_dt = _cn_now()
 
         # 计算起始日期（往前推 N 天）
         start_dt = end_dt - timedelta(days=args.days)

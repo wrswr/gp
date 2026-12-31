@@ -16,6 +16,11 @@ import json
 import pandas as pd
 import numpy as np
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from copy import deepcopy
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -258,7 +263,7 @@ def print_tiers(tiers, label=""):
 def main():
     print("=" * 70)
     print("  v10 多层级平衡优化")
-    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 70)
 
     # 加载数据
@@ -484,9 +489,9 @@ def main():
     print(f"\n  CV汇总: v9 A总={v9_a_total}, B总={v9_b_total} | v10 A总={v10_a_total}, B总={v10_b_total}")
 
     # 保存
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
     result = {
-        'timestamp': datetime.now().isoformat(),
+        'timestamp': _cn_now().isoformat(),
         'data_rows': len(df_valid),
         'v9_tiers': base_tiers,
         'v10_tiers': opt_tiers,

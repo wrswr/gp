@@ -17,6 +17,11 @@ import json
 import numpy as np
 import pandas as pd
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from copy import deepcopy
 
 # 项目路径
@@ -694,7 +699,7 @@ def print_conclusion(bin_stats, strategies, bs_params, optimized_params, df):
 def main():
     print("=" * 70)
     print("  量化买入信号与胜率相关性分析")
-    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 70)
 
     df = load_data()
@@ -718,10 +723,10 @@ def main():
     should_update, changes = print_conclusion(bin_stats, strategies, bs_params, optimized_params, df)
 
     # 保存结果
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
     result_file = os.path.join(RESULTS_DIR, f'buy_signal_analysis_{timestamp}.json')
     result_data = {
-        'timestamp': datetime.now().isoformat(),
+        'timestamp': _cn_now().isoformat(),
         'bin_stats': bin_stats,
         'v9_baseline': evaluate(df, V9_PARAMS),
         'optimized': opt_result,

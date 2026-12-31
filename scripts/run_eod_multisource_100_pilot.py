@@ -40,7 +40,7 @@ def _main_board(code: str) -> bool:
 def _pick_roster(universe_path: Path, db_path: Path, count: int, seed: int) -> list[dict[str, str]]:
     with universe_path.open("r", encoding="utf-8-sig", newline="") as stream:
         source_rows = list(csv.DictReader(stream))
-    db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=15.0)
     try:
         local_codes = {
             str(row[0]).zfill(6)
@@ -65,7 +65,7 @@ def _pick_roster(universe_path: Path, db_path: Path, count: int, seed: int) -> l
 
 
 def _local_day_state(db_path: Path, roster: list[dict[str, str]], day: str) -> dict[str, dict]:
-    db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    db = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=15.0)
     db.row_factory = sqlite3.Row
     result = {}
     try:

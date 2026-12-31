@@ -12,6 +12,11 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import List, Optional, Tuple
 import matplotlib.pyplot as plt
 import re
@@ -1098,7 +1103,7 @@ def main():
 
     # 设置输出目录
     if not args.output:
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         args.output = f"results/prediction_{timestamp}"
 
     output_dir = Path(args.output)
@@ -1170,7 +1175,7 @@ def main():
         summary = []
         summary.append("Kronos 预测摘要报告")
         summary.append("=" * 50)
-        summary.append(f"预测时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        summary.append(f"预测时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
         summary.append(f"数据文件: {args.data}")
         summary.append(f"模型: {args.model}")
         summary.append(f"历史数据长度: {len(x_df)}")

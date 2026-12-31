@@ -14,6 +14,11 @@ import statistics
 import time
 from collections import Counter
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -233,7 +238,7 @@ def main() -> None:
     )
     report = f'''# 三日走势历史回测报告
 
-**生成时间：** {datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")}  
+**生成时间：** {_cn_now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")}  
 **行情来源：** 百度财经日线接口（页面由用户指定）；历史 OHLCV，仅用于实际行情和评分。预测值及图表均由本项目本地公式计算，未读取百度的预测、目标价或第三方走势图。  
 **可复现设置：** 固定随机种子 `{SEED}`；20 只股票、每只 10 个样本，共 200 次；起始行情从 2016-01-01 起；每个样本为连续 6 个交易日，窗口互不重叠。前 3 个交易日构成预测输入展示，锚点为第 3 日收盘；后 3 个交易日作为事后实际结果。随机样本按各股票独立种子抽取。
 

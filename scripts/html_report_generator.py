@@ -6,6 +6,11 @@ Lumo 股票分析HTML报告生成器 - 重构版
 import os
 import json
 import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.datetime.now(_CN_TZ)
+
 import webbrowser
 from pathlib import Path
 import pandas as pd
@@ -116,7 +121,7 @@ class LumoHTMLReportGenerator:
         Returns:
             生成的HTML报告文件路径
         """
-        timestamp = datetime.datetime.now()
+        timestamp = _cn_now()
         timestamp_str = timestamp.strftime("%Y%m%d_%H%M%S")
         report_filename = f"lumo_analysis_{stock_code}_{timestamp_str}.html"
         report_path = self.results_dir / report_filename
@@ -172,7 +177,7 @@ class LumoHTMLReportGenerator:
         report_record = {
             "stock_code": stock_code,
             "timestamp": timestamp,
-            "datetime": datetime.datetime.now().isoformat(),
+            "datetime": _cn_now().isoformat(),
             "report_path": report_path,
             "summary": {
                 "技术指标数": len(analysis_data.get('technical_indicators', {})),

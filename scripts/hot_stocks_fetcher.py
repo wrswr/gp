@@ -13,6 +13,11 @@ import json
 import os
 import asyncio
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import logging
 from scripts.stock_filter_utils import filter_st_stocks, is_st_stock, load_tushare_token
 
@@ -1876,7 +1881,7 @@ class HotStocksFetcher:
             cache_time = datetime.fromtimestamp(epoch)
         except Exception:
             cache_time = datetime.fromisoformat(payload.get("timestamp"))
-        if datetime.now() - cache_time > timedelta(seconds=self.cache_ttl):
+        if _cn_now() - cache_time > timedelta(seconds=self.cache_ttl):
             logger.info("缓存已过期")
             return None
         return payload
@@ -1891,7 +1896,7 @@ class HotStocksFetcher:
             logger.warning(f"data_store 不可用: {e}")
             return
         payload = {
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": _cn_now().isoformat(),
             "stocks": stocks,
         }
         try:

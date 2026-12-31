@@ -10,6 +10,11 @@ import sys
 import asyncio
 import pandas as pd
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 import json
 from typing import List, Dict, Any, Optional
@@ -93,8 +98,8 @@ class DataCollectionValidator:
         if not self.fetcher:
             return {'success': False, 'error': '增强版数据获取器不可用'}
 
-        end_date = datetime.now().strftime('%Y-%m-%d')
-        start_date = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d')
+        end_date = _cn_now().strftime('%Y-%m-%d')
+        start_date = (_cn_now() - timedelta(days=days)).strftime('%Y-%m-%d')
 
         print(f"🔄 测试数据采集: {symbol}")
         print(f"📅 时间范围: {start_date} 到 {end_date}")
@@ -122,7 +127,7 @@ class DataCollectionValidator:
 
             if result['success']:
                 # 保存数据到data目录
-                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
                 filename = f"{symbol}_{period}_validation_{timestamp}.csv"
                 filepath = self.data_dir / filename
 

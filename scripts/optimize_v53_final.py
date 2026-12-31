@@ -17,6 +17,11 @@ import re
 import pandas as pd
 import numpy as np
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from copy import deepcopy
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -252,7 +257,7 @@ def fetch_missing_returns(df):
     print(f"  补充5d: {filled_5d}, 补充10d: {filled_10d}, 错误: {errors}", flush=True)
 
     # Save
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
     save_path = os.path.join(RESULTS_DIR, f'backtest_rebuilt_{timestamp}.csv')
     df.to_csv(save_path, index=False)
     print(f"  保存: {save_path} ({len(df)}行)", flush=True)
@@ -422,7 +427,7 @@ def multi_tier_objective(tiers):
 def main():
     print("=" * 70, flush=True)
     print("  v12 近期数据优化 - 基于最近20交易日", flush=True)
-    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f"  {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print("=" * 70, flush=True)
 
     # 步骤1: 重建数据
@@ -672,9 +677,9 @@ def main():
                   f"收益: {'PASS' if avg_ok else 'FAIL'} ({hi_t['avg']:+.2f}% vs {lo_t['avg']:+.2f}%)", flush=True)
 
     # 保存结果
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
     result = {
-        'timestamp': datetime.now().isoformat(),
+        'timestamp': _cn_now().isoformat(),
         'data_total': len(df_valid),
         'data_recent': len(df_recent),
         'recent_dates': recent_dates,

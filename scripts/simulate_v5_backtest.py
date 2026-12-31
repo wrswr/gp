@@ -28,6 +28,11 @@ import sys
 import pandas as pd
 import numpy as np
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
@@ -217,7 +222,7 @@ def generate_comparison_report(df_original: pd.DataFrame, df_v8: pd.DataFrame, o
 
     lines.append("# 评分算法优化 v8.0 - 纯评分无淘汰版回测报告")
     lines.append("")
-    lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"**生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"**数据范围**: {df_original['report_date'].min()} ~ {df_original['report_date'].max()}")
     lines.append(f"**原始推荐数**: {len(df_original)} 条")
     lines.append(f"**v8.0入选数**: {len(df_v8)} 条 (每日Top10，无淘汰)")
@@ -405,7 +410,7 @@ def main():
     print(f"  {RULESET_VERSION}入选: {len(df_v8)} 条")
 
     # 生成报告
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
     report_path = os.path.join(results_dir, f"{RULESET_VERSION}_scoring_comparison_{timestamp}.md")
     generate_comparison_report(df, df_v8, report_path)
     print(f"\n报告已生成: {report_path}")

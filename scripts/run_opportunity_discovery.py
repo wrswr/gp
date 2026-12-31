@@ -13,6 +13,11 @@ import json
 import threading
 import urllib.parse
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, List, Dict, Optional
 import time
@@ -229,7 +234,7 @@ class OpportunityDiscovery:
             return []
 
         max_back_days = 14
-        trade_date = self._resolve_latest_trade_date(pro, datetime.now(), max_back_days=max_back_days)
+        trade_date = self._resolve_latest_trade_date(pro, _cn_now(), max_back_days=max_back_days)
 
         last_error: Optional[Exception] = None
         df = None
@@ -640,7 +645,7 @@ class OpportunityDiscovery:
                     relations,
                     meta={
                         'source': 'sector_hot',
-                        'trade_date': datetime.now().strftime('%Y-%m-%d'),
+                        'trade_date': _cn_now().strftime('%Y-%m-%d'),
                         'board_limit': board_limit,
                         'candidate_limit': limit,
                         'constituent_limit': constituent_limit,
@@ -709,7 +714,7 @@ class OpportunityDiscovery:
         # 1) 逐日回溯最近一个有板块资金榜数据的交易日(该接口可能延迟，trade_cal 亦可能滞后)。
         board_df = None
         trade_date = None
-        base_dt = datetime.now()
+        base_dt = _cn_now()
         for i in range(14):
             day = (base_dt - timedelta(days=i)).strftime('%Y%m%d')
             try:
@@ -928,7 +933,7 @@ class OpportunityDiscovery:
         except Exception:
             return []
 
-        trade_date = self._resolve_latest_trade_date(pro, datetime.now())
+        trade_date = self._resolve_latest_trade_date(pro, _cn_now())
 
         try:
             # 获取全市场日线数据（当日）
@@ -1076,7 +1081,7 @@ class OpportunityDiscovery:
             logger.warning("Tushare接口不支持moneyflow_dc，需要5000积分")
             return []
 
-        trade_date = self._resolve_latest_trade_date(pro, datetime.now())
+        trade_date = self._resolve_latest_trade_date(pro, _cn_now())
 
         try:
             # 回溯查找有数据的交易日
@@ -1200,7 +1205,7 @@ class OpportunityDiscovery:
         except Exception:
             return []
 
-        trade_date = self._resolve_latest_trade_date(pro, datetime.now())
+        trade_date = self._resolve_latest_trade_date(pro, _cn_now())
 
         try:
             cal = pro.trade_cal(exchange='SSE', end_date=trade_date, is_open='1', limit=70)
@@ -1371,7 +1376,7 @@ class OpportunityDiscovery:
         try:
             from analysis.market_regime import classify_index_level, position_advice
             pro = ts.pro_api(token)
-            trade_date = self._resolve_latest_trade_date(pro, datetime.now())
+            trade_date = self._resolve_latest_trade_date(pro, _cn_now())
             df = pro.index_daily(ts_code='000300.SH', end_date=trade_date, limit=25)
             if df is None or len(df) < 21:
                 return result
@@ -1408,7 +1413,7 @@ class OpportunityDiscovery:
         logger.info("🎯 投资机会挖掘系统启动")
         logger.info("=" * 60)
 
-        start_time = datetime.now()
+        start_time = _cn_now()
 
         # 步骤0: 评估大盘环境(用于报告中提示是否值得入场)
         self._emit('stage_start', stage='regime')
@@ -2029,7 +2034,7 @@ class OpportunityDiscovery:
         self._emit('stage_done', stage='report')
 
         # 完成
-        end_time = datetime.now()
+        end_time = _cn_now()
         duration = (end_time - start_time).total_seconds()
 
         logger.info("\n" + "=" * 60)
@@ -2137,10 +2142,10 @@ class OpportunityDiscovery:
                 if not pro:
                     logger.warning("  Tushare不可用，跳过板块预加载")
                 else:
-                    trade_date = _resolve_latest_trade_date(pro, datetime.now())
+                    trade_date = _resolve_latest_trade_date(pro, _cn_now())
                     rows = _fetch_moneyflow_ind_dc_all(trade_date)
                     if not rows:
-                        trade_date = _resolve_latest_trade_date(pro, datetime.now() - timedelta(days=1))
+                        trade_date = _resolve_latest_trade_date(pro, _cn_now() - timedelta(days=1))
                         rows = _fetch_moneyflow_ind_dc_all(trade_date)
 
                     if rows:

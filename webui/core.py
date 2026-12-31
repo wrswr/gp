@@ -5391,20 +5391,6 @@ def _opportunity_pattern_backtest(params, log_cb=None, fetch_klines=None):
     }
 
 
-def _run_opportunity_pattern_backtest_job(job_id, params):
-    _update_job(job_id, status='running', started_at=_cn_now().isoformat())
-    _append_job_log(job_id, '开始机会挖掘形态回测')
-    try:
-        result = _opportunity_pattern_backtest(params, log_cb=lambda m: _append_job_log(job_id, m))
-        if not result.get('ok'):
-            raise RuntimeError(result.get('error') or '回测失败')
-        _append_job_log(job_id, f"形态回测完成: 扫描 {result.get('scanned', 0)}/{result.get('total', 0)} 只")
-        _update_job(job_id, status='finished',
-                    finished_at=_cn_now().isoformat(), result=result)
-    except Exception as exc:
-        _append_job_log(job_id, f'机会形态回测失败: {exc}')
-        _update_job(job_id, status='failed',
-                    finished_at=_cn_now().isoformat(), error=str(exc))
 
 
 

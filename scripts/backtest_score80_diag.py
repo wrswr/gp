@@ -1,6 +1,11 @@
 """核查回测: 分别测试两种口径并按算法版本时间切分."""
 import os, re, json, glob, time
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 import pandas as pd
 import tushare as ts
@@ -59,12 +64,12 @@ def main():
     print(f'入选 {len(df_sel)} 条, {df_sel.report_date.nunique()} 天')
 
     api = load_api()
-    cutoff = (datetime.now() - timedelta(days=14)).strftime('%Y-%m-%d')
+    cutoff = (_cn_now() - timedelta(days=14)).strftime('%Y-%m-%d')
     df_sel = df_sel[df_sel.report_date <= cutoff].reset_index(drop=True)
     print(f'预留12交易日后可回测: {len(df_sel)} 条')
 
     cal_start = df_sel.report_date.min().replace('-','')
-    cal_end = (datetime.now()+timedelta(days=10)).strftime('%Y%m%d')
+    cal_end = (_cn_now()+timedelta(days=10)).strftime('%Y%m%d')
     cal = api.trade_cal(exchange='SSE', start_date=cal_start, end_date=cal_end)
     tdays = sorted(cal[cal.is_open==1].cal_date.tolist())
 
@@ -151,7 +156,7 @@ def main():
         win_proj=('ret_proj', lambda s:(s>0).mean()*100),
     ).round(2).to_string())
 
-    out = os.path.join(RESULTS_DIR, f'backtest_score80_diag_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv')
+    out = os.path.join(RESULTS_DIR, f'backtest_score80_diag_{_cn_now().strftime("%Y%m%d_%H%M%S")}.csv')
     df.to_csv(out, index=False)
     print(f'\n明细保存: {out}')
 

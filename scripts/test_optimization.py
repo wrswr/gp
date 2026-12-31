@@ -9,6 +9,11 @@ import sys
 import time
 import logging
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 # 添加项目路径
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -148,14 +153,14 @@ def performance_test():
         ]
 
         start_time = time.time()
-        logger.info(f"\n⏱️ 开始时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logger.info(f"\n⏱️ 开始时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
 
         # 运行优化后的系统
         report_path = discovery.run(test_codes=test_codes)
 
         elapsed_time = time.time() - start_time
 
-        logger.info(f"\n⏱️ 结束时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logger.info(f"\n⏱️ 结束时间: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
         logger.info(f"⏱️ 总耗时: {elapsed_time:.1f} 秒")
         logger.info(f"\n📊 预期节省（参考）:")
         logger.info(f"   - 优化前: ~280-300 秒 (100只股票)")

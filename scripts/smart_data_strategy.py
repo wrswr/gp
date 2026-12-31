@@ -9,6 +9,11 @@ import sys
 import asyncio
 import pandas as pd
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 import logging
@@ -43,7 +48,7 @@ class SmartDataCollectionStrategy:
 
     def _define_valid_periods(self) -> List[Dict[str, str]]:
         """定义有效的数据采集时段"""
-        now = datetime.now()
+        now = _cn_now()
         periods = []
 
         # 最近3个月（最可靠）
@@ -94,7 +99,7 @@ class SmartDataCollectionStrategy:
                                                                                                             '%Y-%m-%d')
             end_dt = datetime.strptime(end_str, '%Y%m%d') if len(end_str) == 8 else datetime.strptime(end_str,
                                                                                                       '%Y-%m-%d')
-            now = datetime.now()
+            now = _cn_now()
 
             causes = []
 
@@ -316,7 +321,7 @@ class SmartDataCollectionStrategy:
     async def _save_period_data(self, df: pd.DataFrame, symbol: str,
                                 period: str, period_name: str) -> str:
         """保存单个时段的数据"""
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         filename = f"{symbol}_{period}_{period_name.replace(' ', '_')}_{timestamp}.csv"
         filepath = self.data_dir / filename
 
@@ -326,7 +331,7 @@ class SmartDataCollectionStrategy:
 
     async def _save_final_data(self, df: pd.DataFrame, symbol: str, period: str) -> str:
         """保存最终合并的数据"""
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         filename = f"{symbol}_{period}_智能采集_{timestamp}.csv"
         filepath = self.data_dir / filename
 

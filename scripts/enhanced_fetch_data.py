@@ -12,6 +12,11 @@ import argparse
 import pandas as pd
 import tushare as ts
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 import asyncio
@@ -335,9 +340,9 @@ class EnhancedDataFetcher:
 
         # 设置默认时间范围
         if not end_date:
-            end_date = datetime.now().strftime('%Y-%m-%d')
+            end_date = _cn_now().strftime('%Y-%m-%d')
         if not start_date:
-            start_date = (datetime.now() - timedelta(days=365)).strftime('%Y-%m-%d')
+            start_date = (_cn_now() - timedelta(days=365)).strftime('%Y-%m-%d')
 
         print(f"📈 开始爬虫数据采集: {symbol}")
         print(f"📅 时间范围: {start_date} 到 {end_date}")
@@ -432,12 +437,12 @@ class EnhancedDataFetcher:
 
             # 设置默认时间范围
             if not end_date:
-                end_date = datetime.now().strftime('%Y%m%d')
+                end_date = _cn_now().strftime('%Y%m%d')
             else:
                 end_date = end_date.replace('-', '')
 
             if not start_date:
-                start_date = (datetime.now() - timedelta(days=365)).strftime('%Y%m%d')
+                start_date = (_cn_now() - timedelta(days=365)).strftime('%Y%m%d')
             else:
                 start_date = start_date.replace('-', '')
 
@@ -681,7 +686,7 @@ def main():
 
     # 设置时间范围
     if not args.end_date:
-        args.end_date = datetime.now().strftime('%Y-%m-%d')
+        args.end_date = _cn_now().strftime('%Y-%m-%d')
 
     if not args.start_date:
         end_dt = datetime.strptime(args.end_date, '%Y-%m-%d')

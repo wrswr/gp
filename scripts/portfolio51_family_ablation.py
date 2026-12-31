@@ -16,7 +16,7 @@ JOB = '9860b4087b54'
 
 
 def db(name):
-    return sqlite3.connect((ROOT/'runtime/data'/name).as_uri()+'?mode=ro', uri=True)
+    return sqlite3.connect((ROOT/'runtime/data'/name).as_uri()+'?mode=ro', uri=True, timeout=15.0)
 
 
 def _market_contexts(dates, market, signal_start):

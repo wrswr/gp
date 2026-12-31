@@ -338,7 +338,7 @@ def plot_factor_comparison(output: Path, results: pd.DataFrame, frozen: dict) ->
 
 
 def run(snapshot: Path, output: Path) -> dict:
-    with sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True) as source:
+    with sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0) as source:
         candidates = pd.read_sql_query("SELECT * FROM candidate_dataset", source)
     candidates = eligible(candidates)
     folds = [("July", "2026-07-07", "2026-07-31"), ("August", "2026-08-03", "2026-08-10")]

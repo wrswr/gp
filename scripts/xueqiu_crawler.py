@@ -12,6 +12,11 @@ import os
 import random
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Any
 from urllib.parse import urlencode
 
@@ -649,7 +654,7 @@ class XueQiuCrawler:
 
             if data and data.get('error_code') == 0:
                 from datetime import datetime
-                current_time = datetime.now()
+                current_time = _cn_now()
 
                 # 简单的交易时间判断
                 if current_time.weekday() >= 5:  # 周末

@@ -10,6 +10,11 @@ import sys
 import asyncio
 import pandas as pd
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 import json
 import logging
@@ -107,9 +112,9 @@ class DataCollectionFixer:
 
         # 设置默认时间范围
         if not end_date:
-            end_date = datetime.now().strftime('%Y-%m-%d')
+            end_date = _cn_now().strftime('%Y-%m-%d')
         if not start_date:
-            start_date = (datetime.now() - timedelta(days=365)).strftime('%Y-%m-%d')
+            start_date = (_cn_now() - timedelta(days=365)).strftime('%Y-%m-%d')
 
         # 计算最优时间范围
         time_range = self.calculate_optimal_time_range(symbol, start_date, end_date)
@@ -157,7 +162,7 @@ class DataCollectionFixer:
                     logger.warning("API响应成功但无klines数据")
 
                     # 如果是因为时间过早，尝试更近期的数据
-                    recent_start = (datetime.now() - timedelta(days=180)).strftime('%Y-%m-%d')
+                    recent_start = (_cn_now() - timedelta(days=180)).strftime('%Y-%m-%d')
                     if start_date < recent_start:
                         logger.info(f"尝试获取更近期的数据: {recent_start} 到 {end_date}")
 
@@ -209,8 +214,8 @@ class DataCollectionFixer:
     async def collect_and_save_data(self, symbol: str, period: str = '5m',
                                     days: int = 365) -> Dict[str, Any]:
         """采集数据并确保保存到data目录"""
-        end_date = datetime.now().strftime('%Y-%m-%d')
-        start_date = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d')
+        end_date = _cn_now().strftime('%Y-%m-%d')
+        start_date = (_cn_now() - timedelta(days=days)).strftime('%Y-%m-%d')
 
         logger.info(f"📊 开始数据采集和保存: {symbol}")
         logger.info(f"📅 时间范围: {start_date} 到 {end_date} ({days}天)")
@@ -234,7 +239,7 @@ class DataCollectionFixer:
                 result['records'] = len(df)
 
                 # 生成文件名
-                timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
                 filename = f"{symbol}_{period}_fixed_{timestamp}.csv"
                 filepath = self.data_dir / filename
 

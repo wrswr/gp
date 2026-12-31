@@ -1,6 +1,11 @@
 from __future__ import annotations
 import json, os, sys, time
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 import httpx
 
@@ -25,7 +30,7 @@ def count_request(request: httpx.Request) -> None:
     global request_events
     request_events += 1
 
-started = datetime.now().astimezone().isoformat(timespec="seconds")
+started = _cn_now().astimezone().isoformat(timespec="seconds")
 t0 = time.monotonic()
 status = None
 status_class = None
@@ -74,7 +79,7 @@ result = {
     "http_status": status, "http_status_class": status_class, "error_type": error_type,
     "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
     "parsed_as_list": parse_ok, "record_count": record_count, "latest_record_time": latest,
-    "started_at": started, "finished_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    "started_at": started, "finished_at": _cn_now().astimezone().isoformat(timespec="seconds"),
 }
 OUT.parent.mkdir(parents=True, exist_ok=True)
 OUT.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

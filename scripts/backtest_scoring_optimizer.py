@@ -21,6 +21,11 @@ import re
 import time
 import logging
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import List, Dict, Optional, Tuple
 from collections import defaultdict
 
@@ -838,7 +843,7 @@ def generate_report(df: pd.DataFrame, analysis: Dict, suggestions: List[Dict],
 
     lines.append("# 投资机会评分系统 - 回测验证与优化报告")
     lines.append(f"")
-    lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"**生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"**分析范围**: {df['report_date'].min()} ~ {df['report_date'].max()}")
     lines.append(f"**报告总数**: {df['filename'].nunique()} 份")
     lines.append(f"**推荐记录**: {len(df)} 条 ({df['code'].nunique()} 只唯一股票)")
@@ -1110,7 +1115,7 @@ def main():
     print(f"\n[2/5] 获取行情数据 ({len(unique_codes)} 只股票)...")
     # 数据范围: 从最早报告日期到今天+15天(确保最新报告也有10个交易日)
     start_date = (pd.to_datetime(df_records['report_date'].min()) - timedelta(days=5)).strftime('%Y-%m-%d')
-    end_date = (datetime.now() + timedelta(days=1)).strftime('%Y-%m-%d')
+    end_date = (_cn_now() + timedelta(days=1)).strftime('%Y-%m-%d')
 
     stock_data = fetch_all_stock_data(unique_codes, start_date, end_date)
     print(f"  数据获取完成: {len(stock_data)}/{len(unique_codes)} 只成功")
@@ -1132,7 +1137,7 @@ def main():
 
     # Step 5: 生成报告
     print(f"\n[5/5] 生成报告...")
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
     report_path = os.path.join(results_dir, f"backtest_analysis_{timestamp}.md")
     csv_path = os.path.join(results_dir, f"backtest_analysis_{timestamp}.csv")
 

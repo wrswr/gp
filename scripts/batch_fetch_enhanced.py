@@ -10,6 +10,11 @@ import sys
 import asyncio
 import argparse
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 import pandas as pd
 from typing import List, Dict, Any
@@ -95,7 +100,7 @@ async def batch_fetch_stocks(symbols: List[str], source: str = 'auto',
 
     # 设置默认时间范围
     if not end_date:
-        end_date = datetime.now().strftime('%Y-%m-%d')
+        end_date = _cn_now().strftime('%Y-%m-%d')
 
     if not start_date:
         end_dt = datetime.strptime(end_date, '%Y-%m-%d')

@@ -10,6 +10,11 @@ import asyncio
 import argparse
 import pandas as pd
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
@@ -64,7 +69,7 @@ class ZeroDataHandler:
         print(f"🧠 智能采集模式启动...")
 
         # 定义多个候选时间段
-        now = datetime.now()
+        now = _cn_now()
         time_segments = [
             {
                 'name': '最近3个月',
@@ -177,7 +182,7 @@ class ZeroDataHandler:
         """最近数据模式 - 只采集最近的有效交易日"""
         print(f"📅 最近数据模式启动...")
 
-        now = datetime.now()
+        now = _cn_now()
         # 确保不采集未来和当天的数据
         end_date = now - timedelta(days=1)
         start_date = end_date - timedelta(days=min(days, 180))  # 限制在6个月内
@@ -243,7 +248,7 @@ class ZeroDataHandler:
         """分段采集模式 - 将长时间范围分成多个短段"""
         print(f"🔄 分段采集模式启动...")
 
-        now = datetime.now()
+        now = _cn_now()
         end_date = now - timedelta(days=1)
         start_date = end_date - timedelta(days=days)
 

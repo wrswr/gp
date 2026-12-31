@@ -4,6 +4,11 @@
 """
 import os, sys, re, json, glob, time
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import pandas as pd
 import tushare as ts
 
@@ -116,13 +121,13 @@ def main():
     print(f'\n  v20_score>=80: {len(sel)} 条 (vs 原始 score>=80: {(df_v20.score>=80).sum()} 条)')
 
     # cutoff
-    cutoff = (datetime.now() - timedelta(days=10)).strftime('%Y-%m-%d')
+    cutoff = (_cn_now() - timedelta(days=10)).strftime('%Y-%m-%d')
     sel = sel[sel.report_date <= cutoff].reset_index(drop=True)
     print(f'  预留10日后可回测: {len(sel)} 条')
 
     api = load_api()
     cal_start = sel.report_date.min().replace('-', '')
-    cal_end = (datetime.now() + timedelta(days=10)).strftime('%Y%m%d')
+    cal_end = (_cn_now() + timedelta(days=10)).strftime('%Y%m%d')
     cal = api.trade_cal(exchange='SSE', start_date=cal_start, end_date=cal_end)
     tdays = sorted(cal[cal.is_open == 1].cal_date.tolist())
 
@@ -169,7 +174,7 @@ def main():
     if len(df_r) == 0:
         return
 
-    out = os.path.join(RESULTS, f'backtest_v20rescore_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv')
+    out = os.path.join(RESULTS, f'backtest_v20rescore_{_cn_now().strftime("%Y%m%d_%H%M%S")}.csv')
     df_r.to_csv(out, index=False)
 
     print('\n' + '=' * 70)

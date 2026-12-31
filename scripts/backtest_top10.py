@@ -10,6 +10,11 @@ import sys
 import re
 import asyncio
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import List, Dict, Optional
 import pandas as pd
 
@@ -121,7 +126,7 @@ def generate_report(stocks: List[Dict], all_returns: Dict, start_date: str, outp
     lines.append(f"")
     lines.append(f"**买入起始日期**: {start_date}")
     lines.append(f"**统计规则**: 第1日开盘买入，持有至第{trading_days}日收盘；每日列为持有到当日收盘的累计收益")
-    lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"**生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"")
     
     lines.append("## 汇总表")
@@ -252,7 +257,7 @@ async def run_backtest(md_filename: str, start_date: str, trading_days: int = 5)
             all_returns[code] = []
             print(f"    ✗ 数据获取失败")
     
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
     output_filename = f"backtest_top10_{timestamp}.md"
     output_path = os.path.join(results_dir, output_filename)
     

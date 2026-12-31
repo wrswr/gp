@@ -25,6 +25,11 @@ import logging
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import List, Dict, Optional
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -199,7 +204,7 @@ def save_recommendations(passed_stocks: List[Dict], report_date: str = None):
     ensure_dirs()
 
     if not report_date:
-        report_date = datetime.now().strftime('%Y-%m-%d')
+        report_date = _cn_now().strftime('%Y-%m-%d')
 
     records = []
     for i, stock in enumerate(passed_stocks):
@@ -293,7 +298,7 @@ def update_returns(days_back: int = 30, recompute_all: bool = False,
                       | df['return_5d'].isna() | df['return_10d'].isna())
         mask = settled & incomplete
         if days_back:
-            mask = mask & (report_dt >= (datetime.now() - timedelta(days=days_back)))
+            mask = mask & (report_dt >= (_cn_now() - timedelta(days=days_back)))
 
     target_idx = list(df.index[mask.fillna(False)])
     if not target_idx:
@@ -406,7 +411,7 @@ def generate_backtest_report(days_back: int = None) -> str:
         return ""
 
     if days_back:
-        cutoff = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
+        cutoff = (_cn_now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
         df = df[df['report_date'] >= cutoff]
 
     # Historical seed rows may predate the current board policy. Keep the
@@ -430,7 +435,7 @@ def generate_backtest_report(days_back: int = None) -> str:
     lines = []
     lines.append(f"# v7.0 自动回测报告")
     lines.append(f"")
-    lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    lines.append(f"**生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"**数据范围**: {df['report_date'].min()} ~ {df['report_date'].max()}")
     excluded_detail = "、".join(f"{key} {value} 条" for key, value in sorted(excluded_scope_reasons.items()))
     lines.append(f"**当前范围外或身份未证实记录（沪深主板非ST口径）**: {excluded_scope_count} 条，未纳入统计"
@@ -568,7 +573,7 @@ def generate_backtest_report(days_back: int = None) -> str:
             lines.append(f"- 数据量不足(仅{len(valid_5d)}条评分 >= {score_threshold} 样本)，暂无法评估")
 
     # 保存报告
-    report_name = f"backtest_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+    report_name = f"backtest_report_{_cn_now().strftime('%Y%m%d_%H%M%S')}.md"
     report_path = os.path.join(BACKTEST_REPORT_DIR, report_name)
 
     with open(report_path, 'w', encoding='utf-8') as f:
@@ -622,7 +627,7 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
         return result
 
     report_dt = pd.to_datetime(raw['report_date'], errors='coerce')
-    win_mask = (report_dt >= (datetime.now() - timedelta(days=days_back))) & raw['return_5d'].notna()
+    win_mask = (report_dt >= (_cn_now() - timedelta(days=days_back))) & raw['return_5d'].notna()
     df = raw[win_mask.fillna(False)].copy()
     df_dt = pd.to_datetime(df['report_date'], errors='coerce')
     result['samples'] = len(df)
@@ -631,9 +636,9 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
     if len(df) < min_samples:
         result['reason'] = 'insufficient_samples'
         return result
-    recent_n = int((df_dt >= (datetime.now() - timedelta(days=recent_days))).sum())
+    recent_n = int((df_dt >= (_cn_now() - timedelta(days=recent_days))).sum())
     newest = df_dt.max()
-    staleness = (datetime.now() - newest).days if pd.notna(newest) else 9999
+    staleness = (_cn_now() - newest).days if pd.notna(newest) else 9999
     result['recent_samples'] = recent_n
     result['newest_return_age_days'] = int(staleness)
     if recent_n < min_recent or staleness > max_staleness_days:
@@ -773,7 +778,7 @@ def optimize_scoring_config(days_back: int = 120, min_samples: int = 30,
         return result
 
     proposal = {
-        'generated_at': datetime.now().isoformat(),
+        'generated_at': _cn_now().isoformat(),
         'window_days': days_back,
         'sample_count': len(df),
         'recent_samples': recent_n,
@@ -822,7 +827,7 @@ def run_baostock_smoke_test(days_ago: int = 20, cleanup: bool = True) -> Dict:
 
     repo = _btr_repo()
     try:
-        report_date = (datetime.now() - timedelta(days=max(days_ago, 12))).strftime('%Y-%m-%d')
+        report_date = (_cn_now() - timedelta(days=max(days_ago, 12))).strftime('%Y-%m-%d')
         repo.delete_by_name(test_name)
 
         test_row = {

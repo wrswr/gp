@@ -10,6 +10,11 @@ import sys
 import re
 import calendar
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import List, Dict, Optional
 import json
 import logging
@@ -854,8 +859,8 @@ class OpportunityReportGenerator:
                 if token:
                     pro = ts.pro_api(token)
                     ts_code = f"{code}.SH" if code.startswith(('5', '6', '9')) else f"{code}.SZ"
-                    start_date = (datetime.now() - timedelta(days=90)).strftime('%Y%m%d')
-                    end_date = (datetime.now() + timedelta(days=1)).strftime('%Y%m%d')
+                    start_date = (_cn_now() - timedelta(days=90)).strftime('%Y%m%d')
+                    end_date = (_cn_now() + timedelta(days=1)).strftime('%Y%m%d')
                     df = pro.daily(ts_code=ts_code, start_date=start_date, end_date=end_date)
                     if df is not None and not df.empty:
                         df = df.rename(columns={'trade_date': 'timestamps'})
@@ -1422,12 +1427,12 @@ class OpportunityReportGenerator:
         # 记录热门话题，供Markdown报表复用
         self._latest_global_hot_news = global_hot_news or []
 
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
         html_filename = f"opportunity_discovery_{timestamp}.html"
         filepath = os.path.join(self.output_dir, html_filename)
 
         try:
-            md_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            md_timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
             md_filename = f"opportunity_top10_{md_timestamp}.md"
             md_path = os.path.join(self.output_dir, md_filename)
             current_report_dt = datetime.strptime(md_timestamp, "%Y%m%d_%H%M%S")
@@ -2468,7 +2473,7 @@ class OpportunityReportGenerator:
                 return base_str
 
             if not trade_date:
-                now = datetime.now()
+                now = _cn_now()
                 if now.hour >= 15:
                     base_dt = now
                 else:

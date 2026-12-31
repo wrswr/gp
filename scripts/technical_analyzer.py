@@ -2,6 +2,11 @@ import pandas as pd
 import numpy as np
 from typing import Dict, Any, List, Tuple, Optional
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 # 不再依赖talib，使用pandas内置计算方法
 try:
@@ -37,7 +42,7 @@ class TechnicalAnalyzer:
 
         analysis_result = {
             'symbol': symbol,
-            'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'timestamp': _cn_now().strftime('%Y-%m-%d %H:%M:%S'),
             'current_price': float(close[-1]),
             'indicators': {},
             'signals': {},

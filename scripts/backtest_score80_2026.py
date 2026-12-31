@@ -10,6 +10,11 @@ import json
 import glob
 import time
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from collections import defaultdict
 
 import pandas as pd
@@ -131,12 +136,12 @@ def main():
 
     api = load_tushare()
 
-    cutoff = (datetime.now() - timedelta(days=HOLD_DAYS + 2)).strftime('%Y-%m-%d')
+    cutoff = (_cn_now() - timedelta(days=HOLD_DAYS + 2)).strftime('%Y-%m-%d')
     df_sel = df_sel[df_sel['report_date'] <= cutoff].reset_index(drop=True)
     print(f"  可回测记录(预留{HOLD_DAYS+2}天): {len(df_sel)} 条")
 
     cal_start = df_sel['report_date'].min().replace('-', '')
-    cal_end = (datetime.now() + timedelta(days=10)).strftime('%Y%m%d')
+    cal_end = (_cn_now() + timedelta(days=10)).strftime('%Y%m%d')
     trade_days = get_trade_calendar(api, cal_start, cal_end)
 
     def next_n(date_iso, n):
@@ -191,7 +196,7 @@ def main():
         return
 
     df_r = pd.DataFrame(results)
-    out_csv = os.path.join(RESULTS_DIR, f"backtest_score80_2026_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
+    out_csv = os.path.join(RESULTS_DIR, f"backtest_score80_2026_{_cn_now().strftime('%Y%m%d_%H%M%S')}.csv")
     df_r.to_csv(out_csv, index=False)
 
     avg_ret = df_r['return_pct'].mean()

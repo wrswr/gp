@@ -19,6 +19,11 @@ import json
 import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from itertools import product
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -253,7 +258,7 @@ def fetch_missing_returns(df):
     # 获取每个日期的下一个交易日
     unique_dates = sorted(missing['report_date'].unique())
     # 过滤太近的日期（5个交易日不够）
-    cutoff = (datetime.now() - timedelta(days=10)).strftime('%Y-%m-%d')
+    cutoff = (_cn_now() - timedelta(days=10)).strftime('%Y-%m-%d')
     fetchable_dates = [d for d in unique_dates if d < cutoff]
 
     if not fetchable_dates:
@@ -265,7 +270,7 @@ def fetch_missing_returns(df):
     # 获取交易日历
     try:
         start_d = fetchable_dates[0].replace('-', '')
-        end_d = (datetime.now() + timedelta(days=5)).strftime('%Y%m%d')
+        end_d = (_cn_now() + timedelta(days=5)).strftime('%Y%m%d')
         cal = ts_api.trade_cal(exchange='SSE', start_date=start_d, end_date=end_d)
         trade_days = sorted(cal[cal['is_open'] == 1]['cal_date'].tolist())
     except Exception as e:
@@ -1155,7 +1160,7 @@ def main():
             print(f"    {col}: {filled}/{len(df_valid)} ({filled/len(df_valid)*100:.0f}%)")
 
     # 保存重建的CSV
-    output_csv = os.path.join(RESULTS_DIR, f'backtest_rebuilt_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv')
+    output_csv = os.path.join(RESULTS_DIR, f'backtest_rebuilt_{_cn_now().strftime("%Y%m%d_%H%M%S")}.csv')
     df.to_csv(output_csv, index=False, encoding='utf-8-sig')
     print(f"\n  已保存重建数据: {output_csv}")
 
@@ -1206,7 +1211,7 @@ def main():
 
     # 保存优化结果
     result_json = {
-        'timestamp': datetime.now().isoformat(),
+        'timestamp': _cn_now().isoformat(),
         'data_rows': len(df_valid),
         'data_dates': df_valid['report_date'].nunique(),
         'date_range': f"{df_valid['report_date'].min()} ~ {df_valid['report_date'].max()}",
@@ -1224,7 +1229,7 @@ def main():
         }
     }
 
-    result_path = os.path.join(RESULTS_DIR, f'optimization_result_{datetime.now().strftime("%Y%m%d_%H%M%S")}.json')
+    result_path = os.path.join(RESULTS_DIR, f'optimization_result_{_cn_now().strftime("%Y%m%d_%H%M%S")}.json')
     with open(result_path, 'w', encoding='utf-8') as f:
         json.dump(result_json, f, indent=2, ensure_ascii=False)
     print(f"\n  优化结果已保存: {result_path}")

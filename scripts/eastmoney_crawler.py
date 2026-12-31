@@ -11,6 +11,11 @@ import random
 import asyncio
 import os
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Any
 from urllib.parse import urljoin
 import logging
@@ -280,9 +285,9 @@ class EastMoneyCrawler:
 
         # 设置默认时间范围
         if not end_date:
-            end_date = datetime.now().strftime('%Y%m%d')
+            end_date = _cn_now().strftime('%Y%m%d')
         if not start_date:
-            start_date = (datetime.now() - timedelta(days=365)).strftime('%Y%m%d')
+            start_date = (_cn_now() - timedelta(days=365)).strftime('%Y%m%d')
 
         # 周期映射
         period_map = {
@@ -409,7 +414,7 @@ class EastMoneyCrawler:
         max_consecutive_zero = 5  # 最大连续0数据批次
 
         # 智能终止条件
-        now = datetime.now()
+        now = _cn_now()
         effective_batches = 0  # 有效批次计数
 
         while current_end > start_dt and batch_count < max_batches and consecutive_zero < max_consecutive_zero:
@@ -609,7 +614,7 @@ class EastMoneyCrawler:
         url = urljoin(self.base_url, self.endpoints.get('minute', '/api/qt/stock/trends2/get'))
 
         if not date:
-            date = datetime.now().strftime('%Y%m%d')
+            date = _cn_now().strftime('%Y%m%d')
 
         params = {
             'secid': em_symbol,
@@ -706,7 +711,7 @@ class EastMoneyCrawler:
 
     async def get_trading_status(self) -> str:
         """获取交易状态"""
-        now = datetime.now()
+        now = _cn_now()
         current_time = now.time()
 
         # 交易时间判断

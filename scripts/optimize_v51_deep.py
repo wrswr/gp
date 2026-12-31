@@ -26,6 +26,11 @@ import json
 import pandas as pd
 import numpy as np
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from copy import deepcopy
 
 project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -307,7 +312,7 @@ SEARCH_SPACE = {
 def main():
     print("=" * 70)
     print("  v11 深度优化 - S级释放 + B级收益提升")
-    print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
     print("=" * 70)
 
     # 加载数据
@@ -656,9 +661,9 @@ def main():
     print(f"\n  CV总结: v10赢{cv_v10_wins}折, v11赢{cv_v11_wins}折")
 
     # ============ 保存结果 ============
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
     result = {
-        'timestamp': datetime.now().isoformat(),
+        'timestamp': _cn_now().isoformat(),
         'data_rows': len(df_valid),
         'v10_tiers': base_tiers,
         'v11_tiers': opt_tiers,

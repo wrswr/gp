@@ -7,6 +7,11 @@
 """
 import os, sys, glob, json
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 import pandas as pd
 import tushare as ts
 
@@ -50,7 +55,7 @@ def main():
     # 拉沪深 300 历史
     api = load_api()
     start = df.report_date.min().replace('-', '')
-    end = (datetime.now()).strftime('%Y%m%d')
+    end = (_cn_now()).strftime('%Y%m%d')
     print(f'\n拉沪深300 ({start} ~ {end})...')
     hs300 = api.index_daily(ts_code='000300.SH', start_date=start, end_date=end)
     print(f'  拿到 {len(hs300)} 条')

@@ -11,6 +11,11 @@ import json
 import argparse
 import pandas as pd
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 from typing import List, Dict, Any
 import time
@@ -119,7 +124,7 @@ class BatchDataFetcher:
             'filepath': '',
             'records': 0,
             'error': '',
-            'start_time': datetime.now()
+            'start_time': _cn_now()
         }
 
         try:
@@ -215,7 +220,7 @@ class BatchDataFetcher:
             result['error'] = str(e)
             print(f"❌ {symbol}: {str(e)}")
 
-        result['end_time'] = datetime.now()
+        result['end_time'] = _cn_now()
         result['duration'] = (result['end_time'] - result['start_time']).total_seconds()
 
         # 线程安全地添加结果
@@ -238,10 +243,10 @@ class BatchDataFetcher:
 
         # 根据min_days设置时间范围
         if not start_date and not end_date:
-            end_date = datetime.now().strftime('%Y-%m-%d')
+            end_date = _cn_now().strftime('%Y-%m-%d')
             # 使用用户指定的天数，而不是固定的365天
             actual_days = min_days if min_days else 365
-            start_date = (datetime.now() - timedelta(days=actual_days)).strftime('%Y-%m-%d')
+            start_date = (_cn_now() - timedelta(days=actual_days)).strftime('%Y-%m-%d')
             print(f"📅 使用{actual_days}天时间范围: {start_date} - {end_date}")
 
         print(f"🚀 开始批量获取 {len(stock_list)} 只股票的数据")
@@ -376,7 +381,7 @@ class BatchDataFetcher:
     def save_report(self, results: List[Dict[str, Any]], output_file: str = None) -> str:
         """保存详细报告到文件"""
         if not output_file:
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
             output_file = f"logs/batch_fetch_report_{timestamp}.json"
 
         # 确保目录存在
@@ -384,7 +389,7 @@ class BatchDataFetcher:
 
         # 准备报告数据
         report_data = {
-            'timestamp': datetime.now().isoformat(),
+            'timestamp': _cn_now().isoformat(),
             'summary': {
                 'total': len(results),
                 'successful': len([r for r in results if r['success']]),
@@ -456,7 +461,7 @@ async def main():
     print(f"📊 股票列表: {', '.join(stock_list)}")
 
     # 开始批量获取
-    start_time = datetime.now()
+    start_time = _cn_now()
 
     results = await batch_fetcher.batch_fetch(
         stock_list=stock_list,
@@ -470,7 +475,7 @@ async def main():
         min_days=args.min_days
     )
 
-    end_time = datetime.now()
+    end_time = _cn_now()
 
     # 生成并显示报告
     report = batch_fetcher.generate_report(results)

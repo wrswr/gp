@@ -18,6 +18,11 @@ import os
 import re
 import sys
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from typing import Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup
@@ -309,7 +314,7 @@ def build_xueqiu_article(md_path: str) -> str:
         d = date_match.group(1)
         date_label = f"{d[:4]}-{d[4:6]}-{d[6:]}"
     else:
-        date_label = datetime.now().strftime("%Y-%m-%d")
+        date_label = _cn_now().strftime("%Y-%m-%d")
 
     recap_body = None
     top_body = None
@@ -397,7 +402,7 @@ def generate(input_md: Optional[str] = None, output_md: Optional[str] = None) ->
     if not output_md:
         base = os.path.basename(src)
         m = re.match(r"opportunity_top10_(\d{8}_\d{6})\.md", base)
-        stamp = m.group(1) if m else datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = m.group(1) if m else _cn_now().strftime("%Y%m%d_%H%M%S")
         output_md = os.path.join(RESULTS_DIR, f"opportunity_top10_xueqiu_{stamp}.md")
 
     os.makedirs(os.path.dirname(output_md), exist_ok=True)

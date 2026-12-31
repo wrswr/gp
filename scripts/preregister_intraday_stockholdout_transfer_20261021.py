@@ -2,6 +2,11 @@
 import hashlib
 import json
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +38,7 @@ assert len(eligible) == 903, f"Universe changed: expected 903, got {len(eligible
 assert all(x["code"].startswith(("600", "601", "603", "605")) for x in eligible), "Unexpected non-SH sample"
 assert len({x["code"] for x in eligible}) == len(eligible)
 model_sha = sha(MODEL)
-registered = datetime.now().astimezone().isoformat(timespec="seconds")
+registered = _cn_now().astimezone().isoformat(timespec="seconds")
 inputs = {"created_at": registered, "sample_rule": "all status=ok BaoStock 2025-10-20..2026-10-19 stocks outside the frozen 360-stock model dataset",
           "count": len(eligible), "all_shanghai": True, "codes": eligible}
 inputs_path = OUT / "input_manifest.json"

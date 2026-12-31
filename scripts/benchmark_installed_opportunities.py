@@ -170,7 +170,7 @@ def comparison_chart(snapshot: Path, exits: pd.DataFrame) -> Path:
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    with sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True) as audit:
+    with sqlite3.connect(snapshot.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0) as audit:
         monthly = pd.read_sql_query("SELECT * FROM monthly_candidates", audit)
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.7), layout="constrained")
     colors = {"pool": "#73859b", "current_top10": "#ca7148"}
@@ -216,7 +216,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, default=Path("results/installed_audit_20260929/audit_snapshot.sqlite"))
     args = parser.parse_args()
-    with sqlite3.connect(args.snapshot.resolve().as_uri() + "?mode=ro", uri=True) as source:
+    with sqlite3.connect(args.snapshot.resolve().as_uri() + "?mode=ro", uri=True, timeout=15.0) as source:
         candidates = pd.read_sql_query("SELECT * FROM candidate_dataset", source)
         recommendations = pd.read_sql_query("SELECT * FROM recommendation_dataset", source)
     rank_rows, picked = ranking_experiments(candidates)

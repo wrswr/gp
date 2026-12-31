@@ -2,6 +2,11 @@
 import pandas as pd
 import os
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 DATA_DIR = 'results/dongxin_institution_analysis'
 
@@ -11,7 +16,7 @@ df = pd.read_csv(f'{DATA_DIR}/ubs_garden_stone_trades_with_names.csv')
 lines = []
 L = lines.append
 
-today = datetime.now().strftime('%Y-%m-%d')
+today = _cn_now().strftime('%Y-%m-%d')
 
 L('# 瑞银证券(花园石桥路)营业部近一个月交易股票全图谱')
 L('')

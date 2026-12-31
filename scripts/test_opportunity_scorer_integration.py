@@ -4,6 +4,11 @@ import os
 import pandas as pd
 import logging
 from datetime import datetime
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 
 sys.path.insert(0, os.getcwd())
 logging.basicConfig(level=logging.INFO)
@@ -20,7 +25,7 @@ def test_scorer():
     
     # Mock data
     stock_code = "000001"
-    dates = pd.date_range(end=datetime.now(), periods=100)
+    dates = pd.date_range(end=_cn_now(), periods=100)
     data = {
         'open': [10.0] * 100,
         'high': [11.0] * 100,

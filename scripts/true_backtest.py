@@ -17,6 +17,11 @@ import time
 import argparse
 import logging
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo as _ZoneInfo
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+def _cn_now():
+    return datetime.now(_CN_TZ)
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
@@ -72,7 +77,7 @@ class TrueBacktester:
 
     def _select_backtest_dates(self):
         """选择回测日期（确保有10日收益数据）"""
-        today = datetime.now().strftime('%Y%m%d')
+        today = _cn_now().strftime('%Y%m%d')
         # 需要report_date + 11个交易日后有数据（buy_date+10d）
         # 安全起见，选 today-15个交易日 之前的日期
         cutoff_idx = None
@@ -382,7 +387,7 @@ class TrueBacktester:
             return
 
         df = self.results_df
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = _cn_now().strftime("%Y%m%d_%H%M%S")
 
         # 保存主CSV
         csv_path = os.path.join(BASE_DIR, f'backtest_true_{timestamp}.csv')
@@ -393,7 +398,7 @@ class TrueBacktester:
         lines = []
         lines.append("# 真回测报告 - 全市场候选池 + 完整评分Pipeline")
         lines.append("")
-        lines.append(f"**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        lines.append(f"**生成时间**: {_cn_now().strftime('%Y-%m-%d %H:%M:%S')}")
         lines.append(f"**回测范围**: {self.backtest_dates[0]} ~ {self.backtest_dates[-1]}")
         lines.append(f"**回测天数**: {len(self.backtest_dates)} 个交易日")
         lines.append(f"**候选池**: Tushare换手率Top100 + 资金流入Top40 + 涨幅前50")
