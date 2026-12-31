@@ -33,7 +33,7 @@ if __package__ in (None, ""):
 # 仍绑定真实用户目录),曾把测试占位 Token 写进真实 tushare_config.json。
 import webui.core as webui_core
 from webui.parent_watchdog import start_parent_watchdog
-from webui.services.model_runtime import load_c6_pinned_model_payload, load_model_payload, loaded_model_info, run_prediction_payload
+from webui.services.model_runtime import load_c6_pinned_model_payload, loaded_model_info, run_prediction_payload
 from webui.services import quant_radar_service
 from webui.services import license_service
 from webui.services import eod_collection_control
@@ -56,7 +56,6 @@ from webui.services.daily_forecast_application_service import (
     run_formal_daily_forecast,
 )
 from webui.services.quick_review_llm_service import QUICK_REVIEW_LLM_SERVICE
-from data_store import quant_radar_repo, star_orbit_repo
 from analysis.c6_f3_evidence_summary import load_c6_f3_evidence_summary
 from analysis.c6_research_summary import load_c6_research_summary
 
@@ -796,45 +795,7 @@ def save_llm_settings(request: Request) -> Response:
 
 
 
-@_native_post("/api/settings/data-sources")
-def save_data_source_preferences(request: Request) -> Response:
-    try:
-        response = _json_response(
-            webui_core.CONFIGURATION_SERVICE.save_data_source_preferences(_request_json(request))
-        )
-    except ValueError as exc:
-        response = _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except OSError:
-        response = _json_response(
-            {"success": False, "error": "数据源优先级配置保存失败，请检查配置目录。"},
-            status_code=503,
-        )
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@_native_get("/api/settings/source-access")
-def get_source_access_settings(request: Request) -> Response:
-    response = _json_response(webui_core.CONFIGURATION_SERVICE.source_access_payload())
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-@_native_post("/api/settings/source-access")
-def save_source_access_settings(request: Request) -> Response:
-    try:
-        response = _json_response(
-            webui_core.CONFIGURATION_SERVICE.save_source_access_settings(_request_json(request))
-        )
-    except ValueError as exc:
-        response = _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except OSError:
-        response = _json_response(
-            {"success": False, "error": "数据源访问配置保存失败，请检查配置目录。"},
-            status_code=503,
-        )
-    response.headers["Cache-Control"] = "no-store"
-    return response
+# (Retired /api/settings/data-sources and /api/settings/source-access routes removed in M1)
 
 
 # (Retired /api/implementation-status route removed in Round 42)
@@ -926,62 +887,7 @@ def get_stock_kline(request: Request, stock_code=None) -> Response:
     return _json_response({"success": True, "data": payload})
 
 
-@_native_post("/api/data/ensure")
-def ensure_data_range(request: Request) -> Response:
-    """Queue an explicit W0-gated daily OHLCV coverage/ensure request."""
-    from webui.services.data_ensure_jobs import DataEnsureRequestError, submit_data_ensure
-
-    try:
-        with _single_user_scope(request):
-            result, status_code = submit_data_ensure(webui_core.JOB_SERVICE, _request_json(request))
-    except DataEnsureRequestError as exc:
-        return _json_response(
-            {"success": False, "error": exc.message, "reason_code": exc.code},
-            status_code=exc.status_code,
-        )
-    job = result["job"]
-    return _json_response(
-        {
-            "success": True,
-            "job_id": job["id"],
-            "status": job["status"],
-            "reused": result["reused"],
-            "status_url": f"/api/data/jobs/{job['id']}",
-        },
-        status_code=status_code,
-    )
-
-
-@_native_get("/api/data/jobs/:job_id")
-def get_data_ensure_job(request: Request, job_id=None) -> Response:
-    try:
-        with _single_user_scope(request):
-            job = webui_core._get_job_snapshot(_path_param(request, "job_id", job_id))
-    except C6AuthenticationError as exc:
-        return _c6_auth_error(exc)
-    if not job or job.get("type") != "data_ensure":
-        return _json_response(
-            {"success": False, "error": "数据补齐任务不存在", "reason_code": "job_not_found"},
-            status_code=404,
-        )
-    result = job.get("result") or {}
-    return _json_response(
-        {
-            "success": True,
-            "job_id": job["id"],
-            "status": job["status"],
-            "created_at": job.get("created_at"),
-            "updated_at": job.get("updated_at"),
-            "progress": job.get("progress"),
-            "request": {
-                key: (job.get("params") or {}).get(key)
-                for key in ("dataset", "instrument", "start", "end", "frequency", "purpose")
-            },
-            "result": result,
-            "error": job.get("error"),
-            "real_order_sent": False,
-        }
-    )
+# (Retired /api/data/ensure and /api/data/jobs/:job_id routes removed in M1)
 
 
 def _daily_forecast_error_payload(
@@ -2671,50 +2577,7 @@ def capital_rankings_dragon_tiger(request: Request) -> Response:
     return _json_response(_capital_ranking_payload(request, "dragon_tiger"))
 
 
-@_native_get("/api/capital-flow/persistence")
-def capital_flow_persistence(request: Request) -> Response:
-    """近 N 个交易日连续主力净流入候选(日频估算,非 Level-2 实时数据)。"""
-    days = webui_core._safe_int(_query_value(request, "days"), 5, minimum=3, maximum=20) or 5
-    min_days = webui_core._safe_int(_query_value(request, "min_days"), 3, minimum=2, maximum=20) or 3
-    min_days = min(min_days, days)
-    try:
-        min_amount = float(_query_value(request, "min_daily_amount_wan") or 3000)
-        if not math.isfinite(min_amount):
-            min_amount = 3000.0
-    except (TypeError, ValueError):
-        min_amount = 3000.0
-    min_amount = max(0, min(1000000, min_amount))
-    limit = webui_core._safe_int(_query_value(request, "limit"), 12, minimum=1, maximum=100) or 12
-    raw_codes = str(_query_value(request, "codes", "") or "")
-    codes = [part.strip() for part in re.split(r"[,，;；\s]+", raw_codes) if part.strip()]
-    invalid = [code for code in codes if not re.fullmatch(r"\d{6}(?:\.(?:SH|SZ|BJ))?", code, re.I)]
-    if invalid:
-        return _json_response({"status": "invalid", "reason": "股票代码需为 6 位 A 股代码。", "invalid_codes": invalid[:10]}, status_code=400)
-    if len(codes) > 30:
-        return _json_response({"status": "invalid", "reason": "单次最多查询 30 只股票。"}, status_code=400)
-    return _json_response(webui_core.CAPITAL_FLOW_MONITOR_SERVICE.persistence_radar(
-        days=days, min_consecutive_days=min_days, min_daily_amount_wan=min_amount,
-        limit=limit, codes=codes or None,
-    ))
-
-
-@_native_post("/api/capital-rankings/backfill")
-def capital_rankings_backfill(request: Request) -> Response:
-    body = _request_json(request) or {}
-    days = webui_core._safe_int(body.get("days"), 30, minimum=1, maximum=120) or 30
-    kinds = body.get("kinds") if isinstance(body.get("kinds"), list) else ["moneyflow", "dragon_tiger"]
-    params = {"days": days, "kinds": kinds}
-    job = webui_core.JOB_SERVICE.start(
-        "capital_backfill", params, webui_core._run_capital_backfill_job
-    )
-    return _json_response({
-        "job_id": job["id"], "status": "queued",
-        "job": webui_core._get_job_snapshot(job["id"]),
-    })
-
-
-
-
+# (Retired /api/capital-flow/persistence and /api/capital-rankings/backfill routes removed in M1)
 
 
 # (Retired desktop command-center routes removed in Round 33)
@@ -2833,50 +2696,7 @@ def pattern_search_refresh(request: Request) -> Response:
     return _json_response({"job_id": job["id"], "status": "queued", "job": webui_core._get_job_snapshot(job["id"])})
 
 
-@_native_post("/api/pattern-search/backtest")
-def pattern_search_backtest(request: Request) -> Response:
-    params, error = webui_core.PATTERN_SEARCH_SERVICE.backtest_params(_request_json(request))
-    if error:
-        return _json_response({"error": error}, status_code=400)
-    job = webui_core.JOB_SERVICE.start("pattern_backtest", params, webui_core._run_pattern_backtest_job)
-    return _json_response({"job_id": job["id"], "status": "queued", "job": webui_core._get_job_snapshot(job["id"])})
-
-
-
-
-@_native_post("/api/pattern-search/save")
-def pattern_search_save(request: Request) -> Response:
-    result, status_code = webui_core.PATTERN_SEARCH_SERVICE.save_pattern(_request_json(request))
-    return _json_response(result, status_code=status_code)
-
-
-@_native_get("/api/pattern-search/saved")
-def pattern_search_saved_list(request: Request) -> Response:
-    payload = webui_core.PATTERN_SEARCH_SERVICE.list_saved_patterns(
-        limit=_query_value(request, "limit"),
-    )
-    return _json_response(payload)
-
-
-@_native_get("/api/pattern-search/saved/:pattern_id")
-def pattern_search_saved_get(request: Request, pattern_id=None) -> Response:
-    result, status_code = webui_core.PATTERN_SEARCH_SERVICE.get_saved_pattern(
-        _path_param(request, "pattern_id", pattern_id)
-    )
-    return _json_response(result, status_code=status_code)
-
-
-@_native_post("/api/pattern-search/saved/:pattern_id/delete")
-def pattern_search_saved_delete(request: Request, pattern_id=None) -> Response:
-    result, status_code = webui_core.PATTERN_SEARCH_SERVICE.delete_saved_pattern(
-        _path_param(request, "pattern_id", pattern_id)
-    )
-    return _json_response(result, status_code=status_code)
-
-
-@_native_get("/api/snapshot")
-def get_snapshot(request: Request) -> Response:
-    return _json_response(webui_core.market_state)
+# (Retired /api/pattern-search/backtest|save|saved* and /api/snapshot routes removed in M1)
 
 
 def _start_market_intelligence_refresh(*, manual: bool) -> dict[str, Any]:
@@ -2986,45 +2806,7 @@ def market_hotspots_refresh_status(request: Request) -> Response:
     return _json_response(state)
 
 
-@_native_get("/api/market/board-stocks")
-def market_board_stocks(request: Request) -> Response:
-    """板块成分股（东财 ``fs=b:BKxxxx``,失败回退星轨链路: Tushare dc_member/缓存）——行情台/行业热力/画布板块芯片 → 成分股弹窗数据源。"""
-    code = _query_value(request, "code", "") or ""
-    name = _query_value(request, "name", "") or ""
-    limit = webui_core._safe_int(_query_value(request, "limit"), 60, minimum=1, maximum=200) or 60
-    return _json_response(webui_core.board_stocks_payload(code, name, limit=limit))
-
-
-# (Retired star-orbit & futures routes removed in Rounds 41-42)
-
-
-# ---------------- 量化交易分析(Quant Radar:活跃识别 + 五机制收割预警) ----------------
-def _quant_kline_fetcher(code: str, limit: int) -> list:
-    """给 quant_radar 注入日K:复用 STOCK_KLINE_SERVICE 的 60s TTL 与实时叠加。"""
-    payload, _err = webui_core.STOCK_KLINE_SERVICE.get_payload(code, period="daily", limit=limit)
-    return ((payload or {}).get("records")) or []
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-@_native_get("/api/notifications/events")
-def notification_events(request: Request) -> Response:
-    """应用内系统事件（EOD 复盘 / 机会挖掘 / 自动跟单完成），通知条「系统」分类数据源。"""
-    since = webui_core._safe_int(_query_value(request, "since"), 0, minimum=0) or 0
-    limit = webui_core._safe_int(_query_value(request, "limit"), 50, minimum=1, maximum=200) or 50
-    return _json_response(webui_core.NOTIFICATION_EVENTS.list(since_id=since, limit=limit))
+# (Retired /api/market/board-stocks, star-orbit, futures, _quant_kline_fetcher, /api/notifications/events removed in R41-42 & M1)
 
 
 @_native_get("/api/scoring-health")
