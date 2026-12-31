@@ -116,18 +116,18 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
                 "warning": None,
             }
         return {
-            "status": "ok",
+            "status": "matched",
             "catalyst_boost": 0.0,
-            "catalyst_label": impact or "中性观察",
+            "catalyst_label": impact or "中性事件",
             "catalyst_strength": strength,
             "catalyst_headline": headline,
             "catalyst_logic": logic,
             "warning": None,
         }
     return {
-        "status": "ok",
+        "status": "scanned_none",
         "catalyst_boost": 0.0,
-        "catalyst_label": "无",
+        "catalyst_label": "已扫描确认无催化",
         "catalyst_strength": None,
         "catalyst_headline": "",
         "catalyst_logic": "",

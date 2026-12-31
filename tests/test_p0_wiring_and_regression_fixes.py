@@ -72,38 +72,52 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         self.assertTrue(res["is_depressed"])
         self.assertEqual(res["gate_decision_basis"], "fail_closed_missing_value")
 
-    def test_6_five_pillar_dedup_ret5_and_symmetric_compression(self):
+    def test_6_step1_direction_decoupled_from_atr_and_step2_catalyst_decoupled(self):
         from analysis.forecast_track_service import compute_composite_3d_forecast
 
-        # Build 25 synthetic low-vol steady bars + positive catalyst to test symmetric depression compression
-        bars = []
-        price = 10.0
-        for i in range(25):
-            # Mild pullback then stabilization (low vol, shrinking volume)
-            delta = 0.998 if i < 15 else 1.003
-            price = round(price * delta, 4)
-            bars.append({
-                "date": f"2026-11-{(i % 28) + 1:02d}",
-                "open": price * 0.996,
-                "high": price * 1.008,
-                "low": price * 0.992,
-                "close": price,
-                "volume": 1200000 if i < 20 else 800000,
-            })
-        normal = compute_composite_3d_forecast(
-            bars, code="000538",
-            research_ctx={"market_depressed": False, "catalyst_boost": 0.015, "catalyst_status": "ok", "catalyst_headline": "行业景气回升"},
-        )
-        depressed = compute_composite_3d_forecast(
-            bars, code="000538",
-            research_ctx={"market_depressed": True, "catalyst_boost": 0.015, "catalyst_status": "ok", "catalyst_headline": "行业景气回升"},
-        )
-        self.assertEqual(normal["direction"], "偏强")
-        # Depressed market compresses upside symmetrically (target_1d <= normal target_1d)
-        self.assertLessEqual(depressed["target_1d"], normal["target_1d"])
-        self.assertIn("行业景气回升", normal["summary"])
+        # Step 1 counterexample: two stocks with identical mild upward structure, ATR ~1% vs ~3%
+        # Both must be able to reach the exact same direction based on dimensionless score (not blocked by low ATR)
+        def _make_bars(daily_range_pct: float, daily_step: float = 1.003, vol_end: int = 700000):
+            bars = []
+            price = 10.0
+            for i in range(25):
+                price = round(price * (0.997 if i < 15 else daily_step), 4)
+                bars.append({
+                    "date": f"2026-11-{(i % 28) + 1:02d}",
+                    "open": price * (1.0 - daily_range_pct * 0.3),
+                    "high": price * (1.0 + daily_range_pct * 0.5),
+                    "low": price * (1.0 - daily_range_pct * 0.5),
+                    "close": price,
+                    "volume": 1200000 if i < 20 else vol_end,
+                })
+            return bars
 
-    def test_7_catalyst_strength_short_bars_risk_blocked_and_admission_gates(self):
+        low_atr = compute_composite_3d_forecast(
+            _make_bars(0.010), code="000538",
+            research_ctx={"catalyst_status": "matched", "catalyst_boost": 0.025, "catalyst_headline": "重大利好", "external_status": "missing"},
+        )
+        # Low-ATR stock (~1%) is no longer mathematically blocked from reaching 偏强
+        self.assertEqual(low_atr["direction"], "偏强")
+        # Step 2: catalyst is decoupled event layer (in_direction_formula=False)
+        self.assertFalse(low_atr["catalyst_event"]["in_direction_formula"])
+        self.assertEqual(low_atr["catalyst_event"]["state"], "matched")
+        self.assertIn("重大利好", low_atr["summary"])
+        # Step 7: missing external must say 未核验, never fill 中性
+        self.assertIn("未核验", low_atr["external_environment"]["label"])
+        # Step 9: formula_version hash present
+        self.assertIn("#", low_atr["formula_version"])
+
+        # Step 2 price-in check: >6% prior-day surge + positive catalyst triggers price_in_warning
+        surge_bars = _make_bars(0.020)
+        surge_bars[-1]["close"] = round(surge_bars[-2]["close"] * 1.095, 4)
+        surge_fc = compute_composite_3d_forecast(
+            surge_bars, code="600460",
+            research_ctx={"catalyst_status": "matched", "catalyst_boost": 0.025, "catalyst_headline": "利好落地"},
+        )
+        self.assertIsNotNone(surge_fc["catalyst_event"]["price_in_warning"])
+        self.assertIn("price-in", surge_fc["catalyst_event"]["price_in_warning"])
+
+    def test_7_catalyst_strength_short_bars_risk_blocked_and_fail_closed_admission(self):
         from analysis.overnight_catalyst_service import normalize_catalyst_strength, parse_catalyst_payload_for_code
         from analysis.forecast_track_service import compute_composite_3d_forecast
         from webui.services.stock_push_service import assess_review_admission
@@ -123,6 +137,10 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         self.assertEqual(parsed["catalyst_strength"], "中")
         self.assertEqual(parsed["catalyst_headline"], "半导体景气")
         self.assertEqual(parsed["catalyst_logic"], "产能满载")
+
+        # Unmatched code in valid payload -> scanned_none (3-state distinction)
+        none_parsed = parse_catalyst_payload_for_code({"matches": []}, "600519")
+        self.assertEqual(none_parsed["status"], "scanned_none")
 
         # <15 bars must return rsi14_wilder=None (no fake 50.0)
         short_bars = [
@@ -144,12 +162,19 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         self.assertEqual(crash_fc["risk_gate"]["level"], "blocked")
         self.assertEqual(crash_fc["direction"], "高危回避")
 
-        # Admission gate hard-wires mine_sweeper & market_turnover_gate (allow_buy=False)
+        # Step 3 FAIL-CLOSED: missing mine_sweeper and market_turnover_gate MUST fail checks
+        missing_qual = assess_review_admission({"code": "000538", "name": "云南白药"}, review_mode="batch")
+        self.assertFalse(missing_qual["eligible"])
+        self.assertFalse(missing_qual["checks"]["mine_sweeper"])
+        self.assertFalse(missing_qual["checks"]["market_turnover_gate"])
+
+        # Step 3 + Step 4: blocked mine_sweeper + depressed market -> official_verdict.tier == "blocked"
         qual = assess_review_admission(
             {
                 "code": "000538",
                 "name": "云南白药",
-                "mine_sweeper": {"blocked": True, "reason": "立案调查黑名单"},
+                "forecast_direction": "偏强",
+                "mine_sweeper": {"blocked": True, "severity": "blocked", "blocked_reasons": ["立案调查黑名单"]},
                 "market_turnover_gate": {"allow_buy": False, "is_depressed": True, "reason": "1.25万亿低于红线"},
             },
             review_mode="batch",
@@ -157,6 +182,8 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
         self.assertFalse(qual["eligible"])
         self.assertFalse(qual["checks"]["mine_sweeper"])
         self.assertFalse(qual["checks"]["market_turnover_gate"])
+        self.assertEqual(qual["official_verdict"]["tier"], "blocked")
+        self.assertEqual(qual["official_verdict"]["direction_display"], "高危回避")
 
 
 if __name__ == "__main__":

@@ -750,7 +750,7 @@ def evaluate_stock_mines(
     admissible = (not blocked) and evidence_complete
     if blocked:
         severity = "blocked"
-    elif is_historical_pit and not evidence_complete:
+    elif not evidence_complete:
         severity = "unknown"
     elif warning_reasons:
         severity = "warning"
@@ -789,11 +789,14 @@ def evaluate_batch_mines(
     ]
     blocked_count = sum(1 for it in items if it["blocked"])
     warning_count = sum(1 for it in items if it["severity"] == "warning")
+    unknown_count = sum(1 for it in items if it["severity"] == "unknown")
+    clean_count = sum(1 for it in items if it["severity"] == "clean")
     return {
         "count": len(items),
         "blocked_count": blocked_count,
         "warning_count": warning_count,
-        "clean_count": len(items) - blocked_count - warning_count,
+        "unknown_count": unknown_count,
+        "clean_count": clean_count,
         "rules": HARD_MINE_RULES_SUMMARY,
         "items": items,
     }

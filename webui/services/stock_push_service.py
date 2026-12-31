@@ -663,40 +663,68 @@ def assess_review_admission(item: dict, config: dict | None = None, *,
     )
     short_heat = stock.get('short_heat') if isinstance(stock.get('short_heat'), dict) else {}
     short_heat_blocked = bool(short_heat.get('block_recommendation'))
-    # Hard-wire mine_sweeper (blacklist / ST / PB<0 / severe 90d negative announcements)
+    # Hard-wire mine_sweeper (FAIL-CLOSED: missing/unknown/blocked all fail admission)
     mine_sweeper = (
         stock.get('mine_sweeper') if isinstance(stock.get('mine_sweeper'), dict)
         else review.get('mine_sweeper') if isinstance(review.get('mine_sweeper'), dict)
-        else {}
+        else None
     )
-    mine_sweeper_blocked = bool(
-        mine_sweeper and (
+    if not mine_sweeper:
+        mine_sweeper_ok = False
+        mine_sweeper_blocked = False
+        mine_sweeper_reason = '缺少排雷核验结果（未核验按不通过处理）'
+    else:
+        ms_sev = str(mine_sweeper.get('severity') or mine_sweeper.get('status') or '').strip().lower()
+        mine_sweeper_blocked = bool(
             mine_sweeper.get('blocked') is True
-            or mine_sweeper.get('admissible') is False
-            or str(mine_sweeper.get('status') or '').strip().lower() in {'blocked', 'rejected', 'fail'}
+            or ms_sev in {'blocked', 'rejected', 'fail'}
         )
-    )
-    mine_sweeper_reason = (
-        str(mine_sweeper.get('reason') or mine_sweeper.get('summary') or '触发基本面/黑名单排雷硬阻断')
-        if mine_sweeper_blocked else None
-    )
-    # Hard-wire 1.5T market turnover gate (allow_buy == False blocks formal long admission)
+        ms_unknown = bool(
+            ms_sev == 'unknown'
+            or mine_sweeper.get('evidence_complete') is False
+        )
+        mine_sweeper_ok = (not mine_sweeper_blocked) and (not ms_unknown) and (mine_sweeper.get('admissible') is not False)
+        if mine_sweeper_blocked:
+            ms_reasons = mine_sweeper.get('blocked_reasons') or []
+            mine_sweeper_reason = (
+                '；'.join(str(x) for x in ms_reasons if x)
+                or str(mine_sweeper.get('reason') or mine_sweeper.get('summary') or '触发基本面/黑名单排雷硬阻断')
+            )
+        elif ms_unknown or not mine_sweeper_ok:
+            miss = mine_sweeper.get('missing_core_evidence') or []
+            mine_sweeper_reason = (
+                '排雷核心证据缺失(' + '、'.join(str(x) for x in miss) + ')'
+                if miss else str(mine_sweeper.get('reason') or '排雷证据未核验（按不通过处理）')
+            )
+        else:
+            mine_sweeper_reason = None
+
+    # Hard-wire 1.5T market turnover gate (FAIL-CLOSED: missing/depressed/allow_buy=False all fail admission)
     turnover_gate = (
         stock.get('market_turnover_gate') if isinstance(stock.get('market_turnover_gate'), dict)
         else review.get('market_turnover_gate') if isinstance(review.get('market_turnover_gate'), dict)
         else stock.get('market_pulse') if isinstance(stock.get('market_pulse'), dict)
-        else {}
+        else None
     )
-    turnover_gate_blocked = bool(
-        turnover_gate and (
-            turnover_gate.get('allow_buy') is False
-            or (turnover_gate.get('enabled') is True and turnover_gate.get('is_depressed') is True)
-        )
-    )
-    turnover_gate_reason = (
-        str(turnover_gate.get('reason') or '大盘量能低于1.5万亿红线（低迷期已暂停买入准入）')
-        if turnover_gate_blocked else None
-    )
+    if not turnover_gate:
+        turnover_gate_ok = False
+        turnover_gate_reason = '缺少大盘1.5万亿量能闸门核验（未核验按不通过处理）'
+    else:
+        allow_buy_flag = turnover_gate.get('allow_buy')
+        if allow_buy_flag is None:
+            allow_buy_flag = turnover_gate.get('allow_buy_recommendation')
+        depressed_flag = bool(turnover_gate.get('enabled', True) and turnover_gate.get('is_depressed') is True)
+        if allow_buy_flag is False or depressed_flag:
+            turnover_gate_ok = False
+            turnover_gate_reason = str(
+                turnover_gate.get('reason') or turnover_gate.get('summary') or '大盘量能低于1.5万亿红线（低迷期已暂停买入准入）'
+            )
+        elif allow_buy_flag is True:
+            turnover_gate_ok = True
+            turnover_gate_reason = None
+        else:
+            turnover_gate_ok = False
+            turnover_gate_reason = '大盘1.5万亿量能闸门状态未核验（按不通过处理）'
     redline_detail = '；'.join(
         str(row.get('detail') or row.get('label') or '')
         for row in gate_items
@@ -716,8 +744,8 @@ def assess_review_admission(item: dict, config: dict | None = None, *,
         ('cross_sectional_rank', rank_passed, rank_fail_reason),
         ('short_heat', not short_heat_blocked,
          str(short_heat.get('block_reason') or '触发短线热度防追高规则') if short_heat_blocked else None),
-        ('mine_sweeper', not mine_sweeper_blocked, mine_sweeper_reason),
-        ('market_turnover_gate', not turnover_gate_blocked, turnover_gate_reason),
+        ('mine_sweeper', mine_sweeper_ok, mine_sweeper_reason),
+        ('market_turnover_gate', turnover_gate_ok, turnover_gate_reason),
         ('redline', redline_clear,
          redline_detail if redline_blocked else
          '；'.join(invalid_gate_reasons) if invalid_gate_reasons else
@@ -741,11 +769,47 @@ def assess_review_admission(item: dict, config: dict | None = None, *,
              'KG研究候选未通过正式准入'
              if not formal_validation and not other_failures else
              '未达到KG候选准入')
+    fc_dir = str(stock.get('forecast_direction') or '').strip()
+    is_hard_blocked = bool(mine_sweeper_blocked or redline_blocked or fc_dir == '高危回避')
+    final_eligible = (not reasons) and (not is_hard_blocked)
+    if is_hard_blocked:
+        official_verdict = {
+            'tier': 'blocked',
+            'label': '高危拦截 · 禁止介入',
+            'direction_display': '高危回避',
+            'conflict': False,
+            'resolution_rule': 'blocked强制覆盖一切方向与准入',
+        }
+    elif final_eligible and fc_dir == '偏弱':
+        official_verdict = {
+            'tier': 'conflict_downgraded',
+            'label': '冲突降级 · 暂缓介入（准入通过但趋势偏弱）',
+            'direction_display': '偏弱',
+            'conflict': True,
+            'resolution_rule': 'eligible与偏弱冲突时按保守降级处理',
+        }
+    elif final_eligible:
+        official_verdict = {
+            'tier': 'admitted',
+            'label': f'正式准入观察（{fc_dir or "待研判"}）',
+            'direction_display': fc_dir or '待研判',
+            'conflict': False,
+            'resolution_rule': '正式准入且无硬风控冲突',
+        }
+    else:
+        official_verdict = {
+            'tier': 'observe_only',
+            'label': f'仅观察（{fc_dir or "待研判"} · 未通过正式准入）',
+            'direction_display': fc_dir or '待研判',
+            'conflict': False,
+            'resolution_rule': '未满足全部准入条件，仅作研究观察',
+        }
     return {
-        'eligible': not reasons,
+        'eligible': final_eligible,
+        'official_verdict': official_verdict,
         # Breaks chicken-and-egg deadlock (#18): formal validation ledger pre_gate evaluates all
         # non-circular admission checks without requiring formal_validation to already be promoted.
-        'ledger_pre_gate_eligible': not other_failures,
+        'ledger_pre_gate_eligible': (not other_failures) and (not is_hard_blocked),
         'label': label,
         'result_role': (
             'formal_recommendation_candidate' if not reasons else
@@ -839,6 +903,9 @@ def _admission_input_from_stock(stock: dict) -> dict:
         'candidate_diagnostics': stock.get('candidate_diagnostics'),
         'short_term_data_driven': stock.get('short_term_data_driven'),
         'short_heat': stock.get('short_heat'),
+        'mine_sweeper': stock.get('mine_sweeper'),
+        'market_turnover_gate': stock.get('market_turnover_gate'),
+        'forecast_direction': stock.get('forecast_direction'),
         'review_mode': stock.get('review_mode'),
         '_admission_context': stock.get('_admission_context'),
         'short_term_validation_status': stock.get('short_term_validation_status'),
@@ -849,18 +916,7 @@ def _admission_input_from_stock(stock: dict) -> dict:
 def assess_result_row(stock: dict, config: dict | None = None, *,
                       review_mode: str | None = None) -> dict:
     """Adapt current and historical job-result rows without rewriting stored jobs."""
-    return assess_review_admission({
-        'code': stock.get('code'), 'name': stock.get('name') or stock.get('stock_name'),
-        'identity_evidence': stock.get('identity_evidence'),
-        'market_observation_cutoff_at': stock.get('market_observation_cutoff_at'),
-        'candidate_diagnostics': stock.get('candidate_diagnostics'),
-        'short_term_data_driven': stock.get('short_term_data_driven'),
-        'short_heat': stock.get('short_heat'),
-        'review_mode': stock.get('review_mode'),
-        '_admission_context': stock.get('_admission_context'),
-        'short_term_validation_status': stock.get('short_term_validation_status'),
-        'short_term_validation_note': stock.get('short_term_validation_note'),
-    }, config, review_mode=review_mode)
+    return assess_review_admission(_admission_input_from_stock(stock), config, review_mode=review_mode)
 
 
 class StockPushService:

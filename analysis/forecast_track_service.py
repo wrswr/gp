@@ -15,6 +15,25 @@ from typing import Any, Mapping
 logger = logging.getLogger(__name__)
 
 
+FORMULA_VERSION_ID = "lumo-lowvol-rev-v3"
+FORMULA_DIRECTION_SCORE_THRESHOLD = 0.25
+FORMULA_NEUTRAL_BAND_PCT = 1.0
+FORMULA_VERSION_HASH = hashlib.sha256(
+    json.dumps(
+        {
+            "version": FORMULA_VERSION_ID,
+            "score_threshold": FORMULA_DIRECTION_SCORE_THRESHOLD,
+            "neutral_band_pct": FORMULA_NEUTRAL_BAND_PCT,
+            "factors": ["pv_ma5", "pv_ma20", "pv_ret5", "low_vol_atr", "rev20", "vol_ratio", "wilder_rsi14"],
+            "catalyst_mode": "decoupled_event_layer",
+            "external_mode": "decoupled_env_layer",
+            "turnover_gate_mode": "admission_switch_only",
+        },
+        sort_keys=True,
+    ).encode("utf-8")
+).hexdigest()[:12]
+
+
 def _resolve_db_path() -> Path:
     from data_store.connection import db_path
 
@@ -43,10 +62,14 @@ def _connect() -> sqlite3.Connection:
             support_price REAL,
             resistance_price REAL,
             summary TEXT,
+            formula_version TEXT,
             UNIQUE(code, anchor_date)
         )
         """
     )
+    track_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(stock_forecast_tracks)").fetchall()}
+    if "formula_version" not in track_cols:
+        conn.execute("ALTER TABLE stock_forecast_tracks ADD COLUMN formula_version TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS stock_forecast_shadow_v2 (
         run_id TEXT PRIMARY KEY, code TEXT NOT NULL, anchor_date TEXT NOT NULL,
         production_forecast_sha256 TEXT NOT NULL, report_json TEXT NOT NULL,
@@ -898,116 +921,108 @@ def compute_composite_3d_forecast(
             factor_score -= 0.12 * min(1.0, (rsi14_wilder - 70.0) / 15.0)
     factor_score = round(max(-0.40, min(0.40, factor_score)), 2)
 
-    # Symmetric directional score in [-1.0, +1.0] (no asymmetric negative-only risk bias)
-    score = max(-1.0, min(1.0, pv_score + factor_score))
-    if score >= 0.25:
-        trend_direction = "偏强"
-    elif score <= -0.25:
-        trend_direction = "偏弱"
-    else:
-        trend_direction = "震荡"
-
-    # Pillar 4 & 5: Overnight catalyst + external windvane + 1.5T market turnover environment
-    ctx = research_ctx or {}
-    catalyst_boost = float(ctx.get("catalyst_boost") or 0.0)
-    external_boost = float(ctx.get("external_boost") or 0.0)
-    if shadow_variant in {"remove_catalyst_keep_external", "remove_catalyst_external", "combined",
-                          "proposal_5_6_reference"}:
-        catalyst_boost = 0.0
-    if shadow_variant in {"remove_external_keep_catalyst", "remove_catalyst_external", "combined"}:
-        external_boost = 0.0
-    market_depressed = bool(ctx.get("market_depressed"))
-
-    # Drift bounded by physical A-share daily price limit AND volatility-capped (eff_vol <= 3.0%)
-    # to prevent high-ATR noise amplification.
-    is_st_flag = bool(ctx.get("is_st"))
-    limit_pct = _daily_price_limit_pct(code, is_st=is_st_flag)
-    eff_vol = min(atr_pct, 0.030)
-    if shadow_variant == "remove_duplicate_ret5_keep_half_score_atr":
-        raw_drift = 0.5 * (score * eff_vol)
-        if market_depressed and raw_drift > 0:
-            raw_drift *= 0.75
-        daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
-        t1_drift = max(-limit_pct, min(limit_pct, daily_drift + catalyst_boost + external_boost))
-        t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
-        t2 = round(max(0.01, t1 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.85)))), 2)
-        t3 = round(max(0.01, t2 * (1.0 + max(-limit_pct, min(limit_pct, daily_drift * 0.70)))), 2)
-    else:
-        raw_drift = score * eff_vol
-        if market_depressed and shadow_variant != "disable_market_depression_compression":
-            raw_drift *= 0.85
-        daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
-
-        # T+1: 100% overnight catalyst & external windvane + damped structure drift + Wilder RSI(14) guard
-        mr1 = 0.0
-        if rsi14_wilder is not None:
-            if rsi14_wilder >= 78.0:
-                mr1 = -0.25 * eff_vol * min(1.0, (rsi14_wilder - 78.0) / 22.0)
-            elif rsi14_wilder <= 22.0 and risk_gate_level != "blocked":
-                mr1 = 0.25 * eff_vol * min(1.0, (22.0 - rsi14_wilder) / 22.0)
-        t1_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.55 + mr1 + catalyst_boost + external_boost))
-        t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
-
-        def _smooth_band_elasticity(price_val: float, max_pull: float) -> float:
-            zone = max(0.60 * atr_pct, 0.005)
-            dist_sup = (price_val - support_price) / max(close, 1e-6)
-            dist_res = (resistance_price - price_val) / max(close, 1e-6)
-            if dist_sup < zone and risk_gate_level != "blocked":
-                return max_pull * eff_vol * max(0.0, min(1.0, (zone - dist_sup) / zone))
-            if dist_res < zone:
-                return -max_pull * eff_vol * max(0.0, min(1.0, (zone - dist_res) / zone))
-            return 0.0
-
-        # T+2 (参考推演): pure exponential catalyst decay (no arbitrary sign flip) + smooth MA5 & band elasticity
-        bias5_t1 = (t1 - ma5) / max(ma5, 1e-6)
-        mr2 = (-0.22 * bias5_t1) if abs(bias5_t1) > 0.8 * atr_pct else (-0.08 * bias5_t1)
-        if risk_gate_level == "blocked" and mr2 > 0.0:
-            mr2 = 0.0
-        sr2 = _smooth_band_elasticity(t1, 0.30)
-        cat_t2 = 0.25 * catalyst_boost if abs(catalyst_boost) >= 0.005 else 0.0
-        trend_med = 0.12 * eff_vol * (1.0 if ma5 >= ma20 else -1.0)
-        if market_depressed and shadow_variant != "disable_market_depression_compression":
-            trend_med *= 0.85
-        t2_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.20 + trend_med * 0.50 + mr2 + sr2 + cat_t2))
-        t2 = round(max(0.01, t1 * (1.0 + t2_drift)), 2)
-
-        # T+3 (参考推演): catalyst digested; smooth equilibrium + band elasticity
-        bias5_t2 = (t2 - ma5) / max(ma5, 1e-6)
-        mr3 = (-0.24 * bias5_t2) if abs(bias5_t2) > 0.8 * atr_pct else (-0.10 * bias5_t2)
-        if risk_gate_level == "blocked" and mr3 > 0.0:
-            mr3 = 0.0
-        sr3 = _smooth_band_elasticity(t2, 0.35)
-        t3_drift = max(-limit_pct, min(limit_pct, trend_med * 0.60 + mr3 + sr3))
-        t3 = round(max(0.01, t2 * (1.0 + t3_drift)), 2)
-
-    # Unified ±1.0% direction threshold (100% aligned with review hit-rate neutral band ±1.0%)
-    # High-risk blocked minefield stocks explicitly emit "高危回避" instead of normal directional calls.
+    # Step 1 (Direction self-consistency): Direction & ranking are decided purely by dimensionless `score`
+    # (independent of ATR), so low-vol stocks (e.g. ATR=1%) and high-vol stocks (ATR=3%) with identical `score`
+    # receive identical direction labels and rank. Target prices scale with ATR separately (decoupled).
+    score = round(max(-1.0, min(1.0, pv_score + factor_score)), 4)
     if risk_gate_level == "blocked":
         direction = "高危回避"
-    elif t1_drift >= 0.010:
+        trend_direction = "高危回避"
+    elif score >= FORMULA_DIRECTION_SCORE_THRESHOLD:
         direction = "偏强"
-    elif t1_drift <= -0.010:
+        trend_direction = "偏强"
+    elif score <= -FORMULA_DIRECTION_SCORE_THRESHOLD:
         direction = "偏弱"
+        trend_direction = "偏弱"
     else:
         direction = "震荡"
+        trend_direction = "震荡"
+
+    # Step 2 (Catalyst decoupled as independent event layer + price-in check + 3-state coverage)
+    # Step 7 (External windvane as environment layer only; turnover gate as admission switch only — no drift distortion)
+    ctx = research_ctx or {}
+    catalyst_boost = float(ctx.get("catalyst_boost") or 0.0)
+    raw_cat_status = str(ctx.get("catalyst_status") or "").strip()
+    cat_headline = str(ctx.get("catalyst_headline") or "").strip()
+    cat_logic = str(ctx.get("catalyst_logic") or "").strip()
+    if raw_cat_status in {"ok", "matched"} and (abs(catalyst_boost) > 0 or cat_headline):
+        catalyst_state = "matched"
+    elif raw_cat_status in {"ok", "scanned_none"}:
+        catalyst_state = "scanned_none"
+    else:
+        catalyst_state = "unverified"
+
+    ret1 = (close / closes[-2] - 1.0) if n >= 2 and closes[-2] > 0 else 0.0
+    is_st_flag = bool(ctx.get("is_st"))
+    limit_pct = _daily_price_limit_pct(code, is_st=is_st_flag)
+    catalyst_price_in_warning = None
+    if catalyst_state == "matched" and catalyst_boost > 0 and ret1 >= min(0.06, limit_pct * 0.85):
+        catalyst_price_in_warning = f"疑似已price-in(前日涨{ret1 * 100:.1f}%)"
+
+    raw_ext_status = str(ctx.get("external_status") or "").strip()
+    external_env_label = str(ctx.get("external_label") or "外围未核验") if raw_ext_status == "ok" else "外围未核验"
+    market_depressed = bool(ctx.get("market_depressed"))
+
+    # Reference price curve (decoupled from direction/rank; T+2/T+3 are explicit reference extrapolations only)
+    eff_vol = min(atr_pct, 0.030)
+    raw_drift = score * eff_vol
+    daily_drift = max(-limit_pct, min(limit_pct, raw_drift))
+    mr1 = 0.0
+    if rsi14_wilder is not None:
+        if rsi14_wilder >= 78.0:
+            mr1 = -0.25 * eff_vol * min(1.0, (rsi14_wilder - 78.0) / 22.0)
+        elif rsi14_wilder <= 22.0 and risk_gate_level != "blocked":
+            mr1 = 0.25 * eff_vol * min(1.0, (22.0 - rsi14_wilder) / 22.0)
+    t1_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.55 + mr1))
+    t1 = round(max(0.01, close * (1.0 + t1_drift)), 2)
+
+    def _smooth_band_elasticity(price_val: float, max_pull: float) -> float:
+        zone = max(0.60 * atr_pct, 0.005)
+        dist_sup = (price_val - support_price) / max(close, 1e-6)
+        dist_res = (resistance_price - price_val) / max(close, 1e-6)
+        if dist_sup < zone and risk_gate_level != "blocked":
+            return max_pull * eff_vol * max(0.0, min(1.0, (zone - dist_sup) / zone))
+        if dist_res < zone:
+            return -max_pull * eff_vol * max(0.0, min(1.0, (zone - dist_res) / zone))
+        return 0.0
+
+    # T+2 / T+3 (参考推演，不进入方向标签与命中率统计)
+    bias5_t1 = (t1 - ma5) / max(ma5, 1e-6)
+    mr2 = (-0.22 * bias5_t1) if abs(bias5_t1) > 0.8 * atr_pct else (-0.08 * bias5_t1)
+    if risk_gate_level == "blocked" and mr2 > 0.0:
+        mr2 = 0.0
+    sr2 = _smooth_band_elasticity(t1, 0.30)
+    trend_med = 0.12 * eff_vol * (1.0 if ma5 >= ma20 else -1.0)
+    t2_drift = max(-limit_pct, min(limit_pct, daily_drift * 0.20 + trend_med * 0.50 + mr2 + sr2))
+    t2 = round(max(0.01, t1 * (1.0 + t2_drift)), 2)
+
+    bias5_t2 = (t2 - ma5) / max(ma5, 1e-6)
+    mr3 = (-0.24 * bias5_t2) if abs(bias5_t2) > 0.8 * atr_pct else (-0.10 * bias5_t2)
+    if risk_gate_level == "blocked" and mr3 > 0.0:
+        mr3 = 0.0
+    sr3 = _smooth_band_elasticity(t2, 0.35)
+    t3_drift = max(-limit_pct, min(limit_pct, trend_med * 0.60 + mr3 + sr3))
+    t3 = round(max(0.01, t2 * (1.0 + t3_drift)), 2)
 
     trend_desc = "站稳5日线" if close >= ma5 else "承压5日线"
     ma_desc = "均线多头" if ma5 >= ma20 else "均线偏弱"
     vol_desc = f"量比{vol_ratio:.2f}"
-    cat_status = str(ctx.get("catalyst_status") or "missing")
-    cat_headline = str(ctx.get("catalyst_headline") or "").strip()
-    cat_part = (
-        f"隔夜催化 {catalyst_boost * 100.0:+.1f}%（{cat_headline[:24]}）"
-        if cat_headline
-        else f"隔夜催化 {catalyst_boost * 100.0:+.1f}%" + (f"({cat_status})" if cat_status not in {"ok", ""} else "")
-    )
-    ext_part = f"外围 {external_boost * 100.0:+.1f}%"
+    if catalyst_state == "matched":
+        cat_label_txt = str(ctx.get("catalyst_label") or "命中催化")
+        cat_part = f"独立事件层:{cat_label_txt}" + (f"（{cat_headline[:24]}）" if cat_headline else "")
+        if catalyst_price_in_warning:
+            cat_part += f"[{catalyst_price_in_warning}]"
+    elif catalyst_state == "scanned_none":
+        cat_part = "独立事件层:已扫描确认无催化"
+    else:
+        cat_part = "独立事件层:未覆盖/未核验"
     rsi_part = f"Wilder RSI14 {rsi14_wilder:.1f}" if rsi14_wilder is not None else "Wilder RSI14 样本不足(<15日)"
-    mkt_label = str(ctx.get("market_label") or ("低迷" if market_depressed else "大盘未知"))
+    mkt_label = str(ctx.get("market_label") or ("低迷(仅作准入开关)" if market_depressed else "大盘未核验"))
     risk_tag = f"风控:{risk_gate_level}({risk_score:+.2f})"
     breakdown_text = (
-        f"因子拆解（T+2/T+3为参考推演）：结构/低波 {pv_score:+.2f} ｜ 反转/量能 {factor_score:+.2f} ｜ "
-        f"{risk_tag} ｜ {rsi_part} ｜ {cat_part} ｜ {ext_part} ｜ 大盘 {mkt_label}"
+        f"因子拆解（方向由无量纲score={score:+.2f}决定，点位按ATR解耦缩放；T+2/T+3仅作参考推演）："
+        f"结构/低波 {pv_score:+.2f} ｜ 反转/量能 {factor_score:+.2f} ｜ {risk_tag} ｜ {rsi_part} ｜ "
+        f"{cat_part} ｜ {external_env_label} ｜ 大盘 {mkt_label} ｜ 版本 {FORMULA_VERSION_ID}#{FORMULA_VERSION_HASH}"
     )
     summary = (
         f"综合研判（{direction}）：{trend_desc}、{ma_desc}、{vol_desc}，"
@@ -1017,7 +1032,9 @@ def compute_composite_3d_forecast(
     result = {
         "anchor_date": anchor_date,
         "direction": direction,
+        "direction_score": score,
         "trend_direction": trend_direction,
+        "formula_version": f"{FORMULA_VERSION_ID}#{FORMULA_VERSION_HASH}",
         "anchor_close": round(close, 2),
         "target_1d": t1,
         "target_2d": t2,
@@ -1026,12 +1043,27 @@ def compute_composite_3d_forecast(
         "resistance_price": resistance_price,
         "rsi14_wilder": rsi14_wilder,
         "risk_gate": risk_gate,
+        "catalyst_event": {
+            "state": catalyst_state,
+            "label": str(ctx.get("catalyst_label") or ("已扫描确认无催化" if catalyst_state == "scanned_none" else "未覆盖/未核验")),
+            "strength": ctx.get("catalyst_strength"),
+            "headline": cat_headline,
+            "logic": cat_logic,
+            "updated_at": ctx.get("catalyst_updated_at"),
+            "price_in_warning": catalyst_price_in_warning,
+            "in_direction_formula": False,
+        },
+        "external_environment": {
+            "status": raw_ext_status or "unverified",
+            "label": external_env_label,
+            "in_direction_formula": False,
+        },
         "generated_at": _now_shanghai().isoformat(timespec="seconds"),
         "retrospective_recompute": bool(ctx.get("retrospective_recompute")),
         "context_statuses": {
-            "catalyst_status": ctx.get("catalyst_status"),
+            "catalyst_status": catalyst_state,
             "catalyst_updated_at": ctx.get("catalyst_updated_at"),
-            "external_status": ctx.get("external_status"),
+            "external_status": raw_ext_status or "unverified",
             "external_updated_at": ctx.get("external_updated_at"),
             "market_status": ctx.get("market_status"),
             "context_cutoff_0930": ctx.get("context_cutoff_0930"),
@@ -1270,7 +1302,7 @@ def ensure_frozen_forecast(
             UPDATE stock_forecast_tracks
             SET created_at = ?, direction = ?, anchor_close = ?,
                 target_1d = ?, target_2d = ?, target_3d = ?,
-                support_price = ?, resistance_price = ?, summary = ?
+                support_price = ?, resistance_price = ?, summary = ?, formula_version = ?
             WHERE code = ? AND anchor_date = ?
             """,
             (
@@ -1283,6 +1315,7 @@ def ensure_frozen_forecast(
                 fc["support_price"],
                 fc["resistance_price"],
                 fc["summary"],
+                fc["formula_version"],
                 code,
                 fc["anchor_date"],
             ),
@@ -1292,8 +1325,8 @@ def ensure_frozen_forecast(
             """
             INSERT OR IGNORE INTO stock_forecast_tracks
             (code, anchor_date, created_at, source, direction, anchor_close,
-             target_1d, target_2d, target_3d, support_price, resistance_price, summary)
-            VALUES (?, ?, ?, 'composite_review', ?, ?, ?, ?, ?, ?, ?, ?)
+             target_1d, target_2d, target_3d, support_price, resistance_price, summary, formula_version)
+            VALUES (?, ?, ?, 'composite_review', ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 code,
@@ -1307,6 +1340,7 @@ def ensure_frozen_forecast(
                 fc["support_price"],
                 fc["resistance_price"],
                 fc["summary"],
+                fc["formula_version"],
             ),
         )
     try:
@@ -1375,14 +1409,15 @@ def get_stock_forecast_track(
         target_sessions = _forecast_target_sessions(real_anchor, 3)
 
         targets = [
-            {"step": 1, "label": "第1日", "target": frozen["target_1d"]},
-            {"step": 2, "label": "第2日", "target": frozen["target_2d"]},
-            {"step": 3, "label": "第3日", "target": frozen["target_3d"]},
+            {"step": 1, "label": "T+1正式对照", "target": frozen["target_1d"], "is_reference_extrapolation": False},
+            {"step": 2, "label": "T+2参考推演", "target": frozen["target_2d"], "is_reference_extrapolation": True},
+            {"step": 3, "label": "T+3参考推演", "target": frozen["target_3d"], "is_reference_extrapolation": True},
         ]
         filled_days = 0
         hit_days = 0
         anchor_close = float(frozen["anchor_close"])
-        pred_dir_sign = 1 if frozen["direction"] == "偏强" else (-1 if frozen["direction"] in {"偏弱", "高危回避"} else 0)
+        pred_dir_sign = 1 if frozen["direction"] == "偏强" else (-1 if frozen["direction"] == "偏弱" else 0)
+        is_frozen_risk_blocked = frozen["direction"] == "高危回避"
         prior_target_bar_missing = False
 
         for idx, t in enumerate(targets):
@@ -1411,13 +1446,16 @@ def get_stock_forecast_track(
                 actual_neutral = abs(actual_ret_pct) <= 1.0 + 1e-9
                 t["actual_return_pct"] = actual_ret_pct
                 t["actual_neutral"] = actual_neutral
-                hit = actual_neutral if pred_dir_sign == 0 else (
-                    not actual_neutral and (actual_ret_pct > 0) == (pred_dir_sign > 0)
-                )
-                t["hit"] = bool(hit)
+                if t.get("is_reference_extrapolation") or is_frozen_risk_blocked:
+                    t["hit"] = None
+                else:
+                    hit = actual_neutral if pred_dir_sign == 0 else (
+                        not actual_neutral and (actual_ret_pct > 0) == (pred_dir_sign > 0)
+                    )
+                    t["hit"] = bool(hit)
+                    if hit:
+                        hit_days += 1
                 filled_days += 1
-                if hit:
-                    hit_days += 1
             else:
                 t["outcome_status"] = (
                     "expected_target_session_bar_missing"
@@ -1456,6 +1494,7 @@ def get_stock_forecast_track(
         neutral_hits = 0
         momentum_hits = 0
         backfill_excluded_count = 0
+        stats_by_version: dict[str, dict[str, int]] = {}
 
         for r in track_rows:
             rd = dict(r)
@@ -1487,6 +1526,11 @@ def get_stock_forecast_track(
                 if not valid_frozen:
                     backfill_excluded_count += 1
                 elif not is_risk_blocked_dir:
+                    ver_key = str(rd.get("formula_version") or "legacy_unversioned")
+                    vb = stats_by_version.setdefault(ver_key, {"evaluated": 0, "hits": 0})
+                    vb["evaluated"] += 1
+                    if hit:
+                        vb["hits"] += 1
                     eval_count += 1
                     if hit:
                         eval_hits += 1
@@ -1593,7 +1637,16 @@ def get_stock_forecast_track(
                     "momentum_5d_baseline_denominator": directional_denominator,
                     "momentum_5d_baseline_hit_rate_pct":
                         round(momentum_hits / directional_denominator * 100.0, 1) if directional_denominator else None,
-                    "random_baseline_theoretical_hit_rate_pct": 50.0,
+                    "empirical_all_neutral_baseline_pct":
+                        round(neutral_denominator / eval_count * 100.0, 1) if eval_count > 0 else None,
+                    "stats_by_formula_version": {
+                        k: {
+                            "evaluated": v["evaluated"],
+                            "hits": v["hits"],
+                            "hit_rate_pct": round(v["hits"] / v["evaluated"] * 100.0, 1) if v["evaluated"] else None,
+                        }
+                        for k, v in stats_by_version.items()
+                    },
                     "directional_and_momentum_same_denominator": True,
                     "avg_abs_error_pct": round(sum(abs_errors) / len(abs_errors), 2) if abs_errors else None,
                     "backfill_excluded_count": backfill_excluded_count,

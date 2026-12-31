@@ -310,10 +310,34 @@ def _get_job_snapshot(job_id=None):
         review_mode = trusted_review_mode_for_job(
             job.get('type'), job.get('params'), job_id=job.get('id'),
         )
+        try:
+            from analysis.market_turnover_gate import evaluate_market_turnover_gate
+            _prod_turnover_gate = evaluate_market_turnover_gate(allow_online=False)
+        except Exception:
+            _prod_turnover_gate = None
+        try:
+            from analysis.mine_sweeper import evaluate_stock_mines, get_blacklist_map
+            _prod_bl_map = get_blacklist_map()
+        except Exception:
+            evaluate_stock_mines = None
+            _prod_bl_map = {}
+
+        def _with_prod_gates(s: dict) -> dict:
+            out = dict(s)
+            if not isinstance(out.get("mine_sweeper"), dict) and evaluate_stock_mines is not None and out.get("code"):
+                try:
+                    out["mine_sweeper"] = evaluate_stock_mines(str(out["code"]), blacklist_map=_prod_bl_map)
+                except Exception:
+                    out["mine_sweeper"] = None
+            if not isinstance(out.get("market_turnover_gate"), dict) and _prod_turnover_gate is not None:
+                out["market_turnover_gate"] = _prod_turnover_gate
+            adm = STOCK_PUSH_SERVICE.admission_for_result(out, config, review_mode=review_mode)
+            out["admission"] = adm
+            out["ledger_pre_gate_eligible"] = bool(adm.get("ledger_pre_gate_eligible"))
+            return out
+
         stocks = [
-            {**stock, "admission": STOCK_PUSH_SERVICE.admission_for_result(
-                stock, config, review_mode=review_mode,
-            )}
+            _with_prod_gates(stock)
             for stock in result["stocks"]
             if isinstance(stock, dict)
         ]
@@ -3370,11 +3394,24 @@ def _stocks_from_result_df(result_df, limit=None, details=None, *, admissions=No
         # It must never promote this row into a formally validated recommendation.
         stocks[-1]['short_term_validation_status'] = 'research_only'
         stocks[-1]['short_term_validation_note'] = '历史回放和研究期样本外结果不替代冻结后的正式验证。'
+        if not isinstance(stocks[-1].get('mine_sweeper'), dict):
+            try:
+                from analysis.mine_sweeper import evaluate_stock_mines
+                stocks[-1]['mine_sweeper'] = evaluate_stock_mines(str(code))
+            except Exception:
+                stocks[-1]['mine_sweeper'] = None
+        if not isinstance(stocks[-1].get('market_turnover_gate'), dict):
+            try:
+                from analysis.market_turnover_gate import evaluate_market_turnover_gate
+                stocks[-1]['market_turnover_gate'] = evaluate_market_turnover_gate(allow_online=False)
+            except Exception:
+                stocks[-1]['market_turnover_gate'] = None
         admission = STOCK_PUSH_SERVICE.admission_for_result(
             stocks[-1], review_config, review_mode=review_mode,
         )
         admission = admission if isinstance(admission, dict) else {}
         stocks[-1]['admission'] = admission
+        stocks[-1]['ledger_pre_gate_eligible'] = bool(admission.get('ledger_pre_gate_eligible'))
         admission_label = clean_text(admission.get('label'))
         if not admission_label:
             if admission.get('eligible') is True:

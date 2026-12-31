@@ -64,15 +64,27 @@ class TestP0Phase1(unittest.TestCase):
         self.assertEqual(bad["status"], "unknown")
         self.assertEqual(bad["warning"], "catalyst_payload_missing_matches_list")
 
-        # 3. Ablation on vs off produces real non-zero difference
+        # 3. Step 2 decoupled catalyst event layer: catalyst never distorts technical target_1d/direction,
+        # while explicitly surfacing matched vs scanned_none vs unverified state.
         bars = _sample_bars()
         fc_with = compute_composite_3d_forecast(
-            bars, code="600699", research_ctx={"catalyst_boost": r1["catalyst_boost"], "catalyst_label": r1["catalyst_label"]},
+            bars,
+            code="600699",
+            research_ctx={
+                "catalyst_status": "matched",
+                "catalyst_boost": r1["catalyst_boost"],
+                "catalyst_label": r1["catalyst_label"],
+            },
         )
         fc_without = compute_composite_3d_forecast(
-            bars, code="600699", research_ctx={"catalyst_boost": 0.0, "catalyst_label": "无"},
+            bars,
+            code="600699",
+            research_ctx={"catalyst_status": "scanned_none", "catalyst_boost": 0.0, "catalyst_label": "已扫描确认无催化"},
         )
-        self.assertNotEqual(fc_with["target_1d"], fc_without["target_1d"])
+        self.assertEqual(fc_with["target_1d"], fc_without["target_1d"])
+        self.assertEqual(fc_with["catalyst_event"]["state"], "matched")
+        self.assertEqual(fc_without["catalyst_event"]["state"], "scanned_none")
+        self.assertFalse(fc_with["catalyst_event"]["in_direction_formula"])
 
     def test_p0_2_historical_replay_no_future_leak_and_no_frozen_write(self):
         conn = sqlite3.connect(":memory:")
