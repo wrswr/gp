@@ -2535,17 +2535,7 @@
         let chartStock = null;
         const CHART_STOCK_STORAGE_KEY = 'lumo.chart.stock.code.v1';
 
-        function getSavedChartStockCode() {
-            try {
-                const code = localStorage.getItem(CHART_STOCK_STORAGE_KEY) || '';
-                return /^\d{6}$/.test(code) ? code : '';
-            } catch (_) { return ''; }
-        }
 
-        function saveChartStockCode(code) {
-            if (!/^\d{6}$/.test(String(code || ''))) return;
-            try { localStorage.setItem(CHART_STOCK_STORAGE_KEY, String(code)); } catch (_) { /* Storage may be disabled. */ }
-        }
         let selectedKline = null;
         let klineRequestId = 0;
         let quickReviewPending = false;
@@ -2785,16 +2775,6 @@
             return Number(value || 0) >= 0 ? 'change-up' : 'change-down';
         }
 
-        function modelMeta(name) {
-            const models = dashboardState?.opportunity?.quant_models || [];
-            return models.find((item) => item.name === name) || {
-                name,
-                count: 0,
-                category: '量化',
-                focus: '信号确认',
-                description: '来自当前机会挖掘报告的触发模型。'
-            };
-        }
 
         function setToast(message, type = 'success') {
             const toast = $('#toast');
@@ -2842,12 +2822,6 @@
             return data;
         }
 
-        function formatChartTitle(stock = {}) {
-            const code = String(stock?.code || '').trim();
-            const rawName = String(stock?.name || stock?.stock_name || '').trim();
-            const label = rawName && rawName !== code ? `${rawName} ${code}` : (code || rawName);
-            return label ? `${label} K线` : 'K线';
-        }
 
         function renderSummary(data) {
             const opportunity = data.opportunity || {};
@@ -2881,54 +2855,7 @@
 
         // Legacy opportunity/kline/intraday DOM panels removed; main flow uses quick-review & forecast-track.
 
-        function estimateOhlcRangeVol(records) {
-            const bars = normalizeKlineRecords(records).slice(-20);
-            const varianceParts = bars
-                .filter((bar) => Number.isFinite(bar.high) && Number.isFinite(bar.low) && bar.high >= bar.low && bar.low > 0)
-                .map((bar) => Math.log(bar.high / bar.low) ** 2 / (4 * Math.log(2)));
-            if (varianceParts.length < 5) return null;
-            return Math.sqrt(varianceParts.reduce((sum, value) => sum + value, 0) / varianceParts.length);
-        }
 
-        function summarizeDailyPath(records) {
-            const bars = normalizeKlineRecords(records).slice(-16);
-            const gapFades = [];
-            const wideNeutral = [];
-            const latest = {};
-            for (let index = 1; index < bars.length; index += 1) {
-                const previous = bars[index - 1], current = bars[index];
-                if (![previous.close, current.open, current.high, current.low, current.close].every((value) => Number.isFinite(value) && value > 0)) continue;
-                const amplitudePct = (current.high - current.low) / previous.close * 100;
-                const gapPct = (current.open / previous.close - 1) * 100;
-                const closeOpenPct = (current.close / current.open - 1) * 100;
-                const netPct = (current.close / previous.close - 1) * 100;
-                const closePosition = clamp((current.close - current.low) / Math.max(current.high - current.low, current.close * 0.001), 0, 1);
-                const priorRanges = [];
-                for (let rangeIndex = Math.max(1, index - 10); rangeIndex < index; rangeIndex += 1) {
-                    const rangeBar = bars[rangeIndex], rangePriorClose = bars[rangeIndex - 1]?.close;
-                    if (Number.isFinite(rangePriorClose) && rangePriorClose > 0
-                            && Number.isFinite(rangeBar.high) && Number.isFinite(rangeBar.low)) {
-                        priorRanges.push((rangeBar.high - rangeBar.low) / rangePriorClose * 100);
-                    }
-                }
-                const averageRange = priorRanges.length ? priorRanges.reduce((sum, value) => sum + value, 0) / priorRanges.length : null;
-                const gapFade = gapPct >= 0.8 && closeOpenPct <= -0.5 && closePosition <= 0.45;
-                const rangeThreshold = Math.max(2.5, (averageRange || 0) * 1.6);
-                const smallNetLimit = Math.max(0.4, Math.min(1.0, amplitudePct * 0.18));
-                const wideFlat = amplitudePct >= rangeThreshold && Math.abs(netPct) <= smallNetLimit;
-                gapFades.push(gapFade);
-                wideNeutral.push(wideFlat);
-                Object.assign(latest, { gapPct, closeOpenPct, netPct, amplitudePct, closePosition, gapFade, wideFlat });
-            }
-            const gapFadeCount = gapFades.slice(-3).filter(Boolean).length;
-            const wideNeutralCount = wideNeutral.slice(-5).filter(Boolean).length;
-            const evidence = [];
-            if (latest.gapFade) evidence.push(`最新交易日高开 ${latest.gapPct.toFixed(2)}%，收盘较开盘 ${latest.closeOpenPct.toFixed(2)}%，收在日内区间 ${(latest.closePosition * 100).toFixed(0)}% 位置`);
-            if (gapFadeCount >= 2) evidence.push(`近3个交易日高开低走 ${gapFadeCount} 次，反复出现短线承接偏弱线索`);
-            if (latest.wideFlat) evidence.push(`最新交易日振幅 ${latest.amplitudePct.toFixed(2)}%，收盘较前收 ${latest.netPct >= 0 ? '+' : ''}${latest.netPct.toFixed(2)}%，盘中波动大但收盘方向不明`);
-            if (wideNeutralCount >= 2) evidence.push(`近5个交易日高振幅、窄涨跌 ${wideNeutralCount} 次，方向分歧/不确定性增加`);
-            return { available: bars.length >= 2, gapFadeCount, wideNeutralCount, latest, evidence };
-        }
 
         function classifyThreeDayPattern(records) {
             const bars = normalizeKlineRecords(records).slice(-65);
@@ -3088,22 +3015,6 @@
             return { ...strongest, action, actionTone, label: strongest.confirmed ? strongest.label : `${strongest.label}（待确认）`, evidence: [...strongest.evidence, confirmationText], conflicts: opposing.map((item) => item.label) };
         }
 
-        function buildSixDayComparison(records, mid, upper, lower, futureLabels = [], historicalForecasts = new Map()) {
-            const history = records.map((record) => ({
-                label: String(record.date || '').slice(0, 10), type: 'actual', close: record.close,
-                high: record.high, low: record.low,
-                forecast: historicalForecasts instanceof Map
-                    ? historicalForecasts.get(String(record.date || '').slice(0, 10)) || null
-                    : null,
-            }));
-            const forecast = [1, 2, 3].map((step) => ({
-                label: futureLabels[step - 1] || `预测第${step}根有效日线`, type: 'scenario', close: mid[step],
-                high: Array.isArray(upper) ? upper[step] : null,
-                low: Array.isArray(lower) ? lower[step] : null,
-                change: (mid[step] / mid[0] - 1) * 100,
-            }));
-            return history.concat(forecast);
-        }
 
         function shanghaiCalendarDate() {
             const parts = new Intl.DateTimeFormat('en', {
@@ -4191,35 +4102,8 @@
             return Number.isFinite(number) ? number.toFixed(2) : '--';
         }
 
-        function formatVolume(value) {
-            const number = Number(value || 0);
-            if (!Number.isFinite(number) || number <= 0) return '0';
-            if (number >= 100000000) return `${(number / 100000000).toFixed(2)}亿`;
-            if (number >= 10000) return `${(number / 10000).toFixed(1)}万`;
-            return Math.round(number).toLocaleString();
-        }
 
-        function movingAverage(records, windowSize) {
-            const values = records.map((item) => Number(item.close));
-            return values.map((_, index) => {
-                if (index + 1 < windowSize) return null;
-                const slice = values.slice(index + 1 - windowSize, index + 1);
-                return slice.reduce((sum, value) => sum + value, 0) / windowSize;
-            });
-        }
 
-        function buildLinePath(values, xForIndex, yForPrice) {
-            let started = false;
-            return values.map((value, index) => {
-                if (!Number.isFinite(value)) {
-                    started = false;
-                    return '';
-                }
-                const command = started ? 'L' : 'M';
-                started = true;
-                return `${command}${xForIndex(index).toFixed(1)},${yForPrice(value).toFixed(1)}`;
-            }).filter(Boolean).join(' ');
-        }
 
         function normalizeKlineRecords(records) {
             return (records || []).map((item) => {
@@ -4297,24 +4181,6 @@
 
         // Legacy dashboard widgets (kline/quant/movers/jinshi/flowRadar/eastmoney/modules/reports/batch) removed.
 
-        function batchAnalysisStatusSummary(job) {
-            if (job?.type !== 'batch_analysis' || !job.result) return '';
-            const result = job.result || {};
-            const stats = result.statistics || {};
-            const count = (value) => {
-                if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-                const parsed = Number(value);
-                return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
-            };
-            const total = count(stats.total_stocks ?? result.requested_count);
-            const formalAdmissionCount = count(result.displayed_admitted_count);
-            const shown = (value, denominator = total) => {
-                const parsed = count(value);
-                if (parsed === null) return '未返回';
-                return denominator === null ? String(parsed) : `${parsed}/${denominator}`;
-            };
-            return `<p class="list-meta" data-batch-phase-summary="1">本任务：全部数据类型采集 ${shown(stats.collection_complete_success)} · 至少一项采集成功 ${shown(stats.collection_success)} · 评分完成 ${shown(stats.completed_stocks)} · 评分筛选通过 ${shown(stats.scoring_passed, null)} · 评分筛选未通过 ${shown(stats.scoring_failed, null)} · 评分异常 ${shown(stats.scoring_errors, null)} · 正式推荐准入通过 ${shown(formalAdmissionCount, null)}</p>`;
-        }
 
         function reviewRedlineStatusText(redline) {
             const gate = redline && typeof redline === 'object' ? redline : {};
@@ -4332,46 +4198,6 @@
 
         function renderJobs() {}
 
-        function observeDashboardMarketRefresh(jobId) {
-            const cleanJobId = String(jobId || '').trim();
-            if (!cleanJobId) return Promise.resolve();
-            if (dashboardMarketRefreshPromise && dashboardMarketRefreshJobId === cleanJobId) {
-                return dashboardMarketRefreshPromise;
-            }
-            dashboardMarketRefreshJobId = cleanJobId;
-            const task = (async () => {
-                const deadline = Date.now() + 60_000;
-                while (Date.now() < deadline) {
-                    await new Promise((resolve) => window.setTimeout(resolve, 1500));
-                    let state;
-                    try {
-                        state = await dataIntegrityRepairRequest(
-                            `/api/market/hotspots/refresh-status?job_id=${encodeURIComponent(cleanJobId)}`,
-                            {}, 5_000,
-                        );
-                    } catch (_) {
-                        return;
-                    }
-                    if (state.state === 'completed') {
-                        await loadDashboard();
-                        return;
-                    }
-                    if (state.state === 'failed') {
-                        setToast(state.message || '市场资讯后台刷新失败，页面其余内容仍可使用。', 'error');
-                        return;
-                    }
-                    if (state.state !== 'running') return;
-                }
-                setToast('市场资讯仍在后台刷新，页面其他功能可继续使用。', 'error');
-            })();
-            dashboardMarketRefreshPromise = task.finally(() => {
-                if (dashboardMarketRefreshJobId === cleanJobId) {
-                    dashboardMarketRefreshJobId = '';
-                    dashboardMarketRefreshPromise = null;
-                }
-            });
-            return dashboardMarketRefreshPromise;
-        }
 
         async function loadDashboard() {
             const data = await requestJson('/api/stock-dashboard?include_jobs=0&summary_only=1');
@@ -4775,11 +4601,6 @@
             return `<tr data-forecast-status="${escapeHtml(slot.forecast_status || 'no_output')}" data-candidate-status="${escapeHtml(slot.candidate_status || 'unavailable')}"><td>${escapeHtml(slot.name || slot.code)}（${escapeHtml(slot.code)}）</td><td style="white-space:normal;word-break:break-word;min-width:220px;">${escapeHtml(forecastStatusLabel)}${forecastReasons ? ` · ${escapeHtml(forecastReasons)}` : ''}</td><td>${escapeHtml(forecastLabel)}</td><td style="white-space:normal;word-break:break-word;">${escapeHtml(candidateStatusLabels[slot.candidate_status] || slot.candidate_status || '不可用')}${candidateReasonText ? ` · ${escapeHtml(candidateReasonText)}` : ''}</td><td>${escapeHtml(candidateDirection)}</td><td style="white-space:normal;word-break:break-word;">${escapeHtml(runStatusLabels[slot.candidate_run_status] || slot.candidate_run_status || '未知')}${candidateRunReasonText ? ` · ${escapeHtml(candidateRunReasonText)}` : ''}</td><td title="${escapeHtml(fullArchiveReference)}" style="word-break:break-word;">${escapeHtml(compactArchiveReference)}</td></tr>`;
         }
 
-        function knownNonnegativeCount(value) {
-            if (value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
-            const parsed = Number(value);
-            return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
-        }
 
         function renderQuickReviewJob(jobs = [], targetHost = $('#quickReviewResult'), jobId = activeQuickJobId, savedRange = null) {
             const host = targetHost;
@@ -5703,11 +5524,6 @@
             requestAnimationFrame(() => panel.scrollIntoView({ behavior: 'smooth', block: 'start' }));
         }
 
-        function renderInlineHelp(label, explanation) {
-            const safeLabel = escapeHtml(label);
-            const helpText = `${safeLabel}：${explanation}`;
-            return `<button type="button" class="inline-help" aria-label="${safeLabel}说明" title="${escapeHtml(helpText)}">?</button>`;
-        }
 
         function renderSourceCounts(stock = {}) {
             stock = stock && typeof stock === 'object' ? stock : {};

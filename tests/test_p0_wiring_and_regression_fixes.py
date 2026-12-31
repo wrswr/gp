@@ -304,11 +304,28 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
                     bare_hits.append(str(p.relative_to(repo)))
         self.assertEqual(bare_hits, [], f"Bare except found: {bare_hits}")
 
-        # 3. ui_static_audit passes all 30 gates
+        # 3. ui_static_audit passes all 36 gates
         from scripts.ui_static_audit import run_audit
         audit = run_audit()
         self.assertTrue(audit["pass"], f"Audit failed: {audit['failed_semantic_checks']}")
-        self.assertGreaterEqual(len(audit["semantic_checks"]), 30)
+        self.assertGreaterEqual(len(audit["semantic_checks"]), 36)
+
+    def test_12_round191_to_370_dead_code_tz_and_ci_gates(self):
+        from datetime import timedelta
+        from pathlib import Path
+        from data_store.schema import _cn_now as schema_cn_now
+        from analysis.investor_sentiment import _cn_now as sent_cn_now
+
+        self.assertEqual(schema_cn_now().utcoffset(), timedelta(hours=8))
+        self.assertEqual(sent_cn_now().utcoffset(), timedelta(hours=8))
+
+        repo = Path(__file__).resolve().parents[1]
+        core_src = (repo / "webui" / "core.py").read_text(encoding="utf-8")
+        for dead_fn in ("def resolve_desktop_page(", "def _run_capital_backfill_job(", "def _run_pattern_backtest_job("):
+            self.assertNotIn(dead_fn, core_src)
+        home_src = (repo / "webui" / "templates" / "stock_analysis_home.html").read_text(encoding="utf-8")
+        for dead_js in ("function buildSixDayComparison(", "function batchAnalysisStatusSummary(", "function observeDashboardMarketRefresh("):
+            self.assertNotIn(dead_js, home_src)
 
 
 if __name__ == "__main__":

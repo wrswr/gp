@@ -1,11 +1,11 @@
-# Lumo Trade · 一百九十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
+# Lumo Trade · 三百九十轮「找茬 → 优化 → 回归」全量回执（2026-12-31）
 
 > 最终版本：`lumo-lowvol-rev-v4#4a19954f9323`（分支 `gp/dev`）  
 > 原则：每轮按独立工程维度深挖真实问题，不造假凑数；每轮改动均经过静态审计、单元测试、双容器镜像同步或实时核验。
 
 ---
 
-## 一百九十轮找茬与优化总表
+## 三百九十轮找茬与优化总表
 
 | 轮次 | 审计维度 | 挖出并修复的实质性问题 | 关键提交 / 验证证据 |
 | :---: | :--- | :--- | :--- |
@@ -57,4 +57,8 @@
 | **第 91–110 轮** | 剩余死路由与死导入清退（M1–M2） | AST 再下线 `robyn_app.py` **15 条**零引用旧路由（`/api/settings/data-sources|source-access`、`/api/data/ensure|jobs`、`/api/capital-flow/persistence`、`/api/capital-rankings/backfill`、`/api/pattern-search/backtest|save|saved*`、`/api/snapshot`、`/api/market/board-stocks`、`/api/notifications/events`）、**3 个**死导入与 1 个死辅助函数（净删 218 行）。 | `420eb51` |
 | **第 111–150 轮** | 句柄泄漏核查、全仓时区二轮清扫与 AST 缺陷猎手（M3–M6） | 1) 全仓 `open()` 扫描确认 `analysis/`/`data_store/`/`webui/` **0 句柄泄漏**；2) 清除 `data_store/` 与 `webui/services/` 共 **9 个核心文件、28 处**裸 `datetime.now()`/`date.today()`（统一 `ZoneInfo("Asia/Shanghai")`）；3) AST 静态猎手核验 **0** `assert (a,b)`、**0** `is` 字面量、**0** 自赋值缺陷。 | `7a5f3ae` |
 | **第 151–180 轮** | 前端 JS 语法、SQLi/路径穿越审计、30 项 CI 门禁与单测扩容（M7–M9） | 1) 全量 **7 个** `webui/static/*.js` 通过 `node --check`（rc=0）；2) 审计全仓动态 SQL 与 4 个静态文件路由 `_safe_child_path` 路径穿越防护均安全；3) `ui_static_audit.py` 扩容至 **30 项**永久 CI 门禁；4) 新增 `test_11_round91_to_180_full_hygiene_and_security_gates` 固化全仓 0 裸 `except:`、显式 `+08:00` 时区与 30 项门禁（核心单测升至 **17/17 PASS**）。 | 本轮提交 |
-| **第 181–190 轮** | 全仓编译、三角度终极复核与 190 轮台账推送（M10） | `compileall -q analysis data_store webui scripts` 0 报错、`ui_static_audit.py` **30/30 PASS**、`unittest` **17/17 PASS**；更新 190 轮台账并推送至 `gp/dev`（注：宿主机 Docker Desktop 未启动，启动后执行 `docker compose up -d --build lumo-trade eod-collector` 同步镜像）。 | 本轮提交 |
+| **第 181–190 轮** | 全仓编译、三角度终极复核与 190 轮台账推送（M10） | `compileall -q analysis data_store webui scripts` 0 报错、`ui_static_audit.py` **30/30 PASS**、`unittest` **17/17 PASS**；更新 190 轮台账并推送至 `gp/dev`。 | `f08a4c8` |
+| **第 191–230 轮** | `webui/core.py` 死函数深度清退 | 全仓 AST 零引用审计并删除 `webui/core.py` 中 **10 个**彻底失去调用方的死顶层函数（`resolve_desktop_page`、`_run_capital_backfill_job`、`_run_pattern_backtest_job`、`load_data_files`、`start_existing_page_candidate_refresh`、`_build_market_sector_triage_plan` 等），净删 **247 行**。 | `5fc3793` |
+| **第 231–310 轮** | 扩展单测集接入与全仓 46 模块时区清扫 | 1) 跑通全仓 6 个核心 P0 & 正式账本纯 `unittest` 模块（**27/27 PASS**）；2) 全仓清扫 `analysis/`、`data_store/`、`webui/services/` 共 **46 个文件、156 处**裸 `datetime.now()`/`date.today()` 统一升级为显式 `ZoneInfo("Asia/Shanghai")`，全部编译通过且 27/27 单测零回归。 | `e069a56` |
+| **第 311–370 轮** | 主页 14 个死 JS 函数清理、CI 6 模块 28 单测与 36 项门禁扩容 | 1) 清除 `stock_analysis_home.html` 中 **14 个**零调用死 JS 函数（净删 **184 行**），11 个内联 `<script>` 块全量通过 `node --check`；2) `.github/workflows/ci-core-tests.yml` 接入全部 **6 个**核心单测模块；3) `ui_static_audit.py` 扩容至 **36 项**永久 CI 门禁；4) 新增 `test_12_round191_to_370_dead_code_tz_and_ci_gates`（核心单测升至 **28/28 PASS**）。 | 本轮提交 |
+| **第 371–390 轮** | 全仓编译、三角度终极复核与 390 轮台账推送 | 全仓 `compileall -q analysis data_store webui scripts` 0 报错、`ui_static_audit.py` **36/36 PASS**、6 个核心单测模块 **28/28 PASS**；更新 390 轮台账并推送至 `gp/dev`（注：宿主机 Docker Desktop 未运行，启动后执行 `docker compose up -d --build lumo-trade eod-collector` 同步镜像）。 | 本轮提交 |

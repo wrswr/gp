@@ -102,6 +102,12 @@ def run_audit() -> dict[str, Any]:
         "explicit_cn_tz_in_forecast_track": 'ZoneInfo("Asia/Shanghai")' in (ROOT / "analysis" / "forecast_track_service.py").read_text(encoding="utf-8"),
         "no_bare_except_in_core_py": re.search(r"^\s*except\s*:\s*$", (ROOT / "webui" / "core.py").read_text(encoding="utf-8"), re.M) is None,
         "no_raw_open_leak_in_akshare_adapter": 'detail = open(error_path' not in (ROOT / "data_store" / "akshare_adapter.py").read_text(encoding="utf-8"),
+        "no_dead_resolve_desktop_page_in_core": "def resolve_desktop_page(" not in (ROOT / "webui" / "core.py").read_text(encoding="utf-8"),
+        "no_dead_capital_backfill_job_in_core": "def _run_capital_backfill_job(" not in (ROOT / "webui" / "core.py").read_text(encoding="utf-8"),
+        "no_dead_build_six_day_comparison_js": "function buildSixDayComparison(" not in html,
+        "no_dead_batch_analysis_status_summary_js": "function batchAnalysisStatusSummary(" not in html,
+        "explicit_cn_tz_in_schema_py": 'ZoneInfo("Asia/Shanghai")' in (ROOT / "data_store" / "schema.py").read_text(encoding="utf-8"),
+        "explicit_cn_tz_in_investor_sentiment": 'ZoneInfo("Asia/Shanghai")' in (ROOT / "analysis" / "investor_sentiment.py").read_text(encoding="utf-8"),
     }
     failed_checks = [k for k, v in checks.items() if not v]
 

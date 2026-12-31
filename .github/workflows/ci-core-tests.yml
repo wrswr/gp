@@ -25,6 +25,9 @@ jobs:
         run: |
           python -m unittest \
             tests.test_p0_1_2_3_catalyst_and_replay \
+            tests.test_p0_4_5_6_and_item9_formal_ledger \
+            tests.test_p0_7_and_item10_mine_sweeper \
+            tests.test_p0_phase4_pipeline_and_ui_boundary \
             tests.test_p0_wiring_and_regression_fixes \
             tests.test_formal_ledger_e2e_pipeline
       - name: Syntax check all core production modules
