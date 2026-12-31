@@ -48,6 +48,6 @@ if __name__=='__main__':
     with closing(db('lumo_data.sqlite')) as c:
         rows = [audit(c,d) for d in ['2026-11-27','2026-12-03','2026-12-10','2026-12-11']]
     path = ROOT/'runtime/research/knowledge_graph/research.sqlite3'
-    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as c:
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True, timeout=15.0)) as c:
         print(c.execute('pragma table_info(research_record)').fetchall())
     print(*rows,sep='\n')

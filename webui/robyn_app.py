@@ -34,13 +34,12 @@ if __package__ in (None, ""):
 import webui.core as webui_core
 from webui.parent_watchdog import start_parent_watchdog
 from webui.services.model_runtime import load_c6_pinned_model_payload, load_model_payload, loaded_model_info, run_prediction_payload
-from webui.services import futures_service, quant_radar_service, star_orbit_service
+from webui.services import quant_radar_service
 from webui.services import license_service
 from webui.services import eod_collection_control
 from webui.services import stock_screener_service
 from webui.services import intraday_forecast_journal
 from webui.services.watchlist_service import WatchlistStorageError
-from webui.services.c6_candidate_snapshot_service import CandidateSnapshotError
 from webui.services.c6_request_auth import C6AuthenticationError
 from webui.services.http_security import (
     api_auth_required,
@@ -690,42 +689,7 @@ def c6_load_model(request: Request) -> Response:
         return _json_response(payload, status_code=status_code)
 
 
-@_native_post("/api/c6/candidate-snapshots")
-def c6_candidate_snapshot_save(request: Request) -> Response:
-    """Persist a completed candidate query as an immutable, account-scoped snapshot."""
-    body = _request_body(request)
-    size = len(body.encode("utf-8")) if isinstance(body, str) else len(body or b"")
-    if size > 16 * 1024 * 1024:
-        return _json_response({"success": False, "error": "request_too_large"}, status_code=413)
-    try:
-        with _single_user_scope(request):
-            payload = _request_json(request)
-            result = webui_core.C6_CANDIDATE_SNAPSHOT_SERVICE.save_query(payload)
-    except CandidateSnapshotError as exc:
-        return _json_response({"success": False, "error": exc.code}, status_code=exc.status_code)
-    return _json_response({"success": True, "snapshot": result}, status_code=201)
-
-
-@_native_get("/api/c6/candidate-snapshots")
-def c6_candidate_snapshot_list(request: Request) -> Response:
-    limit = webui_core._safe_int(_query_value(request, "limit"), 50, minimum=1, maximum=200) or 50
-    try:
-        with _single_user_scope(request):
-            result = webui_core.C6_CANDIDATE_SNAPSHOT_SERVICE.list_queries(limit=limit)
-    except CandidateSnapshotError as exc:
-        return _json_response({"success": False, "error": exc.code}, status_code=exc.status_code)
-    return _json_response({"success": True, **result})
-
-
-@_native_get("/api/c6/candidate-snapshots/:query_id")
-def c6_candidate_snapshot_get(request: Request) -> Response:
-    query_id = _path_param(request, "query_id")
-    try:
-        with _single_user_scope(request):
-            result = webui_core.C6_CANDIDATE_SNAPSHOT_SERVICE.get_query(query_id)
-    except CandidateSnapshotError as exc:
-        return _json_response({"success": False, "error": exc.code}, status_code=exc.status_code)
-    return _json_response({"success": True, "snapshot": result})
+# (Retired C6 candidate-snapshot routes removed in Round 43)
 
 
 def _knowledge_graph_dispatch(request: Request, method: str) -> Response:
@@ -873,11 +837,7 @@ def save_source_access_settings(request: Request) -> Response:
     return response
 
 
-@_native_get("/api/implementation-status")
-def get_implementation_status(request: Request) -> Response:
-    from webui.services.implementation_status import implementation_status
-
-    return _json_response(implementation_status())
+# (Retired /api/implementation-status route removed in Round 42)
 
 
 @_native_get("/api/stock-dashboard")
@@ -1436,102 +1396,7 @@ def check_mine_sweeper_batch(request: Request) -> Response:
     return _json_response({"success": True, **result})
 
 
-@_native_get("/api/ai-brief/status")
-def get_ai_brief_status_api(request: Request) -> Response:
-    from analysis.ai_brief_service import get_ai_brief_status
-    return _json_response({"success": True, **get_ai_brief_status()})
-
-
-@_native_post("/api/ai-brief/analyze")
-def post_ai_brief_analyze_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, generate_stock_ai_brief
-    payload = _request_json(request)
-    code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
-    force = bool(payload.get("force")) if isinstance(payload, dict) else False
-    db_path = _resolved_app_db_path()
-    try:
-        result = generate_stock_ai_brief(code, force=force, db_path=db_path)
-    except StockResearchAIBlocked as exc:
-        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
-    except ValueError as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except Exception as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=502)
-    return _json_response({"success": True, "brief": result})
-
-
-@_native_post("/api/ai-brief/news-events")
-def post_ai_news_events_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, classify_stock_news_events
-    payload = _request_json(request)
-    code = str(payload.get("code") or "").strip() if isinstance(payload, dict) else ""
-    force = bool(payload.get("force")) if isinstance(payload, dict) else False
-    db_path = _resolved_app_db_path()
-    try:
-        result = classify_stock_news_events(code, force=force, db_path=db_path)
-    except StockResearchAIBlocked as exc:
-        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
-    except ValueError as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except Exception as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=502)
-    return _json_response({"success": True, "events": result})
-
-
-@_native_get("/api/ai-brief/watchlist-digest")
-def get_ai_watchlist_digest_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, generate_watchlist_daily_digest
-    db_path = _resolved_app_db_path()
-    wl_items = webui_core.WATCHLIST_SERVICE.list_items()
-    codes = [str(x.get("code") or "").strip() for x in wl_items if str(x.get("code") or "").strip()]
-    try:
-        result = generate_watchlist_daily_digest(codes, force=False, db_path=db_path)
-    except StockResearchAIBlocked as exc:
-        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
-    except ValueError as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except Exception as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=502)
-    return _json_response({"success": True, "digest": result})
-
-
-@_native_post("/api/ai-brief/watchlist-digest/refresh")
-def post_ai_watchlist_digest_refresh_api(request: Request) -> Response:
-    from analysis.ai_brief_service import StockResearchAIBlocked, generate_watchlist_daily_digest
-    db_path = _resolved_app_db_path()
-    wl_items = webui_core.WATCHLIST_SERVICE.list_items()
-    codes = [str(x.get("code") or "").strip() for x in wl_items if str(x.get("code") or "").strip()]
-    try:
-        result = generate_watchlist_daily_digest(codes, force=True, db_path=db_path)
-    except StockResearchAIBlocked as exc:
-        return _json_response({"success": False, "status": "disabled", "error": str(exc), "reason": exc.reason_code}, status_code=410)
-    except ValueError as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=400)
-    except Exception as exc:
-        return _json_response({"success": False, "error": str(exc)}, status_code=502)
-    return _json_response({"success": True, "digest": result})
-
-
-@_native_get("/api/intraday-review/:stock_code")
-def get_intraday_review(request: Request, stock_code=None) -> Response:
-    code = _path_param(request, "stock_code", stock_code)
-    return _json_response({
-        "success": False,
-        "available": False,
-        "status": "retired",
-        "code": code,
-        "message": "5分钟盘中预测已下线，当前聚焦日线 M1.0、盘面攻防位与持仓调仓体检。",
-    })
-
-
-@_native_post("/api/intraday-forecast-snapshot")
-def save_intraday_forecast_snapshot(request: Request) -> Response:
-    return _json_response({
-        "success": False,
-        "available": False,
-        "status": "retired",
-        "message": "5分钟盘中预测已下线，当前聚焦日线 M1.0、盘面攻防位与持仓调仓体检。",
-    })
+# (Retired /api/ai-brief/* and /api/intraday-review/* routes removed in Round 43)
 
 
 @_native_get("/api/intraday-forecast-journal/:trade_date")
@@ -2863,53 +2728,7 @@ def market_pulse(request: Request) -> Response:
     return _json_response(webui_core.MARKET_PULSE_SERVICE.payload(as_of=as_of, force=force))
 
 
-# (Retired desktop paper-trading CRUD routes removed in Round 33)
-
-
-@_native_post("/api/paper/order/:order_id/cancel")
-def paper_cancel_order(request: Request, order_id=None) -> Response:
-    oid = webui_core._safe_int(_path_param(request, "order_id", order_id), 0, minimum=0)
-    if not oid:
-        return _json_response({"error": "invalid order id"}, status_code=400)
-    order = webui_core.PAPER_TRADING_SERVICE.cancel_order(oid)
-    if order is None:
-        return _json_response({"error": "order not found"}, status_code=404)
-    return _json_response({"order": order})
-
-
-@_native_post("/api/paper/reset")
-def paper_reset(request: Request) -> Response:
-    body = _request_json(request) or {}
-    initial = body.get("initial_cash")
-    return _json_response(webui_core.PAPER_TRADING_SERVICE.reset(initial_cash=initial))
-
-
-@_native_post("/api/paper/settle")
-def paper_settle(request: Request) -> Response:
-    """手动触发 EOD：撮合补算 pending 单 + 盯市 + 生成/复用当日复盘。"""
-    body = _request_json(request) or {}
-    date = str(body.get("date") or "").strip() or None
-    try:
-        result = webui_core.run_paper_eod(date=date)
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"error": str(exc)}, status_code=500)
-    return _json_response(result)
-
-
-@_native_get("/api/paper/reviews")
-def paper_reviews(request: Request) -> Response:
-    limit = webui_core._safe_int(_query_value(request, "limit"), 60, minimum=1, maximum=500)
-    reviews = webui_core.PAPER_TRADING_SERVICE.list_reviews(str(webui_core.RESULTS_DIR), limit=limit)
-    return _json_response({"reviews": reviews})
-
-
-@_native_get("/api/paper/review/:date")
-def paper_review_detail(request: Request, date=None) -> Response:
-    day = _path_param(request, "date", date)
-    content = webui_core.PAPER_TRADING_SERVICE.read_review(day, str(webui_core.RESULTS_DIR))
-    if content is None:
-        return _json_response({"error": "review not found"}, status_code=404)
-    return _json_response({"date": day, "content": content})
+# (Retired desktop paper-trading routes removed in Rounds 33 & 41)
 
 
 # ----------------------------- 整库备份 data backup -----------------------------
@@ -3176,147 +2995,7 @@ def market_board_stocks(request: Request) -> Response:
     return _json_response(webui_core.board_stocks_payload(code, name, limit=limit))
 
 
-# ---------------- 星轨图谱(物理AI/AI产业链 同心轨道图) ----------------
-@_native_get("/api/star-orbit")
-def star_orbit_map(request: Request) -> Response:
-    """读星轨全图 + 叠加板块实时涨跌。``?live=0`` 跳过联网只读结构。"""
-    live = str(_query_value(request, "live", "1") or "1") not in ("0", "false", "no")
-    return _json_response(star_orbit_service.get_orbit_map(live=live))
-
-
-@_native_get("/api/star-orbit/board-search")
-def star_orbit_board_search(request: Request) -> Response:
-    """按关键词搜东财真实概念+行业板块,供「添加板块」选择(保证 BK 码真实)。"""
-    kw = _query_value(request, "kw", "") or _query_value(request, "keyword", "") or ""
-    limit = webui_core._safe_int(_query_value(request, "limit"), 30, minimum=1, maximum=100) or 30
-    return _json_response({"results": star_orbit_service.search_boards(kw, limit=limit)})
-
-
-@_native_get("/api/star-orbit/board-stocks")
-def star_orbit_board_stocks(request: Request) -> Response:
-    """星轨内板块实时成分股(点击板块钻取)。"""
-    code = _query_value(request, "code", "") or ""
-    name = _query_value(request, "name", "") or ""
-    limit = webui_core._safe_int(_query_value(request, "limit"), 30, minimum=1, maximum=500) or 30
-    return _json_response(star_orbit_service.board_constituents(code, name, limit=limit))
-
-
-@_native_post("/api/star-orbit/ring")
-def star_orbit_ring_add(request: Request) -> Response:
-    body = _request_json(request)
-    name = str(body.get("name") or "").strip()
-    if not name:
-        return _json_response({"ok": False, "error": "轨道环名称不能为空"}, status_code=400)
-    rid = star_orbit_repo.add_ring(name, body.get("subtitle") or "", body.get("color") or "")
-    return _json_response({"ok": True, "id": rid})
-
-
-@_native_post("/api/star-orbit/ring/update")
-def star_orbit_ring_update(request: Request) -> Response:
-    body = _request_json(request)
-    rid = webui_core._safe_int(body.get("id"), 0, minimum=1)
-    if not rid:
-        return _json_response({"ok": False, "error": "缺少 id"}, status_code=400)
-    star_orbit_repo.update_ring(rid, name=body.get("name"), subtitle=body.get("subtitle"),
-                                color=body.get("color"), sort_order=body.get("sort_order"))
-    return _json_response({"ok": True})
-
-
-@_native_post("/api/star-orbit/ring/delete")
-def star_orbit_ring_delete(request: Request) -> Response:
-    rid = webui_core._safe_int(_request_json(request).get("id"), 0, minimum=1)
-    if not rid:
-        return _json_response({"ok": False, "error": "缺少 id"}, status_code=400)
-    star_orbit_repo.delete_ring(rid)
-    return _json_response({"ok": True})
-
-
-@_native_post("/api/star-orbit/board")
-def star_orbit_board_add(request: Request) -> Response:
-    body = _request_json(request)
-    ring_id = webui_core._safe_int(body.get("ring_id"), 0, minimum=1)
-    code = str(body.get("board_code") or "").strip()
-    if not ring_id or not code:
-        return _json_response({"ok": False, "error": "缺少 ring_id 或 board_code"}, status_code=400)
-    bid = star_orbit_repo.add_board(ring_id, code, body.get("board_name") or code,
-                                    body.get("board_type") or "concept", body.get("note") or "")
-    return _json_response({"ok": True, "id": bid})
-
-
-@_native_post("/api/star-orbit/board/delete")
-def star_orbit_board_delete(request: Request) -> Response:
-    bid = webui_core._safe_int(_request_json(request).get("id"), 0, minimum=1)
-    if not bid:
-        return _json_response({"ok": False, "error": "缺少 id"}, status_code=400)
-    star_orbit_repo.delete_board(bid)
-    return _json_response({"ok": True})
-
-
-@_native_post("/api/star-orbit/board/move")
-def star_orbit_board_move(request: Request) -> Response:
-    body = _request_json(request)
-    bid = webui_core._safe_int(body.get("id"), 0, minimum=1)
-    ring_id = webui_core._safe_int(body.get("ring_id"), 0, minimum=1)
-    if not bid or not ring_id:
-        return _json_response({"ok": False, "error": "缺少 id 或 ring_id"}, status_code=400)
-    star_orbit_repo.move_board(bid, ring_id)
-    return _json_response({"ok": True})
-
-
-@_native_post("/api/star-orbit/stock")
-def star_orbit_stock_add(request: Request) -> Response:
-    body = _request_json(request)
-    board_id = webui_core._safe_int(body.get("board_id"), 0, minimum=1)
-    code = str(body.get("stock_code") or "").strip()
-    if not board_id or not code:
-        return _json_response({"ok": False, "error": "缺少 board_id 或 stock_code"}, status_code=400)
-    sid = star_orbit_repo.add_stock(board_id, code, body.get("stock_name") or "", body.get("note") or "")
-    return _json_response({"ok": True, "id": sid})
-
-
-@_native_post("/api/star-orbit/stock/delete")
-def star_orbit_stock_delete(request: Request) -> Response:
-    sid = webui_core._safe_int(_request_json(request).get("id"), 0, minimum=1)
-    if not sid:
-        return _json_response({"ok": False, "error": "缺少 id"}, status_code=400)
-    star_orbit_repo.delete_stock(sid)
-    return _json_response({"ok": True})
-
-
-@_native_post("/api/star-orbit/reset")
-def star_orbit_reset(request: Request) -> Response:
-    """恢复默认种子(物理AI/AI产业链 A股映射)。"""
-    star_orbit_repo.reset_to_seed()
-    return _json_response({"ok": True})
-
-
-# ---------------- 股指期货(行情 + 中金所前20席位多空持仓) ----------------
-@_native_get("/api/futures/overview")
-def futures_overview(request: Request) -> Response:
-    """四大股指期货全合约行情 + 现货指数与基差。``?refresh=1`` 跳过 30s 缓存。"""
-    force = str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"}
-    return _json_response(futures_service.overview(force=force))
-
-
-@_native_get("/api/futures/positions")
-def futures_positions(request: Request) -> Response:
-    """中金所前20席位多空持仓排名(``?variety=IF&date=YYYY-MM-DD&refresh=1``)。
-
-    无数据(节假日/盘中未发布)也返回 200 + ``ok:false``,由前端就地提示。
-    """
-    return _json_response(futures_service.position_rank(
-        _query_value(request, "variety", "IF"),
-        date=_query_value(request, "date", "") or "",
-        force=str(_query_value(request, "refresh", "") or "").lower() in {"1", "true", "yes"},
-    ))
-
-
-@_native_get("/api/futures/position-trend")
-def futures_position_trend(request: Request) -> Response:
-    """近 N 交易日前20席位多/空/净持仓趋势(``?variety=IF&days=10``)。"""
-    days = webui_core._safe_int(_query_value(request, "days"), 10, minimum=2, maximum=30) or 10
-    return _json_response(futures_service.position_trend(
-        _query_value(request, "variety", "IF"), days=days))
+# (Retired star-orbit & futures routes removed in Rounds 41-42)
 
 
 # ---------------- 量化交易分析(Quant Radar:活跃识别 + 五机制收割预警) ----------------
@@ -3371,67 +3050,7 @@ def scoring_health(request: Request) -> Response:
 
 
 
-@_native_get("/api/hot-sector-snapshot")
-def hot_sector_snapshot(request: Request) -> Response:
-    """最新热门板块全量快照摘要（板块级，不展开全部成分股）。"""
-    sid = webui_core._safe_int(_query_value(request, "snapshot_id"), None, minimum=1)
-    payload = webui_core._load_hot_sector_snapshot_summary(sid)
-    if not payload:
-        return _json_response({"snapshot": None, "boards": [], "stats": {"boards": 0, "stocks": 0, "relations": 0}})
-    return _json_response(payload)
-
-
-@_native_get("/api/hot-sector-snapshots")
-def hot_sector_snapshots(request: Request) -> Response:
-    """历史热门板块快照列表（不展开成分股）。"""
-    limit = webui_core._safe_int(_query_value(request, "limit"), 50, minimum=1, maximum=200) or 50
-    return _json_response({"snapshots": webui_core.list_hot_sector_snapshots(limit)})
-
-
-
-
-@_native_get("/api/hot-sector-pool")
-def hot_sector_pool(request: Request) -> Response:
-    """跨所有快照聚合的板块池（上榜次数/首末上榜/重复上榜日期/最佳名次等）。"""
-    try:
-        from data_store import hot_sector_repo
-        limit = webui_core._safe_int(_query_value(request, "limit"), 200, minimum=1, maximum=2000) or 200
-        return _json_response({"sectors": hot_sector_repo.sector_pool(limit=limit)})
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"sectors": [], "error": str(exc)}, status_code=500)
-
-
-@_native_get("/api/hot-sector-snapshot/:snapshot_id/stocks")
-def hot_sector_snapshot_stocks(request: Request, snapshot_id=None) -> Response:
-    """热门板块成分股分页钻取（?board_code=BKxxxx&limit=200&offset=0）。"""
-    sid = webui_core._safe_int(_path_param(request, "snapshot_id", snapshot_id), None, minimum=1)
-    if not sid:
-        return _json_response({"stocks": [], "relations": [], "error": "invalid snapshot_id"}, status_code=400)
-    payload = webui_core.hot_sector_stocks_payload(
-        sid,
-        board_code=str(_query_value(request, "board_code") or "").strip() or None,
-        limit=_query_value(request, "limit", 200),
-        offset=_query_value(request, "offset", 0),
-    )
-    return _json_response(payload)
-
-
-@_native_post("/api/hot-sector-snapshot/:snapshot_id/export")
-def hot_sector_snapshot_export(request: Request, snapshot_id=None) -> Response:
-    """导出热门板块快照为多 sheet Excel，并返回 analysis-reports 下载 URL。"""
-    sid = webui_core._safe_int(_path_param(request, "snapshot_id", snapshot_id), None, minimum=1)
-    if not sid:
-        return _json_response({"error": "invalid snapshot_id"}, status_code=400)
-    try:
-        payload = webui_core.export_hot_sector_snapshot(sid)
-    except Exception as exc:  # noqa: BLE001
-        return _json_response({"error": str(exc)}, status_code=500)
-    if not payload:
-        return _json_response({"error": "snapshot not found"}, status_code=404)
-    # WKWebView 不触发附件下载且 :7070 拿不到 Tauri IPC,改由本机后端在文件管理器里
-    # 定位刚导出的文件(详见 webui_core.reveal_in_file_manager)。
-    revealed = webui_core.reveal_in_file_manager(payload.get("path"))
-    return _json_response({"success": True, "revealed": revealed, **payload})
+# (Retired hot-sector-snapshot routes removed in Round 42)
 
 
 
@@ -3676,10 +3295,7 @@ def run_eod_collector_now(request: Request) -> Response:
         return _json_response({"success": False, "error": str(exc)}, status_code=500)
 
 
-@_native_post("/api/settings/auto-follow")
-def save_auto_follow_settings(request: Request) -> Response:
-    """保存模拟盘自动跟单配置（开关 / 最低档位 / 单票金额 / 持有天数 / 买入方式）。"""
-    return _json_response(webui_core.CONFIGURATION_SERVICE.save_auto_follow_settings(_request_json(request)))
+# (Retired /api/settings/auto-follow route removed in Round 42)
 
 
 def _watchlist_response(operation, *args, **kwargs) -> Response:

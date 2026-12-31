@@ -49,7 +49,7 @@ def main():
         try:
             quality_threshold = float(quality_input) if quality_input else 0.7
             quality_threshold = max(0.5, min(0.9, quality_threshold))
-        except:
+        except Exception:
             quality_threshold = 0.7
         
         print("\n" + "=" * 80)

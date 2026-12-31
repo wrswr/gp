@@ -133,7 +133,7 @@ class DataProcessor:
         # 按时间排序
         try:
             df = df.sort_values('timestamps').reset_index(drop=True)
-        except:
+        except Exception:
             pass
 
         # 数据类型转换
@@ -142,7 +142,7 @@ class DataProcessor:
             if col in df.columns:
                 try:
                     df[col] = pd.to_numeric(df[col], errors='coerce').fillna(0)
-                except:
+                except Exception:
                     df[col] = 0
 
         print(f"📊 数据标准化完成: {len(df)} 行 x {len(df.columns)} 列")
@@ -560,7 +560,7 @@ class DataProcessor:
                 # 如果是字符串，尝试转换为datetime
                 try:
                     df[timestamp_col] = pd.to_datetime(df[timestamp_col], errors='coerce')
-                except:
+                except Exception:
                     print(f"⚠️  时间戳转换失败，保持原格式")
             else:
                 # 如果不是字符串，直接转换

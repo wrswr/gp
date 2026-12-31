@@ -68,7 +68,7 @@ def _fmt_money(num):
             return f"{val/10000:+.2f}万"
         else:
             return f"{val:+.2f}"
-    except:
+    except Exception:
         return '—'
 
 

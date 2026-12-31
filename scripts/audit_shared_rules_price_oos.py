@@ -31,7 +31,7 @@ def board(code: str) -> str:
 
 
 def load() -> pd.DataFrame:
-    con = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True)
+    con = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True, timeout=15.0)
     try:
         df = pd.read_sql_query(
             "SELECT code, ts, open, high, low, close, volume FROM ohlcv "

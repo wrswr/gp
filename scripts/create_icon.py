@@ -77,7 +77,7 @@ def create_kronos_icon():
             try:
                 font_size = int(chip_size * 0.3)
                 font = ImageFont.truetype("/System/Library/Fonts/Arial.ttf", font_size)
-            except:
+            except Exception:
                 font = ImageFont.load_default()
 
             text_bbox = draw.textbbox((0, 0), "AI", font=font)
@@ -188,7 +188,7 @@ def create_kronos_icon():
             try:
                 font_size = int(dollar_size * 0.6)
                 font = ImageFont.truetype("/System/Library/Fonts/Arial.ttf", font_size)
-            except:
+            except Exception:
                 font = ImageFont.load_default()
 
             text_bbox = draw.textbbox((0, 0), "$", font=font)

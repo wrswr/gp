@@ -3,6 +3,13 @@
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import json
 import logging
 import math
@@ -621,7 +628,7 @@ class StockAnalysisSuite:
         payload = self.build_llm_payload(code, name or code, suite_data)
         analyzer = LLMAnalyzer()
         ok, text, tokens = analyzer.interpret_stock_markdown(payload, model_full_key)
-        now_iso = _dt.datetime.now().isoformat(timespec="seconds")
+        now_iso = _cn_now().isoformat(timespec="seconds")
         if not ok:
             return {
                 "success": False,
@@ -630,7 +637,7 @@ class StockAnalysisSuite:
                 "generated_at": now_iso,
             }
         self._reports_root.mkdir(parents=True, exist_ok=True)
-        ts = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = _cn_now().strftime("%Y%m%d_%H%M%S")
         path = self._reports_root / f"{code}_{ts}.md"
         path.write_text(text, encoding="utf-8")
         return {
@@ -830,7 +837,7 @@ class StockAnalysisSuite:
         更早记录时, 只回放当天那份, 不再并排一份同日的自己。
         """
         current = self._current_marker_block(code, inputs)
-        boundary = current.get("as_of") or _dt.date.today().isoformat()
+        boundary = current.get("as_of") or _cn_now().date().isoformat()
 
         previous = self._stored_item(code, before_date=boundary)
         block = self._stored_marker_block(previous) if previous else None
@@ -1038,7 +1045,7 @@ class StockAnalysisSuite:
                         best = {"name": match.get("name"), "win_rate": win_rate, "horizon": horizon}
             return {
                 "data_status": "fresh",
-                "last_updated": _dt.datetime.now().isoformat(timespec="seconds"),
+                "last_updated": _cn_now().isoformat(timespec="seconds"),
                 "reason": None,
                 "matches": matches,
                 "pattern_stats": stats,
@@ -1226,7 +1233,7 @@ class StockAnalysisSuite:
             return {
                 "data_status": "fresh",
                 "cyq_data_status": cyq_res.data_status if cyq_res else "unavailable",
-                "last_updated": _dt.datetime.now().isoformat(timespec="seconds"),
+                "last_updated": _cn_now().isoformat(timespec="seconds"),
                 "reason": None,
                 "control_degree": int(round(control)) if control is not None else None,
                 "control_label": self._label_control(control),
@@ -1336,7 +1343,7 @@ class StockAnalysisSuite:
         ]
         return {
             "data_status": "fresh",
-            "last_updated": _dt.datetime.now().isoformat(timespec="seconds"),
+            "last_updated": _cn_now().isoformat(timespec="seconds"),
             "reason": None,
             "signals_matrix": signals_matrix,
             "hit_rate_30d": None,       # M4: 需回测历史命中率
@@ -2624,7 +2631,7 @@ class StockAnalysisSuite:
             from data_store.ohlcv_fetch import DailyRangeUnavailableError
             from data_store.market_data_service import ensure_daily_with_meta
 
-            today = _dt.date.today()
+            today = _cn_now().date()
             start = (today - _dt.timedelta(days=_FETCH_LOOKBACK_DAYS)).strftime("%Y%m%d")
             end = today.strftime("%Y%m%d")
             df, _metadata = ensure_daily_with_meta(
@@ -2652,7 +2659,7 @@ class StockAnalysisSuite:
         推：收盘（15:00）前当天的日线还没出，期望值落到上一个工作日。法定长假期间
         本地数据会被判为陈旧从而触发一次补偿，靠 ``_STALE_REFRESH_TTL`` 退避兜住。
         """
-        now = now or _dt.datetime.now()
+        now = now or _cn_now()
         day = now.date()
         if day.weekday() < 5 and now.hour < 15:
             day -= _dt.timedelta(days=1)

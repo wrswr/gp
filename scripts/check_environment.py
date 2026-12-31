@@ -141,7 +141,7 @@ def get_actual_python_path():
                                     capture_output=True, text=True, timeout=5)
             if result.returncode == 0 and _is_supported(result.stdout + result.stderr):
                 return venv_python
-        except:
+        except Exception:
             pass
 
     # 当前激活虚拟环境优先
@@ -182,7 +182,7 @@ def get_actual_python_path():
                         ):
                             best_python = py_path
                             best_version = version
-        except:
+        except Exception:
             continue
 
     return best_python or sys.executable

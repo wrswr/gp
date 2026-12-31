@@ -2259,7 +2259,7 @@ class OpportunityScorer:
                         # 股价新低 & RSI显著高于前期低点
                         if current_is_low and rsi_current > rsi_min_20 + 5:
                             rsi_divergence = True
-                except:
+                except Exception:
                     pass
 
                 if rsi < 25:
@@ -3436,7 +3436,7 @@ class OpportunityScorer:
                 
                 if golden_cross and is_low_pos:
                     macd_reversal = True
-            except:
+            except Exception:
                 pass
             
             if macd_reversal:

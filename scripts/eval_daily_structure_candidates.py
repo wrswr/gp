@@ -42,7 +42,7 @@ def _summarize(returns: list[float]) -> dict[str, float | int]:
 
 def run_eval(db_path: Path, max_stocks: int, stride: int) -> dict[str, dict[str, dict]]:
     uri = f"file:{db_path.as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)
     try:
         cur = conn.cursor()
         cur.execute(

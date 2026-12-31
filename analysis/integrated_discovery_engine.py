@@ -1638,13 +1638,13 @@ def main():
         try:
             quality_threshold = float(quality_input) if quality_input else 0.7
             quality_threshold = max(0.1, min(1.0, quality_threshold))
-        except:
+        except Exception:
             quality_threshold = 0.7
         
     except KeyboardInterrupt:
         print("\n用户取消操作")
         return
-    except:
+    except Exception:
         # 使用默认值
         discovery_mode = 1
         drill_depth = 'comprehensive'

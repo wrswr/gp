@@ -579,7 +579,7 @@ class MultiPlatformNewsMiner:
         try:
             self.session.get('https://xueqiu.com/', timeout=10)
             time.sleep(0.5)
-        except:
+        except Exception:
             pass
         
         major_keywords = [

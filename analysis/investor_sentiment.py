@@ -1297,7 +1297,7 @@ class InvestorSentimentAnalyzer:
                                 bull_score *= 1.3
                             elif bear_score > bull_score:
                                 bear_score *= 1.3
-                    except:
+                    except Exception:
                         pass
 
             # 决策逻辑

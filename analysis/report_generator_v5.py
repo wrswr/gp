@@ -288,7 +288,7 @@ class ReportGeneratorV5:
                     try:
                         score = float(val)
                         table_html += f'<td>{score:.1f}</td>'
-                    except:
+                    except Exception:
                         table_html += f'<td>{val}</td>'
                 else:
                     table_html += f'<td>{val}</td>'

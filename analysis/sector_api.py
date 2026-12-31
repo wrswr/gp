@@ -395,7 +395,7 @@ def _get_sector_by_reverse_lookup(stock_code: str, headers: Dict) -> Optional[Di
                             cache_manager.set('sector_constituents', stocks, sector_code_val)
                         else:
                             stocks = []
-                    except:
+                    except Exception:
                         continue
                 
                 if not stocks:
@@ -1516,7 +1516,7 @@ def _get_stock_name(stock_code: str, headers: Dict) -> str:
         if data and data.get('data') and data['data'].get('diff'):
             return data['data']['diff'][0].get('f14', '')
         return ''
-    except:
+    except Exception:
         return ''
 
 
@@ -2009,7 +2009,7 @@ def _get_industry_from_web(stock_code: str) -> Optional[str]:
 
         return None
 
-    except:
+    except Exception:
         return None
 
 
@@ -2209,7 +2209,7 @@ def _get_sector_index_change(sector_name: str) -> Optional[float]:
                             change = float(change_str)
                             if abs(change) <= 15:
                                 return change
-                        except:
+                        except Exception:
                             continue
 
                 return None

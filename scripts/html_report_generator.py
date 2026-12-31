@@ -920,7 +920,7 @@ class LumoHTMLReportGenerator:
             try:
                 dt = datetime.datetime.fromisoformat(report['datetime'])
                 time_str = dt.strftime('%m-%d %H:%M')
-            except:
+            except Exception:
                 time_str = timestamp[:8] if len(timestamp) >= 8 else timestamp
 
             # 统计买入、卖出、持有信号数量
@@ -1015,7 +1015,7 @@ class LumoHTMLReportGenerator:
                     s = x.replace('%', '').replace(',', '').strip()
                     try:
                         return float(s)
-                    except:
+                    except Exception:
                         return None
                 return None
 
@@ -1231,7 +1231,7 @@ class LumoHTMLReportGenerator:
                 if isinstance(value, str) and value.replace('.', '', 1).isdigit():
                      return f"{float(value) / 100000000:.2f}"
                 return str(value)
-            except:
+            except Exception:
                 return str(value)
 
         core_items = []

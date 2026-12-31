@@ -916,7 +916,7 @@ class DataQualityMonitor:
                 try:
                     # 简单的时间检查
                     timely_items += 1
-                except:
+                except Exception:
                     pass
         
         return timely_items / len(data) if data else 0.0

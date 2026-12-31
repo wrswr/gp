@@ -98,7 +98,7 @@ class TongHuaShunCrawler:
                         content_type = response.headers.get('content-type', '')
                         if 'json' in content_type or 'javascript' in content_type:
                             api_responses.append(response)
-                    except:
+                    except Exception:
                         pass
             
             self.page.on('response', handle_response)
@@ -127,7 +127,7 @@ class TongHuaShunCrawler:
                         print(f"✅ 同花顺数据源可用 - 页面正常加载")
                         self.page.remove_listener('response', handle_response)
                         return True
-                except:
+                except Exception:
                     pass
             
             self.page.remove_listener('response', handle_response)
@@ -349,7 +349,7 @@ class TongHuaShunCrawler:
                         if 'json' in content_type or 'javascript' in content_type:
                             api_responses.append(response)
                             print(f"✅ 捕获到数据响应: {response.url[:80]}...")
-                    except:
+                    except Exception:
                         pass
             
             self.page.on('response', handle_response)
@@ -404,7 +404,7 @@ class TongHuaShunCrawler:
                             text = await api_response.text()
                             if text and len(text) > 100:  # 有实际内容
                                 return {'raw_data': text, 'url': api_response.url}
-                        except:
+                        except Exception:
                             continue
                             
             # 移除监听器
@@ -432,7 +432,7 @@ class TongHuaShunCrawler:
                     if content and len(content) > 50:
                         print(f"✅ 备用数据源成功")
                         return {'raw_data': content, 'url': backup_url}
-            except:
+            except Exception:
                 continue
 
         print(f"❌ 获取K线数据失败: {symbol}")

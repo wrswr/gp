@@ -495,7 +495,7 @@ class ForumPositiveMiner:
             else:
                 # 尝试解析具体日期
                 return datetime.strptime(time_str, '%Y-%m-%d %H:%M:%S')
-        except:
+        except Exception:
             return datetime.now()
 
     def _calculate_signal_strength(self, guba_sentiment: Dict, posts_analysis: Dict) -> float:

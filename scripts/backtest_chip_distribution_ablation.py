@@ -51,7 +51,7 @@ def _spearman(xs: list[float], ys: list[float]) -> float | None:
 
 
 def run_ablation(db_path: str = "/data/user/data/lumo_data.sqlite") -> dict:
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=15.0)
     # Pick latest verified baostock-qfq-reconciled-v1 batch per code (up to 60 stocks)
     batch_rows = conn.execute("""
         SELECT code, batch_id

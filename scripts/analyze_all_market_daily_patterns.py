@@ -43,7 +43,7 @@ def board_of(code: str) -> str:
 
 
 def load_bars(db_path: Path) -> pd.DataFrame:
-    connection = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    connection = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=15.0)
     try:
         frame = pd.read_sql_query(
             "SELECT code, ts, open, high, low, close, volume, amount "

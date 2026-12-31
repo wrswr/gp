@@ -104,7 +104,7 @@ class AlertNotifier:
             try:
                 with open(filepath, 'r', encoding='utf-8') as f:
                     alerts = json.load(f)
-            except:
+            except Exception:
                 alerts = []
 
         alerts.append(alert)

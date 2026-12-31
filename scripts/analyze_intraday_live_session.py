@@ -23,7 +23,7 @@ CLASS_NAMES = {"down": "下跌", "neutral": "中性", "up": "上涨"}
 
 
 def load_rows(db_path: Path, trade_date: str) -> list[tuple[str, dict, dict]]:
-    connection = sqlite3.connect(db_path)
+    connection = sqlite3.connect(db_path, timeout=15.0)
     try:
         rows = connection.execute(
             """SELECT code, predictions_json, evaluation_json

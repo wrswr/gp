@@ -866,7 +866,7 @@ class MultiSourceDataFetcher:
             try:
                 df['timestamp'] = pd.to_datetime(df['timestamp'])
                 df['timestamp'] = df['timestamp'].dt.strftime('%Y-%m-%d %H:%M:%S')
-            except:
+            except Exception:
                 pass
 
         # 按时间排序

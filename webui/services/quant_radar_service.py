@@ -24,6 +24,13 @@
 from __future__ import annotations
 
 import datetime as _dt
+from zoneinfo import ZoneInfo as _ZoneInfo
+
+_CN_TZ = _ZoneInfo("Asia/Shanghai")
+
+def _cn_now():
+    return _dt.datetime.now(_CN_TZ)
+
 import os
 import threading
 import time
@@ -114,12 +121,12 @@ def _with_deadline(seconds: float, fn: Callable, *args, **kwargs):
 
 
 def _today_key() -> str:
-    return _dt.date.today().strftime("%Y%m%d")
+    return _cn_now().date().strftime("%Y%m%d")
 
 
 def _recent_day_keys(n: int = 8) -> List[str]:
     """近 n 个自然日 YYYYMMDD(最新在前)。快照按保存日期回看,无需交易日历。"""
-    today = _dt.date.today()
+    today = _cn_now().date()
     return [(today - _dt.timedelta(days=i)).strftime("%Y%m%d") for i in range(n)]
 
 
@@ -132,7 +139,7 @@ def _current_trade_date_key() -> str:
     周末/节假日 push2ex 返回上一交易日重放数据,按日保存必须锚定真实交易日,
     否则会产生幻影日期。每个自然日内存记忆一次。
     """
-    today_key = _dt.date.today().strftime("%Y%m%d")
+    today_key = _cn_now().date().strftime("%Y%m%d")
     if _trade_date_memo["day"] == today_key and _trade_date_memo["key"]:
         return _trade_date_memo["key"]
     key = ""
@@ -145,7 +152,7 @@ def _current_trade_date_key() -> str:
     except Exception:
         key = ""
     if not key:
-        day = _dt.date.today()
+        day = _cn_now().date()
         while day.weekday() >= 5:
             day -= _dt.timedelta(days=1)
         key = day.strftime("%Y%m%d")
@@ -409,7 +416,7 @@ def _tushare_industry_map() -> Dict[str, str]:
     进程内按日 memo + kv 持久缓存(key ``industry_map``);无 token/失败时回退最近
     一次 kv 旧图(行业几乎不变,陈旧无害),再不行返回 {}。
     """
-    today = _dt.date.today().isoformat()
+    today = _cn_now().date().isoformat()
     if _tushare_industry_cache["date"] == today and _tushare_industry_cache["map"]:
         return _tushare_industry_cache["map"]
     stale: Dict[str, str] = {}
@@ -663,7 +670,7 @@ def _quant_seats_window(days: int = 5) -> Dict[str, List[Dict[str, Any]]]:
     try:
         from data_store import dragon_tiger_repo
 
-        end = _dt.date.today()
+        end = _cn_now().date()
         start = end - _dt.timedelta(days=days)
         df = dragon_tiger_repo.get_quant_by_date(start.isoformat(), end.isoformat())
         if df is None or getattr(df, "empty", True):
@@ -733,7 +740,7 @@ def _stock_flow(code: str) -> Optional[Dict[str, Any]]:
     try:
         from data_store import moneyflow_repo
 
-        end = _dt.date.today()
+        end = _cn_now().date()
         start = end - _dt.timedelta(days=14)
         df = moneyflow_repo.get_stock_rows(code, start.isoformat(), end.isoformat(),
                                            snapshot_top_n=0)
@@ -1468,7 +1475,7 @@ def accumulation_payload(window: int = 40, date: str = "", force: bool = False,
         except Exception:
             pass
 
-    end_iso = _iso(requested) if requested else _dt.date.today().isoformat()
+    end_iso = _iso(requested) if requested else _cn_now().date().isoformat()
     if market_rows_fn is not None:
         df = market_rows_fn(end_iso, window)
     else:
@@ -1536,7 +1543,7 @@ def accumulation_payload(window: int = 40, date: str = "", force: bool = False,
     payload = {
         "ok": True, "window": window, "data_date": str(data_date or ""),
         "source_lineage_contract": "moneyflow-lineage-v1",
-        "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "updated_at": _cn_now().isoformat(timespec="seconds"),
         "count": len(items), "stocks": items,
         "source_excluded_count": source_excluded,
         "field_excluded_count": field_excluded,
@@ -1588,7 +1595,7 @@ def _historical_overview(date_key: str) -> Dict[str, Any]:
     """按日期回看(不发网络):优先 kv 完整快照(顺带懒回填按日表),缺则按日表重建,再缺则空态。"""
     date_iso = _iso(date_key)
     base = {
-        "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "updated_at": _cn_now().isoformat(timespec="seconds"),
         "live": False, "fallback_date": None, "snapshot_date": date_iso,
         "futures_signal": None, "volume_energy": None,
         "knowledge": knowledge_payload(),
@@ -1680,7 +1687,7 @@ def overview(force: bool = False,
     volume = volume_fn() if volume_fn else (None if injected else _with_deadline(10, _market_volume))
     changes_agg = _aggregate_changes(changes_rows)
     knowledge = knowledge_payload()
-    now_iso = _dt.datetime.now().isoformat(timespec="seconds")
+    now_iso = _cn_now().isoformat(timespec="seconds")
 
     if not changes_agg:  # 休市/盘后:回退最近快照
         date_key, snap = _load_recent_snapshot(snapshot_dates or _recent_day_keys(8))
@@ -1896,7 +1903,7 @@ def stock_analysis(code: str,
         from analysis import accumulation_detector as _accum_det
         from data_store import moneyflow_repo
 
-        _end = _dt.date.today()
+        _end = _cn_now().date()
         _start = _end - _dt.timedelta(days=120)   # 40交易日 ≈ 58自然日,留双倍余量
         _df = moneyflow_repo.get_stock_rows(code, _start.isoformat(), _end.isoformat(),
                                             snapshot_top_n=0)
@@ -1936,7 +1943,7 @@ def stock_analysis(code: str,
         "ok": True,
         "code": code,
         "name": agg.get("name") or "",
-        "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
+        "updated_at": _cn_now().isoformat(timespec="seconds"),
         "mechanisms": [{"key": m["key"], "name": m["name"],
                         "score": scores[m["key"]], "reasons": reasons_map[m["key"]]}
                        for m in MECHANISMS],
@@ -1996,7 +2003,7 @@ def _autosave_once(now: Optional[_dt.datetime] = None) -> bool:
     「量化行为历史」里的当日数据会停在打开页面的那个时刻。返回是否执行了
     落库(没拿到当日 live 数据不打标,留待下次轮询重试)。
     """
-    now = now or _dt.datetime.now()
+    now = now or _cn_now()
     if now.weekday() >= 5:
         return False
     today_key = now.strftime("%Y%m%d")
@@ -2015,7 +2022,7 @@ def _autosave_once(now: Optional[_dt.datetime] = None) -> bool:
 def _autosave_loop(after_hhmm: str, interval: float) -> None:
     while True:
         try:
-            now = _dt.datetime.now()
+            now = _cn_now()
             if now.weekday() < 5 and now.strftime("%H:%M") >= after_hhmm:
                 _autosave_once(now)
         except Exception:

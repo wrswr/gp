@@ -1491,7 +1491,7 @@ stock_push_scheduler_lock = threading.Lock()
 
 def next_stock_push_schedule_at(now=None):
     """Return the next weekday half-hour stock-review slot in server local time."""
-    now = now or datetime.datetime.now()
+    now = now or _cn_now()
     schedule = ((9, 30), (10, 0), (10, 30), (11, 0),
                 (13, 0), (13, 30), (14, 0), (14, 30))
     for day_offset in range(8):
@@ -1509,7 +1509,7 @@ def _stock_push_scheduler_loop():
     """在 A 股交易时段每半小时研判自选股；不足十只时以全市场初筛补足。"""
     while True:
         try:
-            now = datetime.datetime.now()
+            now = _cn_now()
             if now.weekday() < 5:
                 minute = 0 if now.minute < 30 else 30
                 in_session = (
@@ -1945,7 +1945,7 @@ def _run_empty_market_scan_job(job_id, params):
             and may_publish_market_scan(scan, accounting, candidate_codes=params.get('market_screen_codes'),
                                        input_coverage=inputs)):
         _update_job(job_id, status='failed', error='空候选批次缺少完整初筛证据。',
-                    finished_at=datetime.datetime.now().isoformat())
+                    finished_at=_cn_now().isoformat())
         return
     try:
         pushed = STOCK_PUSH_SERVICE.promote_assessed(
@@ -1955,12 +1955,12 @@ def _run_empty_market_scan_job(job_id, params):
         scan.update(phase='finished', processed_stock_count=0, review_accounting=accounting,
                     candidate_input_coverage=inputs, review_status='complete',
                     recommendation_snapshot_replaced=bool(pushed.get('enabled')))
-        _update_job(job_id, status='finished', finished_at=datetime.datetime.now().isoformat(),
+        _update_job(job_id, status='finished', finished_at=_cn_now().isoformat(),
                     progress={'kind': 'stock_push_scan', **scan},
                     result={'market_scan': scan, 'rows': 0, 'stocks': [], 'passed_count': 0})
     except Exception as exc:
         _update_job(job_id, status='failed', error=str(exc),
-                    finished_at=datetime.datetime.now().isoformat(),
+                    finished_at=_cn_now().isoformat(),
                     progress={'kind': 'stock_push_scan', **scan, 'phase': 'failed'})
 
 
@@ -2111,13 +2111,13 @@ def save_prediction_results(file_path, prediction_type, prediction_results, actu
         results_dir.mkdir(parents=True, exist_ok=True)
 
         # Generate filename
-        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        timestamp = _cn_now().strftime('%Y%m%d_%H%M%S')
         filename = f'prediction_{timestamp}.json'
         filepath = results_dir / filename
 
         # Prepare data for saving
         save_data = {
-            'timestamp': datetime.datetime.now().isoformat(),
+            'timestamp': _cn_now().isoformat(),
             'file_path': file_path,
             'prediction_type': prediction_type,
             'prediction_params': prediction_params,
@@ -2330,7 +2330,7 @@ def _safe_float(value, default=0.0):
 def _format_datetime(value=None):
     """Format timestamps without inventing a time for unparseable values."""
     if value is None:
-        return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        return _cn_now().strftime('%Y-%m-%d %H:%M:%S')
     if isinstance(value, (datetime.datetime, datetime.date)):
         return value.strftime('%Y-%m-%d %H:%M:%S') if isinstance(value, datetime.datetime) else value.isoformat()
     if isinstance(value, (int, float)) and math.isfinite(float(value)):
@@ -2505,7 +2505,7 @@ def _market_cloud_payload(force_refresh=False, limit=5000, trade_date=None):
     normalized_trade_date = _normalize_market_cloud_trade_date(raw_trade_date)
     if raw_trade_date and not normalized_trade_date:
         return {
-            'generated_at': datetime.datetime.now().isoformat(),
+            'generated_at': _cn_now().isoformat(),
             'source': None,
             'error': 'invalid_trade_date',
             'requested_trade_date': raw_trade_date,
@@ -2609,7 +2609,7 @@ def _market_cloud_payload(force_refresh=False, limit=5000, trade_date=None):
         dashboard = _build_market_dashboard(force_market_refresh=force_refresh)
     source = stocks[0].get('source') if stocks and isinstance(stocks[0], dict) else None
     return {
-        'generated_at': datetime.datetime.now().isoformat(),
+        'generated_at': _cn_now().isoformat(),
         'source': source or ('market_cloud' if stocks else 'unavailable'),
         'error': error or (None if stocks else 'provider_returned_no_rows'),
         'requested_trade_date': normalized_trade_date,
@@ -4015,7 +4015,7 @@ def _run_batch_analysis_job(job_id, params):
     review_mode = trusted_review_mode_for_job(
         job_record.get('type'), params, job_id=job_id,
     )
-    batch_started_at = datetime.datetime.now().isoformat()
+    batch_started_at = _cn_now().isoformat()
     market_scan = params.get('market_scan') if isinstance(params.get('market_scan'), dict) else {}
     scan_progress = {
         'kind': str(job_record.get('type') or 'batch_analysis'),
@@ -4107,7 +4107,7 @@ def _run_batch_analysis_job(job_id, params):
             if unverified_codes else '暂无此股票信息（非沪深主板或 ST）'
         )
         _update_job(
-            job_id, status='failed', finished_at=datetime.datetime.now().isoformat(),
+            job_id, status='failed', finished_at=_cn_now().isoformat(),
             error=error,
         )
         return
@@ -4189,7 +4189,7 @@ def _run_batch_analysis_job(job_id, params):
         scan_progress.update(phase="finished", review_status="partial_or_failed",
                              recommendation_snapshot_replaced=False, reason_code=reason,
                              blocked_count=len(all_codes))
-        _update_job(job_id, status="finished", finished_at=datetime.datetime.now().isoformat(),
+        _update_job(job_id, status="finished", finished_at=_cn_now().isoformat(),
                     progress=scan_progress, result={"market_scan": scan_progress, "rows": 0,
                     "stocks": [], "passed_count": 0, "requested_count": len(all_codes)})
         return
@@ -4294,7 +4294,7 @@ def _run_batch_analysis_job(job_id, params):
                            for code, row in qfq_preflight['stocks'].items()
                            if row.get('status') != 'already_complete'}
             if len(eod_blocked) == len(params['_eod_review']['codes']):
-                _update_job(job_id, status='finished', finished_at=datetime.datetime.now().isoformat(),
+                _update_job(job_id, status='finished', finished_at=_cn_now().isoformat(),
                             progress={**scan_progress, "phase":"finished", "blocked_count":len(eod_blocked)},
                             result={'stocks': [], "qfq_preflight": qfq_preflight, 'sample_receipts': {
                                 code: {'reason': reason} for code, reason in eod_blocked.items()}})
@@ -4993,14 +4993,14 @@ def _run_batch_analysis_job(job_id, params):
                 result=_json_safe(snapshot),
                 start_date=params.get('history_start'),
                 end_date=params.get('history_end'),
-                created_at=datetime.datetime.now().astimezone().isoformat(timespec='seconds'),
+                created_at=_cn_now().astimezone().isoformat(timespec='seconds'),
             )
             result['history_id'] = record['id']
         _append_job_log(job_id, f"批量分析完成：已分析 {result['rows']} 只，通过 {passed_count} 只")
         _update_job(
             job_id,
             status='finished',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             progress={**scan_progress, 'phase': 'finished'},
             result=_json_safe(result),
         )
@@ -5009,14 +5009,14 @@ def _run_batch_analysis_job(job_id, params):
         _update_job(
             job_id,
             status='failed',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             progress={**scan_progress, 'phase': 'failed'},
             error=str(exc),
         )
 
 
 def _run_pattern_refresh_job(job_id, params):
-    _update_job(job_id, status='running', started_at=datetime.datetime.now().isoformat())
+    _update_job(job_id, status='running', started_at=_cn_now().isoformat())
     _append_job_log(job_id, '开始刷新形态指纹库')
     try:
         def log_cb(message):
@@ -5030,7 +5030,7 @@ def _run_pattern_refresh_job(job_id, params):
         _update_job(
             job_id,
             status='finished',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             result=result,
         )
     except Exception as exc:
@@ -5038,14 +5038,14 @@ def _run_pattern_refresh_job(job_id, params):
         _update_job(
             job_id,
             status='failed',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             error=str(exc),
         )
 
 
 def _run_capital_backfill_job(job_id, params):
     """后台回填资金榜单(主力净流入榜 moneyflow + 龙虎榜 dragon_tiger),最近 N 个交易日。"""
-    _update_job(job_id, status='running', started_at=datetime.datetime.now().isoformat())
+    _update_job(job_id, status='running', started_at=_cn_now().isoformat())
     days = int(params.get('days') or 30)
     kinds = tuple(params.get('kinds') or ('moneyflow', 'dragon_tiger'))
     _append_job_log(job_id, f'开始回填资金榜单 最近 {days} 个交易日 ({", ".join(kinds)})')
@@ -5067,7 +5067,7 @@ def _run_capital_backfill_job(job_id, params):
             _update_job(
                 job_id,
                 status='failed',
-                finished_at=datetime.datetime.now().isoformat(),
+                finished_at=_cn_now().isoformat(),
                 error=msg,
                 result=summary,
             )
@@ -5078,7 +5078,7 @@ def _run_capital_backfill_job(job_id, params):
         _update_job(
             job_id,
             status='finished',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             result=summary,
         )
     except Exception as exc:
@@ -5086,7 +5086,7 @@ def _run_capital_backfill_job(job_id, params):
         _update_job(
             job_id,
             status='failed',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             error=str(exc),
         )
 
@@ -5140,7 +5140,7 @@ def _pattern_autorefresh_loop(after_close, interval):
     time.sleep(20)  # 冷启动让位：后端刚拉起时别和首屏请求抢指纹库读
     while True:
         try:
-            now = datetime.datetime.now()
+            now = _cn_now()
             expected = _expected_pattern_snapshot_date(now, after_close)
             current = None
             snapshot_raw = PATTERN_SEARCH_SERVICE.status().get('snapshot_date')
@@ -5251,7 +5251,7 @@ def _paper_eod_loop(after_close, interval):
     time.sleep(25)  # 冷启动让位:别和首屏请求抢
     while True:
         try:
-            now = datetime.datetime.now()
+            now = _cn_now()
             today = now.date()
             if today.weekday() < 5 and now.time() >= after_close and _paper_eod_last_date != today:
                 result = run_paper_eod(today.isoformat())
@@ -5602,7 +5602,7 @@ def _opportunity_pattern_backtest(params, log_cb=None, fetch_klines=None):
 
 
 def _run_opportunity_pattern_backtest_job(job_id, params):
-    _update_job(job_id, status='running', started_at=datetime.datetime.now().isoformat())
+    _update_job(job_id, status='running', started_at=_cn_now().isoformat())
     _append_job_log(job_id, '开始机会挖掘形态回测')
     try:
         result = _opportunity_pattern_backtest(params, log_cb=lambda m: _append_job_log(job_id, m))
@@ -5610,11 +5610,11 @@ def _run_opportunity_pattern_backtest_job(job_id, params):
             raise RuntimeError(result.get('error') or '回测失败')
         _append_job_log(job_id, f"形态回测完成: 扫描 {result.get('scanned', 0)}/{result.get('total', 0)} 只")
         _update_job(job_id, status='finished',
-                    finished_at=datetime.datetime.now().isoformat(), result=result)
+                    finished_at=_cn_now().isoformat(), result=result)
     except Exception as exc:
         _append_job_log(job_id, f'机会形态回测失败: {exc}')
         _update_job(job_id, status='failed',
-                    finished_at=datetime.datetime.now().isoformat(), error=str(exc))
+                    finished_at=_cn_now().isoformat(), error=str(exc))
 
 
 def start_opportunity_pattern_backtest(run_id=None, date=None, top_n=20):
@@ -5625,7 +5625,7 @@ def start_opportunity_pattern_backtest(run_id=None, date=None, top_n=20):
 
 
 def _run_pattern_backtest_job(job_id, params):
-    _update_job(job_id, status='running', started_at=datetime.datetime.now().isoformat())
+    _update_job(job_id, status='running', started_at=_cn_now().isoformat())
     _append_job_log(job_id, '开始同类图形回测')
     try:
         def log_cb(message):
@@ -5642,7 +5642,7 @@ def _run_pattern_backtest_job(job_id, params):
         _update_job(
             job_id,
             status='finished',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             result=result,
         )
     except Exception as exc:
@@ -5650,7 +5650,7 @@ def _run_pattern_backtest_job(job_id, params):
         _update_job(
             job_id,
             status='failed',
-            finished_at=datetime.datetime.now().isoformat(),
+            finished_at=_cn_now().isoformat(),
             error=str(exc),
         )
 

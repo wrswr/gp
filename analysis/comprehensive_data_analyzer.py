@@ -671,7 +671,7 @@ class ComprehensiveDataAnalyzer:
         try:
             # 尝试解析常见时间格式
             return time_str
-        except:
+        except Exception:
             return time_str
 
     def _cross_platform_verification(self, cleaned_data: Dict, stock_code: str) -> Dict:
@@ -844,7 +844,7 @@ class ComprehensiveDataAnalyzer:
         try:
             # 这里需要根据实际时间格式实现
             return 0.8  # 默认分数
-        except:
+        except Exception:
             return 0.5
 
     def _calculate_interaction_score(self, metadata: Dict) -> float:

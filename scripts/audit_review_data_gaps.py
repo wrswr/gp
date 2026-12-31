@@ -172,7 +172,7 @@ def _audit_pingan_session(conn, codes, review_as_of):
 
 def build_audit(db_path: Path, *, review_as_of: str | None = None) -> tuple[list[dict], dict]:
     uri = f"file:{db_path.as_posix()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = sqlite3.connect(uri, uri=True, timeout=15.0)
     conn.row_factory = sqlite3.Row
     try:
         universe, contract_id = _load_qfq_universe(conn)

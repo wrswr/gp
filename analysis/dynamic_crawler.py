@@ -76,7 +76,7 @@ class DynamicCrawler:
                                     for _ in range(2):
                                         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                                         page.wait_for_timeout(800)
-                                except:
+                                except Exception:
                                     pass
 
                                 # 获取HTML
@@ -92,7 +92,7 @@ class DynamicCrawler:
                             try:
                                 page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                                 page.wait_for_timeout(2000)
-                            except:
+                            except Exception:
                                 pass
 
                             # 获取渲染后的HTML
@@ -296,7 +296,7 @@ class DynamicCrawler:
                                 for _ in range(2):
                                     page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
                                     page.wait_for_timeout(800)
-                            except:
+                            except Exception:
                                 pass
 
                             # 获取HTML内容（确保定义content，避免NameError）
@@ -595,7 +595,7 @@ class DynamicCrawler:
                             try:
                                 page.evaluate("window.scrollTo(0, 500)")
                                 page.wait_for_timeout(1000)
-                            except:
+                            except Exception:
                                 pass
 
                             content = page.content()

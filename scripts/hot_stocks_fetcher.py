@@ -1643,21 +1643,21 @@ class HotStocksFetcher:
                     if len(cells) > 3:
                         try:
                             price = float(cells[3].get_text(strip=True).replace(',', ''))
-                        except:
+                        except Exception:
                             pass
 
                     if len(cells) > 4:
                         try:
                             change_text = cells[4].get_text(strip=True).replace('%', '')
                             change_pct = float(change_text)
-                        except:
+                        except Exception:
                             pass
 
                     if len(cells) > 7:
                         try:
                             turnover_text = cells[7].get_text(strip=True).replace('%', '')
                             turnover_rate = float(turnover_text)
-                        except:
+                        except Exception:
                             pass
 
                     # 计算人气评分
