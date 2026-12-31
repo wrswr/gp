@@ -283,6 +283,33 @@ class TestP0WiringAndRegressionFixes(unittest.TestCase):
             res = parse_catalyst_payload_for_code(payload, "600519")
             self.assertIn("status", res)
 
+    def test_11_round91_to_180_full_hygiene_and_security_gates(self):
+        import re
+        from datetime import timedelta
+        from pathlib import Path
+        from data_store.sentiment_repo import _cn_now as sr_cn_now
+        from webui.services.background_jobs import _cn_now as bj_cn_now
+
+        # 1. Explicit Asia/Shanghai (+08:00) in swept data_store & webui/services
+        self.assertEqual(sr_cn_now().utcoffset(), timedelta(hours=8))
+        self.assertEqual(bj_cn_now().utcoffset(), timedelta(hours=8))
+
+        # 2. Zero bare `except:` across analysis/, data_store/, webui/
+        repo = Path(__file__).resolve().parents[1]
+        bare_hits = []
+        for root in ("analysis", "data_store", "webui"):
+            for p in (repo / root).rglob("*.py"):
+                txt = p.read_text(encoding="utf-8", errors="ignore")
+                if re.search(r"^[ \t]*except\s*:\s*$", txt, re.M):
+                    bare_hits.append(str(p.relative_to(repo)))
+        self.assertEqual(bare_hits, [], f"Bare except found: {bare_hits}")
+
+        # 3. ui_static_audit passes all 30 gates
+        from scripts.ui_static_audit import run_audit
+        audit = run_audit()
+        self.assertTrue(audit["pass"], f"Audit failed: {audit['failed_semantic_checks']}")
+        self.assertGreaterEqual(len(audit["semantic_checks"]), 30)
+
 
 if __name__ == "__main__":
     unittest.main()

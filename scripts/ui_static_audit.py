@@ -93,6 +93,15 @@ def run_audit() -> dict[str, Any]:
         ),
         "no_ssl_verify_false_in_sentiment": "verify=False" not in (ROOT / "analysis" / "investor_sentiment.py").read_text(encoding="utf-8"),
         "no_bare_except_in_forecast_track": re.search(r"^\s*except\s*:\s*$", (ROOT / "analysis" / "forecast_track_service.py").read_text(encoding="utf-8"), re.M) is None,
+        "no_retired_m1_api_routes": not any(
+            f'@_native_get("{r}")' in robyn or f'@_native_post("{r}")' in robyn
+            for r in ("/api/settings/data-sources", "/api/data/ensure", "/api/pattern-search/backtest", "/api/snapshot", "/api/market/board-stocks", "/api/notifications/events")
+        ),
+        "no_dead_if_false_in_forecast_track": "if False and" not in (ROOT / "analysis" / "forecast_track_service.py").read_text(encoding="utf-8"),
+        "explicit_cn_tz_in_core": 'ZoneInfo("Asia/Shanghai")' in (ROOT / "webui" / "core.py").read_text(encoding="utf-8"),
+        "explicit_cn_tz_in_forecast_track": 'ZoneInfo("Asia/Shanghai")' in (ROOT / "analysis" / "forecast_track_service.py").read_text(encoding="utf-8"),
+        "no_bare_except_in_core_py": re.search(r"^\s*except\s*:\s*$", (ROOT / "webui" / "core.py").read_text(encoding="utf-8"), re.M) is None,
+        "no_raw_open_leak_in_akshare_adapter": 'detail = open(error_path' not in (ROOT / "data_store" / "akshare_adapter.py").read_text(encoding="utf-8"),
     }
     failed_checks = [k for k, v in checks.items() if not v]
 
