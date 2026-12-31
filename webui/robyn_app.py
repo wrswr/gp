@@ -2175,7 +2175,10 @@ def get_diagnostics_data_integrity(request: Request) -> Response:
     """Read-only project data audit assembled from saved receipts and caches."""
     from data_store import sync_log_repo
     from data_store.eod_control_state import read_worker_status
-    from webui.services.data_integrity_audit import build_data_integrity_audit
+    from webui.services.data_integrity_audit import (
+        build_data_integrity_audit,
+        collect_local_db_truth,
+    )
 
     from webui.services.user_context import current_user_id
     user_id = current_user_id() or "local_default"
@@ -2189,6 +2192,7 @@ def get_diagnostics_data_integrity(request: Request) -> Response:
         webui_core.logger.exception("通用同步回执读取失败")
         sync_summary = None
 
+    db_truth = collect_local_db_truth()
     payload = build_data_integrity_audit(
         worker_status=read_worker_status(),
         watchlist_status=watchlist_status,
@@ -2196,8 +2200,9 @@ def get_diagnostics_data_integrity(request: Request) -> Response:
         market_pulse_snapshot=webui_core.MARKET_PULSE_SERVICE.cached_snapshot(),
         policy_snapshot=webui_core.OFFICIAL_POLICY_SERVICE.cached_snapshot(),
         sync_summary=sync_summary,
+        db_truth=db_truth,
     )
-    payload["watchlist_status_pending"] = watchlist_status is None
+    payload["watchlist_status_pending"] = watchlist_status is None and not db_truth.get("wl_total")
     response = _json_response(payload)
     response.headers["Cache-Control"] = "no-store"
     return response

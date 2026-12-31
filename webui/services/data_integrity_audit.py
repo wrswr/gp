@@ -182,7 +182,62 @@ def _reason_counts(reason_map: Any, limit: int = 5) -> list[str]:
     ]
 
 
-def _eod_items(worker_status: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+def collect_local_db_truth() -> dict[str, Any]:
+    """Read real SQLite coverage for the active watchlist on the latest completed trading day."""
+    try:
+        from analysis.research_health_watchdog import _load_watchlist_codes
+        from data_store.connection import readonly_conn
+        from webui.services.capture_kline_service import _expected_latest_eod_session
+
+        expected_iso = _expected_latest_eod_session(datetime.now(timezone.utc)) or ""
+        expected_key = expected_iso.replace("-", "")[:8]
+        wl_codes = _load_watchlist_codes()
+        wl_total = len(wl_codes)
+        result: dict[str, Any] = {
+            "expected_iso": expected_iso,
+            "expected_key": expected_key,
+            "wl_total": wl_total,
+            "md_covered": 0,
+            "basic_covered": 0,
+            "tracks_covered": 0,
+            "qfq_covered": 0,
+            "target_date": None,
+        }
+        if not wl_total or not expected_key:
+            return result
+        ph = ",".join("?" for _ in wl_codes)
+        with readonly_conn() as conn:
+            if conn is None:
+                return result
+            result["md_covered"] = int(conn.execute(
+                f"SELECT COUNT(DISTINCT substr(ts_code,1,6)) FROM market_daily "
+                f"WHERE trade_date = ? AND substr(ts_code,1,6) IN ({ph})",
+                (expected_key, *wl_codes),
+            ).fetchone()[0] or 0)
+            result["basic_covered"] = int(conn.execute(
+                f"SELECT COUNT(DISTINCT substr(ts_code,1,6)) FROM daily_basic "
+                f"WHERE trade_date = ? AND substr(ts_code,1,6) IN ({ph})",
+                (expected_key, *wl_codes),
+            ).fetchone()[0] or 0)
+            result["tracks_covered"] = int(conn.execute(
+                f"SELECT COUNT(DISTINCT code) FROM stock_forecast_tracks "
+                f"WHERE anchor_date = ? AND code IN ({ph})",
+                (expected_iso, *wl_codes),
+            ).fetchone()[0] or 0)
+            result["qfq_covered"] = int(conn.execute(
+                f"SELECT COUNT(DISTINCT code) FROM ohlcv_observation_batch "
+                f"WHERE frequency = '1d' AND code IN ({ph})",
+                (*wl_codes,),
+            ).fetchone()[0] or 0)
+        return result
+    except Exception:
+        return {}
+
+
+def _eod_items(
+    worker_status: Mapping[str, Any] | None,
+    db_truth: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     status = worker_status if isinstance(worker_status, Mapping) else {}
     detail = status.get("last_result_detail") if isinstance(status.get("last_result_detail"), Mapping) else {}
     manifest = detail.get("manifest") if isinstance(detail.get("manifest"), Mapping) else {}
@@ -192,6 +247,37 @@ def _eod_items(worker_status: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
 
     expected = _safe_int(coverage.get("expected_n"), 0)
+    truth = db_truth if isinstance(db_truth, Mapping) else {}
+    wl_total = _safe_int(truth.get("wl_total"), 0)
+    expected_iso = str(truth.get("expected_iso") or "")
+    if not expected and wl_total > 0 and expected_iso:
+        md_cov = _safe_int(truth.get("md_covered"), 0)
+        basic_cov = _safe_int(truth.get("basic_covered"), 0)
+        tr_cov = _safe_int(truth.get("tracks_covered"), 0)
+        qfq_cov = _safe_int(truth.get("qfq_covered"), 0)
+        target_d = str(truth.get("target_date") or "")
+        items.append(_coverage_item(
+            "eod-watchlist-daily", "盘后采集", "自选盘后日线（market_daily）", md_cov, wl_total,
+            impact="critical", source="SQLite market_daily（免费 Baostock）", updated_at=expected_iso,
+            reason=f"基准日 {expected_iso}，自选日线已落库 {md_cov}/{wl_total} 只",
+        ))
+        items.append(_coverage_item(
+            "eod-watchlist-valuation", "盘后采集", "自选估值数据（PE/PB）", basic_cov, wl_total,
+            impact="critical", source="SQLite daily_basic（免费 Baostock）", updated_at=expected_iso,
+            reason=f"基准日 {expected_iso}，自选 PE/PB 估值已落库 {basic_cov}/{wl_total} 只",
+        ))
+        items.append(_coverage_item(
+            "eod-watchlist-tracks", "盘后采集", "自选预测线冻结（T+1~T+3）", tr_cov, wl_total,
+            impact="critical", source="SQLite stock_forecast_tracks", updated_at=expected_iso,
+            reason=(f"基准日 {expected_iso} → 预测日 {target_d or '下一交易日'}，已冻结 {tr_cov}/{wl_total} 只"),
+        ))
+        items.append(_coverage_item(
+            "qfq-frozen", "盘后采集", "本地前复权行情缓存（QFQ）", qfq_cov, wl_total,
+            impact="high", source="SQLite ohlcv_observation_batch", updated_at=expected_iso,
+            reason=f"本地前复权观察批次已覆盖 {qfq_cov}/{wl_total} 只（单股研判缺口时自动按需补拉）",
+        ))
+        return items
+
     observed = _safe_int(coverage.get("observed_n"), 0)
     manifest_status = str(manifest.get("status") or detail.get("eod_status") or "").strip().lower()
     items.append(_coverage_item(
@@ -431,8 +517,22 @@ def _eod_items(worker_status: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return items
 
 
-def _watchlist_items(watchlist: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+def _watchlist_items(
+    watchlist: Mapping[str, Any] | None,
+    db_truth: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     if watchlist is None:
+        truth = db_truth if isinstance(db_truth, Mapping) else {}
+        wl_total = _safe_int(truth.get("wl_total"), 0)
+        expected_iso = str(truth.get("expected_iso") or "")
+        if wl_total > 0 and expected_iso:
+            tr_cov = _safe_int(truth.get("tracks_covered"), 0)
+            target_d = str(truth.get("target_date") or "")
+            return [_coverage_item(
+                "watchlist-tracks", "自选研判", "自选样本预测线状态", tr_cov, wl_total,
+                impact="critical", source="SQLite stock_forecast_tracks", updated_at=expected_iso,
+                reason=f"基准日 {expected_iso}，预测日 {target_d or '下一交易日'}；已冻结预测线 {tr_cov}/{wl_total} 只",
+            )]
         return [_item("watchlist-status", "自选研判", "自选样本状态", "unverified",
                       impact="critical", source="本账户自选样本回执",
                       reason="页面自选样本核验尚未返回，正在等待已有核验结果")]
@@ -601,7 +701,10 @@ def _policy_items(snapshot: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                            impact="low", source="OfficialPolicyService 缓存", reason="缓存中没有逐源检查结果")]
 
 
-def _sync_items(sync_summary: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+def _sync_items(
+    sync_summary: Mapping[str, Any] | None,
+    db_truth: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     summary = sync_summary if isinstance(sync_summary, Mapping) else {}
     items: list[dict[str, Any]] = []
     success_states = {"ok", "ready", "success", "complete", "completed"}
@@ -618,11 +721,19 @@ def _sync_items(sync_summary: Mapping[str, Any] | None) -> list[dict[str, Any]]:
             impact="low", source="sync_log（最近 24 小时）", reason=reason, details=details,
         ))
     if not items:
-        items.append(_item(
-            "sync-log-empty", "同步回执", "通用同步日志", "unverified", impact="low",
-            source="sync_log（最近 24 小时）",
-            reason="最近 24 小时没有通用同步日志；盘后采集和缓存数据由独立回执检查",
-        ))
+        truth = db_truth if isinstance(db_truth, Mapping) else {}
+        if _safe_int(truth.get("md_covered"), 0) > 0:
+            items.append(_item(
+                "sync-log-empty", "同步回执", "旧版通用同步日志", "not_expected", impact="low",
+                source="sync_log（已停用）",
+                reason="当前采用免费 Baostock 直写 SQLite，不再依赖旧版通用同步日志表",
+            ))
+        else:
+            items.append(_item(
+                "sync-log-empty", "同步回执", "通用同步日志", "unverified", impact="low",
+                source="sync_log（最近 24 小时）",
+                reason="最近 24 小时没有通用同步日志；盘后采集和缓存数据由独立回执检查",
+            ))
     return items
 
 
@@ -634,17 +745,18 @@ def build_data_integrity_audit(
     market_pulse_snapshot: Mapping[str, Any] | None = None,
     policy_snapshot: Mapping[str, Any] | None = None,
     sync_summary: Mapping[str, Any] | None = None,
+    db_truth: Mapping[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Return per-dataset evidence, completion ratio, and impact-weighted score."""
     now = now or datetime.now(timezone.utc)
     items = [
-        *_eod_items(worker_status),
-        *_watchlist_items(watchlist_status),
+        *_eod_items(worker_status, db_truth=db_truth),
+        *_watchlist_items(watchlist_status, db_truth=db_truth),
         *_market_intelligence_items(market_intelligence_snapshot, now),
         *_market_pulse_items(market_pulse_snapshot),
         *_policy_items(policy_snapshot),
-        *_sync_items(sync_summary),
+        *_sync_items(sync_summary, db_truth=db_truth),
     ]
     countable = [row for row in items if row["counted"]]
     status_counts = {key: sum(1 for row in countable if row["state"] == key)
