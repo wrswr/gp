@@ -4421,7 +4421,7 @@
                                 try {
                                     const pointer = readQuickReviewJobPointer();
                                     if (pointer?.job_id === selectedId) {
-                                        localStorage.removeItem(QUICK_REVIEW_JOB_STORAGE_KEY);
+                                        try { localStorage.removeItem(QUICK_REVIEW_JOB_STORAGE_KEY); } catch (_) {}
                                     }
                                 } catch (_) { /* Storage may be unavailable. */ }
                                 activeQuickJobId = null;

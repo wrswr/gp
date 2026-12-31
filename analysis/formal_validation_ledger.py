@@ -530,12 +530,12 @@ def _db_path(db_path: str | Path | None, *, readonly: bool = False) -> Path:
 def _connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         uri = "file:" + quote(path.resolve().as_posix(), safe="/:") + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=0.35)
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(path), timeout=0.5)
+        conn = sqlite3.connect(str(path), timeout=10.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=500")
+    conn.execute("PRAGMA busy_timeout=10000")
     if not readonly:
         conn.execute("PRAGMA foreign_keys=ON")
     return conn

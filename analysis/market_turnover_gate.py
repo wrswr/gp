@@ -69,7 +69,7 @@ def save_gate_config(*, threshold_trillion: float | None = None, enabled: bool |
         cfg["threshold_trillion"] = val
     if enabled is not None:
         cfg["enabled"] = bool(enabled)
-    cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cfg["updated_at"] = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")
     path = _config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")

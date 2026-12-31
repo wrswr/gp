@@ -134,16 +134,22 @@ def parse_catalyst_payload_for_code(payload: Any, code: str) -> dict[str, Any]:
     scanned_codes = payload.get("scanned_codes")
     if isinstance(scanned_codes, list) and scanned_codes:
         norm_scanned = {re.sub(r"\D", "", str(x or "")).zfill(6) for x in scanned_codes}
-        if clean not in norm_scanned:
-            return {
-                "status": "unverified",
-                "catalyst_boost": 0.0,
-                "catalyst_label": "未覆盖/未核验(不在本轮扫描池)",
-                "catalyst_strength": None,
-                "catalyst_headline": "",
-                "catalyst_logic": "",
-                "warning": "code_not_in_scanned_codes",
-            }
+    else:
+        # Legacy cache without scanned_codes: only watchlist codes were scanned; non-watchlist stocks are unverified.
+        try:
+            norm_scanned = {c for c, _ in _load_watchlist_pairs()}
+        except Exception:
+            norm_scanned = set()
+    if norm_scanned and clean not in norm_scanned:
+        return {
+            "status": "unverified",
+            "catalyst_boost": 0.0,
+            "catalyst_label": "未覆盖/未核验(不在自选扫描池)",
+            "catalyst_strength": None,
+            "catalyst_headline": "",
+            "catalyst_logic": "",
+            "warning": "code_not_in_scanned_codes",
+        }
     return {
         "status": "scanned_none",
         "catalyst_boost": 0.0,

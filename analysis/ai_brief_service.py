@@ -106,7 +106,10 @@ def load_llm_config(config_path: str | Path = DEFAULT_LLM_CONFIG_PATH) -> dict[s
         api_key = ""  # Fail-closed: never send existing Bearer key to an untrusted/SSRF base_url
     model = str(cfg.get("model") or os.environ.get("DEEPSEEK_MODEL") or "deepseek-chat").strip()
     provider = str(cfg.get("provider") or "deepseek").strip()
-    timeout_sec = int(cfg.get("timeout_sec") or 25)
+    try:
+        timeout_sec = max(5, min(60, int(cfg.get("timeout_sec") or 25)))
+    except (TypeError, ValueError):
+        timeout_sec = 25
     return {
         "configured": bool(api_key),
         "provider": provider,

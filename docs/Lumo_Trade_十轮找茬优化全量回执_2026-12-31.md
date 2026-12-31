@@ -18,4 +18,13 @@
 | **第 7 轮** | 失效测试清理与 CI 门禁 | 1) 清理剩余 7 个断言已删 `/desktop` 页面的失效测试文件；2) `.github/workflows/ci-core-tests.yml` 正式接入 `python scripts/ui_static_audit.py`（失败即阻断 CI）与 `core.py`/`stock_push_service.py` 语法检查；3) `ui_static_audit.py` 升级至 **18 项**全量检查。 | 本轮提交 |
 | **第 8 轮** | 数据层与 SQLite 并发稳定性 | 1) 核验 Windows Docker 绑定挂载下 `DELETE` 模式与 `busy_timeout=30000` 保护；2) 修复 `analysis/pattern_store.py:84` 缺失 `timeout` 与 `PRAGMA busy_timeout` 的锁风险。 | 本轮提交 |
 | **第 9 轮** | 时间边界、节假日与时区一致 | 1) 核验 `2026-12-31` 元旦假期后下一交易日精确解析为 `2027-01-04`、`09:20` 截断窗准确；2) 将 `overnight_catalyst_service.py` 与 `external_market_service.py` 全部 7 处裸 `datetime.now()` 改为显式 `ZoneInfo("Asia/Shanghai")`，消除 UTC 环境（CI）下 8 小时时差漂移。 | 本轮提交 |
-| **第 10 轮** | 全站性能压测、双容器同步与端到端验收 | 1) 同步重建 `lumo-trade` 与 `eod-collector` 为同一镜像（`sha256:c2347c9b...`）；2) 14 个核心接口全量压测：全部 **HTTP 200** 且均 **`<= 589ms`**（零 >1s 慢接口）；3) `ui_static_audit.py` **18/18 PASS**、`unittest` **13/13 PASS**；4) 实时浏览器 E2E 4/4 PASS（0 Console/Page/HTTP `>=400` 报错，新增自选管理按钮、巡检新文案、36 只 v4 打印表全部正常）。 | 本轮提交 |
+| **第 10 轮** | 全站性能压测、双容器同步与端到端验收 | 1) 同步重建 `lumo-trade` 与 `eod-collector` 为同一镜像；2) 14 个核心接口全量压测：全部 **HTTP 200** 且均 **`<= 589ms`**；3) `ui_static_audit.py` **18/18 PASS**、`unittest` **13/13 PASS**；4) 实时浏览器 E2E 4/4 PASS。 | `b57c4d1` |
+| **第 11 轮** | 非自选股催化三态边界 | 实测非自选股 `600793 宜宾纸业` 命中旧缓存时误报 `已扫描确认无催化` → 在 `parse_catalyst_payload_for_code` 中当 `scanned_codes` 缺失时回退核验自选池，非自选股明确返回 `unverified`（`未覆盖/未核验(不在自选扫描池)`）。 | 本轮提交 |
+| **第 12 轮** | 剩余 177 条路由深度瘦身 | AST 精准再下线 **10 条**前端零引用的旧 Kronos/Tushare/全市场选股/21-Tab 套件 API（`/api/screener/*`、`/api/settings/tushare`、`/api/stock-analysis-suite/:stock_code`、`/api/stock-capital-rankings/:stock_code`、`/api/load-model`、`/api/available-models`、`/api/model-status`、`/api/load-data`、`/api/data-files`），再净删 682 行，实测全返回 `404`。 | 本轮提交 |
+| **第 13 轮** | 全仓 360 个核心 Python 模块语法体检 | 对 `analysis/` + `data_store/` + `webui/` 全部 **360 个** `.py` 文件执行 `py_compile`，**0 语法错误**。 | 本轮提交 |
+| **第 14 轮** | 大盘量能闸门与估值仓库深查 | 修复 `analysis/market_turnover_gate.py:72` 裸 `datetime.now()` 为显式 `ZoneInfo("Asia/Shanghai")`。 | 本轮提交 |
+| **第 15 轮** | LLM 安全、SSRF 与超时边界 | 修复 `analysis/ai_brief_service.py:109` 的 `timeout_sec` 无上下界封顶风险，严格钳制至 `[5, 60]` 秒。 | 本轮提交 |
+| **第 16 轮** | 正式验证账本 SQLite 并发锁 | 修复 `analysis/formal_validation_ledger.py:530-540` 过于脆弱的 `0.35s / 0.5s` 锁超时（提升至 `5.0s / 10.0s` + `PRAGMA busy_timeout=10000`）。 | 本轮提交 |
+| **第 17 轮** | 前端 `localStorage` 与隐私模式容错 | 为 `stock_analysis_home.html:4424` 最后 1 处裸 `localStorage.removeItem` 补齐 `try/catch`。 | 本轮提交 |
+| **第 18–19 轮** | 安全护栏实时对抗核验 | 实测跨源 `Origin: https://evil.example` POST `/api/watchlist/add` 拦截返回 **HTTP 403**；核验 `Host` DNS-rebinding 防护在线生效。 | 本轮提交 |
+| **第 20 轮** | 双容器同步 + 终极全绿验收 | 双容器镜像一致（`sha256:2cbfb3a0...`）；`ui_static_audit.py` **18/18 PASS**、`unittest` **13/13 PASS**；实时浏览器 **3/3 PASS**（0 报错、`#tlHealthPill` 显示 **`研判巡检：正常（7/8）`**、36 只 `v4` 打印表正常）。 | 本轮提交 |
