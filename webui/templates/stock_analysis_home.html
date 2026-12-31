@@ -5035,11 +5035,16 @@
                         const resolvedRowName = (stockName && String(stockName).trim() !== String(code))
                             ? stockName
                             : ((window.__watchlistNameMap && window.__watchlistNameMap[String(code).trim()]) || stockName);
-                        const fcDir = String(stock.forecast_direction || stock.three_day_forecast?.direction || '').trim() || '待研判';
+                        const cachedFc = (window.__watchlistForecastMap && window.__watchlistForecastMap[String(code).trim()]) || null;
+                        const fcDir = String(stock.forecast_direction || stock.three_day_forecast?.direction || cachedFc?.direction || '').trim() || '待研判';
                         const fcDirTone = fcDir === '高危回避' ? 'warn' : (fcDir === '偏强' ? 'ok' : '');
-                        const fcT1 = stock.three_day_forecast?.target_1d != null ? Number(stock.three_day_forecast.target_1d).toFixed(2) : null;
+                        const fcT1Val = stock.three_day_forecast?.target_1d ?? cachedFc?.target_1d ?? null;
+                        const fcT1Pct = cachedFc?.target_1d_pct;
+                        const fcT1 = fcT1Val != null
+                            ? `${Number(fcT1Val).toFixed(2)}${fcT1Pct != null ? ` (${fcT1Pct >= 0 ? '+' : ''}${Number(fcT1Pct).toFixed(2)}%)` : ''}`
+                            : null;
                         return '<tr><td class="table-code">' + escapeHtml(resolvedRowName) + ' <small>' + escapeHtml(code) + '</small></td>' +
-                            '<td class="summary-cell"><span class="pill ' + fcDirTone + '">' + escapeHtml(fcDir) + '</span>' +
+                            '<td class="summary-cell" data-fc-dir-cell="' + escapeHtml(code) + '"><span class="pill ' + fcDirTone + '">' + escapeHtml(fcDir) + '</span>' +
                             (fcT1 ? '<small>T+1参考 ' + escapeHtml(fcT1) + '</small>' : '<small>点击右侧查看走势</small>') + '</td>' +
                             '<td class="summary-cell"><span class="pill ' + (admission.eligible ? 'ok' : 'warn') + '">' + escapeHtml(admissionText) + '</span>' +
                             (hasProcessingIssue ? ' <span class="pill warn">评分异常</span>' : '') +
@@ -5122,7 +5127,9 @@
                   : `<section class="review-passed-summary is-empty" style="padding:10px 14px;"><h4 style="margin:0 0 4px;">本次暂无已验证逻辑通过的正式推荐（下方直接操作全部 ${stocks.length} 只研判明细）</h4><p style="margin:0;">推荐门槛只决定能否进入正式推荐，不会隐藏输入股票。请直接在下方主表中点击「查看走势」「研判链」「依据」或「下载报告」查看逐股详情。</p></section>`);
             const sectorRows = Array.isArray(result.market_sector_triage) ? result.market_sector_triage : [];
             const sectorTriageSummary = sectorRows.length ? `<section class="review-passed-summary"><h4>板块温度初筛 · ${sectorRows.filter((item) => item.active).length}/${sectorRows.length} 个板块进入完整研判</h4><p>每个板块先看3–4只流动性/市值/资金活跃度代表股，并结合板块涨跌广度和资金快照。这里只决定是否继续花资源展开板块候选；板块通过不等于其中个股推荐通过。</p><div class="sector-triage-list">${sectorRows.map((item) => `<div class="sector-triage-item"><b>${escapeHtml(item.industry || '未分类')}</b><span class="pill ${item.active ? 'ok' : 'warn'}">${item.active ? '继续深研' : '暂跳过扩展'}</span><small>上涨家数 ${Number(item.positive_breadth_pct || 0).toFixed(1)}% · 平均涨跌 ${item.avg_change_pct == null ? '--' : `${Number(item.avg_change_pct).toFixed(2)}%`} · 代表股达标 ${Number(item.qualified_proxy_count || 0)}/${(item.representatives || []).length} · ${Number(item.candidate_count || 0)} 只候选</small><small>${(item.representatives || []).map((rep) => `${escapeHtml(rep.code)} ${rep.score == null ? '--' : `${Number(rep.score).toFixed(1)}分`}/技术${rep.technical_score == null ? '--' : Number(rep.technical_score).toFixed(1)}`).join(' · ') || '代表股数据不足'}</small></div>`).join('')}</div></section>` : '';
-              host.innerHTML = `<div class="quick-result-heading"><h3>任务已完成 · 展示 ${Number(result.requested_count ?? result.rows ?? 0)} 只 · 风险观察 ${stocks.filter((stock) => stock.short_term_data_driven?.action_summary).length} 只 · 正式验证通过 ${passedStocks.length} 只</h3><span class="pill ok">完成</span></div><p class="quick-result-note">点击下方表格中任意股票的「查看走势」「研判链」「依据」或「下载报告」查看详情。</p>${collectionSummary}${scoringSummary}${threeDayLoadingNote}${sectorTriageSummary}${passedSummary}${table}${dailyCandidateSlots.length || dailyCandidateCohort ? `<details class="quick-result-note"><summary>三日基线与候选模型核验 · ${dailyCandidateSlots.length} 只</summary><p>在本栏中，短线模块只负责风险红线、资金流与板块强弱观察。单股因子统计不参与方向和推荐。</p>${renderDailyCandidateSlots(0)}</details>` : ''}<div style="margin-top:12px">${downloads}</div>`;
+              const effectiveAdmittedCount = gateBlocked ? 0 : passedStocks.length;
+              host.innerHTML = `<div class="quick-result-heading"><h3>任务已完成 · 实际展示 ${stocks.length} 只 · 风险观察 ${stocks.filter((stock) => stock.short_term_data_driven?.action_summary).length} 只 · 当前准入通过 ${effectiveAdmittedCount} 只</h3><span class="pill ${stocks.length ? 'ok' : 'warn'}">${stocks.length ? '已生成' : '无结果'}</span></div><p class="quick-result-note">主从口径：正式结论以「方向 / T+1参考 + 排雷/高危回避 + 准入状态」为准，其余分位/因子/形态列仅作辅助诊断参考；点击「查看走势」「研判链」「依据」或「下载报告」查看逐股详情。</p>${collectionSummary}${scoringSummary}${threeDayLoadingNote}${sectorTriageSummary}${passedSummary}${table}${dailyCandidateSlots.length || dailyCandidateCohort ? `<details class="quick-result-note"><summary>三日基线与候选模型核验 · ${dailyCandidateSlots.length} 只</summary><p>在本栏中，短线模块只负责风险红线、资金流与板块强弱观察。单股因子统计不参与方向和推荐。</p>${renderDailyCandidateSlots(0)}</details>` : ''}<div style="margin-top:12px">${downloads}</div>`;
+              if (typeof window.__hydrateForecastDirCells === 'function') window.__hydrateForecastDirCells(host);
             const qfqCheck = result.qfq_preflight;
             if (qfqCheck && typeof qfqCheck === 'object') {
                 const checks = Object.entries(qfqCheck.stocks || {});
@@ -8235,6 +8242,31 @@
         }
         fetch('/api/forward-ledger/summary').then(r => r.json()).then(d => { if (d && d.success) syncCockpitKpis(d, null); }).catch(() => {});
         fetch('/api/mine-sweeper/blacklist').then(r => r.json()).then(d => { if (d && Array.isArray(d.items)) syncCockpitKpis(null, d.items); }).catch(() => {});
+        window.__watchlistForecastMap = window.__watchlistForecastMap || {};
+        window.__hydrateForecastDirCells = function(rootEl) {
+            const scope = rootEl || document;
+            const map = window.__watchlistForecastMap || {};
+            scope.querySelectorAll('[data-fc-dir-cell]').forEach((td) => {
+                const code = String(td.getAttribute('data-fc-dir-cell') || '').trim();
+                const fc = map[code];
+                if (!fc || !fc.direction || fc.direction === '待冻结') return;
+                const dir = String(fc.direction);
+                const tone = dir === '高危回避' ? 'warn' : (dir === '偏强' ? 'ok' : '');
+                const t1 = fc.target_1d != null
+                    ? `T+1参考 ${Number(fc.target_1d).toFixed(2)}${fc.target_1d_pct != null ? ` (${fc.target_1d_pct >= 0 ? '+' : ''}${Number(fc.target_1d_pct).toFixed(2)}%)` : ''}`
+                    : '点击右侧查看走势';
+                const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+                td.innerHTML = `<span class="pill ${tone}">${esc(dir)}</span><small>${esc(t1)}</small>`;
+            });
+        };
+        fetch('/api/market/watchlist-print-summary').then(r => r.json()).then(d => {
+            if (d && d.success && Array.isArray(d.rows)) {
+                d.rows.forEach((r) => {
+                    if (r && r.code) window.__watchlistForecastMap[String(r.code).trim()] = r;
+                });
+                window.__hydrateForecastDirCells(document);
+            }
+        }).catch(() => {});
 
         async function loadMarketTurnoverGate() {
             const bar = document.getElementById('marketTurnoverGateBar');

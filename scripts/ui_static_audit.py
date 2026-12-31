@@ -68,6 +68,8 @@ def run_audit() -> dict[str, Any]:
         "no_static_shield_6_rules": "运行中 · 6条硬规则" not in html and "运行中·6条硬规则" not in html,
         "has_direction_col_in_main_table": "方向 / T+1参考" in html or "方向定性" in html,
         "no_fake_redline_verified_when_empty": "items.length === 0" in html or "未核验（缺少红线明细）" in html,
+        "no_lying_formal_verified_heading": "正式验证通过 ${passedStocks.length} 只" not in html,
+        "has_conclusion_hierarchy_note": "主从口径：" in html,
     }
     failed_checks = [k for k, v in checks.items() if not v]
 
